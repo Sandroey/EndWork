@@ -1,4 +1,6 @@
-package com.example.mpfor200
+﻿package com.example.mpfor200
+
+import com.example.mpfor200.ui.theme.AppColor
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -37,15 +39,14 @@ import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import kotlin.random.Random
 import kotlinx.coroutines.delay
 
-private val MBg       = Color(0xFF050505)
-private val MSurface  = Color(0xFF0E0E0E)
-private val MSurface2 = Color(0xFF151515)
-private val MBorder   = Color(0xFF1E1E1E)
-private val MMuted    = Color(0xFF444444)
-private val MLight    = Color(0xFFBBBBBB)
-private val MBright   = Color(0xFFE8E8E8)
-private val MWhite    = Color(0xFFF5F5F5)
-
+private val MBg: Color get() = AppColor.background
+private val MSurface: Color get() = AppColor.backgroundElevated
+private val MSurface2: Color get() = AppColor.surfaceRaised
+private val MBorder: Color get() = AppColor.stroke
+private val MMuted: Color get() = AppColor.textMuted
+private val MLight: Color get() = AppColor.textSecondary
+private val MBright: Color get() = AppColor.textPrimary
+private val MWhite: Color get() = AppColor.textPrimary
 class MyPhotosActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

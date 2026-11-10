@@ -1,4 +1,6 @@
-package com.example.mpfor200.screens
+﻿package com.example.mpfor200.screens
+
+import com.example.mpfor200.ui.theme.AppColor
 import android.Manifest
 import android.content.ContentValues
 import android.content.Context
@@ -79,12 +81,23 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val Bg = Color(0xFF050505)
-private val Surface = Color(0xFF0E0E0E)
-private val Surface2 = Color(0xFF151515)
-private val Muted = Color(0xFF444444)
-private val Light = Color(0xFFBBBBBB)
-private val White = Color(0xFFF5F5F5)
+private val Bg: Color get() = AppColor.background
+private val Surface: Color get() = AppColor.backgroundElevated
+private val Surface2: Color get() = AppColor.surfaceRaised
+private val Muted: Color get() = AppColor.textMuted
+private val Light: Color get() = AppColor.textSecondary
+private val White: Color get() = AppColor.textPrimary
+
+/** 曝光补偿档位。显示、下发 Camera2、写入数据库都只用这一份。 */
+private val EV_OPTIONS = listOf(
+    "-2.0", "-1.7", "-1.3", "-1.0", "-0.7", "-0.3",
+    "0.0",
+    "+0.3", "+0.7", "+1.0", "+1.3", "+1.7", "+2.0"
+)
+private val EV_VALUES: List<Float> = EV_OPTIONS.map { it.toFloat() }
+
+/** 默认档必须落在 0.0EV —— 改造前默认下标是 0，等于一进相机就欠曝两档。 */
+private val EV_DEFAULT_INDEX: Int = EV_OPTIONS.indexOf("0.0").coerceAtLeast(0)
 class CameraActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -164,7 +177,7 @@ private fun CameraContent(innerPadding: PaddingValues) {
     var evExpanded by remember { mutableStateOf(false) }
     var shutterValue by rememberSaveable { mutableStateOf("AUTO") }
     var isoValue by rememberSaveable { mutableStateOf("AUTO") }
-    var evIndex by rememberSaveable { mutableIntStateOf(0) }
+    var evIndex by rememberSaveable { mutableIntStateOf(EV_DEFAULT_INDEX) }
     // AI 一键处理开关：打开后每次拍照结束都会自动跑一遍 Agent 流水线
     var aiEnabled by rememberSaveable { mutableStateOf(false) }
 
@@ -297,9 +310,7 @@ private fun CameraContent(innerPadding: PaddingValues) {
     )
     val shutterOptions = listOf("AUTO","1/1000","1/500","1/250","1/125","1/60","1/30","1/15","1/8","1/4","1/2","1s")
     val isoOptions = listOf("AUTO","100","200","400","800","1600","3200","6400")
-    val evOptions = listOf("-2.0","-1.7","-1.3","-1.0","-0.7","-0.3","0.0","+0.3","+0.7","+1.0","+1.3","+1.7","+2.0")
     // EV 的唯一真相：显示、下发、入库都用这一份，避免"屏幕上 0.0 / 数据库里 +0.5"
-    val evValues = evOptions.map { it.toFloat() }
     fun closePanels() {
         filterExpanded = false
         zoomExpanded = false
@@ -333,7 +344,7 @@ private fun CameraContent(innerPadding: PaddingValues) {
             val step = exposureState.exposureCompensationStep.toFloat()
             if (step > 0f) {
                 val range = exposureState.exposureCompensationRange
-                val index = (evValues[evIndex] / step).roundToInt()
+                val index = (EV_VALUES[evIndex] / step).roundToInt()
                     .coerceIn(range.lower, range.upper)
                 currentCamera.cameraControl.setExposureCompensationIndex(index)
             }
@@ -548,7 +559,7 @@ private fun CameraContent(innerPadding: PaddingValues) {
                 CameraControlChip("滤镜", styles[selectedStyle], filterExpanded) { togglePanel("filter") }
                 CameraControlChip("快门", shutterValue, shutterExpanded) { togglePanel("shutter") }
                 CameraControlChip("ISO", isoValue, isoExpanded) { togglePanel("iso") }
-                CameraControlChip("EV", evOptions[evIndex], evExpanded) { togglePanel("ev") }
+                CameraControlChip("EV", EV_OPTIONS[evIndex], evExpanded) { togglePanel("ev") }
             }
             AnimatedVisibility(visible = filterExpanded) {
                 Column(
@@ -684,7 +695,7 @@ private fun CameraContent(innerPadding: PaddingValues) {
             AnimatedVisibility(visible = evExpanded) {
                 ControlPanel {
                     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                        evOptions.forEachIndexed { index,value -> OptionChip(value,evIndex==index) { evIndex=index; evExpanded=false; statusText="曝光补偿 $value EV" } }
+                        EV_OPTIONS.forEachIndexed { index,value -> OptionChip(value,evIndex==index) { evIndex=index; evExpanded=false; statusText="曝光补偿 $value EV" } }
                     }
                 }
             }
@@ -758,7 +769,7 @@ private fun CameraContent(innerPadding: PaddingValues) {
                                             val snapShutter = shutterValue
                                             val snapIso = isoValue
                                             // 只保留一份 EV 来源：显示什么就记录什么
-                                            val snapEv = evOptions.getOrNull(evIndex) ?: "0.0"
+                                            val snapEv = EV_OPTIONS.getOrNull(evIndex) ?: "0.0"
                                             val snapStyle = PhotoStyle.fromIndex(selectedStyle)
                                             val runAgent = aiEnabled
                                             pipelineScope.launch {

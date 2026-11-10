@@ -1,6 +1,7 @@
-package com.example.mpfor200.pages
+﻿package com.example.mpfor200.pages
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -97,6 +98,9 @@ fun AiAssistantPanel(
     goFullAiPage: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    // 面板打开时让返回键只关闭面板，而不是直接退出 App
+    BackHandler(enabled = visible) { onDismiss() }
+
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val listState = rememberLazyListState()
@@ -153,7 +157,7 @@ fun AiAssistantPanel(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.72f))
+                    .background(Color.Black.copy(alpha = 0.55f))
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
@@ -191,8 +195,8 @@ fun AiAssistantPanel(
                         .background(
                             Brush.verticalGradient(
                                 listOf(
-                                    Color(0xFF12151A),
-                                    Color(0xFF0A0B0D)
+                                    AppColor.backgroundElevated.copy(alpha = 0.97f),
+                                    AppColor.background.copy(alpha = 0.99f)
                                 )
                             )
                         )

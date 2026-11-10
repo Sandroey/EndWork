@@ -1,4 +1,6 @@
-package com.example.mpfor200.screens
+﻿package com.example.mpfor200.screens
+
+import com.example.mpfor200.ui.theme.AppColor
 
 import android.content.Intent
 import android.widget.Toast
@@ -206,8 +208,7 @@ fun ProfileScreen(
     }
 }
 
-private val ProfileBackground = Color(0xFF08111D)
-
+private val ProfileBackground: Color get() = AppColor.background
 @Composable
 private fun ProfileHeader(onAvatarClick: () -> Unit = {}) {
     Row(

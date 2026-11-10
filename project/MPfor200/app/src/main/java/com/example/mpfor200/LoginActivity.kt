@@ -1,4 +1,6 @@
-package com.example.mpfor200
+﻿package com.example.mpfor200
+
+import com.example.mpfor200.ui.theme.AppColor
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -40,13 +42,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
 
-private val LBg      = Color(0xFF050505)
-private val LSurface = Color(0xFF0E0E0E)
-private val LBorder  = Color(0xFF1E1E1E)
-private val LMuted   = Color(0xFF444444)
-private val LLight   = Color(0xFFBBBBBB)
-private val LWhite   = Color(0xFFF5F5F5)
-
+private val LBg: Color get() = AppColor.background
+private val LSurface: Color get() = AppColor.backgroundElevated
+private val LBorder: Color get() = AppColor.stroke
+private val LMuted: Color get() = AppColor.textMuted
+private val LLight: Color get() = AppColor.textSecondary
+private val LWhite: Color get() = AppColor.textPrimary
 class LoginActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

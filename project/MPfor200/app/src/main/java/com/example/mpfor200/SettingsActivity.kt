@@ -1,4 +1,6 @@
-package com.example.mpfor200
+﻿package com.example.mpfor200
+
+import com.example.mpfor200.ui.theme.AppColor
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -38,14 +40,13 @@ import android.widget.Toast
 import kotlin.random.Random
 
 // 配色
-private val SBg = Color(0xFF050505)
-private val SSurface = Color(0xFF0E0E0E)
-private val SBorder = Color(0xFF1E1E1E)
-private val SMuted = Color(0xFF555555)
-private val SLight = Color(0xFFBBBBBB)
-private val SWhite = Color(0xFFF5F5F5)
-private val SAccent = Color(0xFF00D2FC)
-
+private val SBg: Color get() = AppColor.background
+private val SSurface: Color get() = AppColor.backgroundElevated
+private val SBorder: Color get() = AppColor.stroke
+private val SMuted: Color get() = AppColor.textMuted
+private val SLight: Color get() = AppColor.textSecondary
+private val SWhite: Color get() = AppColor.textPrimary
+private val SAccent: Color get() = AppColor.accent
 class SettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

@@ -1,4 +1,4 @@
-package com.example.mpfor200.screens
+﻿package com.example.mpfor200.screens
 import android.app.Application
 import android.os.Bundle
 import android.util.Log
@@ -54,13 +54,16 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
@@ -88,6 +91,8 @@ import kotlin.math.roundToInt
 import android.widget.Toast
 import androidx.compose.material3.CircularProgressIndicator
 import com.example.mpfor200.pages.AiAssistantPanel
+import com.example.mpfor200.ui.glass.LiquidGlassBox
+import com.example.mpfor200.ui.theme.GlassRole
 import com.example.mpfor200.server.AiChatRequest
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.MapPostResponse
@@ -132,8 +137,7 @@ fun FeedScreen(
     /** 外部刷新信号：发布成功后 AppNavigation 自增，用来让取消的列表重新拉取 */
     externalRefreshToken: Int = 0,
     /** 悬浮面板打开时通知外层把底部导航栏淡出（否则导航栏会盖在面板上） */
-    onOverlayVisibilityChanged: (Boolean) -> Unit = {},
-    onFeedGlassBoundsChanged: (Float, Float, Float, Float, Boolean) -> Unit = { _, _, _, _, _ -> }
+    onOverlayVisibilityChanged: (Boolean) -> Unit = {}
 ) {
     var selectedSection by rememberSaveable { mutableStateOf(FeedSection.DISCOVER) }
     var showAiAssistant by rememberSaveable { mutableStateOf(false) }
@@ -208,8 +212,7 @@ fun FeedScreen(
                     onSectionSelected = { selectedSection = it },
                     // 点击直接打开本页面悬浮AI面板，不再调用onOpenAi跳转页面
                     onAiClick = { showAiAssistant = true },
-                    onSearchClick = onOpenSearch,
-                    onFeedGlassBoundsChanged = onFeedGlassBoundsChanged
+                    onSearchClick = onOpenSearch
                 )
             }
         }
@@ -223,21 +226,23 @@ fun FeedScreen(
             exit = fadeOut(animationSpec = tween(140)) + scaleOut(targetScale = 0.85f),
             modifier = Modifier.align(Alignment.BottomEnd)
         ) {
-            Box(
+            LiquidGlassBox(
+                role = GlassRole.Fab,
                 modifier = Modifier
                     .padding(end = Space.l, bottom = bottomInset + Space.l)
-                    .size(52.dp)
-                    .clip(CircleShape)
-                    .background(AppColor.accent)
-                    .clickable { onCreatePost() },
-                contentAlignment = Alignment.Center
+                    .size(56.dp),
+                cornerRadius = 28.dp,
+                onClick = { onCreatePost() },
+                onClickLabel = "发布作品"
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = "发布作品",
-                    tint = Color.Black,
-                    modifier = Modifier.size(24.dp)
-                )
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = null,
+                        tint = AppColor.accent,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
             }
         }
 
@@ -258,8 +263,7 @@ private fun CompactFeedTopBar(
     selectedSection: FeedSection,
     onSectionSelected: (FeedSection) -> Unit,
     onAiClick: () -> Unit, // 现在这个回调用于打开悬浮面板
-    onSearchClick: () -> Unit,
-    onFeedGlassBoundsChanged: (Float, Float, Float, Float, Boolean) -> Unit
+    onSearchClick: () -> Unit
 ) {
     val tabList = remember {
         listOf("关注", "发现", "本地")
@@ -311,7 +315,7 @@ private fun CompactFeedTopBar(
             Icon(
                 imageVector = Icons.Rounded.AutoAwesome,
                 contentDescription = "AI",
-                tint = Color.White.copy(alpha = 0.88f),
+                tint = AppColor.textPrimary,
                 modifier = Modifier.size(18.dp)
             )
         }
@@ -326,7 +330,7 @@ private fun CompactFeedTopBar(
             Icon(
                 imageVector = Icons.Rounded.Search,
                 contentDescription = "搜索",
-                tint = Color.White.copy(alpha = 0.88f),
+                tint = AppColor.textPrimary,
                 modifier = Modifier.size(19.dp)
             )
         }
@@ -341,11 +345,11 @@ private fun CompactFeedTopBar(
                     RoundedCornerShape(21.dp)
                 )
                 .background(
-                    Color.Black.copy(alpha = 0.72f)
+                    AppColor.surfaceSunken
                 )
                 .border(
                     1.dp,
-                    Color.White.copy(alpha = 0.10f),
+                    AppColor.stroke,
                     RoundedCornerShape(21.dp)
                 )
                 .padding(4.dp)
@@ -400,12 +404,31 @@ private fun CompactFeedTopBar(
                     }
             ) {
 
-                FeedGlassCapsule(
-                    position = animatedPosition,
-                    dragging = dragging,
-                    tabWidth = tabWidth,
-                    onBoundsChanged =
-                        onFeedGlassBoundsChanged
+                // 选中指示器：玻璃胶囊内部的"液体滑块"，拖动时同步位移并轻微放大
+                Box(
+                    Modifier
+                        .graphicsLayer {
+                            translationX = tabWidth * animatedPosition
+                            scaleX = if (dragging) 1.06f else 1f
+                            scaleY = if (dragging) 1.06f else 1f
+                        }
+                        .fillMaxHeight()
+                        .width(with(density) { tabWidth.toDp() })
+                        .padding(horizontal = 4.dp, vertical = 3.dp)
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    Color.White.copy(alpha = 0.22f),
+                                    Color.White.copy(alpha = 0.07f)
+                                )
+                            )
+                        )
+                        .border(
+                            0.9.dp,
+                            Color.White.copy(alpha = 0.24f),
+                            RoundedCornerShape(18.dp)
+                        )
                 )
 
                 Row(
@@ -439,23 +462,20 @@ private fun CompactFeedTopBar(
 private fun GlassIconButton(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
+    contentDescription: String? = null,
     content: @Composable () -> Unit
 ) {
-    Box(
-        modifier = modifier
-            .clip(CircleShape)
-            .background(
-                Color.Black.copy(alpha = 0.68f)
-            )
-            .border(
-                1.dp,
-                Color.White.copy(alpha = 0.10f),
-                CircleShape
-            )
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center
+    // 液态玻璃小按钮：视觉尺寸由调用方给，触控区强制补足到 Material 3 的 48dp
+    LiquidGlassBox(
+        role = GlassRole.Action,
+        modifier = modifier.minimumInteractiveComponentSize(),
+        cornerRadius = 22.dp,
+        onClick = onClick,
+        onClickLabel = contentDescription
     ) {
-        content()
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            content()
+        }
     }
 }
 
@@ -466,9 +486,9 @@ private fun RowScope.CompactFeedTab(
     onClick: () -> Unit
 ) {
     val targetColor = if (selected) {
-        Color.White
+        AppColor.textPrimary
     } else {
-        Color.White.copy(alpha = 0.42f)
+        AppColor.textMuted
     }
 
     val animTextColor by animateColorAsState(

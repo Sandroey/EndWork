@@ -1,4 +1,6 @@
-package com.example.mpfor200
+﻿package com.example.mpfor200
+
+import com.example.mpfor200.ui.theme.AppColor
 
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -37,15 +39,14 @@ import kotlin.random.Random
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private val FBg       = Color(0xFF050505)
-private val FSurface  = Color(0xFF0E0E0E)
-private val FSurface2 = Color(0xFF151515)
-private val FBorder   = Color(0xFF1E1E1E)
-private val FMuted    = Color(0xFF444444)
-private val FLight    = Color(0xFFBBBBBB)
-private val FBright   = Color(0xFFE8E8E8)
-private val FWhite    = Color(0xFFF5F5F5)
-
+private val FBg: Color get() = AppColor.background
+private val FSurface: Color get() = AppColor.backgroundElevated
+private val FSurface2: Color get() = AppColor.surfaceRaised
+private val FBorder: Color get() = AppColor.stroke
+private val FMuted: Color get() = AppColor.textMuted
+private val FLight: Color get() = AppColor.textSecondary
+private val FBright: Color get() = AppColor.textPrimary
+private val FWhite: Color get() = AppColor.textPrimary
 class MyFavoritesActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

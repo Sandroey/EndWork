@@ -1,4 +1,6 @@
-package com.example.mpfor200.agent
+﻿package com.example.mpfor200.agent
+
+import com.example.mpfor200.ui.theme.AppColor
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
@@ -43,16 +45,15 @@ import java.io.File
  * 配色沿用 App 的黑色极简体系。
  */
 
-private val AgentBg = Color(0xFF0B0B0B)
-private val AgentCard = Color(0xFF131313)
-private val AgentStroke = Color(0x1FFFFFFF)
-private val AgentText = Color(0xFFF2F2F2)
-private val AgentSub = Color(0x8AFFFFFF)
-private val AgentMuted = Color(0x5AFFFFFF)
-private val AgentAccent = Color(0xFF00D2FC)
-private val AgentOk = Color(0xFF4ADE80)
-private val AgentFail = Color(0xFFFF6B6B)
-
+private val AgentBg: Color get() = AppColor.backgroundElevated
+private val AgentCard: Color get() = AppColor.surfaceRaised
+private val AgentStroke: Color get() = AppColor.stroke
+private val AgentText: Color get() = AppColor.textPrimary
+private val AgentSub: Color get() = AppColor.textSecondary
+private val AgentMuted: Color get() = AppColor.textMuted
+private val AgentAccent: Color get() = AppColor.accent
+private val AgentOk: Color get() = AppColor.success
+private val AgentFail: Color get() = AppColor.danger
 @Composable
 fun AgentTimeline(
     run: AgentRun,
