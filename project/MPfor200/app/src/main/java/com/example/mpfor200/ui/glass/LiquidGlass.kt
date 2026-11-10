@@ -1,4 +1,4 @@
-package com.example.mpfor200.ui.glass
+﻿package com.example.mpfor200.ui.glass
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -60,6 +60,13 @@ data class GlassEntry(
 
 object GlassRegistry {
 
+    /** 原生折射层是否可用（API 33+ 且开关打开）。由 MainActivity 写入。 */
+    @Volatile
+    var nativeEnabled: Boolean = false
+
+    /** 哪些角色交给原生层绘制；这些角色在 Compose 侧只留很薄的染色 */
+    val nativeRoles: MutableSet<GlassRole> = java.util.Collections.synchronizedSet(mutableSetOf())
+
     private val entries = mutableStateMapOf<String, GlassEntry>()
     private var listener: ((List<GlassEntry>) -> Unit)? = null
     private var counter = 0
@@ -116,6 +123,10 @@ fun LiquidGlassBox(
 ) {
     val glassId = remember { GlassRegistry.nextId() }
     val params = Glass.of(role)
+    // 原生层负责真实折射时，Compose 只铺一层极薄的染色 + 高光描边；
+    // 否则 0.5+ 的白色会把折射彻底糊成一块实心胶囊（这正是"看不出玻璃"的原因）。
+    val nativeActive = GlassRegistry.nativeEnabled && role in GlassRegistry.nativeRoles
+    val veilAlpha = if (nativeActive) params.tintAlpha * 0.22f else params.tintAlpha
     val radius: Dp = cornerRadius ?: params.cornerRadius.dp
     val shape: Shape = RoundedCornerShape(radius)
 
@@ -157,7 +168,7 @@ fun LiquidGlassBox(
                 )
             }
             .clip(shape)
-            .background(params.tint.copy(alpha = params.tintAlpha))
+            .background(params.tint.copy(alpha = veilAlpha))
             .background(
                 Brush.verticalGradient(
                     0f to Color.White.copy(alpha = (params.specularColor.alpha * specular).coerceAtMost(0.6f)),

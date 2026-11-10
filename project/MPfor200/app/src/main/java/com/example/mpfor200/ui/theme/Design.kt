@@ -1,4 +1,4 @@
-package com.example.mpfor200.ui.theme
+﻿package com.example.mpfor200.ui.theme
 
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
@@ -316,11 +316,11 @@ object Glass {
         val tintColor = if (dark) Color.White else Color.White
         return when (role) {
             GlassRole.Navigation -> GlassParams(
-                cornerRadius = 28f,
-                refractionHeight = 14f,
-                refractionOffset = 62f,
-                dispersion = 0.42f,
-                blurRadius = 0.026f,
+                cornerRadius = 32f,
+                refractionHeight = 18f,
+                refractionOffset = 54f,
+                dispersion = 0.58f,
+                blurRadius = 0.036f,
                 tintAlpha = if (dark) 0.05f else 0.58f,
                 tint = tintColor,
                 borderWidth = 1.2f,

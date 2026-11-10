@@ -1,4 +1,4 @@
-package com.example.mpfor200.navigation
+﻿package com.example.mpfor200.navigation
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -25,6 +25,9 @@ class AppNavState {
 
     /** 发布成功后自增，驱动首页刷新 */
     var refreshToken by mutableIntStateOf(0)
+
+    /** 底部导航正在被拖动 —— 原生玻璃据此切换到"液体鼓胀"形态 */
+    var navDragging by mutableStateOf(false)
 
     /** 由 Activity 注入：打开作品详情 */
     var onPostClick: (Int) -> Unit = {}

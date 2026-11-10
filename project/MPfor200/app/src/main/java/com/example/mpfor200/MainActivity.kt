@@ -1,4 +1,4 @@
-package com.example.mpfor200
+﻿package com.example.mpfor200
 
 import android.content.Intent
 import android.os.Build
@@ -11,6 +11,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.ui.platform.ComposeView
 import androidx.core.view.doOnLayout
+import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.lifecycleScope
 import com.example.mpfor200.navigation.AppContent
 import com.example.mpfor200.navigation.AppNavState
@@ -114,6 +115,14 @@ class MainActivity : ComponentActivity() {
         rootContainer.addView(overlayView)
         setContentView(rootContainer)
 
+        val nativeReady = NATIVE_GLASS_ENABLED && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        GlassRegistry.nativeEnabled = nativeReady
+        if (nativeReady) GlassRegistry.nativeRoles.add(GlassRole.Navigation)
+
+        // 说明：不在运行时改玻璃参数。
+        // LiquidGlassView 在尺寸变化时会销毁并重建内部实现，此时任何 setter 都会
+        // post 出一个引用空对象的回调并崩溃；形变改由 Compose 层承担。
+
         GlassRegistry.attachListener { entries ->
             rootContainer.post { syncGlassSurfaces(entries) }
         }
@@ -173,8 +182,11 @@ class MainActivity : ComponentActivity() {
                 glassViews[entry.id] = created
             }
             view.visibility = View.VISIBLE
-            applyLayout(view, entry, rootLoc)
-            applyParameters(view, entry)
+            val resized = applyLayout(view, entry, rootLoc)
+            if (resized || !view.isLaidOut) {
+                // 尺寸变了会触发重新创建折射实现，等布局稳定后再下发参数
+                view.post { runCatching { applyParameters(view, entry) } }
+            }
         }
     }
 
@@ -192,7 +204,7 @@ class MainActivity : ComponentActivity() {
             bind(contentView)
         }
 
-    private fun applyLayout(view: LiquidGlassView, entry: GlassEntry, rootLoc: IntArray) {
+    private fun applyLayout(view: LiquidGlassView, entry: GlassEntry, rootLoc: IntArray): Boolean {
         val params = (view.layoutParams as? FrameLayout.LayoutParams)
             ?: FrameLayout.LayoutParams(0, 0)
         val left = entry.left - rootLoc[0]
@@ -202,26 +214,49 @@ class MainActivity : ComponentActivity() {
         if (params.leftMargin == left && params.topMargin == top &&
             params.width == w && params.height == h
         ) {
-            return
+            return false
         }
         params.leftMargin = left
         params.topMargin = top
         params.width = w
         params.height = h
         view.layoutParams = params
+        return true
     }
 
     private fun applyParameters(view: LiquidGlassView, entry: GlassEntry) {
-        val p = com.example.mpfor200.ui.theme.Glass.of(entry.role)
-        view.setCornerRadius(dp(entry.cornerDp))
-        view.setRefractionHeight(dp(p.refractionHeight))
-        view.setRefractionOffset(dp(p.refractionOffset))
-        view.setDispersion(p.dispersion)
-        view.setBlurRadius(p.blurRadius)
-        view.setTintAlpha(p.tintAlpha)
+        applyParameters(view, entry.role, navState.navDragging)
+    }
+
+    /**
+     * 玻璃参数落地。
+     * @param dragging 拖动中：折射高度抬高、采样偏移收近、色散与模糊加强，
+     *                 形成"手指把玻璃压起来"的形变；松手后回到静止形态。
+     */
+    private fun applyParameters(view: LiquidGlassView, role: GlassRole, dragging: Boolean) {
+        // 库在 glass 尚未创建（首次布局之前）时会 post 出一个引用空 glass 的回调并 NPE。
+        // isLaidOut 为 true 说明 onSizeChanged 已经跑过，glass 必然存在。
+        if (!view.isAttachedToWindow || view.parent == null || !view.isLaidOut) return
+        val p = com.example.mpfor200.ui.theme.Glass.of(role)
+        view.setCornerRadius(dp(if (dragging) 34f else p.cornerRadius))
+        view.setRefractionHeight(dp(if (dragging) 30f else p.refractionHeight))
+        view.setRefractionOffset(dp(if (dragging) 24f else p.refractionOffset))
+        view.setDispersion(if (dragging) 0.82f else p.dispersion)
+        view.setBlurRadius(if (dragging) 0.060f else p.blurRadius)
+        view.setTintAlpha(if (dragging) p.tintAlpha * 1.6f else p.tintAlpha)
         view.setTintColorRed(1f)
         view.setTintColorGreen(1f)
         view.setTintColorBlue(1f)
+    }
+
+    /** 拖动状态变化：把参数下发的动作抛到视图自身的消息队列，避免与增删视图竞争 */
+    private fun refreshDragParameters(dragging: Boolean) {
+        if (glassViews.isEmpty()) return
+        glassViews.values.forEach { v ->
+            if (v.isAttachedToWindow && v.isLaidOut) {
+                v.post { runCatching { applyParameters(v, GlassRole.Navigation, dragging) } }
+            }
+        }
     }
 
     private fun dp(value: Float): Float = value * resources.displayMetrics.density

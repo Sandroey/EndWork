@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -63,6 +64,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
@@ -232,7 +234,8 @@ fun NavOverlay(state: AppNavState) {
 @Composable
 private fun GlassNavigationBar(
     selectedTab: Int,
-    onTabSelected: (Int) -> Unit
+    onTabSelected: (Int) -> Unit,
+    onDraggingChanged: (Boolean) -> Unit = {}
 ) {
     var dragPosition by remember { mutableFloatStateOf(selectedTab.toFloat()) }
     var dragging by remember { mutableStateOf(false) }
@@ -264,9 +267,22 @@ private fun GlassNavigationBar(
             val tabWidthPx = with(density) { maxWidth.toPx() } / TABS.size
             val indicatorWidth = maxWidth / TABS.size
 
+            // 拖动时指示器横向拉长、纵向鼓起 —— "液体被拖拽"的形变主体。
+            // 用 Compose 做而不是改玻璃参数：原生层在尺寸变化时会重建实现，
+            // 任何运行时 setter 都会撞上空引用（已实测崩溃）。
+            val stretch by animateFloatAsState(
+                targetValue = if (dragging) 1f else 0f,
+                animationSpec = spring(dampingRatio = 0.42f, stiffness = 380f),
+                label = "nav_stretch"
+            )
+
             Box(
                 Modifier
                     .offset { IntOffset((tabWidthPx * position).roundToInt(), 0) }
+                    .graphicsLayer {
+                        scaleX = 1f + 0.10f * stretch
+                        scaleY = 1f + 0.16f * stretch
+                    }
                     .padding(horizontal = Space.s, vertical = Space.s)
                     .width(indicatorWidth - Space.s * 2)
                     .height(NavBarHeight - Space.s * 2)
@@ -287,7 +303,7 @@ private fun GlassNavigationBar(
                     .selectableGroup()
                     .pointerInput(tabWidthPx) {
                         detectHorizontalDragGestures(
-                            onDragStart = { dragging = true },
+                            onDragStart = { dragging = true; onDraggingChanged(true) },
                             onHorizontalDrag = { _, amount ->
                                 dragPosition = (dragPosition + amount / tabWidthPx)
                                     .coerceIn(0f, (TABS.size - 1).toFloat())
@@ -297,11 +313,13 @@ private fun GlassNavigationBar(
                                     .coerceIn(0, TABS.size - 1)
                                 dragPosition = target.toFloat()
                                 dragging = false
+                                onDraggingChanged(false)
                                 if (target != currentTab) currentOnSelect(target)
                             },
                             onDragCancel = {
                                 dragPosition = currentTab.toFloat()
                                 dragging = false
+                                onDraggingChanged(false)
                             }
                         )
                     }
