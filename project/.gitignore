@@ -49,4 +49,9 @@ backend/.env
 # ===== 打包产物 =====
 *.rar
 *.zip
-!docs/*.zip
+
+# ===== 临时与备份 =====
+*.bak
+*.orig
+*.tmp
+*.log

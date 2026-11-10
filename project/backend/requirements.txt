@@ -1,3 +1,5 @@
+# ===== 运行时依赖 =====
+# 安装：pip install -r requirements.txt
 fastapi>=0.104.0
 uvicorn[standard]>=0.24.0
 sqlalchemy>=2.0.0
@@ -14,7 +16,3 @@ python-multipart>=0.0.9
 
 # ---- 大模型调用（OpenAI 兼容端点，可选；不配也能跑，自动降级本地规则）----
 requests>=2.31.0
-
-# ---- 测试 ----
-pytest>=7.4.0
-httpx>=0.25.0

@@ -174,6 +174,8 @@ python -m venv .venv
 .venv\Scripts\activate          # Windows
 # source .venv/bin/activate     # macOS / Linux
 pip install -r requirements.txt
+# 需要跑测试时用开发依赖（会一并装上运行时依赖）
+# pip install -r requirements-dev.txt
 
 # 2) 配置
 copy .env.example .env          # Windows
@@ -208,6 +210,9 @@ cd MPfor200
 
 模拟器访问宿主机用默认的 `http://10.0.2.2:8000/`，无需配置。
 
+> 首次用 Android Studio 打开工程时会自动生成 `local.properties`；手工配置可参考
+> `MPfor200/local.properties.example`。
+
 > ⚠️ **真机调试必须先确认 `gradle.properties` 里的 `apiBaseUrl`**。
 > 仓库里当前写的是 `http://127.0.0.1:8000/`，该地址在手机上指向手机自身，
 > 会导致所有接口失败、列表一直转圈。改成电脑的局域网 IP，或注释掉这一行使用
@@ -220,7 +225,8 @@ cd MPfor200
 
 ```bash
 cd backend
-pytest tests -v
+pip install -r requirements-dev.txt   # 首次或依赖变更后
+pytest -v                             # 也可 cd .. 后在 project/ 下直接 pytest
 ```
 
 - 自动创建 `mpfor200_pytest` 测试库，不会污染正式库

@@ -1,0 +1,26 @@
+[project]
+name = "yinbai-backend"
+version = "3.2.0"
+description = "留白 · 基于数字图像智能处理与智能 Agent 的摄影社区 —— 后端"
+requires-python = ">=3.10"
+
+# ===== pytest =====
+# 以本文件所在目录（project/）为 rootdir，因此从 project/ 或 project/backend/ 下执行 pytest 行为一致。
+[tool.pytest.ini_options]
+testpaths = ["backend/tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+
+# ===== ruff（可选，未强制）=====
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+exclude = [
+    "backend/static",
+    "MPfor200",
+]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I"]
+ignore = ["E501"]

@@ -21,10 +21,21 @@ docs/**/*.tmp
 # 全局兜底：构建与缓存
 build/
 .gradle/
+.kotlin/
+captures/
 __pycache__/
 .pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
 .venv/
 venv/
+
+# 临时与备份文件
+*.bak
+*.orig
+*.tmp
+*.log
 
 # 任何层级的密钥与机器配置
 .env

@@ -1,0 +1,6 @@
+# ===== 开发 / 测试依赖 =====
+# 安装：pip install -r requirements-dev.txt（会同时装上运行时依赖）
+-r requirements.txt
+
+pytest>=7.4.0
+httpx>=0.25.0
