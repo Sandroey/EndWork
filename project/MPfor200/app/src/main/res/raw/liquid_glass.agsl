@@ -1,0 +1,101 @@
+uniform shader content;
+uniform float time;
+uniform float2 resolution;
+uniform float intensity;
+
+half4 main(float2 coord){
+
+    float2 uv =
+        coord / resolution;
+
+
+    float2 center =
+        uv - 0.5;
+
+
+    float dist =
+        length(center);
+
+
+
+    float wave =
+        sin(
+            dist * 60.0
+            -
+            time * 4.0
+        );
+
+
+    float strength =
+        wave *
+        0.006 *
+        intensity;
+
+
+
+    float2 direction =
+        normalize(center + 0.001);
+
+
+
+    float2 offset =
+        direction *
+        strength *
+        resolution;
+
+
+
+    float2 sample =
+        coord + offset;
+
+
+
+    half4 color =
+        content.eval(sample);
+
+
+
+    // 色散
+    half red =
+        content.eval(
+            sample + 2.0
+        ).r;
+
+
+    half blue =
+        content.eval(
+            sample - 2.0
+        ).b;
+
+
+    color.r = red;
+    color.b = blue;
+
+
+
+    // 边缘菲涅尔
+
+    float rim =
+        smoothstep(
+            0.48,
+            0.35,
+            dist
+        );
+
+
+
+    color.rgb +=
+        float3(
+            0.75,
+            0.9,
+            1.0
+        )
+        *
+        rim
+        *
+        0.25;
+
+
+
+    return color;
+}

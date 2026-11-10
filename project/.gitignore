@@ -1,0 +1,52 @@
+# ===== Android =====
+*.iml
+.gradle/
+/local.properties
+/.idea/
+.DS_Store
+/build/
+/captures
+.externalNativeBuild
+.cxx
+local.properties
+MPfor200/app/build/
+MPfor200/core/build/
+MPfor200/.gradle/
+MPfor200/.kotlin/
+MPfor200/build/
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.venv/
+venv/
+env/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# ===== 后端运行时 =====
+# 上传的图片不入库版本管理
+backend/static/uploads/*
+!backend/static/uploads/.gitkeep
+
+# ===== 配置（含密钥）=====
+backend/.env
+*.jks
+*.keystore
+
+# ===== 编辑器 =====
+.vscode/
+.mimocode/
+
+# ===== 打包产物 =====
+*.rar
+*.zip
+!docs/*.zip

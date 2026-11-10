@@ -1,0 +1,99 @@
+plugins {
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
+}
+
+android {
+    namespace = "com.example.mpfor200"
+    compileSdk {
+        version = release(37)
+    }
+    defaultConfig {
+        applicationId = "com.example.mpfor200"
+        minSdk = 28
+        targetSdk = 36
+        versionCode = 2
+        versionName = "2.0"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // 后端地址不再硬编码在 ApiService.kt 里。
+        // 可在 gradle.properties 中覆盖：apiBaseUrl=http://192.168.1.10:8000/
+        // 10.0.2.2 是 Android 模拟器访问宿主机 localhost 的固定地址。
+        buildConfigField(
+            "String",
+            "API_BASE_URL",
+            "\"${project.findProperty("apiBaseUrl") ?: "http://10.0.2.2:8000/"}\""
+        )
+        // 图片绝对地址前缀；留空则用 API_BASE_URL 拼接
+        buildConfigField(
+            "String",
+            "IMAGE_BASE_URL",
+            "\"${project.findProperty("imageBaseUrl") ?: ""}\""
+        )
+    }
+
+    buildTypes {
+        debug {
+            isMinifyEnabled = false
+            buildConfigField("boolean", "VERBOSE_LOG", "true")
+        }
+        release {
+            optimization {
+                enable = false
+            }
+            isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            buildConfigField("boolean", "VERBOSE_LOG", "false")
+        }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+}
+
+dependencies {
+    implementation(libs.androidx.compose.animation)
+    implementation(libs.androidx.compose.bom)
+    implementation(platform(libs.androidx.compose.bom))
+    implementation(libs.androidx.activity.compose)
+    implementation(libs.androidx.compose.foundation)
+    implementation(libs.androidx.compose.material3)
+    implementation(libs.androidx.compose.ui)
+    implementation(libs.androidx.compose.ui.graphics)
+    implementation(libs.androidx.compose.ui.tooling.preview)
+    implementation(libs.androidx.core.ktx)
+    implementation(libs.androidx.lifecycle.runtime.ktx)
+    testImplementation(libs.junit)
+    androidTestImplementation(platform(libs.androidx.compose.bom))
+    androidTestImplementation(libs.androidx.compose.ui.test.junit4)
+    androidTestImplementation(libs.androidx.espresso.core)
+    androidTestImplementation(libs.androidx.junit)
+    debugImplementation(libs.androidx.compose.ui.test.manifest)
+    debugImplementation(libs.androidx.compose.ui.tooling)
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("androidx.camera:camera-core:1.4.2")
+    implementation("androidx.camera:camera-camera2:1.4.2")
+    implementation("androidx.camera:camera-lifecycle:1.4.2")
+    implementation("androidx.camera:camera-view:1.4.2")
+    implementation("io.coil-kt:coil-compose:2.7.0")
+    implementation("com.squareup.retrofit2:retrofit:2.9.0")
+    implementation("com.squareup.retrofit2:converter-moshi:2.9.0")
+    implementation("com.squareup.okhttp3:logging-interceptor:4.12.0")
+    implementation("com.squareup.moshi:moshi-kotlin:1.15.0")
+    implementation("androidx.compose.ui:ui-graphics")
+    implementation(project(":core"))
+
+    // ========== 高德 V10 三合一（地图 + 定位 + 搜索）==========
+    // TODO(锁版本): 目前用 latest.integration，每次构建可能拉到不同版本，
+    //               换机器/换网络可能编译失败。答辩前请确认一个固定版本号后替换，
+    //               例如 10.0.7（以 https://lbs.amap.com/ 上实际可用版本为准）。
+    implementation("com.amap.api:3dmap-location-search:latest.integration")
+}

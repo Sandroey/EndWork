@@ -1,0 +1,33 @@
+# ===== 仓库根 .gitignore =====
+# project/ 子目录有自己的 .gitignore（相对它自身生效），此处只兜住全仓库共性内容。
+
+# 操作系统 / 编辑器
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+
+# 文档目录下的临时与导出产物
+docs/**/~$*
+docs/**/*.tmp
+
+# 归档包不入库
+*.zip
+*.rar
+*.7z
+
+# 全局兜底：构建与缓存
+build/
+.gradle/
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+
+# 任何层级的密钥与机器配置
+.env
+local.properties
+*.jks
+*.keystore
