@@ -1,4 +1,4 @@
-package com.example.mpfor200.ui.theme
+﻿package com.example.mpfor200.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
@@ -190,15 +190,8 @@ private fun AppPalette.toColorScheme(dark: Boolean) = if (dark) {
 
 @Composable
 fun NegativeSpaceTheme(
-    /**
-     * 目前固定深色。
-     *
-     * 语义色板与 Material 3 的深/浅两套 ColorScheme 都已就绪，
-     * 但 ProfileScreen、各 AlertDialog、相机参数面板仍是深色硬编码，
-     * 跟随系统浅色会出现"半张脸亮半张脸暗"。等这些页面完成令牌化后，
-     * 把默认值改回 `if (isSystemInDarkTheme()) BLACK else WHITE` 即可整体切换。
-     */
-    theme: AppTheme = AppTheme.BLACK,
+    /** 跟随系统明暗；两套色板均已令牌化，可在运行时整体切换。 */
+    theme: AppTheme = if (isSystemInDarkTheme()) AppTheme.BLACK else AppTheme.WHITE,
     content: @Composable () -> Unit
 ) {
     val dark = theme == AppTheme.BLACK

@@ -1,26 +1,34 @@
-package com.example.mpfor200.navigation
+﻿package com.example.mpfor200.navigation
 
 import android.app.Activity
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -44,10 +52,9 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -56,6 +63,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
@@ -86,24 +94,36 @@ private data class NavTab(
     val iconIdle: ImageVector
 )
 
+/** 底部导航条的视觉高度（不含系统手势区） */
+val NavBarHeight = 64.dp
+
+/** 底部导航占用的总高度（含上下留白与系统手势区），内容需要预留这么多 */
+val NavReservedSpace = NavBarHeight + Space.s * 2
+
+private val TABS = listOf(
+    NavTab("首页", Icons.Rounded.Home, Icons.Outlined.Home),
+    NavTab("相机", Icons.Rounded.CameraAlt, Icons.Outlined.CameraAlt),
+    NavTab("我的", Icons.Rounded.Person, Icons.Outlined.Person)
+)
+
+/**
+ * 内容层。
+ *
+ * 注意：这里**不再包含底部导航**。导航画在 overlayView（另一个 ComposeView）里，
+ * 原生玻璃层夹在两者之间，才能折射到真实的内容而不是折射到导航自己的图标。
+ */
 @Composable
-fun AppNavigation(
-    onPostClick: (Int) -> Unit = {}
-) {
-    var selectedTab by rememberSaveable { mutableIntStateOf(0) }
-    var feedRefreshToken by rememberSaveable { mutableIntStateOf(0) }
-    /** 首页悬浮面板打开时把底部导航淡出，避免压住面板 */
-    var overlayOpen by remember { mutableStateOf(false) }
-
-    val tabStateHolder = rememberSaveableStateHolder()
+fun AppContent(state: AppNavState) {
     val context = LocalContext.current
+    val tabStateHolder = rememberSaveableStateHolder()
 
+    // 发布入口的 ActivityResult 也归内容层：发布成功要回到首页并刷新
     val createPostLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            feedRefreshToken++
-            selectedTab = 0
+            state.refreshToken++
+            state.selectedTab = 0
         }
     }
 
@@ -115,88 +135,112 @@ fun AppNavigation(
         createPostLauncher.launch(Intent(context, CreatePostActivity::class.java))
     }
 
-    val tabs = remember {
-        listOf(
-            NavTab("首页", Icons.Rounded.Home, Icons.Outlined.Home),
-            NavTab("相机", Icons.Rounded.CameraAlt, Icons.Outlined.CameraAlt),
-            NavTab("我的", Icons.Rounded.Person, Icons.Outlined.Person)
-        )
-    }
-
     Scaffold(
-        containerColor = AppColor.background,
-        bottomBar = {
-            Box(
-                Modifier
-                    .alpha(if (overlayOpen) 0f else 1f)
-                    // 底部渐变收边：玻璃浮条下方不直接露出列表内容，
-                    // 同时保留"内容从玻璃底下穿过"的空间感
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                AppColor.background.copy(alpha = 0f),
-                                AppColor.background.copy(alpha = 0.86f),
-                                AppColor.background
-                            )
-                        )
-                    )
-                    .then(
-                        if (overlayOpen) {
-                            // 淡出后仍会命中测试，这里吞掉点击，避免误切 Tab
-                            Modifier.pointerInput(Unit) { detectTapGestures { } }
-                        } else {
-                            Modifier
-                        }
-                    )
-            ) {
-                GlassNavigationBar(
-                    selectedTab = selectedTab,
-                    tabs = tabs,
-                    onTabSelected = { selectedTab = it }
-                )
-            }
-        }
+        containerColor = AppColor.background
     ) { padding ->
-        tabStateHolder.SaveableStateProvider(key = "tab_$selectedTab") {
-            when (selectedTab) {
-                0 -> FeedScreen(
-                    innerPadding = padding,
-                    externalRefreshToken = feedRefreshToken,
-                    onOpenPost = { postId ->
-                        context.startActivity(
-                            Intent(context, FeedPostDetailActivity::class.java).apply {
-                                putExtra(FeedPostDetailActivity.EXTRA_POST_ID, postId)
-                            }
-                        )
-                    },
-                    onCreatePost = { openCreatePost() },
-                    onOverlayVisibilityChanged = { overlayOpen = it }
-                )
+        // 内容要给悬浮导航让出空间（导航不在 Scaffold 的 bottomBar 里了）
+        val navInset = WindowInsets.navigationBars
+            .asPaddingValues()
+            .calculateBottomPadding()
+        val bottomSpace = NavReservedSpace + navInset
+        val contentPadding = PaddingValues(
+            top = padding.calculateTopPadding(),
+            bottom = bottomSpace
+        )
 
-                1 -> CameraScreen(innerPadding = padding)
+        tabStateHolder.SaveableStateProvider(key = "tab_${state.selectedTab}") {
+            AnimatedContent(
+                targetState = state.selectedTab,
+                transitionSpec = {
+                    val forward = targetState > initialState
+                    val dir = if (forward) 1 else -1
+                    (slideInHorizontally(
+                        animationSpec = tween(Motion.page, easing = com.example.mpfor200.ui.theme.Ease.emphasized),
+                        initialOffsetX = { it / 6 * dir }
+                    ) + fadeIn(tween(Motion.normal))) togetherWith
+                        (slideOutHorizontally(
+                            animationSpec = tween(Motion.fast),
+                            targetOffsetX = { -it / 8 * dir }
+                        ) + fadeOut(tween(Motion.fast)))
+                },
+                label = "tab_content"
+            ) { tab ->
+                when (tab) {
+                    0 -> FeedScreen(
+                        innerPadding = contentPadding,
+                        externalRefreshToken = state.refreshToken,
+                        onOpenPost = { postId ->
+                            context.startActivity(
+                                Intent(context, FeedPostDetailActivity::class.java).apply {
+                                    putExtra(FeedPostDetailActivity.EXTRA_POST_ID, postId)
+                                }
+                            )
+                        },
+                        onCreatePost = { openCreatePost() },
+                        onOverlayVisibilityChanged = { state.overlayOpen = it }
+                    )
 
-                else -> ProfileScreen(
-                    innerPadding = padding,
-                    onCreatePost = { openCreatePost() },
-                    onPostClick = onPostClick
-                )
+                    1 -> CameraScreen(innerPadding = contentPadding)
+
+                    else -> ProfileScreen(
+                        innerPadding = contentPadding,
+                        onCreatePost = { openCreatePost() },
+                        onPostClick = { state.onPostClick(it) }
+                    )
+                }
             }
         }
     }
 }
 
 /**
- * 底部导航：Material 3 的结构（selectableGroup + Tab 语义 + ≥48dp 触控区），
- * 外观交给液态玻璃胶囊，选中指示器用 spring 横移。
+ * 覆盖层：只画底部导航。
+ *
+ * 这一层是独立 ComposeView，位置贴在屏幕底部，高度刚好包住导航条 ——
+ * 因此它不会挡住内容区的触摸，同时让导航的文字/图标画在原生玻璃之上。
+ */
+@Composable
+fun NavOverlay(state: AppNavState) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .alpha(if (state.overlayOpen) 0f else 1f)
+            // 底部渐变收边：玻璃浮条下方不直接露出列表内容
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        AppColor.background.copy(alpha = 0f),
+                        AppColor.background.copy(alpha = 0.86f),
+                        AppColor.background
+                    )
+                )
+            )
+            .navigationBarsPadding()
+            .padding(horizontal = Space.xxl, vertical = Space.s)
+    ) {
+        GlassNavigationBar(
+            selectedTab = state.selectedTab,
+            onTabSelected = { state.select(it) }
+        )
+    }
+}
+
+/**
+ * 玻璃胶囊导航。Material 3 的结构（selectableGroup + Tab 语义 + ≥48dp 触控区），
+ * 外观是液态玻璃，选中指示器 spring 横移；整条可横向拖动切换。
  */
 @Composable
 private fun GlassNavigationBar(
     selectedTab: Int,
-    tabs: List<NavTab>,
     onTabSelected: (Int) -> Unit
 ) {
     var dragPosition by remember { mutableFloatStateOf(selectedTab.toFloat()) }
     var dragging by remember { mutableStateOf(false) }
+
+    // pointerInput 的 lambda 只在 key 变化时重建，直接读 selectedTab 会永远读到
+    // 首次组合的值（恒为 0），导致"从我的拖回首页"被判定为没有变化而静默失效。
+    val currentTab by rememberUpdatedState(selectedTab)
+    val currentOnSelect by rememberUpdatedState(onTabSelected)
 
     LaunchedEffect(selectedTab) {
         if (!dragging) dragPosition = selectedTab.toFloat()
@@ -208,74 +252,66 @@ private fun GlassNavigationBar(
         label = "nav_indicator"
     )
 
-    Box(
-        Modifier
+    LiquidGlassBox(
+        role = GlassRole.Navigation,
+        modifier = Modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(horizontal = Space.xxl, vertical = Space.s)
+            .height(NavBarHeight),
+        cornerRadius = NavBarHeight / 2
     ) {
-        LiquidGlassBox(
-            role = GlassRole.Navigation,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(64.dp),
-            cornerRadius = 32.dp
-        ) {
-            BoxWithConstraints(Modifier.fillMaxSize()) {
-                val density = LocalDensity.current
-                val tabWidthPx = with(density) { maxWidth.toPx() } / tabs.size
-                val indicatorWidth = maxWidth / tabs.size
+        BoxWithConstraints(Modifier.fillMaxSize()) {
+            val density = LocalDensity.current
+            val tabWidthPx = with(density) { maxWidth.toPx() } / TABS.size
+            val indicatorWidth = maxWidth / TABS.size
 
-                // 选中指示器
-                Box(
-                    Modifier
-                        .offset { IntOffset((tabWidthPx * position).roundToInt(), 0) }
-                        .padding(horizontal = Space.s, vertical = Space.s)
-                        .width(indicatorWidth - Space.s * 2)
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(24.dp))
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    AppColor.accent.copy(alpha = 0.26f),
-                                    AppColor.accent.copy(alpha = 0.10f)
-                                )
+            Box(
+                Modifier
+                    .offset { IntOffset((tabWidthPx * position).roundToInt(), 0) }
+                    .padding(horizontal = Space.s, vertical = Space.s)
+                    .width(indicatorWidth - Space.s * 2)
+                    .height(NavBarHeight - Space.s * 2)
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                AppColor.accent.copy(alpha = 0.26f),
+                                AppColor.accent.copy(alpha = 0.10f)
                             )
                         )
-                )
+                    )
+            )
 
-                Row(
-                    Modifier
-                        .fillMaxSize()
-                        .selectableGroup()
-                        .pointerInput(tabWidthPx) {
-                            detectHorizontalDragGestures(
-                                onDragStart = { dragging = true },
-                                onHorizontalDrag = { _, amount ->
-                                    dragPosition = (dragPosition + amount / tabWidthPx)
-                                        .coerceIn(0f, (tabs.size - 1).toFloat())
-                                },
-                                onDragEnd = {
-                                    val target = dragPosition.roundToInt()
-                                        .coerceIn(0, tabs.size - 1)
-                                    dragPosition = target.toFloat()
-                                    dragging = false
-                                    if (target != selectedTab) onTabSelected(target)
-                                },
-                                onDragCancel = {
-                                    dragPosition = selectedTab.toFloat()
-                                    dragging = false
-                                }
-                            )
-                        }
-                ) {
-                    tabs.forEachIndexed { index, tab ->
-                        NavItem(
-                            tab = tab,
-                            selected = index == selectedTab,
-                            onClick = { onTabSelected(index) }
+            Row(
+                Modifier
+                    .fillMaxSize()
+                    .selectableGroup()
+                    .pointerInput(tabWidthPx) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { dragging = true },
+                            onHorizontalDrag = { _, amount ->
+                                dragPosition = (dragPosition + amount / tabWidthPx)
+                                    .coerceIn(0f, (TABS.size - 1).toFloat())
+                            },
+                            onDragEnd = {
+                                val target = dragPosition.roundToInt()
+                                    .coerceIn(0, TABS.size - 1)
+                                dragPosition = target.toFloat()
+                                dragging = false
+                                if (target != currentTab) currentOnSelect(target)
+                            },
+                            onDragCancel = {
+                                dragPosition = currentTab.toFloat()
+                                dragging = false
+                            }
                         )
                     }
+            ) {
+                TABS.forEachIndexed { index, tab ->
+                    NavItem(
+                        tab = tab,
+                        selected = index == selectedTab,
+                        onClick = { currentOnSelect(index) }
+                    )
                 }
             }
         }
@@ -283,27 +319,14 @@ private fun GlassNavigationBar(
 }
 
 @Composable
-private fun RowScope.NavItem(
+private fun androidx.compose.foundation.layout.RowScope.NavItem(
     tab: NavTab,
     selected: Boolean,
     onClick: () -> Unit
 ) {
-    val contentColor by animateColorAsState(
-        // 选中态用主文字色 + 强调色图标：浅色主题下青色文字在白玻璃上对比度不足
-        targetValue = if (selected) AppColor.textPrimary else AppColor.textMuted,
-        animationSpec = tween(Motion.normal),
-        label = "nav_item_color"
-    )
-    val iconTint by animateColorAsState(
-        targetValue = if (selected) AppColor.accent else AppColor.textMuted,
-        animationSpec = tween(Motion.normal),
-        label = "nav_icon_tint"
-    )
-    val labelAlpha by animateFloatAsState(
-        targetValue = if (selected) 1f else Alpha.secondary,
-        animationSpec = tween(Motion.normal),
-        label = "nav_label_alpha"
-    )
+    val labelColor = if (selected) AppColor.textPrimary else AppColor.textMuted
+    val iconColor = if (selected) AppColor.accent else AppColor.textMuted
+    val labelAlpha = if (selected) 1f else Alpha.secondary
     val iconScale by animateFloatAsState(
         targetValue = if (selected) 1.08f else 1f,
         animationSpec = spring(dampingRatio = 0.55f, stiffness = 700f),
@@ -329,12 +352,11 @@ private fun RowScope.NavItem(
         ) {
             Icon(
                 imageVector = if (selected) tab.iconSelected else tab.iconIdle,
-                // 文字标签已提供语义，这里不重复播报
                 contentDescription = null,
                 modifier = Modifier
                     .size(22.dp)
                     .scale(iconScale),
-                tint = iconTint
+                tint = iconColor
             )
             Text(
                 text = tab.label,
@@ -342,8 +364,9 @@ private fun RowScope.NavItem(
                 fontSize = FontSize.caption,
                 lineHeight = 12.sp,
                 letterSpacing = 0.6.sp,
-                color = contentColor.copy(alpha = labelAlpha)
+                color = labelColor.copy(alpha = labelAlpha)
             )
         }
     }
 }
+

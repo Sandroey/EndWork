@@ -97,7 +97,7 @@ fun ProfileScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF000000))
+            .background(AppColor.background)
             .padding(top = innerPadding.calculateTopPadding())
     ) {
         AnimatedVisibility(
@@ -172,7 +172,7 @@ fun ProfileScreen(
                     if (myPosts.isNotEmpty()) {
                         Text(
                             text = "最近发布",
-                            color = Color.White.copy(alpha = 0.6f),
+                            color = AppColor.textSecondary,
                             fontSize = 13.sp,
                             letterSpacing = 2.sp,
                             modifier = Modifier.padding(start = 4.dp, bottom = 10.dp)
@@ -227,7 +227,7 @@ private fun ProfileHeader(onAvatarClick: () -> Unit = {}) {
                 .clip(CircleShape)
                 .background(
                     Brush.linearGradient(
-                        listOf(Color(0xFF000000), Color(0xFF070709))
+                        listOf(AppColor.background, AppColor.background)
                     )
                 )
         ) {
@@ -237,9 +237,9 @@ private fun ProfileHeader(onAvatarClick: () -> Unit = {}) {
                     .background(
                         Brush.radialGradient(
                             colors = listOf(
-                                Color(0xFFB9D3E5),
-                                Color(0xFF40556E),
-                                Color(0xFF1A2838)
+                                AppColor.textPrimary,
+                                AppColor.stroke,
+                                AppColor.surfaceRaised
                             )
                         )
                     )
@@ -249,7 +249,7 @@ private fun ProfileHeader(onAvatarClick: () -> Unit = {}) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = if (UserManager.isLoggedIn) UserManager.username else "点击登录",
-                color = Color.White,
+                color = AppColor.textPrimary,
                 fontSize = 25.sp,
                 fontWeight = FontWeight.Medium,
                 letterSpacing = 0.3.sp
@@ -257,7 +257,7 @@ private fun ProfileHeader(onAvatarClick: () -> Unit = {}) {
             Spacer(modifier = Modifier.height(5.dp))
             Text(
                 text = if (UserManager.isLoggedIn) UserManager.accountId else "登录后同步你的作品与数据",
-                color = Color.White.copy(alpha = 0.62f),
+                color = AppColor.textSecondary,
                 fontSize = 14.sp,
                 letterSpacing = 0.2.sp
             )
@@ -266,7 +266,7 @@ private fun ProfileHeader(onAvatarClick: () -> Unit = {}) {
             Icon(
                 imageVector = Icons.Default.ArrowForwardIos,
                 contentDescription = "进入个人资料",
-                tint = Color.White.copy(alpha = 0.35f),
+                tint = AppColor.textDisabled,
                 modifier = Modifier.size(16.dp)
             )
         }
@@ -281,7 +281,7 @@ private fun LoginPromptCard(onLogin: () -> Unit) {
             .clip(RoundedCornerShape(22.dp))
             .background(
                 Brush.horizontalGradient(
-                    listOf(Color(0xFF0D1B2A), Color(0xFF1B2838))
+                    listOf(AppColor.backgroundElevated, AppColor.surfaceRaised)
                 )
             )
             .clickable(
@@ -294,14 +294,14 @@ private fun LoginPromptCard(onLogin: () -> Unit) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
             Text(
                 text = "欢迎来到 Black & White",
-                color = Color.White,
+                color = AppColor.textPrimary,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Medium
             )
             Spacer(modifier = Modifier.height(10.dp))
             Text(
                 text = "登录后即可发布作品、点赞收藏、关注好友",
-                color = Color.White.copy(alpha = 0.55f),
+                color = AppColor.textMuted,
                 fontSize = 13.sp
             )
             Spacer(modifier = Modifier.height(20.dp))
@@ -310,12 +310,12 @@ private fun LoginPromptCard(onLogin: () -> Unit) {
                     .width(160.dp)
                     .height(42.dp)
                     .clip(RoundedCornerShape(21.dp))
-                    .background(Color(0xFF00D2FC).copy(alpha = 0.88f)),
+                    .background(AppColor.accent.copy(alpha = 0.88f)),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = "立即登录 / 注册",
-                    color = Color.Black,
+                    color = AppColor.accentOn,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -366,7 +366,7 @@ private fun StatisticDivider() {
         modifier = Modifier
             .width(1.dp)
             .height(42.dp)
-            .background(Color.White.copy(alpha = 0.10f))
+            .background(AppColor.surfaceRaised)
     )
 }
 
@@ -378,14 +378,14 @@ private fun ProfileNumber(
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
         Text(
             text = value,
-            color = Color.White,
+            color = AppColor.textPrimary,
             fontSize = 20.sp,
             fontWeight = FontWeight.Medium
         )
         Spacer(modifier = Modifier.height(5.dp))
         Text(
             text = title,
-            color = Color.White.copy(alpha = 0.52f),
+            color = AppColor.textMuted,
             fontSize = 12.sp
         )
     }
@@ -423,7 +423,7 @@ private fun ProfileItem(
                     contentAlignment = Alignment.Center
                 ) {
                     CompositionLocalProvider(
-                        androidx.compose.material3.LocalContentColor provides Color.White.copy(alpha = 0.88f)
+                        androidx.compose.material3.LocalContentColor provides AppColor.textPrimary
                     ) {
                         icon()
                     }
@@ -431,7 +431,7 @@ private fun ProfileItem(
                 Spacer(modifier = Modifier.width(18.dp))
                 Text(
                     text = title,
-                    color = Color.White.copy(alpha = 0.92f),
+                    color = AppColor.textPrimary,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Normal
                 )
@@ -439,7 +439,7 @@ private fun ProfileItem(
             Icon(
                 imageVector = Icons.Default.ArrowForwardIos,
                 contentDescription = null,
-                tint = Color.White.copy(alpha = 0.42f),
+                tint = AppColor.textMuted,
                 modifier = Modifier.size(16.dp)
             )
         }
@@ -483,20 +483,20 @@ private fun ProfilePost(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = post.username,
-                        color = Color.White,
+                        color = AppColor.textPrimary,
                         fontSize = 15.sp,
                         fontWeight = FontWeight.Medium
                     )
                     Spacer(modifier = Modifier.height(3.dp))
                     Text(
                         text = "作品 · 照片",
-                        color = Color.White.copy(alpha = 0.48f),
+                        color = AppColor.textMuted,
                         fontSize = 12.sp
                     )
                 }
                 Text(
                     text = post.created_at,
-                    color = Color.White.copy(alpha = 0.55f),
+                    color = AppColor.textMuted,
                     fontSize = 12.sp
                 )
             }
@@ -506,7 +506,7 @@ private fun ProfilePost(
             // 帖子文字内容
             Text(
                 text = post.description.ifBlank { post.ai_caption },
-                color = Color.White.copy(alpha = 0.92f),
+                color = AppColor.textPrimary,
                 fontSize = 15.sp,
                 lineHeight = 24.sp,
                 maxLines = 2
@@ -514,7 +514,7 @@ private fun ProfilePost(
             Spacer(modifier = Modifier.height(5.dp))
             Text(
                 text = if (post.description.isBlank()) "" else post.ai_caption,
-                color = Color.White.copy(alpha = 0.72f),
+                color = AppColor.textSecondary,
                 fontSize = 14.sp,
                 lineHeight = 22.sp,
                 maxLines = 2
@@ -545,7 +545,7 @@ private fun FrostedCard(
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(radius))
-            .background(Color.White.copy(alpha = 0.075f))
+            .background(AppColor.surface)
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),
@@ -566,7 +566,7 @@ private fun MyPostRow(post: PostItem, onClick: () -> Unit) {
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .background(Color.White.copy(alpha = 0.07f))
+            .background(AppColor.surface)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -597,7 +597,7 @@ private fun MyPostRow(post: PostItem, onClick: () -> Unit) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = post.description.ifEmpty { post.ai_caption.ifEmpty { "No.${String.format("%02d", post.num)}" } },
-                    color = Color.White.copy(alpha = 0.92f),
+                    color = AppColor.textPrimary,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = 1
@@ -605,20 +605,20 @@ private fun MyPostRow(post: PostItem, onClick: () -> Unit) {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = post.location_name.ifEmpty { "未记录地点" },
-                    color = Color.White.copy(alpha = 0.45f),
+                    color = AppColor.textMuted,
                     fontSize = 11.sp,
                     letterSpacing = 1.sp,
                     maxLines = 1
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("❤ ${post.like_count}", color = Color.White.copy(alpha = 0.55f), fontSize = 12.sp)
+                    Text("❤ ${post.like_count}", color = AppColor.textMuted, fontSize = 12.sp)
                     Spacer(modifier = Modifier.width(14.dp))
-                    Text("💬 ${post.comment_count}", color = Color.White.copy(alpha = 0.55f), fontSize = 12.sp)
+                    Text("💬 ${post.comment_count}", color = AppColor.textMuted, fontSize = 12.sp)
                     Spacer(modifier = Modifier.weight(1f))
                     Text(
                         text = post.created_at.take(10),
-                        color = Color.White.copy(alpha = 0.3f),
+                        color = AppColor.textDisabled,
                         fontSize = 10.sp
                     )
                 }
@@ -630,15 +630,15 @@ private fun MyPostRow(post: PostItem, onClick: () -> Unit) {
     if (showMenu) {
         AlertDialog(
             onDismissRequest = { showMenu = false },
-            containerColor = Color(0xFF1A1A1A),
-            title = { Text("作品操作", color = Color.White, fontSize = 16.sp) },
+            containerColor = AppColor.backgroundElevated,
+            title = { Text("作品操作", color = AppColor.textPrimary, fontSize = 16.sp) },
             text = {
                 Column {
                     MenuRow("编辑作品") { showMenu = false; showEditDialog = true }
                     MenuRow("删除作品") { showMenu = false; showDeleteDialog = true }
                 }
             },
-            confirmButton = { TextButton(onClick = { showMenu = false }) { Text("取消", color = Color.White.copy(alpha = 0.5f)) } }
+            confirmButton = { TextButton(onClick = { showMenu = false }) { Text("取消", color = AppColor.textMuted) } }
         )
     }
 
@@ -648,27 +648,27 @@ private fun MyPostRow(post: PostItem, onClick: () -> Unit) {
         var loc by remember { mutableStateOf(post.location_name) }
         AlertDialog(
             onDismissRequest = { showEditDialog = false },
-            containerColor = Color(0xFF1A1A1A),
-            title = { Text("编辑作品", color = Color.White, fontSize = 16.sp) },
+            containerColor = AppColor.backgroundElevated,
+            title = { Text("编辑作品", color = AppColor.textPrimary, fontSize = 16.sp) },
             text = {
                 Column {
                     OutlinedTextField(
                         value = desc, onValueChange = { desc = it },
-                        placeholder = { Text("描述", color = Color.White.copy(alpha = 0.3f)) },
+                        placeholder = { Text("描述", color = AppColor.textDisabled) },
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White, unfocusedTextColor = Color.White,
-                            focusedBorderColor = Color(0xFF00D2FC), unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
-                            cursorColor = Color(0xFF00D2FC)
+                            focusedTextColor = AppColor.textPrimary, unfocusedTextColor = AppColor.textPrimary,
+                            focusedBorderColor = AppColor.accent, unfocusedBorderColor = AppColor.stroke,
+                            cursorColor = AppColor.accent
                         ), modifier = Modifier.fillMaxWidth(), minLines = 2
                     )
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(
                         value = loc, onValueChange = { loc = it },
-                        placeholder = { Text("地点", color = Color.White.copy(alpha = 0.3f)) },
+                        placeholder = { Text("地点", color = AppColor.textDisabled) },
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White, unfocusedTextColor = Color.White,
-                            focusedBorderColor = Color(0xFF00D2FC), unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
-                            cursorColor = Color(0xFF00D2FC)
+                            focusedTextColor = AppColor.textPrimary, unfocusedTextColor = AppColor.textPrimary,
+                            focusedBorderColor = AppColor.accent, unfocusedBorderColor = AppColor.stroke,
+                            cursorColor = AppColor.accent
                         ), modifier = Modifier.fillMaxWidth(), singleLine = true
                     )
                 }
@@ -688,9 +688,9 @@ private fun MyPostRow(post: PostItem, onClick: () -> Unit) {
                         }
                     }
                     showEditDialog = false
-                }) { Text("保存", color = Color(0xFF00D2FC)) }
+                }) { Text("保存", color = AppColor.accent) }
             },
-            dismissButton = { TextButton(onClick = { showEditDialog = false }) { Text("取消", color = Color.White.copy(alpha = 0.5f)) } }
+            dismissButton = { TextButton(onClick = { showEditDialog = false }) { Text("取消", color = AppColor.textMuted) } }
         )
     }
 
@@ -698,9 +698,9 @@ private fun MyPostRow(post: PostItem, onClick: () -> Unit) {
     if (showDeleteDialog) {
         AlertDialog(
             onDismissRequest = { showDeleteDialog = false },
-            containerColor = Color(0xFF1A1A1A),
-            title = { Text("删除作品", color = Color.White, fontSize = 16.sp) },
-            text = { Text("确定要删除这条作品吗？删除后不可恢复。", color = Color.White.copy(alpha = 0.6f), fontSize = 14.sp) },
+            containerColor = AppColor.backgroundElevated,
+            title = { Text("删除作品", color = AppColor.textPrimary, fontSize = 16.sp) },
+            text = { Text("确定要删除这条作品吗？删除后不可恢复。", color = AppColor.textSecondary, fontSize = 14.sp) },
             confirmButton = {
                 TextButton(onClick = {
                     scope.launch {
@@ -714,9 +714,9 @@ private fun MyPostRow(post: PostItem, onClick: () -> Unit) {
                         }
                     }
                     showDeleteDialog = false
-                }) { Text("删除", color = Color(0xFFFF6B6B)) }
+                }) { Text("删除", color = AppColor.danger) }
             },
-            dismissButton = { TextButton(onClick = { showDeleteDialog = false }) { Text("取消", color = Color.White.copy(alpha = 0.5f)) } }
+            dismissButton = { TextButton(onClick = { showDeleteDialog = false }) { Text("取消", color = AppColor.textMuted) } }
         )
     }
 }
@@ -729,7 +729,7 @@ private fun MenuRow(label: String, onClick: () -> Unit) {
             .clickable(remember { MutableInteractionSource() }, null) { onClick() }
             .padding(vertical = 14.dp)
     ) {
-        Text(label, color = Color.White.copy(alpha = 0.85f), fontSize = 15.sp)
+        Text(label, color = AppColor.textPrimary, fontSize = 15.sp)
     }
 }
 
@@ -748,8 +748,8 @@ private fun PublishEntry(onClick: () -> Unit) {
             .background(
                 Brush.horizontalGradient(
                     listOf(
-                        Color(0xFF00D2FC).copy(alpha = 0.20f),
-                        Color(0xFF00D2FC).copy(alpha = 0.05f)
+                        AppColor.accent.copy(alpha = 0.20f),
+                        AppColor.accent.copy(alpha = 0.05f)
                     )
                 )
             )
@@ -761,13 +761,13 @@ private fun PublishEntry(onClick: () -> Unit) {
             Modifier
                 .size(34.dp)
                 .clip(CircleShape)
-                .background(Color(0xFF00D2FC).copy(alpha = 0.22f)),
+                .background(AppColor.accent.copy(alpha = 0.22f)),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = Icons.Default.Add,
                 contentDescription = null,
-                tint = Color(0xFF00D2FC),
+                tint = AppColor.accent,
                 modifier = Modifier.size(20.dp)
             )
         }
@@ -775,20 +775,20 @@ private fun PublishEntry(onClick: () -> Unit) {
         Column(Modifier.weight(1f)) {
             Text(
                 text = "发布作品",
-                color = Color.White,
+                color = AppColor.textPrimary,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold
             )
             Text(
                 text = "从相册挑一张，写段文案就能发",
-                color = Color.White.copy(alpha = 0.5f),
+                color = AppColor.textMuted,
                 fontSize = 11.sp
             )
         }
         Icon(
             imageVector = Icons.Default.ArrowForwardIos,
             contentDescription = null,
-            tint = Color.White.copy(alpha = 0.35f),
+            tint = AppColor.textDisabled,
             modifier = Modifier.size(14.dp)
         )
     }

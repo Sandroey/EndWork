@@ -3,6 +3,7 @@ package com.example.mpfor200
 import android.content.Intent
 import android.os.Build
 import android.os.Bundle
+import android.view.Gravity
 import android.view.View
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
@@ -11,51 +12,49 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.ui.platform.ComposeView
 import androidx.core.view.doOnLayout
 import androidx.lifecycle.lifecycleScope
-import com.example.mpfor200.navigation.AppNavigation
+import com.example.mpfor200.navigation.AppContent
+import com.example.mpfor200.navigation.AppNavState
+import com.example.mpfor200.navigation.NavOverlay
 import com.example.mpfor200.screens.FeedPostDetailActivity
 import com.example.mpfor200.tools.FavoriteManager
 import com.example.mpfor200.tools.FollowManager
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.glass.GlassEntry
 import com.example.mpfor200.ui.glass.GlassRegistry
+import com.example.mpfor200.ui.theme.GlassRole
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import com.qmdeve.liquidglass.widget.LiquidGlassView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlin.math.roundToInt
 
-/**
- * 主容器。
- *
- * 结构（自下而上）：
- *   FrameLayout(root)
- *     ├─ ComposeView        业务 UI
- *     └─ LiquidGlassView ×N 玻璃层：由 [GlassRegistry] 驱动，位置/尺寸/参数全部来自
- *                            Compose 侧声明式上报，数量不限
- *
- * 为什么玻璃层必须放在 ComposeView 的兄弟节点而不是子节点：
- * LiquidGlassView 会抓取"采样源 ViewGroup"（这里是 ComposeView）的渲染结果做折射，
- * 若它自己也在这棵树里，采样就会把自己的输出再折射一次 —— 画面会自激。
- */
 /**
  * 原生折射层开关。
  *
- * LiquidGlassView 采样的是整个 ComposeView，而胶囊里的图标/文字同样画在这个 ComposeView 上，
- * 于是它把"自己"又折射了一遍，在胶囊外沿产生一排被切断的重影。
- *
- * 彻底解决需要把「内容层」与「覆盖层」拆成两个 ComposeView，原生玻璃夹在两者之间
- * （玻璃只折射内容层，标签画在上层），属于架构级改动。
- * 本次 UI 改造先用 Compose 层实现玻璃视觉（染色 + 发丝描边 + 镜面高光 + 按压回弹），
- * 把原path留在此开关后面，后续拆分完成后置 true 即可启用真实折射。
+ * 打开的前提是「内容层 / 覆盖层」已经拆成两个 ComposeView（见下）：
+ * 原生玻璃只采样 contentView，因此不会把自己的图标文字再折射一遍。
  */
-private const val NATIVE_GLASS_ENABLED = false
+private const val NATIVE_GLASS_ENABLED = true
 
+/**
+ * 主容器。三层结构（自下而上）：
+ *
+ * ```
+ * FrameLayout root
+ *   ├─ contentView  ComposeView   屏幕内容        ← 原生玻璃采样这一层
+ *   ├─ LiquidGlassView × N        真实折射 / 色散
+ *   └─ overlayView  ComposeView   底部导航        ← 画在玻璃之上，不会被折射
+ * ```
+ *
+ * 这样底部导航能看到「透过玻璃被折射的照片」，同时导航自己的文字保持锐利。
+ * 改造前玻璃层与导航文字同处一个 ComposeView，采样会把文字也折进去，产生重影。
+ */
 class MainActivity : ComponentActivity() {
 
     private lateinit var rootContainer: FrameLayout
-    private lateinit var composeView: ComposeView
+    private lateinit var contentView: ComposeView
+    private lateinit var overlayView: ComposeView
 
-    /** 每个玻璃表面 id 对应一个原生视图 */
+    private val navState = AppNavState()
     private val glassViews = mutableMapOf<String, LiquidGlassView>()
 
     private var needRefresh = false
@@ -76,44 +75,51 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        rootContainer = FrameLayout(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
+        navState.onPostClick = { postId ->
+            startActivity(
+                Intent(this, FeedPostDetailActivity::class.java).apply {
+                    putExtra(FeedPostDetailActivity.EXTRA_POST_ID, postId)
+                }
             )
         }
-        composeView = ComposeView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-        rootContainer.addView(composeView)
 
-        composeView.setContent {
-            NegativeSpaceTheme {
-                AppNavigation(
-                    onPostClick = { postId ->
-                        startActivity(
-                            Intent(this@MainActivity, FeedPostDetailActivity::class.java).apply {
-                                putExtra(FeedPostDetailActivity.EXTRA_POST_ID, postId)
-                            }
-                        )
-                    }
-                )
+        rootContainer = FrameLayout(this)
+        contentView = ComposeView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            setContent {
+                NegativeSpaceTheme {
+                    AppContent(navState)
+                }
+            }
+        }
+        overlayView = ComposeView(this).apply {
+            // 只占底部一条：上方区域不拦截触摸，事件照常落到内容层
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+            setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            setContent {
+                NegativeSpaceTheme {
+                    NavOverlay(navState)
+                }
             }
         }
 
+        rootContainer.addView(contentView)
+        rootContainer.addView(overlayView)
         setContentView(rootContainer)
 
-        // 玻璃表面注册表 → 原生视图同步
         GlassRegistry.attachListener { entries ->
             rootContainer.post { syncGlassSurfaces(entries) }
         }
 
         rootContainer.doOnLayout {
-            // 采样源固定为 ComposeView：只折射业务内容，不含玻璃层自身
-            glassViews.values.forEach { it.bind(composeView) }
+            glassViews.values.forEach { it.bind(contentView) }
             rootContainer.post { syncGlassSurfaces(GlassRegistry.snapshot()) }
         }
     }
@@ -146,27 +152,26 @@ class MainActivity : ComponentActivity() {
     // ============================================================
 
     private fun syncGlassSurfaces(entries: List<GlassEntry>) {
-        if (!NATIVE_GLASS_ENABLED || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
-            // 见 NATIVE_GLASS_ENABLED 的说明：原生层会把自己的 Compose 内容一起采样，
-            // 导致文字被折射复制到胶囊外形成重影。默认关闭，玻璃外观由 Compose 层完成。
-            return
-        }
-        val alive = entries.filter { it.visible && it.width > 0 && it.height > 0 }.associateBy { it.id }
+        if (!NATIVE_GLASS_ENABLED || Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
 
-        // 回收
-        val stale = glassViews.keys - alive.keys
-        stale.forEach { id ->
-            glassViews.remove(id)?.let { rootContainer.removeView(it) }
-        }
+        // 只有底部导航走原生折射：它位于 overlayView，采样的 contentView 里不含它自己。
+        // 其余小构件（顶栏按钮、FAB）与内容同层，交给 Compose 侧玻璃外观处理，避免重影。
+        val targets = entries
+            .filter { it.role == GlassRole.Navigation && it.visible && it.width > 0 && it.height > 0 }
+            .associateBy { it.id }
+
+        val stale = glassViews.keys - targets.keys
+        stale.forEach { id -> glassViews.remove(id)?.let { rootContainer.removeView(it) } }
 
         val rootLoc = IntArray(2).also { rootContainer.getLocationInWindow(it) }
 
-        alive.values.forEach { entry ->
-            val view = glassViews.getOrPut(entry.id) {
-                createGlassView().also { rootContainer.addView(it) }
+        targets.values.forEach { entry ->
+            val view = glassViews[entry.id] ?: createGlassView().also { created ->
+                // 关键：插到 overlayView 下面，保证导航文字画在玻璃之上
+                val index = rootContainer.indexOfChild(overlayView).coerceAtLeast(0)
+                rootContainer.addView(created, index)
+                glassViews[entry.id] = created
             }
-            if (view.parent == null) rootContainer.addView(view)
-
             view.visibility = View.VISIBLE
             applyLayout(view, entry, rootLoc)
             applyParameters(view, entry)
@@ -175,19 +180,16 @@ class MainActivity : ComponentActivity() {
 
     private fun createGlassView(): LiquidGlassView =
         object : LiquidGlassView(this) {
-            // 玻璃层只负责绘制，事件全部交给下面的 Compose
             override fun onTouchEvent(event: android.view.MotionEvent): Boolean = false
             override fun performClick(): Boolean = super.performClick()
         }.apply {
-            // 必须裁到自身轮廓：否则折射采样会把内容溢到胶囊外面，
-            // 出现"底下多出一排被切断的文字"这种鬼影。
             clipChildren = true
             clipToPadding = true
             clipToOutline = true
             isClickable = false
             isFocusable = false
             importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-            bind(composeView)
+            bind(contentView)
         }
 
     private fun applyLayout(view: LiquidGlassView, entry: GlassEntry, rootLoc: IntArray) {
@@ -223,19 +225,4 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun dp(value: Float): Float = value * resources.displayMetrics.density
-
-    /** 供调试：把窗口坐标打印成 dp，核对玻璃层与 Compose 是否对齐 */
-    @Suppress("unused")
-    private fun dumpGlass() {
-        GlassRegistry.snapshot().forEach {
-            val d = resources.displayMetrics.density
-            android.util.Log.d(
-                "LiquidGlass",
-                "${it.id} role=${it.role} rect=(${it.left / d},${it.top / d}," +
-                    "${it.width / d},${it.height / d})dp r=${it.cornerDp}"
-            )
-        }
-    }
-
-    private fun roundToIntSafely(v: Float): Int = v.roundToInt()
 }
