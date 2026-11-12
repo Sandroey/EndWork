@@ -1,6 +1,7 @@
 ﻿package com.example.mpfor200.navigation
 
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -26,8 +27,18 @@ class AppNavState {
     /** 发布成功后自增，驱动首页刷新 */
     var refreshToken by mutableIntStateOf(0)
 
-    /** 底部导航正在被拖动 —— 原生玻璃据此切换到"液体鼓胀"形态 */
+    /** 底部导航正在被拖动 */
     var navDragging by mutableStateOf(false)
+
+    /**
+     * 玻璃本体的挤压拉伸系数（1f = 原始）。
+     *
+     * 由导航手势实时写入，MainActivity 把它应用到原生 LiquidGlassView 的 scaleX/scaleY。
+     * 用 View 的缩放属性而不是玻璃的折射参数：缩放不改变布局尺寸，
+     * 因此不会触发库内部的实现重建（那正是运行时 setter 崩溃的原因）。
+     */
+    var glassScaleX by mutableFloatStateOf(1f)
+    var glassScaleY by mutableFloatStateOf(1f)
 
     /** 由 Activity 注入：打开作品详情 */
     var onPostClick: (Int) -> Unit = {}

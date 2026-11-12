@@ -1,4 +1,4 @@
-﻿package com.example.mpfor200.navigation
+package com.example.mpfor200.navigation
 
 import android.app.Activity
 import android.content.Intent
@@ -223,7 +223,9 @@ fun NavOverlay(state: AppNavState) {
     ) {
         GlassNavigationBar(
             selectedTab = state.selectedTab,
-            onTabSelected = { state.select(it) }
+            onTabSelected = { state.select(it) },
+            onDraggingChanged = { state.navDragging = it },
+            onSquash = { sx, sy -> state.glassScaleX = sx; state.glassScaleY = sy }
         )
     }
 }
@@ -236,7 +238,8 @@ fun NavOverlay(state: AppNavState) {
 private fun GlassNavigationBar(
     selectedTab: Int,
     onTabSelected: (Int) -> Unit,
-    onDraggingChanged: (Boolean) -> Unit = {}
+    onDraggingChanged: (Boolean) -> Unit = {},
+    onSquash: (Float, Float) -> Unit = { _, _ -> }
 ) {
     var dragPosition by remember { mutableFloatStateOf(selectedTab.toFloat()) }
     var dragging by remember { mutableStateOf(false) }
@@ -295,13 +298,15 @@ private fun GlassNavigationBar(
                                 // 拖离锚点越远，水滴拉得越长（上限 1 个 Tab 的行程）
                                 dragStretch = kotlin.math.abs(dragPosition - currentTab)
                                     .coerceIn(0f, 1f)
+                                // squash & stretch：横向拉得越长，纵向压得越扁（体积守恒）
+                                onSquash(1f + 0.22f * dragStretch, 1f - 0.11f * dragStretch)
                             },
                             onDragEnd = {
                                 val target = dragPosition.roundToInt()
                                     .coerceIn(0, TABS.size - 1)
                                 dragPosition = target.toFloat()
                                 dragging = false
-                                dragStretch = 1f
+                                onSquash(1f, 1f)
                                 onDraggingChanged(false)
                                 if (target != currentTab) currentOnSelect(target)
                             },
@@ -309,6 +314,7 @@ private fun GlassNavigationBar(
                                 dragPosition = currentTab.toFloat()
                                 dragging = false
                                 dragStretch = 0f
+                                onSquash(1f, 1f)
                                 onDraggingChanged(false)
                             }
                         )

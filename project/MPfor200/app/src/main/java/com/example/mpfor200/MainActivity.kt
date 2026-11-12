@@ -119,6 +119,26 @@ class MainActivity : ComponentActivity() {
         GlassRegistry.nativeEnabled = nativeReady
         if (nativeReady) GlassRegistry.nativeRoles.add(GlassRole.Navigation)
 
+        // 手势驱动的挤压拉伸：直接作用在玻璃视图的 scaleX/scaleY 上。
+        // 缩放是 View 属性、不改变布局尺寸，因此不会触发库内部的实现重建。
+        lifecycleScope.launch {
+            snapshotFlow { navState.glassScaleX }.collect { sx ->
+                val sy = navState.glassScaleY
+                glassViews.values.forEach { v ->
+                    if (!v.isAttachedToWindow) return@forEach
+                    val releasing = sx == 1f && sy == 1f
+                    v.animate()
+                        .scaleX(sx).scaleY(sy)
+                        .setDuration(if (releasing) 320L else 60L)
+                        .setInterpolator(
+                            if (releasing) android.view.animation.OvershootInterpolator(2.2f)
+                            else android.view.animation.LinearInterpolator()
+                        )
+                        .start()
+                }
+            }
+        }
+
         // 说明：不在运行时改玻璃参数。
         // LiquidGlassView 在尺寸变化时会销毁并重建内部实现，此时任何 setter 都会
         // post 出一个引用空对象的回调并崩溃；形变改由 Compose 层承担。
