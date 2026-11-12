@@ -83,6 +83,7 @@ import com.example.mpfor200.screens.ProfileScreen
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.glass.LiquidGlassBox
 import com.example.mpfor200.ui.glass.NavDroplet
+import com.example.mpfor200.ui.glass.NavLensHost
 import com.example.mpfor200.ui.theme.Alpha
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
@@ -243,11 +244,9 @@ private fun GlassNavigationBar(
 ) {
     var dragPosition by remember { mutableFloatStateOf(selectedTab.toFloat()) }
     var dragging by remember { mutableStateOf(false) }
-    /** 拖动强度 0..1：离锚点越远水滴拉得越长 */
     var dragStretch by remember { mutableFloatStateOf(0f) }
 
-    // pointerInput 的 lambda 只在 key 变化时重建，直接读 selectedTab 会永远读到
-    // 首次组合的值（恒为 0），导致"从我的拖回首页"被判定为没有变化而静默失效。
+    // pointerInput 的 lambda 只在 key 变化时重建，直接读 selectedTab 会永久捕获首次组合的值
     val currentTab by rememberUpdatedState(selectedTab)
     val currentOnSelect by rememberUpdatedState(onTabSelected)
 
@@ -257,8 +256,8 @@ private fun GlassNavigationBar(
 
     val position by animateFloatAsState(
         targetValue = dragPosition,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 320f),
-        label = "nav_indicator"
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 300f),
+        label = "nav_lens_position"
     )
 
     LiquidGlassBox(
@@ -271,34 +270,26 @@ private fun GlassNavigationBar(
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val density = LocalDensity.current
             val tabWidthPx = with(density) { maxWidth.toPx() } / TABS.size
+            val lensCx = tabWidthPx * position + tabWidthPx / 2f
+            val lensRadiusPx = with(density) { (NavBarHeight * 0.62f).toPx() }
 
-            // 液态水滴指示器：按住放大、拖动拉长并拖尾，松手 spring 回弹。
-            // 用 Canvas 自绘而不是改原生玻璃参数 —— LiquidGlassView 在尺寸变化时会
-            // 销毁并重建内部实现，运行时 setter 会 post 出引用空对象的回调并崩溃。
-            NavDroplet(
-                progress = position,
+            // 同一排图标画两遍：底层正常、上层放大裁圆片。
+            // 放大副本 enabled=false，避免出现双份点击热区。
+            NavLensHost(
+                lensCx = lensCx,
+                lensRadius = lensRadiusPx,
+                magnification = 1.65f,
                 dragging = dragging,
-                stretch = dragStretch,
-                tabWidthPx = tabWidthPx,
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = Space.xxs, vertical = Space.xxs)
-            )
-
-            Row(
-                Modifier
-                    .fillMaxSize()
-                    .selectableGroup()
                     .pointerInput(tabWidthPx) {
                         detectHorizontalDragGestures(
                             onDragStart = { dragging = true; onDraggingChanged(true) },
                             onHorizontalDrag = { _, amount ->
                                 dragPosition = (dragPosition + amount / tabWidthPx)
                                     .coerceIn(0f, (TABS.size - 1).toFloat())
-                                // 拖离锚点越远，水滴拉得越长（上限 1 个 Tab 的行程）
                                 dragStretch = kotlin.math.abs(dragPosition - currentTab)
                                     .coerceIn(0f, 1f)
-                                // squash & stretch：横向拉得越长，纵向压得越扁（体积守恒）
                                 onSquash(1f + 0.22f * dragStretch, 1f - 0.11f * dragStretch)
                             },
                             onDragEnd = {
@@ -306,6 +297,7 @@ private fun GlassNavigationBar(
                                     .coerceIn(0, TABS.size - 1)
                                 dragPosition = target.toFloat()
                                 dragging = false
+                                dragStretch = 0f
                                 onSquash(1f, 1f)
                                 onDraggingChanged(false)
                                 if (target != currentTab) currentOnSelect(target)
@@ -319,13 +311,20 @@ private fun GlassNavigationBar(
                             }
                         )
                     }
-            ) {
-                TABS.forEachIndexed { index, tab ->
-                    NavItem(
-                        tab = tab,
-                        selected = index == selectedTab,
-                        onClick = { currentOnSelect(index) }
-                    )
+            ) { interactive ->
+                Row(
+                    Modifier
+                        .fillMaxSize()
+                        .selectableGroup()
+                ) {
+                    TABS.forEachIndexed { index, tab ->
+                        NavItem(
+                            tab = tab,
+                            selected = index == selectedTab,
+                            enabled = interactive,
+                            onClick = { if (interactive) currentOnSelect(index) }
+                        )
+                    }
                 }
             }
         }
@@ -336,6 +335,7 @@ private fun GlassNavigationBar(
 private fun androidx.compose.foundation.layout.RowScope.NavItem(
     tab: NavTab,
     selected: Boolean,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
     val labelColor = if (selected) AppColor.textPrimary else AppColor.textMuted
@@ -351,12 +351,18 @@ private fun androidx.compose.foundation.layout.RowScope.NavItem(
         modifier = Modifier
             .weight(1f)
             .fillMaxSize()
-            .selectable(
-                selected = selected,
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                role = Role.Tab,
-                onClick = onClick
+            .then(
+                if (enabled) {
+                    Modifier.selectable(
+                        selected = selected,
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        role = Role.Tab,
+                        onClick = onClick
+                    )
+                } else {
+                    Modifier
+                }
             ),
         contentAlignment = Alignment.Center
     ) {

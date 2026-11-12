@@ -1,4 +1,4 @@
-package com.example.mpfor200.ui.glass
+﻿package com.example.mpfor200.ui.glass
 
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -45,7 +45,7 @@ fun NavLensHost(
     dragging: Boolean,
     modifier: Modifier = Modifier,
     /** 导航条那一排内容（会被绘制两遍） */
-    content: @Composable () -> Unit
+    content: @Composable (Boolean) -> Unit
 ) {
     val press by animateFloatAsState(
         targetValue = if (dragging) 1f else 0f,
@@ -57,7 +57,7 @@ fun NavLensHost(
 
     Box(modifier) {
         // ---- 底层：正常尺寸 ----
-        content()
+        content(true)
 
         // ---- 上层：放大后裁成圆形，形成透镜内的放大像 ----
         Box(
@@ -88,7 +88,7 @@ fun NavLensHost(
                         )
                     }
             ) {
-                content()
+                content(false)
             }
         }
 
