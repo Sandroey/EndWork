@@ -82,6 +82,7 @@ import com.example.mpfor200.screens.FeedScreen
 import com.example.mpfor200.screens.ProfileScreen
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.glass.LiquidGlassBox
+import com.example.mpfor200.ui.glass.NavDroplet
 import com.example.mpfor200.ui.theme.Alpha
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
@@ -239,6 +240,8 @@ private fun GlassNavigationBar(
 ) {
     var dragPosition by remember { mutableFloatStateOf(selectedTab.toFloat()) }
     var dragging by remember { mutableStateOf(false) }
+    /** 拖动强度 0..1：离锚点越远水滴拉得越长 */
+    var dragStretch by remember { mutableFloatStateOf(0f) }
 
     // pointerInput 的 lambda 只在 key 变化时重建，直接读 selectedTab 会永远读到
     // 首次组合的值（恒为 0），导致"从我的拖回首页"被判定为没有变化而静默失效。
@@ -265,36 +268,18 @@ private fun GlassNavigationBar(
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val density = LocalDensity.current
             val tabWidthPx = with(density) { maxWidth.toPx() } / TABS.size
-            val indicatorWidth = maxWidth / TABS.size
 
-            // 拖动时指示器横向拉长、纵向鼓起 —— "液体被拖拽"的形变主体。
-            // 用 Compose 做而不是改玻璃参数：原生层在尺寸变化时会重建实现，
-            // 任何运行时 setter 都会撞上空引用（已实测崩溃）。
-            val stretch by animateFloatAsState(
-                targetValue = if (dragging) 1f else 0f,
-                animationSpec = spring(dampingRatio = 0.42f, stiffness = 380f),
-                label = "nav_stretch"
-            )
-
-            Box(
-                Modifier
-                    .offset { IntOffset((tabWidthPx * position).roundToInt(), 0) }
-                    .graphicsLayer {
-                        scaleX = 1f + 0.10f * stretch
-                        scaleY = 1f + 0.16f * stretch
-                    }
-                    .padding(horizontal = Space.s, vertical = Space.s)
-                    .width(indicatorWidth - Space.s * 2)
-                    .height(NavBarHeight - Space.s * 2)
-                    .clip(RoundedCornerShape(24.dp))
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                AppColor.accent.copy(alpha = 0.26f),
-                                AppColor.accent.copy(alpha = 0.10f)
-                            )
-                        )
-                    )
+            // 液态水滴指示器：按住放大、拖动拉长并拖尾，松手 spring 回弹。
+            // 用 Canvas 自绘而不是改原生玻璃参数 —— LiquidGlassView 在尺寸变化时会
+            // 销毁并重建内部实现，运行时 setter 会 post 出引用空对象的回调并崩溃。
+            NavDroplet(
+                progress = position,
+                dragging = dragging,
+                stretch = dragStretch,
+                tabWidthPx = tabWidthPx,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = Space.xxs, vertical = Space.xxs)
             )
 
             Row(
@@ -307,18 +292,23 @@ private fun GlassNavigationBar(
                             onHorizontalDrag = { _, amount ->
                                 dragPosition = (dragPosition + amount / tabWidthPx)
                                     .coerceIn(0f, (TABS.size - 1).toFloat())
+                                // 拖离锚点越远，水滴拉得越长（上限 1 个 Tab 的行程）
+                                dragStretch = kotlin.math.abs(dragPosition - currentTab)
+                                    .coerceIn(0f, 1f)
                             },
                             onDragEnd = {
                                 val target = dragPosition.roundToInt()
                                     .coerceIn(0, TABS.size - 1)
                                 dragPosition = target.toFloat()
                                 dragging = false
+                                dragStretch = 1f
                                 onDraggingChanged(false)
                                 if (target != currentTab) currentOnSelect(target)
                             },
                             onDragCancel = {
                                 dragPosition = currentTab.toFloat()
                                 dragging = false
+                                dragStretch = 0f
                                 onDraggingChanged(false)
                             }
                         )
