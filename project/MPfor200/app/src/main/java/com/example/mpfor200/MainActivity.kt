@@ -139,7 +139,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        startBackdropSampler()
+        // 透镜方案不依赖背景采样（放大的是导航条自身图标），关闭轮询避免 OOM`r`n        // startBackdropSampler()
     }
 
     override fun onDestroy() {
