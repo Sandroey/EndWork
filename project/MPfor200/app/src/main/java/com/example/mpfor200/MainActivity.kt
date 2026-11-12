@@ -184,8 +184,10 @@ class MainActivity : ComponentActivity() {
             view.visibility = View.VISIBLE
             val resized = applyLayout(view, entry, rootLoc)
             if (resized || !view.isLaidOut) {
-                // 尺寸变了会触发重新创建折射实现，等布局稳定后再下发参数
-                view.post { runCatching { applyParameters(view, entry) } }
+                // 必须等布局完成再下发：库在 glass 创建前收到 setter 会 NPE，
+                // 而上一版用 isLaidOut 直接 return 的写法会把参数整个跳过，
+                // 玻璃就用默认参数渲染 —— 看起来只是一块白的（"太假"的根因）。
+                view.doOnLayout { runCatching { applyParameters(view, entry) } }
             }
         }
     }

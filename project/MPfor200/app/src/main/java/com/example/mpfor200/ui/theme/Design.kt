@@ -317,11 +317,13 @@ object Glass {
         return when (role) {
             GlassRole.Navigation -> GlassParams(
                 cornerRadius = 32f,
-                refractionHeight = 18f,
-                refractionOffset = 54f,
-                dispersion = 0.58f,
-                blurRadius = 0.036f,
-                tintAlpha = if (dark) 0.05f else 0.58f,
+                // 折射高度接近上限(50dp)、采样偏移尽量贴近表面、色散拉满：
+                // blurRadius 的有效区间是 0.01~50，之前的 0.036 几乎等于不模糊
+                refractionHeight = 40f,
+                refractionOffset = 24f,
+                dispersion = 0.90f,
+                blurRadius = 0.32f,
+                tintAlpha = if (dark) 0.03f else 0.50f,
                 tint = tintColor,
                 borderWidth = 1.2f,
                 borderColor = if (dark) Color.White.copy(alpha = 0.26f)
