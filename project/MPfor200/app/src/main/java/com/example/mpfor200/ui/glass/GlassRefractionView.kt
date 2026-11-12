@@ -1,4 +1,4 @@
-package com.example.mpfor200.ui.glass
+﻿package com.example.mpfor200.ui.glass
 
 import android.content.Context
 import android.graphics.Bitmap
@@ -75,6 +75,11 @@ class GlassRefractionView(context: Context) : View(context) {
         }.onFailure { shader = null }
         fallbackPaint.color = Color.argb(40, 255, 255, 255)
     }
+
+    /** 记录采样源（内容层），目前仅用于将来主动触发捕获 */
+    private var source: View? = null
+
+    fun bindSource(v: View) { source = v }
 
     /** 投喂背景快照（窗口坐标下与本视图同尺寸的一块） */
     fun submitBackdrop(bitmap: Bitmap?) {
