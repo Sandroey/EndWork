@@ -192,27 +192,6 @@ def chat(
 ):
     start = time.time()
     text, provider = llm.reply(body.message, image_url=body.image_url)
-
-    # 处理意图 → 结构化处理计划（P0-3：自然语言指令落到可执行工具）。
-    # 没有图片上下文时不问云端（面板里问不出有针对性的计划），直接走确定性本地计划；
-    # 带图/带端上统计时交给 LLM 规划，失败自动降级。
-    plan_payload: dict | None = None
-    if llm.is_processing_intent(body.message):
-        if body.image_stats or body.image_url:
-            plan_data, plan_provider = llm.plan_edit(body.image_stats, "", body.message)
-            steps = [s for s in plan_data.get("steps", []) if s.get("tool")]
-        else:
-            plan_data, plan_provider, steps = {}, "local", []
-        if not steps:
-            steps = llm.local_plan(body.message)
-            plan_provider = "local"
-        if steps:
-            plan_payload = {
-                "steps": steps[:6],
-                "expected": plan_data.get("expected", ""),
-                "provider": plan_provider,
-            }
-
     elapsed = int((time.time() - start) * 1000)
 
     record = AiProcessRecord(
@@ -220,7 +199,6 @@ def chat(
         process_type="chat",
         input_url=body.image_url,
         result_text=text,
-        params={"message": body.message, "plan_steps": len((plan_payload or {}).get("steps", []))},
         api_provider=provider,
         status="success",
         duration_ms=elapsed,
@@ -228,7 +206,7 @@ def chat(
     db.add(record)
     db.commit()
 
-    return AiChatResponse(reply=text, provider=provider, plan=plan_payload)
+    return AiChatResponse(reply=text, provider=provider)
 
 
 @router.post("/plan", response_model=AiPlanResponse)

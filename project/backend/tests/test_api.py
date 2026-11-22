@@ -378,37 +378,6 @@ def test_plan_returns_empty_steps_without_llm(client, auth_headers):
     assert body["provider"] == "local"
 
 
-def test_chat_plan_for_processing_intent_local(client, auth_headers):
-    """P0-3：处理指令的 chat 会附带确定性本地计划，断网（测试环境）也成立。"""
-    body = client.post(
-        "/api/ai/chat",
-        headers=auth_headers,
-        json={"message": "帮我调成胶片感，降噪以后再超分"},
-    ).json()
-    assert body["provider"] == "local"
-    assert body["plan"] and body["plan"]["steps"], "处理指令应返回计划步骤"
-    tools = [s["tool"] for s in body["plan"]["steps"]]
-    assert "denoise" in tools
-    assert "apply_filter" in tools
-    assert "upscale" in tools
-    assert tools[-1] == "upscale", "超分必须放在最后"
-
-
-def test_chat_plan_deterministic(client, auth_headers):
-    """同一指令两次调用的计划必须逐字节一致（论文可复现性）。"""
-    payload = {"message": "压暗一点，白平衡校正，锐化"}
-    first = client.post("/api/ai/chat", headers=auth_headers, json=payload).json()
-    second = client.post("/api/ai/chat", headers=auth_headers, json=payload).json()
-    assert first["plan"]["steps"] == second["plan"]["steps"]
-
-
-def test_chat_no_plan_for_plain_question(client, auth_headers):
-    body = client.post(
-        "/api/ai/chat", headers=auth_headers, json={"message": "今天天气怎么样？"}
-    ).json()
-    assert body["plan"] is None
-
-
 def test_enhance_really_changes_pixels(client, auth_headers, sample_jpeg):
     """旧版 /enhance 原样返回入参；必须返回一个不同的、真实存在的新文件。"""
     up = client.post(

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- 品牌色（与 Compose 端 LiquidColors 保持一致） -->
+    <color name="brand_background">#FF050505</color>
+    <color name="brand_accent">#FF00D2FC</color>
+
+    <!-- 启动窗口背景：避免冷启动白屏 -->
+    <color name="launch_background">#FF050505</color>
+
+    <!-- 模板遗留，保留以免其它资源引用出错 -->
+    <color name="black">#FF000000</color>
+    <color name="white">#FFFFFFFF</color>
+</resources>

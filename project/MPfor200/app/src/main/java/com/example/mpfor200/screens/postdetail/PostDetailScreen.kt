@@ -26,7 +26,6 @@ import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
@@ -70,7 +69,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
-import com.example.mpfor200.imaging.ImageIo
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.CommentItem
 import com.example.mpfor200.server.PostItem
@@ -94,9 +92,7 @@ import com.example.mpfor200.ui.theme.Space
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.util.Locale
 
 /**
@@ -203,26 +199,6 @@ fun PostDetailScreen(
                         }
                         context.startActivity(Intent.createChooser(intent, "分享作品"))
                     }
-                    // 作品导出：把原图字节存进系统相册。任务书「创建、保存、
-                    // 查看、收藏、删除、导出及发布管理」里的导出就是这一步。
-                    var saving by remember { mutableStateOf(false) }
-                    val onSave: () -> Unit = {
-                        if (!saving) {
-                            saving = true
-                            scope.launch {
-                                val ok = withContext(Dispatchers.IO) {
-                                    val bytes = ApiClient.downloadBytes(post.image_url)
-                                    bytes != null && ImageIo.saveBytesToMediaStore(
-                                        ctx = context,
-                                        bytes = bytes,
-                                        fileName = "NEGATIVE_SPACE_${post.id}.jpg"
-                                    ) != null
-                                }
-                                saving = false
-                                toast(if (ok) "已保存到相册" else "保存失败，请检查网络后重试")
-                            }
-                        }
-                    }
                     val onCopyCaption: () -> Unit = {
                         clipboard.setText(AnnotatedString(titleOf(post)))
                         toast("文案已复制")
@@ -251,9 +227,7 @@ fun PostDetailScreen(
                         actions = actions,
                         onShare = onShare,
                         onCopyCaption = onCopyCaption,
-                        onOpenMap = onOpenMap,
-                        saving = saving,
-                        onSave = onSave
+                        onOpenMap = onOpenMap
                     )
                 }
             }
@@ -308,9 +282,7 @@ private fun DetailBody(
     actions: PostDetailActions,
     onShare: () -> Unit,
     onCopyCaption: () -> Unit,
-    onOpenMap: () -> Unit,
-    saving: Boolean,
-    onSave: () -> Unit
+    onOpenMap: () -> Unit
 ) {
     BoxWithConstraints(Modifier.fillMaxSize()) {
         // 有 ROM 在 IME 弹出时会把窗口 resize（根布局变矮），此时 WindowInsets.ime
@@ -334,8 +306,6 @@ private fun DetailBody(
                 onShare = onShare,
                 onCopyCaption = onCopyCaption,
                 onOpenMap = onOpenMap,
-                saving = saving,
-                onSave = onSave,
                 imeExtra = imeExtra
             )
         } else {
@@ -353,8 +323,6 @@ private fun DetailBody(
                 onShare = onShare,
                 onCopyCaption = onCopyCaption,
                 onOpenMap = onOpenMap,
-                saving = saving,
-                onSave = onSave,
                 maxWidth = maxWidth,
                 maxHeight = maxHeight,
                 imeExtra = imeExtra
@@ -379,8 +347,6 @@ private fun PhoneDetail(
     onShare: () -> Unit,
     onCopyCaption: () -> Unit,
     onOpenMap: () -> Unit,
-    saving: Boolean,
-    onSave: () -> Unit,
     maxWidth: Dp,
     maxHeight: Dp,
     imeExtra: Dp
@@ -485,8 +451,6 @@ private fun PhoneDetail(
             onBack = actions.onBack,
             onShare = onShare,
             onBookmark = actions.onBookmark,
-            saving = saving,
-            onSave = onSave,
             modifier = Modifier.align(Alignment.TopCenter)
         )
 
@@ -518,8 +482,6 @@ private fun WideDetail(
     onShare: () -> Unit,
     onCopyCaption: () -> Unit,
     onOpenMap: () -> Unit,
-    saving: Boolean,
-    onSave: () -> Unit,
     imeExtra: Dp
 ) {
     val heroBackdrop = rememberLayerBackdrop()
@@ -590,15 +552,6 @@ private fun WideDetail(
                             icon = Icons.Rounded.Share,
                             contentDescription = "分享",
                             onClick = onShare,
-                            size = 40.dp
-                        )
-                        Spacer(Modifier.width(Space.s))
-                        GlassIconButton(
-                            backdrop = null,
-                            icon = Icons.Rounded.Download,
-                            contentDescription = "保存到相册",
-                            onClick = onSave,
-                            enabled = !saving,
                             size = 40.dp
                         )
                         Spacer(Modifier.width(Space.s))
@@ -1461,8 +1414,6 @@ private fun GlassTopBar(
     onBack: () -> Unit,
     onShare: () -> Unit,
     onBookmark: () -> Unit,
-    saving: Boolean,
-    onSave: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -1497,15 +1448,6 @@ private fun GlassTopBar(
                 icon = Icons.Rounded.Share,
                 contentDescription = "分享",
                 onClick = onShare,
-                onImage = titleAlpha < 0.5f
-            )
-            Spacer(Modifier.width(Space.s))
-            GlassIconButton(
-                backdrop = backdrop,
-                icon = Icons.Rounded.Download,
-                contentDescription = "保存到相册",
-                onClick = onSave,
-                enabled = !saving,
                 onImage = titleAlpha < 0.5f
             )
             Spacer(Modifier.width(Space.s))

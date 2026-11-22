@@ -35,7 +35,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
@@ -52,9 +51,7 @@ import com.example.mpfor200.imaging.ColorGrader
 import com.example.mpfor200.imaging.CompositionAnalyzer
 import com.example.mpfor200.imaging.CompositionOps
 import com.example.mpfor200.imaging.CompositionReport
-import com.example.mpfor200.imaging.CropOps
 import com.example.mpfor200.imaging.GradeParams
-import com.example.mpfor200.screens.studio.GradePanel
 import com.example.mpfor200.imaging.ImageIo
 import com.example.mpfor200.imaging.PaletteSwatch
 import com.example.mpfor200.ui.glass.GlassButton
@@ -159,15 +156,6 @@ private fun StudioScreen(
     var straighten by remember { mutableStateOf(false) }
     var crop by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
-
-    // ---- P0-2 手动裁剪 / 旋转状态 ----
-    // 旋转 = 快转（整 90° 档）+ 微调（-45..45°）；裁剪框定义在旋转后的图像上，
-    // 所以任何旋转变化都会把裁剪框重置为整幅（见 CropOps 模块注释）。
-    var quarterTurns by remember { mutableIntStateOf(0) }
-    var fineDeg by remember { mutableFloatStateOf(0f) }
-    var cropRect by remember { mutableStateOf(CropOps.RECT_FULL) }
-    var cropAspect by remember { mutableStateOf<Float?>(null) }
-
     val scope = rememberCoroutineScope()
 
     // 预览用的底图（长边 900），所有交互都在这张上实时算
@@ -198,17 +186,10 @@ private fun StudioScreen(
     }
 
     var preview by remember { mutableStateOf<Bitmap?>(null) }
-    // 裁剪旋转 Tab 上显示"未裁剪"的画面（框叠在完整图上）；
-    // 因此 tab==2 时裁剪框不参与预览重算（cropRect 放入 key 会随拖拽高频重算）。
-    LaunchedEffect(
-        previewBase, params, straighten, crop, quarterTurns, fineDeg, tab,
-        if (tab == 2) null else cropRect
-    ) {
-        val deg = quarterTurns * 90f + fineDeg
+    LaunchedEffect(previewBase, params, straighten, crop) {
         preview = withContext(Dispatchers.Default) {
             val composed = CompositionOps.apply(previewBase, report, straighten, crop)
-            val graded = ColorGrader.apply(composed, params, maxEdge = 900)
-            CropOps.apply(graded, deg, if (tab == 2) CropOps.RECT_FULL else cropRect)
+            ColorGrader.apply(composed, params, maxEdge = 900)
         }
     }
 
@@ -262,8 +243,7 @@ private fun StudioScreen(
                         scope.launch {
                             val out = withContext(Dispatchers.Default) {
                                 val composed = CompositionOps.apply(source, report, straighten, crop)
-                                val graded = ColorGrader.apply(composed, params, maxEdge = 2560)
-                                CropOps.apply(graded, quarterTurns * 90f + fineDeg, cropRect)
+                                ColorGrader.apply(composed, params, maxEdge = 2560)
                             }
                             onDone(out)
                         }
@@ -283,7 +263,6 @@ private fun StudioScreen(
         ) {
             StudioTab("调色盘", tab == 0, Modifier.weight(1f)) { tab = 0 }
             StudioTab("智能构图", tab == 1, Modifier.weight(1f)) { tab = 1 }
-            StudioTab("裁剪旋转", tab == 2, Modifier.weight(1f)) { tab = 2 }
         }
 
         // ---------- 预览 ----------
@@ -304,20 +283,8 @@ private fun StudioScreen(
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize()
                 )
-                when (tab) {
-                    1 -> CompositionOverlay(
-                        report = report,
-                        corrected = straighten || crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    2 -> CropOverlay(
-                        imageW = shown.width,
-                        imageH = shown.height,
-                        rect = cropRect,
-                        aspect = cropAspect,
-                        onChange = { cropRect = it },
-                        modifier = Modifier.fillMaxSize()
-                    )
+                if (tab == 1) {
+                    CompositionOverlay(report = report, corrected = straighten || crop, modifier = Modifier.fillMaxSize())
                 }
             } else {
                 CircularProgressIndicator(color = scheme.primary, strokeWidth = 2.dp)
@@ -341,7 +308,7 @@ private fun StudioScreen(
                     target = gradeTarget,
                     onTargetChange = { gradeTarget = it }
                 )
-            } else if (tab == 1) {
+            } else {
                 ComposePanel(
                     report = report,
                     straighten = straighten,
@@ -349,33 +316,6 @@ private fun StudioScreen(
                     onStraighten = { straighten = it },
                     onCrop = { crop = it },
                     onReset = { straighten = false; crop = false }
-                )
-            } else {
-                CropPanel(
-                    quarterTurns = quarterTurns,
-                    fineDeg = fineDeg,
-                    aspect = cropAspect,
-                    rect = cropRect,
-                    onQuarter = { q ->
-                        quarterTurns = ((q % 4) + 4) % 4
-                        cropRect = CropOps.RECT_FULL
-                    },
-                    onFine = { v ->
-                        fineDeg = v
-                        cropRect = CropOps.RECT_FULL
-                    },
-                    onAspect = { a ->
-                        cropAspect = a
-                        if (a != null) {
-                            cropRect = CropOps.fitAspect(cropRect, a)
-                        }
-                    },
-                    onResetCrop = { cropRect = CropOps.RECT_FULL },
-                    onResetRotate = {
-                        quarterTurns = 0
-                        fineDeg = 0f
-                        cropRect = CropOps.RECT_FULL
-                    }
                 )
             }
         }
@@ -409,6 +349,215 @@ private fun StudioTab(text: String, selected: Boolean, modifier: Modifier = Modi
 // ============================================================
 // 调色盘
 // ============================================================
+
+@Composable
+private fun GradePanel(
+    params: GradeParams,
+    onChange: (GradeParams) -> Unit,
+    palette: List<PaletteSwatch>,
+    target: Int,
+    onTargetChange: (Int) -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = Space.l, vertical = Space.m)
+    ) {
+        // 预设
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(Space.s)
+        ) {
+            PresetChip(
+                title = "原片",
+                selected = params.isIdentity(),
+                tintColor = scheme.onSurfaceVariant,
+                onClick = { onChange(GradeParams()) }
+            )
+            ColorGrader.PRESETS.forEach { preset ->
+                PresetChip(
+                    title = preset.name,
+                    selected = false,
+                    tintColor = Color(
+                    preset.params.shadowTint.takeIf { preset.params.shadowStrength > 0f }
+                        ?: preset.params.highlightTint
+                ),
+                    onClick = { onChange(preset.params) }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(Space.m))
+
+        // 从照片提取的色板
+        if (palette.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = "画面色板",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = scheme.onSurfaceVariant
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = "点色块染${if (target == 0) "阴影" else "高光"}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.height(Space.s))
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(Space.s)
+            ) {
+                palette.forEach { swatch ->
+                    Box(
+                        Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(Color(swatch.argb))
+                            .border(1.dp, scheme.outlineVariant, CircleShape)
+                            .clickable {
+                                val tone = ColorGrader.toneable(swatch.argb)
+                                onChange(
+                                    if (target == 0) {
+                                        params.copy(shadowTint = tone, shadowStrength = 0.28f)
+                                    } else {
+                                        params.copy(highlightTint = tone, highlightStrength = 0.24f)
+                                    }
+                                )
+                            }
+                    )
+                }
+            }
+            Spacer(Modifier.height(Space.m))
+        }
+
+        // 阴影 / 高光 目标
+        Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+            StudioTab("染阴影", target == 0, Modifier.weight(1f)) { onTargetChange(0) }
+            StudioTab("染高光", target == 1, Modifier.weight(1f)) { onTargetChange(1) }
+        }
+        Spacer(Modifier.height(Space.s))
+
+        // 色环
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            HueRing(
+                current = if (target == 0) params.shadowTint else params.highlightTint,
+                onPick = { argb ->
+                    onChange(
+                        if (target == 0) params.copy(shadowTint = argb, shadowStrength = maxOf(params.shadowStrength, 0.22f))
+                        else params.copy(highlightTint = argb, highlightStrength = maxOf(params.highlightStrength, 0.20f))
+                    )
+                }
+            )
+            Spacer(Modifier.width(Space.l))
+            Column(Modifier.weight(1f)) {
+                ParamSlider(
+                    label = if (target == 0) "阴影强度" else "高光强度",
+                    value = if (target == 0) params.shadowStrength else params.highlightStrength,
+                    range = 0f..0.8f,
+                    onChange = {
+                        onChange(
+                            if (target == 0) params.copy(shadowStrength = it)
+                            else params.copy(highlightStrength = it)
+                        )
+                    }
+                )
+            }
+        }
+
+        Spacer(Modifier.height(Space.s))
+        ParamSlider("曝光", params.exposure, -1f..1f) { onChange(params.copy(exposure = it)) }
+        ParamSlider("对比", params.contrast, -1f..1f) { onChange(params.copy(contrast = it)) }
+        ParamSlider("色温", params.temperature, -1f..1f) { onChange(params.copy(temperature = it)) }
+        ParamSlider("色调", params.tint, -1f..1f) { onChange(params.copy(tint = it)) }
+        ParamSlider("自然饱和度", params.vibrance, -1f..1f) { onChange(params.copy(vibrance = it)) }
+        ParamSlider("饱和度", params.saturation, -1f..1f) { onChange(params.copy(saturation = it)) }
+        ParamSlider("褪色", params.fade, 0f..1f) { onChange(params.copy(fade = it)) }
+
+        Spacer(Modifier.height(Space.s))
+        Text(
+            text = "当前：${params.summary()}",
+            style = MaterialTheme.typography.labelSmall,
+            color = scheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun PresetChip(title: String, selected: Boolean, tintColor: Color, onClick: () -> Unit) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        Modifier
+            .height(32.dp)
+            .clip(RoundedCornerShape(percent = 50))
+            .background(if (selected) scheme.primary.copy(alpha = 0.2f) else scheme.surfaceContainerHigh)
+            .border(
+                0.8.dp,
+                if (selected) scheme.primary.copy(alpha = 0.5f) else scheme.outlineVariant,
+                RoundedCornerShape(percent = 50)
+            )
+            .clickable { onClick() }
+            .padding(horizontal = Space.m),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(12.dp)
+                .clip(CircleShape)
+                .background(tintColor)
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) scheme.primary else scheme.onSurface
+        )
+    }
+}
+
+@Composable
+private fun ParamSlider(
+    label: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onChange: (Float) -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    Column {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = scheme.onSurfaceVariant,
+                modifier = Modifier.width(72.dp)
+            )
+            Slider(
+                value = value.coerceIn(range.start, range.endInclusive),
+                onValueChange = onChange,
+                valueRange = range,
+                modifier = Modifier.weight(1f),
+                colors = SliderDefaults.colors(
+                    thumbColor = scheme.primary,
+                    activeTrackColor = scheme.primary,
+                    inactiveTrackColor = scheme.outlineVariant
+                )
+            )
+            Text(
+                text = if (range.start < 0f) (value * 100).toInt().toString() else (value * 100).toInt().toString(),
+                style = MaterialTheme.typography.labelSmall,
+                color = scheme.onSurfaceVariant,
+                modifier = Modifier.width(34.dp)
+            )
+        }
+    }
+}
 
 /** 色环：拖动取色（色相由角度决定，饱和度随半径） */
 @Composable
@@ -665,315 +814,6 @@ private fun TogglePill(
                 selected -> scheme.primary
                 else -> scheme.onSurface
             }
-        )
-    }
-}
-
-// ============================================================
-// 手动裁剪 / 旋转（P0-2）
-// ============================================================
-
-/** 拖拽命中目标：-1 无；0..3 四角；4..7 四边中点（0左 1上 2右 3下）；8 框体 */
-private const val HIT_NONE = -1
-private const val HIT_MOVE = 8
-
-/** 图片在预览框内按 Fit 缩放后的实际绘制区域 */
-private data class FitArea(val left: Float, val top: Float, val drawW: Float, val drawH: Float)
-
-private fun fitArea(boxSize: Size, imageW: Int, imageH: Int): FitArea {
-    val w = boxSize.width
-    val h = boxSize.height
-    val imgAspect = imageW.toFloat() / imageH.coerceAtLeast(1)
-    val boxAspect = w / h
-    val drawW: Float
-    val drawH: Float
-    if (imgAspect >= boxAspect) {
-        drawW = w
-        drawH = w / imgAspect
-    } else {
-        drawH = h
-        drawW = h * imgAspect
-    }
-    return FitArea((w - drawW) / 2f, (h - drawH) / 2f, drawW, drawH)
-}
-
-private fun hitTest(
-    pos: Offset,
-    f: FitArea,
-    rect: CropOps.Rect,
-    aspect: Float?,
-    cornerHit: Float,
-    edgeHit: Float
-): Int {
-    val r = rect.normalized()
-    val lineL = f.left + f.drawW * r.left
-    val lineT = f.top + f.drawH * r.top
-    val lineR = f.left + f.drawW * r.right
-    val lineB = f.top + f.drawH * r.bottom
-    // 角点优先
-    val corners = listOf(
-        Offset(lineL, lineT), Offset(lineR, lineT), Offset(lineR, lineB), Offset(lineL, lineB)
-    )
-    corners.forEachIndexed { i, c ->
-        if ((pos - c).getDistance() <= cornerHit) return i
-    }
-    // 自由比例时才提供边中点手柄
-    if (aspect == null) {
-        val edges = listOf(
-            Offset((lineL + lineR) / 2f, lineT),
-            Offset(lineR, (lineT + lineB) / 2f),
-            Offset((lineL + lineR) / 2f, lineB),
-            Offset(lineL, (lineT + lineB) / 2f)
-        )
-        edges.forEachIndexed { i, c ->
-            if ((pos - c).getDistance() <= edgeHit) return 4 + i
-        }
-    }
-    if (pos.x in lineL..lineR && pos.y in lineT..lineB) return HIT_MOVE
-    return HIT_NONE
-}
-
-/** 裁剪框交互层：框外压暗 + 三分线 + 边框 + 四角（自由比例再加四边中点）手柄 */
-@Composable
-private fun CropOverlay(
-    imageW: Int,
-    imageH: Int,
-    rect: CropOps.Rect,
-    aspect: Float?,
-    onChange: (CropOps.Rect) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    val density = LocalDensity.current
-    val cornerHit = with(density) { 26.dp.toPx() }
-    val cornerR = with(density) { 11.dp.toPx() }
-    val edgeHit = with(density) { 22.dp.toPx() }
-    val stroke = with(density) { 1.4.dp.toPx() }
-
-    // 拖拽过程中的最新值用 State 读取，pointerInput 只以画幅为 key，
-    // 否则 rect 每次变化都会重启指针协程，手势会被自己打断。
-    val currentRect = rememberUpdatedState(rect)
-    val currentAspect = rememberUpdatedState(aspect)
-    var dragMode by remember { mutableStateOf(HIT_NONE) }
-
-    Canvas(
-        modifier.pointerInput(imageW, imageH) {
-            detectDragGestures(
-                onDragStart = { pos ->
-                    val f = fitArea(Size(size.width.toFloat(), size.height.toFloat()), imageW, imageH)
-                    dragMode = hitTest(pos, f, currentRect.value, currentAspect.value, cornerHit, edgeHit)
-                },
-                onDrag = { change, amount ->
-                    if (dragMode == HIT_NONE) return@detectDragGestures
-                    val f = fitArea(Size(size.width.toFloat(), size.height.toFloat()), imageW, imageH)
-                    val nx = (change.position.x - f.left) / f.drawW
-                    val ny = (change.position.y - f.top) / f.drawH
-                    val r = currentRect.value
-                    val cand = when {
-                        dragMode in 0..3 ->
-                            CropOps.resizeCorner(r, dragMode, nx, ny, currentAspect.value)
-                        dragMode == HIT_MOVE ->
-                            CropOps.moveBy(r, amount.x / f.drawW, amount.y / f.drawH)
-                        dragMode in 4..7 ->
-                            CropOps.resizeEdge(
-                                r, dragMode - 4,
-                                if (dragMode == 5 || dragMode == 7) ny else nx
-                            )
-                        else -> r
-                    }
-                    if (cand !== r && CropOps.isUsable(cand)) onChange(cand)
-                },
-                onDragEnd = { dragMode = HIT_NONE },
-                onDragCancel = { dragMode = HIT_NONE }
-            )
-        }
-    ) {
-        val f = fitArea(size, imageW, imageH)
-        val r = rect.normalized()
-        val bL = Offset(f.left + f.drawW * r.left, f.top + f.drawH * r.top)
-        val bR = Offset(f.left + f.drawW * r.right, f.top + f.drawH * r.bottom)
-
-        // 框外压暗（上下各一横条 + 左右各一竖条）
-        val dim = Color.Black.copy(alpha = 0.58f)
-        drawRect(dim, Offset(0f, 0f), Size(size.width, bL.y))
-        drawRect(dim, Offset(0f, bR.y), Size(size.width, size.height - bR.y))
-        drawRect(dim, Offset(0f, bL.y), Size(bL.x, bR.y - bL.y))
-        drawRect(dim, Offset(bR.x, bL.y), Size(size.width - bR.x, bR.y - bL.y))
-
-        // 框内三分线
-        val grid = Color.White.copy(alpha = 0.22f)
-        for (i in 1..2) {
-            val gx = bL.x + (bR.x - bL.x) * i / 3f
-            val gy = bL.y + (bR.y - bL.y) * i / 3f
-            drawLine(grid, Offset(gx, bL.y), Offset(gx, bR.y), stroke)
-            drawLine(grid, Offset(bL.x, gy), Offset(bR.x, gy), stroke)
-        }
-
-        // 边框与四角手柄
-        drawRect(Color.White, bL, Size(bR.x - bL.x, bR.y - bL.y), style = Stroke(stroke * 2f))
-        listOf(bL, Offset(bR.x, bL.y), bR, Offset(bL.x, bR.y)).forEach { c ->
-            drawCircle(Color.White, cornerR, c)
-            drawCircle(Color.Black.copy(alpha = 0.4f), cornerR, c, style = Stroke(stroke))
-        }
-        // 边中点手柄：仅自由比例
-        if (aspect == null) {
-            listOf(
-                Offset((bL.x + bR.x) / 2f, bL.y),
-                Offset(bR.x, (bL.y + bR.y) / 2f),
-                Offset((bL.x + bR.x) / 2f, bR.y),
-                Offset(bL.x, (bL.y + bR.y) / 2f)
-            ).forEach { c ->
-                drawCircle(Color.White.copy(alpha = 0.92f), cornerR * 0.82f, c)
-            }
-        }
-    }
-}
-
-/** 裁剪旋转面板：快转 ±90°、微调滑杆、比例芯片、重置 */
-@Composable
-private fun CropPanel(
-    quarterTurns: Int,
-    fineDeg: Float,
-    aspect: Float?,
-    rect: CropOps.Rect,
-    onQuarter: (Int) -> Unit,
-    onFine: (Float) -> Unit,
-    onAspect: (Float?) -> Unit,
-    onResetCrop: () -> Unit,
-    onResetRotate: () -> Unit
-) {
-    val scheme = MaterialTheme.colorScheme
-    val totalDeg = quarterTurns * 90f + fineDeg
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = Space.l, vertical = Space.m)
-    ) {
-        // ---- 旋转 ----
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = "旋转",
-                style = MaterialTheme.typography.labelMedium,
-                color = scheme.onSurfaceVariant,
-                modifier = Modifier.width(48.dp)
-            )
-            Text(
-                text = "${"%.1f".format(totalDeg)}°",
-                style = MaterialTheme.typography.titleMedium,
-                color = scheme.primary,
-                modifier = Modifier.width(72.dp)
-            )
-            GlassButton(
-                backdrop = null, text = "−90°", height = 36.dp,
-                onClick = { onQuarter(quarterTurns + 3) },
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(Modifier.width(Space.s))
-            GlassButton(
-                backdrop = null, text = "+90°", height = 36.dp,
-                onClick = { onQuarter(quarterTurns + 1) },
-                modifier = Modifier.weight(1f)
-            )
-        }
-        Spacer(Modifier.height(Space.s))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = "微调",
-                style = MaterialTheme.typography.labelMedium,
-                color = scheme.onSurfaceVariant,
-                modifier = Modifier.width(48.dp)
-            )
-            Slider(
-                value = fineDeg.coerceIn(-45f, 45f),
-                onValueChange = onFine,
-                valueRange = -45f..45f,
-                modifier = Modifier.weight(1f),
-                colors = SliderDefaults.colors(
-                    thumbColor = scheme.primary,
-                    activeTrackColor = scheme.primary,
-                    inactiveTrackColor = scheme.outlineVariant
-                )
-            )
-            Text(
-                text = "${fineDeg.toInt()}°",
-                style = MaterialTheme.typography.labelSmall,
-                color = scheme.onSurfaceVariant,
-                modifier = Modifier.width(34.dp)
-            )
-        }
-
-        Spacer(Modifier.height(Space.m))
-
-        // ---- 裁剪比例 ----
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = "裁剪比例",
-                style = MaterialTheme.typography.labelMedium,
-                color = scheme.onSurfaceVariant
-            )
-            Spacer(Modifier.weight(1f))
-            Text(
-                text = "${(rect.width * 100).toInt()}% × ${(rect.height * 100).toInt()}%",
-                style = MaterialTheme.typography.labelSmall,
-                color = scheme.onSurfaceVariant
-            )
-        }
-        Spacer(Modifier.height(Space.s))
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(Space.s)
-        ) {
-            AspectChip("自由", aspect == null) { onAspect(null) }
-            AspectChip("1:1", aspect == 1f) { onAspect(1f) }
-            AspectChip("4:3", aspect == 4f / 3f) { onAspect(4f / 3f) }
-            AspectChip("3:4", aspect == 3f / 4f) { onAspect(3f / 4f) }
-            AspectChip("16:9", aspect == 16f / 9f) { onAspect(16f / 9f) }
-        }
-        Spacer(Modifier.height(Space.s))
-        Text(
-            text = "拖四角改大小，框内拖动整框；固定比例时四角保持宽高比。旋转会重置裁剪框。",
-            style = MaterialTheme.typography.labelSmall,
-            color = scheme.onSurfaceVariant
-        )
-        Spacer(Modifier.height(Space.s))
-        Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-            GlassButton(
-                backdrop = null, text = "裁剪归整", height = 36.dp,
-                onClick = onResetCrop,
-                modifier = Modifier.weight(1f)
-            )
-            GlassButton(
-                backdrop = null, text = "旋转归零", height = 36.dp,
-                onClick = onResetRotate,
-                modifier = Modifier.weight(1f)
-            )
-        }
-    }
-}
-
-@Composable
-private fun AspectChip(title: String, selected: Boolean, onClick: () -> Unit) {
-    val scheme = MaterialTheme.colorScheme
-    Box(
-        Modifier
-            .height(32.dp)
-            .clip(RoundedCornerShape(percent = 50))
-            .background(if (selected) scheme.primary.copy(alpha = 0.2f) else scheme.surfaceContainerHigh)
-            .border(
-                0.8.dp,
-                if (selected) scheme.primary.copy(alpha = 0.5f) else scheme.outlineVariant,
-                RoundedCornerShape(percent = 50)
-            )
-            .clickable { onClick() }
-            .padding(horizontal = Space.m),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (selected) scheme.primary else scheme.onSurface
         )
     }
 }

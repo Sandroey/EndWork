@@ -1,4 +1,4 @@
-﻿package com.example.mpfor200.ui.theme
+package com.example.mpfor200.ui.theme
 
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Easing
@@ -313,22 +313,25 @@ data class GlassParams(
 object Glass {
 
     fun of(role: GlassRole, dark: Boolean = AppColor.isDark): GlassParams {
-        val tintColor = if (dark) Color.White else Color.White
+        // 浅色染白、深色染黑：同一套折射参数靠 tint 适配两套主题
+        val tintColor = if (dark) Color(0xFF101216) else Color.White
         return when (role) {
             GlassRole.Navigation -> GlassParams(
                 cornerRadius = 32f,
-                // 折射高度接近上限(50dp)、采样偏移尽量贴近表面、色散拉满：
-                // blurRadius 的有效区间是 0.01~50，之前的 0.036 几乎等于不模糊
-                refractionHeight = 40f,
-                refractionOffset = 24f,
-                dispersion = 0.90f,
-                blurRadius = 0.32f,
-                tintAlpha = if (dark) 0.03f else 0.50f,
+                // 折射带覆盖大半个胶囊；偏移别太大，否则图标下方的背景会被明显"扯断"。
+                // blurRadius 的单位是 dp，由 MainActivity 乘 density 后传给原生库。
+                refractionHeight = 38f,
+                refractionOffset = 26f,
+                dispersion = 0.45f,
+                blurRadius = 5f,
+                // 浅色：白色薄染 + 较强顶缘高光，整条像一块磨砂白玻璃；
+                // 深色：用近黑染色，避免在深色底上糊成一层灰雾。
+                tintAlpha = if (dark) 0.52f else 0.34f,
                 tint = tintColor,
-                borderWidth = 1.2f,
-                borderColor = if (dark) Color.White.copy(alpha = 0.26f)
-                else Color.Black.copy(alpha = 0.12f),
-                specularColor = Color.White.copy(alpha = if (dark) 0.12f else 0.55f),
+                borderWidth = 1f,
+                borderColor = if (dark) Color.White.copy(alpha = 0.22f)
+                else Color.White.copy(alpha = 0.62f),
+                specularColor = Color.White.copy(alpha = if (dark) 0.18f else 0.62f),
                 pressElastic = true
             )
 

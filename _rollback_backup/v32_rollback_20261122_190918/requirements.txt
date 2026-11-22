@@ -1,0 +1,18 @@
+# ===== 运行时依赖 =====
+# 安装：pip install -r requirements.txt
+fastapi>=0.104.0
+uvicorn[standard]>=0.24.0
+sqlalchemy>=2.0.0
+pymysql>=1.1.0
+cryptography>=41.0.0
+PyJWT>=2.8.0
+bcrypt>=4.1.0
+python-dotenv>=1.0.0
+pydantic>=2.0.0
+
+# ---- 图片上传与处理（/api/upload、/api/ai/enhance）----
+Pillow>=10.0.0
+python-multipart>=0.0.9
+
+# ---- 大模型调用（OpenAI 兼容端点，可选；不配也能跑，自动降级本地规则）----
+requests>=2.31.0

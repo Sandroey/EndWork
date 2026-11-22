@@ -1,0 +1,653 @@
+package com.example.mpfor200.server
+
+import com.example.mpfor200.BuildConfig
+import com.squareup.moshi.Moshi
+import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
+import okhttp3.Interceptor
+import okhttp3.MultipartBody
+import okhttp3.OkHttpClient
+import okhttp3.logging.HttpLoggingInterceptor
+import retrofit2.Retrofit
+import retrofit2.converter.moshi.MoshiConverterFactory
+import retrofit2.http.*
+import java.util.concurrent.TimeUnit
+
+// ==================== 请求体 ====================
+
+data class LoginRequest(val email: String, val password: String)
+
+data class RegisterRequest(
+    val username: String,
+    val email: String,
+    val password: String,
+    val phone: String = ""
+)
+
+data class PasswordRequest(val oldPassword: String, val newPassword: String)
+
+data class AiChatRequest(
+    val message: String,
+    val image_url: String = "",
+    val image_stats: Map<String, Any>? = null
+)
+
+data class AiChatResponse(
+    val reply: String = "",
+    val provider: String = "local",
+    /** 当消息是处理指令时，后端附上的结构化处理计划 */
+    val plan: AiPlanData? = null
+)
+
+data class AiPlanData(
+    val steps: List<AiPlanStep> = emptyList(),
+    val expected: String = "",
+    val provider: String = "local"
+)
+
+data class AiCaptionRequest(
+    val image_url: String,
+    val location_name: String = "",
+    val style: String = "",
+    val count: Int = 3
+)
+
+data class AiCaptionResponse(
+    val caption: String = "",
+    val candidates: List<String> = emptyList(),
+    val provider: String = "local"
+)
+
+data class AiPlanRequest(
+    val image_url: String = "",
+    val intent: String = "",
+    val stats: Map<String, Any>? = null,
+    val scene: String = "",
+    val allowed_tools: List<String>? = null
+)
+
+data class AiPlanStep(
+    val tool: String = "",
+    val args: Map<String, Any>? = null,
+    val reason: String = ""
+)
+
+data class AiPlanResponse(
+    val steps: List<AiPlanStep> = emptyList(),
+    val expected: String = "",
+    val provider: String = "local"
+)
+/** 相机端算好的量化特征（与后端 CoachFeatures 一一对应） */
+data class CoachFeatures(
+    val subject_x: Float = 0.5f,
+    val subject_y: Float = 0.5f,
+    val tilt_degrees: Float = 0f,
+    val score: Int = 0,
+    val coverage: Float = 0f,
+    val edge_cut: Float = 0f,
+    val balance: Float = 0f,
+    val rules: Map<String, Int> = emptyMap()
+)
+
+/** 多 agent 编排：一次请求换一个可直接驱动界面的取景方案 */
+data class AgentComposeRequest(
+    val image_b64: String = "",
+    val features: CoachFeatures = CoachFeatures(),
+    val scene: String = "",
+    val client_crop: List<Float>? = null,
+    val mode: String = "compose",
+    val pose_deltas: Map<String, Float> = emptyMap(),
+    /** balanced = 端上主导；cloud = 云端主导 */
+    val prefer: String = "balanced",
+    /** 用户点选的主体位置（归一化 x,y），有值时构图围绕它 */
+    val subject_hint: List<Float>? = null
+)
+
+data class AgentFraming(
+    val crop: List<Float> = emptyList(),
+    val zoom: Float = 1f,
+    val source: String = "none",
+    val reason: String = ""
+)
+
+data class AgentComposeResponse(
+    val framing: AgentFraming? = null,
+    val style: String = "",
+    val tips: List<String> = emptyList(),
+    val latency_ms: Int = 0,
+    val provider: String = "local"
+)
+
+data class CoachRequest(
+    val features: CoachFeatures = CoachFeatures(),
+    val mode: String = "compose",
+    val scene: String = "",
+    val pose_deltas: Map<String, Float> = emptyMap()
+)
+
+data class CoachResponse(
+    val tips: List<String> = emptyList(),
+    val style: String = "",
+    val confidence: Float = 0f,
+    val provider: String = "local",
+    val cached: Boolean = false,
+    val duration_ms: Int = 0
+)
+
+data class AestheticRequest(
+    val image_url: String = "",
+    val features: CoachFeatures = CoachFeatures()
+)
+
+data class AestheticResponse(
+    val score: Int = 0,
+    val tips: List<String> = emptyList(),
+    val style: String = "",
+    val provider: String = "local",
+    val cached: Boolean = false,
+    val duration_ms: Int = 0
+)
+
+
+/** 上传接口返回值 */
+data class UploadResult(
+    val url: String = "",
+    val thumbnail_url: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val size_bytes: Long = 0
+)
+
+/** AI 处理审计记录（论文"可追溯流水线"的数据面） */
+data class AiRecordItem(
+    val id: Long = 0,
+    val process_type: String = "",
+    val provider: String = "",
+    val status: String = "",
+    val duration_ms: Int = 0,
+    val input_url: String = "",
+    val output_url: String = "",
+    val created_at: String = ""
+)
+
+// ==================== 响应体 ====================
+
+data class AuthResponse(val token: String, val user: UserData)
+
+data class UserData(
+    val id: Long = 0,
+    val account_id: String = "",
+    val username: String = "",
+    val email: String = "",
+    val phone: String = "",
+    val bio: String = "",
+    val location: String = "",
+    val avatar_url: String = ""
+)
+
+data class MessageResponse(val message: String = "", val error: String = "")
+
+data class LikeResponse(val liked: Boolean = false, val like_count: Int = 0)
+
+data class FavoriteResponse(val favorited: Boolean = false)
+
+data class FollowResponse(val followed: Boolean = false)
+
+data class PostItem(
+    val id: Long = 0,
+    val user_id: Long = 0,
+    val num: Int = 0,
+    val username: String = "",
+    val avatar_url: String = "",
+    val location_name: String = "",
+    val description: String = "",
+    val aperture: String = "",
+    val shutter_speed: String = "",
+    val iso: Int = 100,
+    val focal_length: String = "",
+    val style: String = "",
+    val grad_r: Int = 58,
+    val grad_g: Int = 58,
+    val grad_b: Int = 58,
+    val sun_x: Float = 0.5f,
+    val sun_y: Float = 0.3f,
+    val like_count: Int = 0,
+    val comment_count: Int = 0,
+    val liked: Boolean = false,
+    val favorited: Boolean = false,
+    /** 当前登录用户是否已关注作者 —— v2 后端缺这个字段，导致按钮永远显示"关注" */
+    val followed: Boolean = false,
+    val created_at: String = "",
+    val image_url: String = "",
+    val thumbnail_url: String = "",
+    val processed_url: String = "",
+    val latitude: Double = 0.0,
+    val longitude: Double = 0.0,
+    val ai_caption: String = "",
+    val ai_enhanced: Boolean = false,
+    val view_count: Int = 0,
+    val pixel_width: Int = 0,
+    val pixel_height: Int = 0,
+    val ev_value: String = "",
+    val gps_altitude: Double = 0.0,
+    val gps_accuracy: Float = 0.0f,
+    // 审核状态：pending / approved / rejected；review_note 是结论说明（作者可见）
+    val status: String = "approved",
+    val review_note: String = ""
+)
+
+data class CommentItem(
+    val id: Long = 0,
+    val user_id: Long = 0,
+    val username: String = "",
+    val content: String = "",
+    val created_at: String = ""
+)
+
+data class FollowUser(
+    val id: Long = 0,
+    val account_id: String = "",
+    val username: String = "",
+    val avatar_url: String = ""
+)
+
+data class UserStats(
+    val posts: Int = 0,
+    val totalLikes: Int = 0,
+    val favorites: Int = 0,
+    val followers: Int = 0,
+    val following: Int = 0
+)
+
+/** 他人主页头部数据 */
+data class PublicUserOverview(
+    val user: UserData = UserData(),
+    val stats: UserStats = UserStats(),
+    val followed: Boolean = false,
+    val isSelf: Boolean = false
+)
+
+data class CommentRequest(val content: String)
+
+data class PostCreateRequest(
+    val image_url: String,
+    val thumbnail_url: String = "",
+    val processed_url: String = "",
+    val ai_caption: String = "",
+    val ai_enhanced: Boolean = false,
+    val location_name: String = "",
+    val description: String = "",
+    val latitude: Double = 0.0,
+    val longitude: Double = 0.0,
+    val aperture: String = "",
+    val shutter_speed: String = "",
+    val iso: Int = 100,
+    val focal_length: String = "",
+    val style: String = "",
+    val grad_r: Int = 58,
+    val grad_g: Int = 58,
+    val grad_b: Int = 58,
+    val sun_x: Float = 0.5f,
+    val sun_y: Float = 0.3f,
+    val pixel_width: Int = 0,
+    val pixel_height: Int = 0,
+    val ev_value: String = "",
+    val gps_altitude: Double = 0.0,
+    val gps_accuracy: Float = 0.0f
+)
+
+data class AiEnhanceRequest(
+    val image_url: String,
+    val enhance_type: String = "enhance",
+    val style: String = ""
+)
+
+data class AiEnhanceResponse(
+    val output_url: String = "",
+    val process_id: Long = 0,
+    val provider: String = "local",
+    val notes: List<String> = emptyList()
+)
+
+data class MapPostResponse(
+    val id: Long = 0,
+    val latitude: Double = 0.0,
+    val longitude: Double = 0.0,
+    val location_name: String = "",
+    val username: String = "",
+    val thumbnail_url: String = "",
+    val description: String = "",
+    val like_count: Int = 0
+)
+
+// ==================== API ====================
+
+/**
+ * 所有需要登录的接口，`Authorization` 头通常由 [AuthInterceptor] 自动注入。
+ *
+ * 各方法保留了一个可选的 `token` 参数：传 null（默认）时走拦截器，
+ * 传值则用显式的值。这样既统一了鉴权，又能兼容历史调用点，
+ * 不会再出现"某个接口忘了传 token 导致 liked/followed 永远是 false"的问题。
+ */
+interface ApiService {
+
+    // ---------- 认证 ----------
+    @POST("api/auth/register")
+    suspend fun register(@Body body: RegisterRequest): AuthResponse
+
+    @POST("api/auth/login")
+    suspend fun login(@Body body: LoginRequest): AuthResponse
+
+    // ---------- 用户 ----------
+    @GET("api/user/profile")
+    suspend fun getProfile(@Header("Authorization") token: String? = null): UserData
+
+    @PUT("api/user/profile")
+    suspend fun updateProfile(
+        @Header("Authorization") token: String? = null,
+        @Body body: UserData
+    ): UserData
+
+    @PUT("api/user/password")
+    suspend fun changePassword(
+        @Header("Authorization") token: String? = null,
+        @Body body: PasswordRequest
+    ): MessageResponse
+
+    @GET("api/user/{id}/profile")
+    suspend fun getUserProfile(@Path("id") userId: Long): UserData
+
+    /** 他人主页：公开资料 + 统计 + 是否已关注 */
+    @GET("api/user/{id}/overview")
+    suspend fun getUserOverview(
+        @Path("id") userId: Long,
+        @Header("Authorization") token: String? = null
+    ): PublicUserOverview
+
+    /** 他人主页的作品列表 */
+    @GET("api/user/{id}/posts")
+    suspend fun getUserPostsById(
+        @Path("id") userId: Long,
+        @Query("page") page: Int = 1,
+        @Query("limit") limit: Int = 30,
+        @Header("Authorization") token: String? = null
+    ): List<PostItem>
+
+    @GET("api/user/stats")
+    suspend fun getUserStats(@Header("Authorization") token: String? = null): UserStats
+
+    @GET("api/user/posts")
+    suspend fun getUserPosts(
+        @Header("Authorization") token: String? = null,
+        @Query("page") page: Int = 1,
+        @Query("limit") limit: Int = 20
+    ): List<PostItem>
+
+    @GET("api/user/favorites")
+    suspend fun getFavorites(
+        @Header("Authorization") token: String? = null,
+        @Query("page") page: Int = 1,
+        @Query("limit") limit: Int = 20
+    ): List<PostItem>
+
+    @POST("api/user/{id}/follow")
+    suspend fun toggleFollow(
+        @Header("Authorization") token: String? = null,
+        @Path("id") userId: Long
+    ): FollowResponse
+
+    @GET("api/user/following")
+    suspend fun getFollowing(@Header("Authorization") token: String? = null): List<FollowUser>
+
+    // ---------- 上传 ----------
+    @Multipart
+    @POST("api/upload")
+    suspend fun uploadImage(
+        @Header("Authorization") token: String? = null,
+        @Part file: MultipartBody.Part
+    ): UploadResult
+
+    // ---------- 作品 ----------
+    @GET("api/posts")
+    suspend fun getPosts(
+        @Header("Authorization") token: String? = null,
+        @Query("page") page: Int = 1,
+        @Query("limit") limit: Int = 20
+    ): List<PostItem>
+
+    @GET("api/posts/search")
+    suspend fun searchPosts(
+        @Query("q") query: String,
+        @Header("Authorization") token: String? = null
+    ): List<PostItem>
+
+    @GET("api/posts/following")
+    suspend fun getFollowingPosts(
+        @Header("Authorization") token: String? = null,
+        @Query("page") page: Int = 1,
+        @Query("limit") limit: Int = 20
+    ): List<PostItem>
+
+    /** 地图视口查询 —— 拖动地图时带当前 bbox 增量拉取 */
+    @GET("api/posts/map")
+    suspend fun getMapPosts(
+        @Query("min_lat") minLat: Double = -90.0,
+        @Query("max_lat") maxLat: Double = 90.0,
+        @Query("min_lng") minLng: Double = -180.0,
+        @Query("max_lng") maxLng: Double = 180.0,
+        @Query("limit") limit: Int = 200
+    ): List<MapPostResponse>
+
+    @GET("api/posts/{id}")
+    suspend fun getPost(
+        @Path("id") postId: Long,
+        @Header("Authorization") token: String? = null
+    ): PostItem
+
+    @POST("api/posts")
+    suspend fun createPost(
+        @Header("Authorization") token: String? = null,
+        @Body body: PostCreateRequest
+    ): PostItem
+
+    @PUT("api/posts/{id}")
+    suspend fun updatePost(
+        @Header("Authorization") token: String? = null,
+        @Path("id") postId: Long,
+        @Body body: PostCreateRequest
+    ): PostItem
+
+    @DELETE("api/posts/{id}")
+    suspend fun deletePost(
+        @Header("Authorization") token: String? = null,
+        @Path("id") postId: Long
+    ): MessageResponse
+
+    @POST("api/posts/{id}/like")
+    suspend fun toggleLike(
+        @Header("Authorization") token: String? = null,
+        @Path("id") postId: Long
+    ): LikeResponse
+
+    @POST("api/posts/{id}/favorite")
+    suspend fun toggleFavorite(
+        @Header("Authorization") token: String? = null,
+        @Path("id") postId: Long
+    ): FavoriteResponse
+
+    @GET("api/posts/{id}/comments")
+    suspend fun getComments(@Path("id") postId: Long): List<CommentItem>
+
+    @POST("api/posts/{id}/comments")
+    suspend fun postComment(
+        @Header("Authorization") token: String? = null,
+        @Path("id") postId: Long,
+        @Body body: CommentRequest
+    ): CommentItem
+
+    // ---------- AI / Agent ----------
+    @POST("api/ai/chat")
+    suspend fun chatWithAi(
+        @Header("Authorization") token: String? = null,
+        @Body body: AiChatRequest
+    ): AiChatResponse
+
+    @POST("api/ai/caption")
+    suspend fun aiCaption(
+        @Header("Authorization") token: String? = null,
+        @Body body: AiCaptionRequest
+    ): AiCaptionResponse
+
+    @POST("api/ai/enhance")
+    suspend fun aiEnhance(
+        @Header("Authorization") token: String? = null,
+        @Body body: AiEnhanceRequest
+    ): AiEnhanceResponse
+
+    @POST("api/ai/plan")
+    suspend fun aiPlan(
+        @Header("Authorization") token: String? = null,
+        @Body body: AiPlanRequest
+    ): AiPlanResponse
+
+    /** 多 agent 编排：取景框 + 风格 + 提示，一次拿全 */
+    @POST("api/agent/compose")
+    suspend fun agentCompose(
+        @Header("Authorization") token: String? = null,
+        @Body body: AgentComposeRequest
+    ): AgentComposeResponse
+
+    /** 现场教练：结构化特征 → 中文指导（云端失败时后端会给本地模板） */
+    @POST("api/ai/coach")
+    suspend fun aiCoach(
+        @Header("Authorization") token: String? = null,
+        @Body body: CoachRequest
+    ): CoachResponse
+
+    /** 看图校准美学分；端上已有即时分，这条只是"更聪明的裁判" */
+    @POST("api/ai/aesthetic")
+    suspend fun aiAesthetic(
+        @Header("Authorization") token: String? = null,
+        @Body body: AestheticRequest
+    ): AestheticResponse
+
+    @GET("api/ai/records")
+    suspend fun getAiRecords(
+        @Header("Authorization") token: String? = null,
+        @Query("limit") limit: Int = 20
+    ): List<AiRecordItem>
+}
+
+// ==================== Retrofit ====================
+
+/**
+ * 统一鉴权拦截器。
+ *
+ * 旧实现里每个接口都要手写 `@Header("Authorization") token`，
+ * 而 searchPosts / getMapPosts / getPost 漏传了 —— 于是搜索结果里的
+ * liked / favorited 永远是 false。有了拦截器，新代码可以完全不写这个参数。
+ */
+class AuthInterceptor(private val tokenProvider: () -> String?) : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): okhttp3.Response {
+        val request = chain.request()
+        if (request.header("Authorization") != null) {
+            return chain.proceed(request)
+        }
+        val token = tokenProvider().orEmpty()
+        if (token.isBlank()) {
+            return chain.proceed(request)
+        }
+        return chain.proceed(
+            request.newBuilder()
+                .header("Authorization", "Bearer $token")
+                .build()
+        )
+    }
+}
+
+object ApiClient {
+
+    /** 后端基地址，由 app/build.gradle.kts 的 buildConfigField 注入 */
+    val baseUrl: String = BuildConfig.API_BASE_URL
+
+    /** token 来源；用 lambda 避免 server 包反向依赖 tools 包 */
+    @Volatile
+    var tokenProvider: () -> String? = { null }
+
+    private val client: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS) // 上传大图要更久
+            .addInterceptor(AuthInterceptor { tokenProvider() })
+            .addInterceptor(
+                HttpLoggingInterceptor().apply {
+                    // BODY 级别会把 token、密码打进 logcat —— 只在 debug 构建开启
+                    level = if (BuildConfig.VERBOSE_LOG) {
+                        HttpLoggingInterceptor.Level.BODY
+                    } else {
+                        HttpLoggingInterceptor.Level.NONE
+                    }
+                }
+            )
+            .build()
+    }
+
+    private val moshi: Moshi = Moshi.Builder()
+        .add(KotlinJsonAdapterFactory())
+        .build()
+
+    private val retrofit: Retrofit by lazy {
+        Retrofit.Builder()
+            .baseUrl(baseUrl)
+            .client(client)
+            .addConverterFactory(MoshiConverterFactory.create(moshi))
+            .build()
+    }
+
+    val api: ApiService by lazy { retrofit.create(ApiService::class.java) }
+
+    /**
+     * 把后端返回的相对图片地址补成绝对地址。
+     * 后端未配置 PUBLIC_BASE_URL 时会返回 /static/uploads/xxx.jpg，
+     * 客户端必须拼上服务器地址，否则别人的图一律加载失败。
+     */
+    /** 后端可能把 PUBLIC_BASE_URL 写成这些本机地址；真机上 127.0.0.1 指的是手机自己 */
+    private val LOOPBACK_PREFIXES = listOf(
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+        "http://10.0.2.2:8000",
+    )
+
+    fun resolveImageUrl(url: String?): String {
+        if (url.isNullOrBlank()) return ""
+        val host = BuildConfig.IMAGE_BASE_URL.ifBlank { baseUrl }
+        val trimmed = host.trimEnd('/')
+        // 后端返回 http://127.0.0.1:8000/static/xxx.jpg 时，改写成当前实际后端地址，
+        // 否则走穿透 / 真机时图片一律 404 或连不上。
+        val normalized = LOOPBACK_PREFIXES.firstOrNull { url.startsWith(it) }
+            ?.let { trimmed + url.removePrefix(it) }
+            ?: url
+        if (normalized.startsWith("http://") || normalized.startsWith("https://") || normalized.startsWith("content://")) {
+            return normalized
+        }
+        return if (normalized.startsWith("/")) trimmed + normalized else "$trimmed/$normalized"
+    }
+
+    /**
+     * 下载图片原始字节（作品导出到相册用）。
+     * 阻塞调用，必须放在 Dispatchers.IO / withContext 里执行。
+     * 非 2xx 或网络异常返回 null，调用方自行提示。
+     */
+    fun downloadBytes(url: String): ByteArray? {
+        val target = resolveImageUrl(url)
+        if (target.isEmpty() || target.startsWith("content://")) return null
+        return try {
+            val request = okhttp3.Request.Builder().url(target).get().build()
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) null else resp.body?.bytes()
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+}

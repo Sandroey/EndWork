@@ -33,14 +33,6 @@ data class AiChatRequest(
 
 data class AiChatResponse(
     val reply: String = "",
-    val provider: String = "local",
-    /** 当消息是处理指令时，后端附上的结构化处理计划 */
-    val plan: AiPlanData? = null
-)
-
-data class AiPlanData(
-    val steps: List<AiPlanStep> = emptyList(),
-    val expected: String = "",
     val provider: String = "local"
 )
 
@@ -631,23 +623,5 @@ object ApiClient {
             return normalized
         }
         return if (normalized.startsWith("/")) trimmed + normalized else "$trimmed/$normalized"
-    }
-
-    /**
-     * 下载图片原始字节（作品导出到相册用）。
-     * 阻塞调用，必须放在 Dispatchers.IO / withContext 里执行。
-     * 非 2xx 或网络异常返回 null，调用方自行提示。
-     */
-    fun downloadBytes(url: String): ByteArray? {
-        val target = resolveImageUrl(url)
-        if (target.isEmpty() || target.startsWith("content://")) return null
-        return try {
-            val request = okhttp3.Request.Builder().url(target).get().build()
-            client.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) null else resp.body?.bytes()
-            }
-        } catch (e: Exception) {
-            null
-        }
     }
 }

@@ -26,6 +26,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
@@ -45,6 +46,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Place
@@ -61,9 +63,17 @@ import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
@@ -71,6 +81,7 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -83,6 +94,7 @@ import coil.compose.AsyncImage
 import com.amap.api.maps.AMap
 import com.amap.api.maps.CameraUpdateFactory
 import com.amap.api.maps.MapView
+import com.amap.api.maps.TextureMapView
 import com.amap.api.maps.model.LatLng
 import com.amap.api.maps.model.Marker
 import com.amap.api.maps.model.MarkerOptions
@@ -92,11 +104,13 @@ import android.widget.Toast
 import androidx.compose.material3.CircularProgressIndicator
 import com.example.mpfor200.pages.AiAssistantPanel
 import com.example.mpfor200.ui.glass.LiquidGlassBox
+import com.example.mpfor200.ui.glass.LiquidGlassSurface
 import com.example.mpfor200.ui.theme.GlassRole
 import com.example.mpfor200.server.AiChatRequest
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.MapPostResponse
 import com.example.mpfor200.server.PostItem
+import com.example.mpfor200.tools.LocationHelper
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.components.ConnectingState
 import com.example.mpfor200.ui.components.EmptyState
@@ -104,6 +118,11 @@ import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.Radius
 import com.example.mpfor200.ui.theme.Space
+import com.kyant.backdrop.backdrops.LayerBackdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.kyant.backdrop.catalog.components.LiquidBottomTab
+import com.kyant.backdrop.catalog.components.LiquidBottomTabs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -130,7 +149,6 @@ private fun indexToSection(index: Int): FeedSection = when (index) {
 @Composable
 fun FeedScreen(
     innerPadding: PaddingValues,
-    /** 底部导航条是否处于滚动收缩态（旧版顶栏不使用，保留以匹配调用方） */
     navCompact: Boolean = false,
     onOpenPost: (Int) -> Unit = {},
     onOpenAi: () -> Unit = {}, // 保留参数，上层调用不变，但按钮不再触发跳转
@@ -140,19 +158,20 @@ fun FeedScreen(
     externalRefreshToken: Int = 0,
     /** 悬浮面板打开时通知外层把底部导航栏淡出（否则导航栏会盖在面板上） */
     onOverlayVisibilityChanged: (Boolean) -> Unit = {},
-    /** 切到「本地」地图时通知外层收起底部导航条 */
+    /** 进入/离开本地页时通知外层，让底部导航上下退出/进入 */
     onLocalModeChanged: (Boolean) -> Unit = {}
 ) {
     var selectedSection by rememberSaveable { mutableStateOf(FeedSection.DISCOVER) }
     var showAiAssistant by rememberSaveable { mutableStateOf(false) }
     val saveableStateHolder = rememberSaveableStateHolder()
-    val topInset = innerPadding.calculateTopPadding()
+    // 顶栏固定离屏幕顶部 44dp：不跟随滚动/insets 变化，避免上下跳
+    val topInset = 44.dp
     val bottomInset = innerPadding.calculateBottomPadding()
+    // 顶栏 / FAB 采样的内容层：只录列表内容，不录顶栏自己，避免自采样
+    val feedBackdrop = rememberLayerBackdrop()
+    // 本地页地图单独一层：顶部导航/按钮/卡片都从这层采样，才能有地图折射
+    val localBackdrop = rememberLayerBackdrop()
     val refreshToken = externalRefreshToken
-
-    LaunchedEffect(selectedSection) {
-        onLocalModeChanged(selectedSection == FeedSection.LOCAL)
-    }
 
     // 悬浮玻璃条压在内容上方，高度 76dp（见下方 Box.height(76.dp)）。
     // 列表必须把这一截让出来，否则第一张卡的上半截会藏在玻璃条背后。
@@ -166,12 +185,27 @@ fun FeedScreen(
         onOverlayVisibilityChanged(showAiAssistant)
     }
 
+    LaunchedEffect(selectedSection) {
+        onLocalModeChanged(selectedSection == FeedSection.LOCAL)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onLocalModeChanged(false) }
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(AppColor.background)
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
+            if (selectedSection == FeedSection.LOCAL) {
+                // 本地页直接全屏渲染，不进 AnimatedContent 的 padding/转场：
+                // 否则 MapView 会在过渡期间按中间尺寸测量，之后不再重新布局。
+                LocalFeed(
+                    modifier = Modifier.fillMaxSize(),
+                    backdrop = localBackdrop
+                )
+            } else {
             AnimatedContent(
                 targetState = selectedSection,
                 transitionSpec = {
@@ -181,6 +215,7 @@ fun FeedScreen(
                 label = "feed_section_transition",
                 modifier = Modifier
                     .fillMaxSize()
+                    .layerBackdrop(feedBackdrop)
                     .padding(
                         top = topInset + 3.dp,
                         bottom = 18.dp
@@ -203,9 +238,10 @@ fun FeedScreen(
                             onPostClick = { post -> onOpenPost(post.id.toInt()) },
                             onCreatePost = onCreatePost
                         )
-                        FeedSection.LOCAL -> LocalFeed(modifier = Modifier.fillMaxSize())
+                        FeedSection.LOCAL -> Unit
                     }
                 }
+            }
             }
 
             Box(
@@ -216,6 +252,8 @@ fun FeedScreen(
                     .align(Alignment.TopCenter)
             ) {
                 CompactFeedTopBar(
+                    backdrop = if (selectedSection == FeedSection.LOCAL) localBackdrop else feedBackdrop,
+                    compact = navCompact,
                     selectedSection = selectedSection,
                     onSectionSelected = { selectedSection = it },
                     // 点击直接打开本页面悬浮AI面板，不再调用onOpenAi跳转页面
@@ -225,34 +263,8 @@ fun FeedScreen(
             }
         }
 
-        // 发布入口：顶栏被"AI/搜索"两个按钮占满，再塞一个会挤掉中间的 Tab，
-        // 所以用悬浮按钮放在导航栏上方（不是压在导航栏上）。
-        // 面板打开时一起淡出，避免它浮在遮罩上面。
-        AnimatedVisibility(
-            visible = !showAiAssistant,
-            enter = fadeIn(animationSpec = tween(180)) + scaleIn(initialScale = 0.85f),
-            exit = fadeOut(animationSpec = tween(140)) + scaleOut(targetScale = 0.85f),
-            modifier = Modifier.align(Alignment.BottomEnd)
-        ) {
-            LiquidGlassBox(
-                role = GlassRole.Fab,
-                modifier = Modifier
-                    .padding(end = Space.l, bottom = bottomInset + Space.l)
-                    .size(56.dp),
-                cornerRadius = 28.dp,
-                onClick = { onCreatePost() },
-                onClickLabel = "发布作品"
-            ) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Rounded.Add,
-                        contentDescription = null,
-                        tint = AppColor.accent,
-                        modifier = Modifier.size(26.dp)
-                    )
-                }
-            }
-        }
+        // 发布入口已移到下方导航条最右侧（navigation/NavOverlay 里的 PostEntryButton）：
+        // 收起态是独立圆形按钮，下滑时展开成圆角矩形文字按钮，所以页面里不再放悬浮 FAB。
 
         AiAssistantPanel(
             visible = showAiAssistant,
@@ -268,216 +280,118 @@ fun FeedScreen(
 
 @Composable
 private fun CompactFeedTopBar(
+    backdrop: LayerBackdrop,
+    compact: Boolean,
     selectedSection: FeedSection,
     onSectionSelected: (FeedSection) -> Unit,
-    onAiClick: () -> Unit, // 现在这个回调用于打开悬浮面板
+    onAiClick: () -> Unit,
     onSearchClick: () -> Unit
 ) {
-    val tabList = remember {
-        listOf("关注", "发现", "本地")
-    }
-
-    val density = LocalDensity.current
+    val tabLabels = remember { listOf("关注", "发现", "本地") }
     val selectedIndex = sectionToIndex(selectedSection)
-
-    var position by remember {
-        mutableFloatStateOf(selectedIndex.toFloat())
-    }
-
-    var dragging by remember {
-        mutableStateOf(false)
-    }
-
-    LaunchedEffect(selectedSection) {
-        if (!dragging) {
-            position = selectedIndex.toFloat()
-        }
-    }
-
-    val animatedPosition by animateFloatAsState(
-        targetValue = position,
-        animationSpec = spring(
-            dampingRatio = 0.78f,
-            stiffness = 360f
-        ),
-        label = "feed_tab_position"
-    )
+    val dark = AppColor.isDark
+    val spec = spring<androidx.compose.ui.unit.Dp>(dampingRatio = 0.8f, stiffness = 380f)
+    val capsuleWidth by animateDpAsState(if (compact) 236.dp else 300.dp, spec, label = "top_w")
+    val capsuleHeight by animateDpAsState(if (compact) 40.dp else 44.dp, spec, label = "top_h")
+    val sideSize by animateDpAsState(if (compact) 38.dp else 32.dp, spec, label = "top_side")
+    val iconSize by animateDpAsState(if (compact) 19.dp else 16.dp, spec, label = "top_icon")
+    val searchIcon by animateDpAsState(if (compact) 20.dp else 17.dp, spec, label = "top_search")
+    val sideShift by animateDpAsState(if (compact) 12.dp else 0.dp, spec, label = "top_side_shift")
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(62.dp)
-            .padding(
-                horizontal = 14.dp,
-                vertical = 8.dp
-            )
+            .height(66.dp)
+            .padding(horizontal = 14.dp)
     ) {
-
-        // AI按钮：点击唤起AiAssistantPanel悬浮面板，不再跳转FeedAiScreen页面
         GlassIconButton(
+            backdrop = backdrop,
             modifier = Modifier
-                .size(38.dp)
-                .align(Alignment.CenterStart),
+                .size(sideSize)
+                .align(Alignment.CenterStart)
+                .offset(x = sideShift),
             onClick = onAiClick
         ) {
             Icon(
                 imageVector = Icons.Rounded.AutoAwesome,
                 contentDescription = "AI",
                 tint = AppColor.textPrimary,
-                modifier = Modifier.size(18.dp)
+                modifier = Modifier.size(iconSize)
             )
         }
 
-        // 搜索
         GlassIconButton(
+            backdrop = backdrop,
             modifier = Modifier
-                .size(38.dp)
-                .align(Alignment.CenterEnd),
+                .size(sideSize)
+                .align(Alignment.CenterEnd)
+                .offset(x = -sideShift),
             onClick = onSearchClick
         ) {
             Icon(
                 imageVector = Icons.Rounded.Search,
                 contentDescription = "搜索",
                 tint = AppColor.textPrimary,
-                modifier = Modifier.size(19.dp)
+                modifier = Modifier.size(searchIcon)
             )
         }
 
-        // 中间导航
-        BoxWithConstraints(
+        LiquidBottomTabs(
+            selectedTabIndex = { selectedIndex },
+            onTabSelected = { onSectionSelected(indexToSection(it)) },
+            backdrop = backdrop,
+            tabsCount = tabLabels.size,
             modifier = Modifier
                 .align(Alignment.Center)
-                .width(214.dp)
-                .height(42.dp)
-                .clip(
-                    RoundedCornerShape(21.dp)
-                )
-                .background(
-                    AppColor.surfaceSunken
-                )
-                .border(
-                    1.dp,
-                    AppColor.stroke,
-                    RoundedCornerShape(21.dp)
-                )
-                .padding(4.dp)
+                .width(capsuleWidth)
+                .height(capsuleHeight),
+            isDark = dark,
+            accentColor = AppColor.accent,
+            containerColor = if (dark) Color(0xFF121214).copy(alpha = 0.46f)
+            else Color.White.copy(alpha = 0.42f),
+            barHeight = capsuleHeight,
+            edgeInset = 6.dp,
+            contentPadding = 3.dp
         ) {
-
-        
-            val tabWidth =
-                with(density) {
-                    maxWidth.toPx()
-                } / 3f
-
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(tabWidth) {
-
-                        detectHorizontalDragGestures(
-                            onDragStart = {
-                                dragging = true
-                            },
-                            onHorizontalDrag = { _, amount ->
-                                position =
-                                    (
-                                            position +
-                                                    amount / tabWidth
-                                            ).coerceIn(
-                                            0f,
-                                            2f
-                                        )
-                            },
-                            onDragEnd = {
-                                val target =
-                                    position
-                                        .roundToInt()
-                                        .coerceIn(
-                                            0,
-                                            2
-                                        )
-                                position =
-                                    target.toFloat()
-                                onSectionSelected(
-                                    indexToSection(target)
-                                )
-                                dragging = false
-                            },
-                            onDragCancel = {
-                                position =
-                                    selectedIndex.toFloat()
-                                dragging = false
-                            }
-                        )
-                    }
-            ) {
-
-                // 选中指示器：玻璃胶囊内部的"液体滑块"，拖动时同步位移并轻微放大
-                Box(
-                    Modifier
-                        .graphicsLayer {
-                            translationX = tabWidth * animatedPosition
-                            scaleX = if (dragging) 1.06f else 1f
-                            scaleY = if (dragging) 1.06f else 1f
-                        }
-                        .fillMaxHeight()
-                        .width(with(density) { tabWidth.toDp() })
-                        .padding(horizontal = 4.dp, vertical = 3.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    Color.White.copy(alpha = 0.22f),
-                                    Color.White.copy(alpha = 0.07f)
-                                )
-                            )
-                        )
-                        .border(
-                            0.9.dp,
-                            Color.White.copy(alpha = 0.24f),
-                            RoundedCornerShape(18.dp)
-                        )
-                )
-
-                Row(
-                    modifier = Modifier.fillMaxSize(),
-                    verticalAlignment =
-                        Alignment.CenterVertically
+            tabLabels.forEachIndexed { index, label ->
+                LiquidBottomTab(
+                    onClick = { onSectionSelected(indexToSection(index)) }
                 ) {
-
-                    tabList.forEachIndexed { index, text ->
-                        CompactFeedTab(
-                            text = text,
-                            selected =
-                                index == selectedIndex,
-                            onClick = {
-                                position =
-                                    index.toFloat()
-                                onSectionSelected(
-                                    indexToSection(index)
-                                )
-                            }
-                        )
-                    }
+                    val selected = index == selectedIndex
+                    Text(
+                        text = label,
+                        color = if (selected) {
+                            if (dark) Color.White else AppColor.textPrimary
+                        } else {
+                            if (dark) Color.White.copy(alpha = 0.86f) else AppColor.textSecondary
+                        },
+                        fontSize = 11.sp,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                    )
                 }
             }
         }
     }
 }
 
-
 @Composable
 private fun GlassIconButton(
+    backdrop: LayerBackdrop,
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
     contentDescription: String? = null,
     content: @Composable () -> Unit
 ) {
     // 液态玻璃小按钮：视觉尺寸由调用方给，触控区强制补足到 Material 3 的 48dp
-    LiquidGlassBox(
-        role = GlassRole.Action,
+    LiquidGlassSurface(
+        backdrop = backdrop,
+        shape = CircleShape,
+        tint = if (AppColor.isDark) Color(0xFF121214).copy(alpha = 0.52f) else Color.White.copy(alpha = 0.34f),
+        pressScale = 1.10f,
+        lensRefraction = 6.dp,
+        lensAmount = 12.dp,
+        shadowElevation = 6.dp,
         modifier = modifier.minimumInteractiveComponentSize(),
-        cornerRadius = 22.dp,
         onClick = onClick,
         onClickLabel = contentDescription
     ) {
@@ -491,6 +405,7 @@ private fun GlassIconButton(
 private fun RowScope.CompactFeedTab(
     text: String,
     selected: Boolean,
+    pressProgress: Float,
     onClick: () -> Unit
 ) {
     val targetColor = if (selected) {
@@ -520,13 +435,27 @@ private fun RowScope.CompactFeedTab(
     ) {
         Text(
             text = text,
+            modifier = Modifier.graphicsLayer {
+                if (selected) {
+                    val s = 1f + 0.12f * pressProgress
+                    scaleX = s
+                    scaleY = s
+                }
+            },
             fontSize = 12.sp,
             fontWeight = if (selected) {
                 FontWeight.SemiBold
             } else {
                 FontWeight.Normal
             },
-            color = animTextColor
+            color = animTextColor,
+            style = TextStyle(
+                shadow = Shadow(
+                    color = if (AppColor.isDark) Color.Black.copy(alpha = 0.8f) else Color.White.copy(alpha = 0.8f),
+                    offset = Offset.Zero,
+                    blurRadius = 5f
+                )
+            )
         )
     }
 }
@@ -664,6 +593,8 @@ private fun FeedPostCard(
     var likeCount by remember(post.id, post.like_count) { mutableIntStateOf(post.like_count) }
     var likeBusy by remember(post.id) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    // 点赞按钮采样卡片图片，玻璃后面就是真实照片
+    val cardBackdrop = rememberLayerBackdrop()
 
     Column(
         modifier = Modifier
@@ -684,17 +615,24 @@ private fun FeedPostCard(
                 modifier = Modifier
                     .fillMaxSize()
                     .clip(RoundedCornerShape(topStart = Radius.l, topEnd = Radius.l))
+                    .layerBackdrop(cardBackdrop)
             )
 
-            // 卡片内直接点赞：不用进详情页，减少一次跳转
-            Box(
-                Modifier
+            // 卡片内直接点赞：现在是一块采样照片的液态玻璃
+            LiquidGlassSurface(
+                backdrop = cardBackdrop,
+                shape = CircleShape,
+                tint = Color.Black.copy(alpha = 0.38f),
+                pressScale = 1.10f,
+                lensRefraction = 5.dp,
+                lensAmount = 10.dp,
+                shadowElevation = 0.dp,
+                modifier = Modifier
                     .align(Alignment.BottomEnd)
-                    .padding(Space.s)
-                    .clip(CircleShape)
-                    .background(Color.Black.copy(alpha = 0.52f))
-                    .clickable(enabled = !likeBusy) {
-                        if (!UserManager.isLoggedIn) return@clickable
+                    .padding(Space.s),
+                onClickLabel = if (liked) "取消点赞" else "点赞",
+                onClick = {
+                    if (!likeBusy && UserManager.isLoggedIn) {
                         likeBusy = true
                         scope.launch {
                             try {
@@ -708,9 +646,12 @@ private fun FeedPostCard(
                             }
                         }
                     }
-                    .padding(horizontal = Space.s, vertical = Space.xs + 1.dp)
+                }
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    modifier = Modifier.padding(horizontal = Space.s, vertical = Space.xs + 1.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Icon(
                         imageVector = if (liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
                         contentDescription = if (liked) "取消点赞" else "点赞",
@@ -770,13 +711,31 @@ private fun FeedPostCard(
 
 @Composable
 private fun LocalFeed(
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    backdrop: LayerBackdrop
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var mapPosts by remember { mutableStateOf(listOf<MapPostResponse>()) }
     var loading by remember { mutableStateOf(true) }
     var selectedPost by remember { mutableStateOf<MapPostResponse?>(null) }
+    var didAutoSelect by remember { mutableStateOf(false) }
+    var sheetExpanded by remember { mutableStateOf(false) }
+    // 收起高度 = 图片高度 + 标题/把手/内边距，不再用固定 260dp
+    val collapsedImageHeight = 150.dp
+    val collapsedCardHeight = collapsedImageHeight + 92.dp
+    val sheetHeight by animateDpAsState(
+        targetValue = if (sheetExpanded) 500.dp else collapsedCardHeight,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 360f),
+        label = "local_sheet_height"
+    )
+    val dark = AppColor.isDark
+    val localBackdrop = backdrop
+
+    // 新选中/自动选中时先收起，只显示标题和图片
+    LaunchedEffect(selectedPost?.id) {
+        sheetExpanded = false
+    }
     // 视口拉取的并发保护：地图快速拖动时只保留最后一次请求
     var fetchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
@@ -793,10 +752,8 @@ private fun LocalFeed(
                 )
             }
             mapPosts = result
-            // 已经选中的点如果不在新视口里，就清掉，避免底部卡片显示看不见的点
-            selectedPost = selectedPost?.takeIf { sel ->
-                result.any { it.id == sel.id }
-            }
+            // 保留当前选中的帖子：相机为选中点做动画/用户拖动时，
+            // 帖子可能短暂离开视口，直接清掉会让卡片突然消失。
         } catch (e: Exception) {
             Toast.makeText(context, "地图数据加载失败：${e.message}", Toast.LENGTH_SHORT).show()
         }
@@ -809,27 +766,138 @@ private fun LocalFeed(
         loading = false
     }
 
+    // 进入本地页：默认选中离当前定位最近的帖子，并展开底部卡片
+    LaunchedEffect(mapPosts, loading) {
+        if (loading || didAutoSelect || mapPosts.isEmpty()) return@LaunchedEffect
+        val loc = LocationHelper.locateOnce(context)
+        val nearest = if (loc != null) {
+            mapPosts.minByOrNull { post ->
+                val out = FloatArray(1)
+                android.location.Location.distanceBetween(
+                    loc.first, loc.second, post.latitude, post.longitude, out
+                )
+                out[0]
+            }
+        } else {
+            mapPosts.firstOrNull()
+        }
+        if (nearest != null) {
+            selectedPost = nearest
+            didAutoSelect = true
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
         // 地图区域：完全无外层手势，原生交互
-        LocalMap(
+        Box(
+            Modifier
+                .fillMaxSize()
+                .layerBackdrop(localBackdrop)
+        ) {
+            LocalMap(
+                modifier = Modifier.fillMaxSize(),
+                posts = mapPosts,
+                selectedPost = selectedPost,
+                onMarkerClick = { selectedPost = it },
+                onBoundsChanged = { minLat, minLng, maxLat, maxLng ->
+                    fetchJob?.cancel()
+                    fetchJob = scope.launch {
+                        kotlinx.coroutines.delay(320) // 防抖：等地图停稳再请求
+                        fetchForBounds(minLat, minLng, maxLat, maxLng)
+                    }
+                }
+            )
+        }
+        val glassTint = if (dark) Color(0xFF121214).copy(alpha = 0.56f) else Color.White.copy(alpha = 0.62f)
+        val glassText = AppColor.textPrimary
+        val controlsLift by animateDpAsState(
+            targetValue = if (selectedPost != null) sheetHeight else 0.dp,
+            animationSpec = spring(dampingRatio = 0.78f, stiffness = 360f),
+            label = "local_controls_lift"
+        )
+
+        // 附近点位提示 + 定位按钮：放在帖子卡片正上方，随卡片展开上移
+        Row(
             modifier = Modifier
+                .align(Alignment.BottomCenter)
                 .fillMaxWidth()
-                .fillMaxHeight(0.74f),
-            posts = mapPosts,
-            selectedPost = selectedPost,
-            onMarkerClick = { selectedPost = it },
-            onBoundsChanged = { minLat, minLng, maxLat, maxLng ->
-                fetchJob?.cancel()
-                fetchJob = scope.launch {
-                    kotlinx.coroutines.delay(320) // 防抖：等地图停稳再请求
-                    fetchForBounds(minLat, minLng, maxLat, maxLng)
+                .padding(horizontal = 18.dp)
+                .padding(
+                    bottom = 22.dp + controlsLift
+                ),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            LiquidGlassSurface(
+                backdrop = localBackdrop,
+                modifier = Modifier.height(38.dp),
+                shape = RoundedCornerShape(percent = 50),
+                tint = glassTint,
+                lensRefraction = 8.dp,
+                lensAmount = 16.dp,
+                shadowElevation = 6.dp,
+                isDark = dark
+            ) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Place,
+                        contentDescription = null,
+                        tint = glassText.copy(alpha = 0.9f),
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "${mapPosts.size} 个附近点位",
+                        color = glassText,
+                        fontSize = 12.sp
+                    )
                 }
             }
-        )
+
+            LiquidGlassSurface(
+                backdrop = localBackdrop,
+                modifier = Modifier.size(40.dp),
+                shape = CircleShape,
+                tint = glassTint,
+                pressScale = 1.08f,
+                lensRefraction = 8.dp,
+                lensAmount = 16.dp,
+                shadowElevation = 6.dp,
+                isDark = dark,
+                onClick = {
+                    scope.launch {
+                        val loc = LocationHelper.locateOnce(context) ?: return@launch
+                        val nearest = mapPosts.minByOrNull { post ->
+                            val out = FloatArray(1)
+                            android.location.Location.distanceBetween(
+                                loc.first, loc.second, post.latitude, post.longitude, out
+                            )
+                            out[0]
+                        }
+                        if (nearest != null) selectedPost = nearest
+                    }
+                }
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MyLocation,
+                    contentDescription = "定位最近帖子",
+                    tint = glassText,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(18.dp)
+                )
+            }
+        }
+
         if (loading) {
             CircularProgressIndicator(
                 modifier = Modifier.align(Alignment.Center),
@@ -840,8 +908,13 @@ private fun LocalFeed(
         selectedPost?.let { post ->
             LocalPostSheet(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter),
-                post = post
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 12.dp),
+                post = post,
+                expanded = sheetExpanded,
+                onExpandedChange = { sheetExpanded = it },
+                height = sheetHeight,
+                backdrop = localBackdrop
             )
         }
     }
@@ -874,10 +947,10 @@ private fun LocalMap(
         val lifecycleObserver = LifecycleEventObserver { _, event ->
             runCatching {
                 when (event) {
-                    Lifecycle.Event.ON_RESUME -> mapContainer.getChildAt(0)?.let { (it as MapView).onResume() }
-                    Lifecycle.Event.ON_PAUSE -> mapContainer.getChildAt(0)?.let { (it as MapView).onPause() }
+                    Lifecycle.Event.ON_RESUME -> mapContainer.getChildAt(0)?.let { (it as TextureMapView).onResume() }
+                    Lifecycle.Event.ON_PAUSE -> mapContainer.getChildAt(0)?.let { (it as TextureMapView).onPause() }
                     Lifecycle.Event.ON_DESTROY -> {
-                        mapContainer.getChildAt(0)?.let { (it as MapView).onDestroy() }
+                        mapContainer.getChildAt(0)?.let { (it as TextureMapView).onDestroy() }
                     }
                     else -> {}
                 }
@@ -888,7 +961,7 @@ private fun LocalMap(
             lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
             runCatching {
                 mapContainer.getChildAt(0)?.let {
-                    (it as MapView).apply {
+                    (it as TextureMapView).apply {
                         onPause()
                         onDestroy()
                     }
@@ -919,7 +992,7 @@ private fun LocalMap(
     // 注意：只在首次加载时自动把镜头缩放到全部点位；之后是按视口拉取，
     // 如果每次数据变化都 animateCamera，会和用户拖动互相打断，甚至形成请求死循环。
     var didInitialFit by remember { mutableStateOf(false) }
-    LaunchedEffect(posts, aMap, mapInitialized) {
+    LaunchedEffect(posts, aMap, mapInitialized, selectedPost) {
         val map = aMap ?: return@LaunchedEffect
         if (posts.isEmpty()) return@LaunchedEffect
         try {
@@ -945,7 +1018,7 @@ private fun LocalMap(
                     count++
                 }
             }
-            if (count > 0 && !didInitialFit) {
+            if (count > 0 && !didInitialFit && selectedPost == null) {
                 didInitialFit = true
                 try {
                     map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(), 80))
@@ -967,7 +1040,7 @@ private fun LocalMap(
     AndroidView(
         modifier = modifier,
         factory = {
-            val mapView = MapView(context).apply {
+            val mapView = TextureMapView(context).apply {
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.MATCH_PARENT
@@ -1023,89 +1096,123 @@ private fun LocalMap(
 @Composable
 private fun LocalPostSheet(
     modifier: Modifier,
-    post: MapPostResponse
+    post: MapPostResponse,
+    expanded: Boolean,
+    onExpandedChange: (Boolean) -> Unit,
+    height: Dp,
+    backdrop: LayerBackdrop? = null
 ) {
-    var expanded by remember {
-        mutableStateOf(false)
-    }
+    // 帖子卡固定浅色 UI，不跟随深色主题变暗
+    val glassTint = Color.White.copy(alpha = 0.84f)
+    val titleColor = Color(0xFF141418)
+    val secondary = Color(0xFF4A4A52)
+    val muted = Color(0xFF8A8A92)
 
-    val height by animateDpAsState(
-        if (expanded)
-            650.dp
-        else
-            260.dp
-    )
-
-    Column(
+    LiquidGlassSurface(
+        backdrop = backdrop,
         modifier = modifier
             .fillMaxWidth()
-            .height(height)
-            .clip(
-                RoundedCornerShape(
-                    topStart = 28.dp,
-                    topEnd = 28.dp
-                )
-            )
-            .background(
-                Color(0xff111111)
-            )
-            .pointerInput(Unit) {
-                detectVerticalDragGestures(
-                    onDragEnd = {},
-                    onVerticalDrag = { _, dragAmount ->
-                        if (dragAmount < -30) {
-                            expanded = true
-                        }
-                        if (dragAmount > 30) {
-                            expanded = false
-                        }
-                    }
-                )
-            }
-            .padding(18.dp)
+            .height(height),
+        shape = RoundedCornerShape(28.dp),
+        tint = glassTint,
+        // 本地文章卡片：更厚的边缘折射带
+        lensRefraction = 32.dp,
+        lensAmount = 48.dp,
+        chromaticAberration = true,
+        shadowElevation = 18.dp,
+        isDark = false
     ) {
-        // 内部UI保持不变
+        // 更厚的玻璃边缘：32dp 透镜 + 22dp 内缘高光带
         Box(
             Modifier
-                .width(40.dp)
-                .height(4.dp)
-                .background(Color.Gray, RoundedCornerShape(4.dp))
-                .align(Alignment.CenterHorizontally)
+                .matchParentSize()
+                .drawWithContent {
+                    drawContent()
+                    val radius = 28.dp.toPx()
+                    val band = 22.dp.toPx()
+                    drawRoundRect(
+                        brush = Brush.verticalGradient(
+                            0f to Color.White.copy(alpha = 0.30f),
+                            0.35f to Color.White.copy(alpha = 0.10f),
+                            1f to Color.Black.copy(alpha = 0.05f)
+                        ),
+                        style = Stroke(width = band),
+                        cornerRadius = CornerRadius(radius)
+                    )
+                    drawRoundRect(
+                        color = Color.White.copy(alpha = 0.55f),
+                        style = Stroke(width = 1.5.dp.toPx()),
+                        cornerRadius = CornerRadius(radius)
+                    )
+                }
         )
-        Spacer(Modifier.height(15.dp))
-        Text(
-            post.location_name.ifBlank { post.description },
-            color = Color.White,
-            fontSize = 20.sp
-        )
-        Spacer(Modifier.height(10.dp))
-        Row {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    detectVerticalDragGestures(
+                        onDragEnd = {},
+                        onVerticalDrag = { _, dragAmount ->
+                            if (dragAmount < -18f) onExpandedChange(true)
+                            if (dragAmount > 18f) onExpandedChange(false)
+                        }
+                    )
+                }
+                .padding(horizontal = 18.dp, vertical = 14.dp)
+        ) {
             Box(
                 Modifier
-                    .size(35.dp)
-                    .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.12f))
+                    .width(40.dp)
+                    .height(4.dp)
+                    .background(muted.copy(alpha = 0.35f), RoundedCornerShape(4.dp))
+                    .align(Alignment.CenterHorizontally)
             )
-            Spacer(Modifier.width(10.dp))
-            Text(post.username, color = Color.White)
-        }
-        Spacer(Modifier.height(20.dp))
-        AsyncImage(
-            model = ApiClient.resolveImageUrl(post.thumbnail_url),
-            contentDescription = null,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(if (expanded) 300.dp else 120.dp)
-                .clip(RoundedCornerShape(15.dp)),
-            contentScale = ContentScale.Crop
-        )
-        if (expanded) {
-            Spacer(Modifier.height(15.dp))
+            Spacer(Modifier.height(12.dp))
             Text(
-                post.description,
-                color = Color.White.copy(.75f),
-                fontSize = 15.sp
+                text = post.location_name.ifBlank { post.description },
+                color = titleColor,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = if (expanded) 2 else 1
             )
+            if (expanded) {
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .background(Color(0xFFE6E6EA))
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = post.username,
+                        color = secondary,
+                        fontSize = 13.sp
+                    )
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            AsyncImage(
+                model = ApiClient.resolveImageUrl(post.thumbnail_url),
+                contentDescription = null,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(if (expanded) 210.dp else 150.dp)
+                    .clip(RoundedCornerShape(18.dp)),
+                contentScale = ContentScale.Crop
+            )
+            if (expanded) {
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = post.description,
+                    color = secondary,
+                    fontSize = 14.sp,
+                    lineHeight = 20.sp,
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }

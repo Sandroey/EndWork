@@ -242,8 +242,6 @@ class FollowResponse(BaseModel):
 class AiChatResponse(BaseModel):
     reply: str = ""
     provider: str = "local"
-    # 用户消息是"处理指令"且能排计划时，附上结构化处理计划（客户端可据此引导 Agent 执行）
-    plan: dict | None = None
 
 
 class AiEnhanceResponse(BaseModel):

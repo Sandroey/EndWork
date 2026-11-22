@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  「留白」自适应图标 · 背景层
+  ===========================================================================
+  近黑的墨底 + 右上角一团青色光晕，光晕正对前景的太阳：
+  玻璃与胶片的气质都在这层底色里，和 App 的 #050506 深色主题同源。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 墨底：从上到下一点点变深，避免大面积纯色发闷 -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="0"
+                android:startY="0"
+                android:endX="0"
+                android:endY="108">
+                <item
+                    android:color="#FF0D0F15"
+                    android:offset="0.0" />
+                <item
+                    android:color="#FF06070B"
+                    android:offset="0.62" />
+                <item
+                    android:color="#FF040508"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 青色光晕 -->
+    <path android:pathData="M0,0h108v108h-108z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="77.8"
+                android:centerY="30.2"
+                android:gradientRadius="60">
+                <item
+                    android:color="#3D00D2FC"
+                    android:offset="0.0" />
+                <item
+                    android:color="#1400D2FC"
+                    android:offset="0.55" />
+                <item
+                    android:color="#0000D2FC"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+</vector>

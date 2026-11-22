@@ -1,0 +1,459 @@
+"""作品路由 (v3)
+
+相比 v2 的改动：
+  · 所有读取走 post_service，作者 joinedload，彻底消除 N+1
+  · /map 支持视口（bbox）查询 + 上限，前端可随地图拖动增量拉取
+  · 删除改为软删除，不再依赖（可能不存在的）数据库级联
+  · 点赞返回最新计数，前端不用二次请求
+  · PostItem 增加 followed 字段，关注按钮状态不再永远是「关注」
+"""
+from __future__ import annotations
+
+from datetime import datetime
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session, joinedload
+
+from app.auth import get_current_user, get_optional_user
+from app.database import get_db
+from app.models import Comment, Favorite, Follow, Like, Post, User
+from app.schemas import (
+    CommentItem,
+    CommentRequest,
+    FavoriteResponse,
+    LikeResponse,
+    MapPostResponse,
+    MessageResponse,
+    PostCreateRequest,
+    PostItem,
+    PostUpdateRequest,
+    ReviewRequest,
+    ReviewResponse,
+)
+from app.services.post_service import count_likes, post_query, to_items
+from app.config import REVIEW_TOKEN
+from app.services.images import remove_stored
+from app.services.review import apply_review, manual_review
+
+router = APIRouter(prefix="/api/posts", tags=["posts"])
+
+
+# ==================== 作品列表 ====================
+
+@router.get("", response_model=list[PostItem])
+def get_posts(
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    user: User | None = Depends(get_optional_user),
+    db: Session = Depends(get_db),
+):
+    posts = (
+        post_query(db)
+        .order_by(Post.created_at.desc(), Post.id.desc())
+        .offset((page - 1) * limit)
+        .limit(limit)
+        .all()
+    )
+    return to_items(db, posts, user)
+
+
+@router.get("/search", response_model=list[PostItem])
+def search_posts(
+    q: str = Query("", max_length=100),
+    limit: int = Query(50, ge=1, le=100),
+    user: User | None = Depends(get_optional_user),
+    db: Session = Depends(get_db),
+):
+    keyword = q.strip()
+    if not keyword:
+        return []
+    pattern = f"%{keyword}%"
+    posts = (
+        post_query(db)
+        .filter(
+            Post.location_name.like(pattern)
+            | Post.description.like(pattern)
+            | Post.style.like(pattern)
+            | Post.ai_caption.like(pattern)
+        )
+        .order_by(Post.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+    return to_items(db, posts, user)
+
+
+@router.get("/map", response_model=list[MapPostResponse])
+def get_map_posts(
+    min_lat: float = Query(-90.0, ge=-90, le=90),
+    max_lat: float = Query(90.0, ge=-90, le=90),
+    min_lng: float = Query(-180.0, ge=-180, le=180),
+    max_lng: float = Query(180.0, ge=-180, le=180),
+    limit: int = Query(200, ge=1, le=500),
+    db: Session = Depends(get_db),
+):
+    """按地图视口取点 —— 前端在地图 onCameraChangeFinish 时带 bbox 调用。
+
+    旧实现无参数、全表返回，地图无论怎么拖都是同一批点。
+    """
+    rows = (
+        post_query(db)
+        .filter(
+            Post.latitude.isnot(None),
+            Post.longitude.isnot(None),
+            Post.latitude.between(min_lat, max_lat),
+            Post.longitude.between(min_lng, max_lng),
+        )
+        .order_by(Post.created_at.desc())
+        .limit(limit)
+        .all()
+    )
+    if not rows:
+        return []
+
+    like_counts = dict(
+        db.query(Like.post_id, func.count(Like.id))
+        .filter(Like.post_id.in_([p.id for p in rows]))
+        .group_by(Like.post_id)
+        .all()
+    )
+    return [
+        MapPostResponse(
+            id=p.id,
+            latitude=p.latitude or 0.0,
+            longitude=p.longitude or 0.0,
+            location_name=p.location_name or "",
+            username=p.author.username if p.author else "",
+            thumbnail_url=p.thumbnail_url or p.image_url,
+            description=(p.description or "")[:80],
+            like_count=like_counts.get(p.id, 0),
+        )
+        for p in rows
+    ]
+
+
+@router.get("/following", response_model=list[PostItem])
+def get_following_posts(
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=100),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    following_ids = [
+        row[0]
+        for row in db.query(Follow.following_id)
+        .filter(Follow.follower_id == user.id)
+        .all()
+    ]
+    if not following_ids:
+        return []
+    posts = (
+        post_query(db)
+        .filter(Post.user_id.in_(following_ids))
+        .order_by(Post.created_at.desc())
+        .offset((page - 1) * limit)
+        .limit(limit)
+        .all()
+    )
+    return to_items(db, posts, user)
+
+
+# ==================== 作品详情 ====================
+
+@router.get("/{post_id}", response_model=PostItem)
+def get_post(
+    post_id: int,
+    user: User | None = Depends(get_optional_user),
+    db: Session = Depends(get_db),
+):
+    post = post_query(db, include_unapproved=user is not None).filter(Post.id == post_id).first()
+    if post is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+    # 未通过审核的作品只有作者本人看得到；别人拿到的是 404，而不是"存在但被拒"
+    if (post.status or "approved") != "approved" and (user is None or user.id != post.user_id):
+        raise HTTPException(status_code=404, detail="作品不存在")
+
+    # 浏览数：作者自己看自己的作品不计数，避免刷新刷量
+    if user is None or user.id != post.user_id:
+        post.view_count = (post.view_count or 0) + 1
+        db.commit()
+        db.refresh(post)
+
+    return to_items(db, [post], user)[0]
+
+
+# ==================== 发布作品 ====================
+
+@router.post("", response_model=PostItem)
+def create_post(
+    body: PostCreateRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if not body.image_url or body.image_url.startswith("content://"):
+        raise HTTPException(
+            status_code=400,
+            detail="image_url 必须是 /api/upload 返回的服务端地址，不能是本地 content:// URI",
+        )
+
+    thumbnail = body.thumbnail_url or _guess_thumbnail(body.image_url)
+
+    # num 有 UNIQUE(user_id, num) 约束，并发时可能撞号，重试即可
+    last_error: Exception | None = None
+    for _ in range(3):
+        max_num = (
+            db.query(func.max(Post.num)).filter(Post.user_id == user.id).scalar() or 0
+        )
+        post = Post(
+            user_id=user.id,
+            num=max_num + 1,
+            image_url=body.image_url,
+            thumbnail_url=thumbnail,
+            processed_url=body.processed_url,
+            ai_caption=body.ai_caption,
+            ai_enhanced=body.ai_enhanced,
+            location_name=body.location_name,
+            latitude=body.latitude if body.latitude else None,
+            longitude=body.longitude if body.longitude else None,
+            description=body.description,
+            aperture=body.aperture,
+            shutter_speed=body.shutter_speed,
+            iso=body.iso,
+            focal_length=body.focal_length,
+            style=body.style,
+            grad_r=body.grad_r,
+            grad_g=body.grad_g,
+            grad_b=body.grad_b,
+            sun_x=body.sun_x,
+            sun_y=body.sun_y,
+            pixel_width=body.pixel_width,
+            pixel_height=body.pixel_height,
+            ev_value=body.ev_value,
+            gps_altitude=body.gps_altitude or None,
+            gps_accuracy=body.gps_accuracy or None,
+            taken_at=datetime.now(),
+        )
+        db.add(post)
+        try:
+            db.commit()
+            db.refresh(post)
+            # 规则初审：新作品先过一遍审核，结论写回 status / review_note
+            apply_review(post, db)
+            db.commit()
+            db.refresh(post)
+            return to_items(db, [post], user)[0]
+        except IntegrityError as exc:  # 撞 num，重试
+            db.rollback()
+            last_error = exc
+
+    raise HTTPException(status_code=409, detail="发布冲突，请重试") from last_error
+
+
+def _guess_thumbnail(image_url: str) -> str:
+    """上传接口产出 xxx.jpg + xxx_t.jpg，客户端没传缩略图时按约定推导。"""
+    if image_url.endswith(".jpg"):
+        return image_url[:-4] + "_t.jpg"
+    return ""
+
+
+# ==================== 编辑作品 ====================
+
+@router.put("/{post_id}", response_model=PostItem)
+def update_post(
+    post_id: int,
+    body: PostUpdateRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    post = post_query(db, include_unapproved=True).filter(Post.id == post_id).first()
+    if post is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+    if post.user_id != user.id:
+        raise HTTPException(status_code=403, detail="只能编辑自己的作品")
+
+    # 只更新调用方显式传了的字段，这样 latitude=0 也不会被误判成"没传"
+    for name, value in body.model_dump(exclude_unset=True).items():
+        setattr(post, name, value)
+
+    # 文案/图片改了就要重新审核：结论可能从 rejected 变 approved（作者改好了）
+    apply_review(post, db, force=True)
+
+    db.commit()
+    db.refresh(post)
+    return to_items(db, [post], user)[0]
+
+
+# ==================== 人工复核 ====================
+
+@router.post("/{post_id}/review", response_model=ReviewResponse)
+def review_post(
+    post_id: int,
+    body: ReviewRequest,
+    x_review_token: str | None = Header(default=None, alias="X-Review-Token"),
+    db: Session = Depends(get_db),
+):
+    """人工复核：管理员带 X-Review-Token 直接把作品判为通过/不通过。
+
+    没有审核后台时，这就是"人工"的入口：可以用 curl 调，也可以在论文里
+    作为"规则初审 + 人工复核"两级的证据。
+    """
+    if not x_review_token or x_review_token != REVIEW_TOKEN:
+        raise HTTPException(status_code=403, detail="需要有效的复核令牌")
+
+    post = (
+        db.query(Post)
+        .filter(Post.id == post_id, Post.deleted_at.is_(None))
+        .first()
+    )
+    if post is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+
+    try:
+        manual_review(post, db, body.status, body.note)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return ReviewResponse(
+        id=post.id,
+        status=post.status,
+        review_note=post.review_note or "",
+        reviewed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    )
+
+
+# ==================== 删除作品（软删除） ====================
+
+@router.delete("/{post_id}", response_model=MessageResponse)
+def delete_post(
+    post_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    post = post_query(db, include_unapproved=True).filter(Post.id == post_id).first()
+    if post is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+    if post.user_id != user.id:
+        raise HTTPException(status_code=403, detail="只能删除自己的作品")
+
+    # 软删除：点赞/评论/收藏记录保留，统计口径不变；
+    # 不再依赖数据库级联（历史上 schema 与 ORM 不一致时这里会 1451 报错）。
+    post.deleted_at = datetime.now()
+    db.commit()
+
+    # 真正清理文件（软删除评价期内可注释掉）
+    remove_stored(post.image_url)
+    if post.thumbnail_url and post.thumbnail_url != post.image_url:
+        remove_stored(post.thumbnail_url)
+    return MessageResponse(message="作品已删除")
+
+
+# ==================== 点赞 ====================
+
+@router.post("/{post_id}/like", response_model=LikeResponse)
+def toggle_like(
+    post_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if post_query(db).filter(Post.id == post_id).first() is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+
+    existing = (
+        db.query(Like).filter_by(user_id=user.id, post_id=post_id).first()
+    )
+    if existing:
+        db.delete(existing)
+        db.commit()
+        return LikeResponse(liked=False, like_count=count_likes(db, post_id))
+
+    db.add(Like(user_id=user.id, post_id=post_id))
+    try:
+        db.commit()
+    except IntegrityError:
+        # 并发下同一用户重复点赞，唯一索引会拦住；按"已点赞"处理
+        db.rollback()
+    return LikeResponse(liked=True, like_count=count_likes(db, post_id))
+
+
+# ==================== 收藏 ====================
+
+@router.post("/{post_id}/favorite", response_model=FavoriteResponse)
+def toggle_favorite(
+    post_id: int,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    if post_query(db).filter(Post.id == post_id).first() is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+
+    existing = (
+        db.query(Favorite).filter_by(user_id=user.id, post_id=post_id).first()
+    )
+    if existing:
+        db.delete(existing)
+        db.commit()
+        return FavoriteResponse(favorited=False)
+
+    db.add(Favorite(user_id=user.id, post_id=post_id))
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+    return FavoriteResponse(favorited=True)
+
+
+# ==================== 评论 ====================
+
+@router.get("/{post_id}/comments", response_model=list[CommentItem])
+def get_comments(post_id: int, db: Session = Depends(get_db)):
+    comments = (
+        db.query(Comment)
+        .options(joinedload(Comment.author))
+        .filter(Comment.post_id == post_id)
+        .order_by(Comment.created_at.desc())
+        .all()
+    )
+    return [
+        CommentItem(
+            id=c.id,
+            user_id=c.user_id,
+            username=c.author.username if c.author else "已注销用户",
+            content=c.content,
+            created_at=c.created_at.strftime("%Y-%m-%d %H:%M:%S")
+            if c.created_at
+            else "",
+        )
+        for c in comments
+    ]
+
+
+@router.post("/{post_id}/comments", response_model=CommentItem)
+def post_comment(
+    post_id: int,
+    body: CommentRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    content = body.content.strip()
+    if not content:
+        raise HTTPException(status_code=400, detail="评论内容不能为空")
+    if len(content) > 500:
+        raise HTTPException(status_code=400, detail="评论内容过长")
+    if post_query(db).filter(Post.id == post_id).first() is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+
+    comment = Comment(user_id=user.id, post_id=post_id, content=content)
+    db.add(comment)
+    db.commit()
+    db.refresh(comment)
+    return CommentItem(
+        id=comment.id,
+        user_id=user.id,
+        username=user.username,
+        content=comment.content,
+        created_at=comment.created_at.strftime("%Y-%m-%d %H:%M:%S")
+        if comment.created_at
+        else "",
+    )

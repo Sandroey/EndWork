@@ -1,0 +1,348 @@
+"""AI / Agent 路由 (v3)
+
+相比 v2 的改动：
+  · /enhance 不再原样返回入参 —— 服务端做真实的图像增强（Pillow）并返回新图片 URL
+  · /caption 接入视觉大模型；未配置时走确定性本地模板（可复现，不是 hash 随机）
+  · /chat 接入对话模型；未配置时走本地规则
+  · 新增 /plan 供 Agent 规划阶段使用
+  · 每条记录写入 duration_ms，直接作为论文性能表的数据来源
+"""
+from __future__ import annotations
+
+import time
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, HTTPException
+from PIL import Image, ImageEnhance, ImageFilter
+from sqlalchemy.orm import Session
+
+from app.auth import get_current_user
+from app.config import UPLOAD_DIR
+from app.database import get_db
+from app.models import AiProcessRecord, User
+from app.schemas import (
+    AiCaptionRequest,
+    AiCaptionResponse,
+    AiChatRequest,
+    AiChatResponse,
+    AiEnhanceRequest,
+    AiEnhanceResponse,
+    AiPlanRequest,
+    AiPlanResponse,
+)
+from app.schemas import (  # noqa: F811 —— 教练相关 schema
+    AestheticRequest,
+    AestheticResponse,
+    CoachRequest,
+    CoachResponse,
+)
+from app.services import coach as coach_service
+from app.services import llm
+from app.services.images import store_image
+
+router = APIRouter(prefix="/api/ai", tags=["ai"])
+
+# enhance_type -> 中文说明，供前端 Agent 时间线展示
+ENHANCE_NOTES = {
+    "enhance": "自动增强：对比度 / 亮度 / 锐度",
+    "upscale": "放大：Lanczos 重采样 + 轻锐化",
+    "colorize": "色彩饱和度提升",
+    "style": "按风格调色",
+}
+
+# 风格 -> 饱和度 / 对比度 / 亮度 调整系数（服务端兜底版本）
+STYLE_PRESETS = {
+    "日系": (0.85, 0.95, 1.08),
+    "胶片": (0.90, 1.05, 1.02),
+    "通透": (1.15, 1.12, 1.02),
+    "电影": (0.95, 1.15, 0.98),
+    "暗调": (0.75, 1.20, 0.92),
+    "莱卡": (0.95, 1.18, 1.00),
+    "富士": (1.18, 1.06, 1.03),
+    "哈苏": (1.06, 1.08, 1.02),
+}
+
+
+def _load_local(image_url: str) -> Path:
+    """只允许处理本服务上传目录里的图片，杜绝路径穿越与远程抓取。"""
+    name = Path(image_url).name
+    path = UPLOAD_DIR / name
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="图片不存在，请先调用 /api/upload 上传")
+    return path
+
+
+def _apply_enhance(img: Image.Image, enhance_type: str, style: str) -> tuple[Image.Image, list[str]]:
+    """真正会改变像素的服务端增强（作为端侧算法的兜底与对比基线）。"""
+    notes: list[str] = []
+
+    if enhance_type == "upscale":
+        w, h = img.size
+        img = img.resize((w * 2, h * 2), Image.LANCZOS)
+        img = img.filter(ImageFilter.UnsharpMask(radius=1.2, percent=80, threshold=3))
+        notes.append(f"放大到 {img.width}×{img.height}")
+        return img, notes
+
+    if enhance_type == "colorize":
+        img = ImageEnhance.Color(img).enhance(1.25)
+        notes.append("饱和度 ×1.25")
+        return img, notes
+
+    if enhance_type == "style":
+        sat, con, bri = STYLE_PRESETS.get(style, (1.0, 1.0, 1.0))
+        img = ImageEnhance.Color(img).enhance(sat)
+        img = ImageEnhance.Contrast(img).enhance(con)
+        img = ImageEnhance.Brightness(img).enhance(bri)
+        notes.append(f"套用风格「{style or '默认'}」")
+        return img, notes
+
+    # 默认 enhance：对比度 + 亮度 + USM 锐化
+    img = ImageEnhance.Contrast(img).enhance(1.10)
+    notes.append("对比度 ×1.10")
+    img = ImageEnhance.Brightness(img).enhance(1.03)
+    notes.append("亮度 ×1.03")
+    img = img.filter(ImageFilter.UnsharpMask(radius=1.0, percent=110, threshold=3))
+    notes.append("USM 锐化 110%")
+    return img, notes
+
+
+@router.post("/enhance", response_model=AiEnhanceResponse)
+def enhance(
+    body: AiEnhanceRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """服务端图像增强 —— 处理真实的本地图片并返回新 URL。"""
+    start = time.time()
+    path = _load_local(body.image_url)
+
+    try:
+        with Image.open(path) as raw:
+            raw.load()
+            img = raw.convert("RGB")
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail="图片无法解析") from exc
+
+    processed, notes = _apply_enhance(img, body.enhance_type, body.style)
+    stored = store_image(processed)
+    elapsed = int((time.time() - start) * 1000)
+
+    record = AiProcessRecord(
+        user_id=user.id,
+        process_type=body.enhance_type,
+        input_url=body.image_url,
+        output_url=stored.url,
+        params={"style": body.style, "notes": notes},
+        api_provider="local-pillow",
+        status="success",
+        duration_ms=elapsed,
+    )
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+
+    return AiEnhanceResponse(
+        output_url=stored.url,
+        process_id=record.id,
+        provider="local-pillow",
+        notes=notes,
+    )
+
+
+@router.post("/caption", response_model=AiCaptionResponse)
+def caption(
+    body: AiCaptionRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    start = time.time()
+    candidates, provider = llm.caption(
+        image_url=body.image_url,
+        location=body.location_name,
+        style=body.style,
+        count=body.count,
+    )
+    elapsed = int((time.time() - start) * 1000)
+
+    record = AiProcessRecord(
+        user_id=user.id,
+        process_type="caption",
+        input_url=body.image_url,
+        result_text=candidates[0] if candidates else "",
+        params={"candidates": candidates, "style": body.style},
+        api_provider=provider,
+        status="success",
+        duration_ms=elapsed,
+    )
+    db.add(record)
+    db.commit()
+
+    return AiCaptionResponse(
+        caption=candidates[0] if candidates else "",
+        candidates=candidates,
+        provider=provider,
+    )
+
+
+@router.post("/chat", response_model=AiChatResponse)
+def chat(
+    body: AiChatRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    start = time.time()
+    text, provider = llm.reply(body.message, image_url=body.image_url)
+
+    # 处理意图 → 结构化处理计划（P0-3：自然语言指令落到可执行工具）。
+    # 没有图片上下文时不问云端（面板里问不出有针对性的计划），直接走确定性本地计划；
+    # 带图/带端上统计时交给 LLM 规划，失败自动降级。
+    plan_payload: dict | None = None
+    if llm.is_processing_intent(body.message):
+        if body.image_stats or body.image_url:
+            plan_data, plan_provider = llm.plan_edit(body.image_stats, "", body.message)
+            steps = [s for s in plan_data.get("steps", []) if s.get("tool")]
+        else:
+            plan_data, plan_provider, steps = {}, "local", []
+        if not steps:
+            steps = llm.local_plan(body.message)
+            plan_provider = "local"
+        if steps:
+            plan_payload = {
+                "steps": steps[:6],
+                "expected": plan_data.get("expected", ""),
+                "provider": plan_provider,
+            }
+
+    elapsed = int((time.time() - start) * 1000)
+
+    record = AiProcessRecord(
+        user_id=user.id,
+        process_type="chat",
+        input_url=body.image_url,
+        result_text=text,
+        params={"message": body.message, "plan_steps": len((plan_payload or {}).get("steps", []))},
+        api_provider=provider,
+        status="success",
+        duration_ms=elapsed,
+    )
+    db.add(record)
+    db.commit()
+
+    return AiChatResponse(reply=text, provider=provider, plan=plan_payload)
+
+
+@router.post("/plan", response_model=AiPlanResponse)
+def plan(
+    body: AiPlanRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Agent 规划阶段：把端侧分析结果变成结构化处理计划。
+
+    LLM 不可用时返回空 steps，端侧 AgentOrchestrator 会退回内置规则策略。
+    """
+    start = time.time()
+    result, provider = llm.plan_edit(body.stats, body.scene, body.intent)
+    elapsed = int((time.time() - start) * 1000)
+
+    steps = result.get("steps", []) or []
+    if body.allowed_tools:
+        allowed = set(body.allowed_tools)
+        steps = [s for s in steps if s.get("tool") in allowed]
+
+    record = AiProcessRecord(
+        user_id=user.id,
+        process_type="plan",
+        params={"intent": body.intent, "scene": body.scene, "stats": body.stats},
+        result_text=str(result.get("expected", "")),
+        api_provider=provider,
+        status="success",
+        duration_ms=elapsed,
+    )
+    db.add(record)
+    db.commit()
+
+    return AiPlanResponse(
+        steps=steps,
+        expected=result.get("expected", ""),
+        provider=provider,
+    )
+
+
+# ==================== 现场教练 / 美学评分 ====================
+#
+# 这两条接口服务于"拍摄页实时引导"：相机每 3–5 秒调一次。
+# 刻意**不写 ai_process_records**：一条 3 秒的调用会把记录表刷成噪音，
+# 记录留给真正产出成品的操作（enhance / caption / plan）。
+
+@router.post("/coach", response_model=CoachResponse)
+def coach_endpoint(
+    body: CoachRequest,
+    user: User = Depends(get_current_user),
+):
+    """结构化特征 → 中文指导。端上不方便算的话术都放这里，云端挂了走本地阈值。"""
+    started = time.time()
+    result, provider, cached = coach_service.coach(
+        features=body.features.model_dump(),
+        mode=body.mode,
+        scene=body.scene,
+        pose_deltas=body.pose_deltas,
+    )
+    return CoachResponse(
+        tips=result.get("tips", []),
+        style=result.get("style", ""),
+        confidence=float(result.get("confidence", 0.0)),
+        provider=provider,
+        cached=cached,
+        duration_ms=int((time.time() - started) * 1000),
+    )
+
+
+@router.post("/aesthetic", response_model=AestheticResponse)
+def aesthetic_endpoint(
+    body: AestheticRequest,
+    user: User = Depends(get_current_user),
+):
+    """看图校准美学分。端上已有即时分，这条只做"更聪明的裁判"。"""
+    started = time.time()
+    result, provider, cached = coach_service.aesthetic(
+        image_url=body.image_url,
+        features=body.features.model_dump(),
+    )
+    return AestheticResponse(
+        score=int(result.get("score", 0)),
+        tips=result.get("tips", []),
+        style=result.get("style", ""),
+        provider=provider,
+        cached=cached,
+        duration_ms=int((time.time() - started) * 1000),
+    )
+
+
+@router.get("/records")
+def my_records(
+    limit: int = 20,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """处理历史 —— 论文里"可追溯的智能处理流水线"的数据面。"""
+    rows = (
+        db.query(AiProcessRecord)
+        .filter(AiProcessRecord.user_id == user.id)
+        .order_by(AiProcessRecord.created_at.desc())
+        .limit(min(limit, 100))
+        .all()
+    )
+    return [
+        {
+            "id": r.id,
+            "process_type": r.process_type,
+            "provider": r.api_provider,
+            "status": r.status,
+            "duration_ms": r.duration_ms,
+            "input_url": r.input_url,
+            "output_url": r.output_url,
+            "created_at": r.created_at.strftime("%Y-%m-%d %H:%M:%S") if r.created_at else "",
+        }
+        for r in rows
+    ]

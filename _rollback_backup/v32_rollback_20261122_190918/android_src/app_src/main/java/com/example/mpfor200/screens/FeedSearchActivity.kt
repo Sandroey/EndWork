@@ -1,0 +1,21 @@
+package com.example.mpfor200.screens
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import com.example.mpfor200.ui.theme.NegativeSpaceTheme
+
+class FeedSearchActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            NegativeSpaceTheme {
+                FeedSearchScreen(
+                    onBack = { finish() }
+                )
+            }
+        }
+    }
+}

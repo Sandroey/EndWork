@@ -41,7 +41,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -55,9 +54,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -193,9 +190,6 @@ private fun CameraContent(innerPadding: PaddingValues) {
     var evIndex by rememberSaveable { mutableIntStateOf(EV_DEFAULT_INDEX) }
     // AI 一键处理开关：打开后每次拍照结束都会自动跑一遍 Agent 流水线
     var aiEnabled by rememberSaveable { mutableStateOf(false) }
-    // P0-3：用户对这次处理的口头指令（自然语言 → 后端 LLM 规划 / 规则兜底）。
-    // 留空时给默认描述，保证旧行为不变。
-    var agentIntent by rememberSaveable { mutableStateOf("") }
 
     // ===== Agent 相关状态 =====
     val agentOrchestrator = remember { AgentOrchestrator() }
@@ -1091,11 +1085,7 @@ private fun CameraContent(innerPadding: PaddingValues) {
                         }
                         FuncToggle("AI", aiEnabled) {
                             aiEnabled = !aiEnabled
-                            statusText = if (aiEnabled) {
-                                "AI 一键处理已开启，可在快门上方告诉 AI 怎么处理"
-                            } else {
-                                "AI 一键处理已关闭"
-                            }
+                            statusText = if (aiEnabled) "AI 一键处理已开启" else "AI 一键处理已关闭"
                         }
                         FuncToggle("闪光", flashOn) {
                             flashOn = !flashOn
@@ -1133,7 +1123,6 @@ private fun CameraContent(innerPadding: PaddingValues) {
                                             val snapEv = EV_OPTIONS.getOrNull(evIndex) ?: "0.0"
                                             val snapStyle = PhotoStyle.fromIndex(selectedStyle)
                                             val runAgent = aiEnabled
-                                            val snapIntent = agentIntent
                                             // 一张照片一次构图：拍完就解锁，下一张重新分析
                                             composeLocked = false
                                             lockedFraming = null
@@ -1218,9 +1207,7 @@ private fun CameraContent(innerPadding: PaddingValues) {
                                                         maxEdge = 2560,
                                                         watermark = SettingsManager.watermarkEnabled,
                                                         watermarkText = UserManager.username,
-                                                        userIntent = snapIntent.trim().ifBlank {
-                                                            "把这张${snapStyle.label}风格的照片处理到最好并配文案"
-                                                        }
+                                                        userIntent = "把这张${snapStyle.label}风格的照片处理到最好并配文案"
                                                     )
                                                     launchAgent(baseBitmap, options, snapShutter, snapIso, snapEv)
                                                 }
@@ -1242,42 +1229,6 @@ private fun CameraContent(innerPadding: PaddingValues) {
                                 .background(White, CircleShape)
                         )
                     }
-                }
-                // P0-3：AI 开启时，把指令输入框放在快门上方——拍之前说一句，
-                // 拍完 Agent 就按这句话去规划处理步骤。
-                if (aiEnabled) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth(0.86f)
-                            .background(Surface2.copy(alpha = 0.52f), RoundedCornerShape(18.dp))
-                            .padding(horizontal = 14.dp, vertical = 8.dp)
-                    ) {
-                        BasicTextField(
-                            value = agentIntent,
-                            onValueChange = { agentIntent = it },
-                            singleLine = false,
-                            maxLines = 2,
-                            cursorBrush = SolidColor(White),
-                            textStyle = TextStyle(
-                                color = White,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.SansSerif
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                            decorationBox = { inner ->
-                                if (agentIntent.isEmpty()) {
-                                    Text(
-                                        "对 AI 说：例如「调成胶片感，降噪以后再超分」",
-                                        color = Muted.copy(alpha = 0.65f),
-                                        fontSize = 11.sp,
-                                        maxLines = 2
-                                    )
-                                }
-                                inner()
-                            }
-                        )
-                    }
-                    Spacer(Modifier.height(10.dp))
                 }
                 Spacer(Modifier.height(12.dp))
                 Text(
