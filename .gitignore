@@ -36,6 +36,8 @@ venv/
 *.orig
 *.tmp
 *.log
+# 回滚前的现场快照（体积大、只在本机用于恢复）
+_rollback_backup/
 
 # 任何层级的密钥与机器配置
 .env
