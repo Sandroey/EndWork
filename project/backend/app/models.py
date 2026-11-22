@@ -104,6 +104,8 @@ class Post(Base):
     view_count: Mapped[int] = mapped_column(Integer, default=0)
     ai_enhanced: Mapped[bool] = mapped_column(Boolean, default=False)
     status: Mapped[str] = mapped_column(String(20), default="approved")
+    # 审核结论说明：作者能看到"为什么没过"，人工复核的原因也写在这里
+    review_note: Mapped[str] = mapped_column(String(200), default="")
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, default=None)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 

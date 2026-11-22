@@ -1,10 +1,11 @@
-﻿package com.example.mpfor200.navigation
+package com.example.mpfor200.navigation
 
 import android.app.Activity
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -12,9 +13,12 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -63,10 +67,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -81,9 +92,11 @@ import com.example.mpfor200.screens.FeedPostDetailActivity
 import com.example.mpfor200.screens.FeedScreen
 import com.example.mpfor200.screens.ProfileScreen
 import com.example.mpfor200.tools.UserManager
-import com.example.mpfor200.ui.glass.LiquidGlassBox
-import com.example.mpfor200.ui.glass.NavDroplet
-import com.example.mpfor200.ui.glass.NavLensHost
+import com.kyant.backdrop.backdrops.LayerBackdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.kyant.backdrop.catalog.components.LiquidBottomTab
+import com.kyant.backdrop.catalog.components.LiquidBottomTabs
 import com.example.mpfor200.ui.theme.Alpha
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
@@ -117,7 +130,11 @@ private val TABS = listOf(
  * 原生玻璃层夹在两者之间，才能折射到真实的内容而不是折射到导航自己的图标。
  */
 @Composable
-fun AppContent(state: AppNavState) {
+fun AppContent(
+    state: AppNavState,
+    navCompact: Boolean = false,
+    onLocalModeChanged: (Boolean) -> Unit = {}
+) {
     val context = LocalContext.current
     val tabStateHolder = rememberSaveableStateHolder()
 
@@ -172,6 +189,7 @@ fun AppContent(state: AppNavState) {
                 when (tab) {
                     0 -> FeedScreen(
                         innerPadding = contentPadding,
+                        navCompact = navCompact,
                         externalRefreshToken = state.refreshToken,
                         onOpenPost = { postId ->
                             context.startActivity(
@@ -181,7 +199,8 @@ fun AppContent(state: AppNavState) {
                             )
                         },
                         onCreatePost = { openCreatePost() },
-                        onOverlayVisibilityChanged = { state.overlayOpen = it }
+                        onOverlayVisibilityChanged = { state.overlayOpen = it },
+                        onLocalModeChanged = onLocalModeChanged
                     )
 
                     1 -> CameraScreen(innerPadding = contentPadding)
@@ -198,195 +217,142 @@ fun AppContent(state: AppNavState) {
 }
 
 /**
- * 覆盖层：只画底部导航。
+ * 根组合。页面内容先录进 [rememberLayerBackdrop]，底栏再用 [drawBackdrop] 去"看"它 ——
+ * 这样玻璃折射的是真实内容，而不是一张截图或复制出来的图标。
  *
- * 这一层是独立 ComposeView，位置贴在屏幕底部，高度刚好包住导航条 ——
- * 因此它不会挡住内容区的触摸，同时让导航的文字/图标画在原生玻璃之上。
+ * 整个界面只有一个 ComposeView：不再需要 contentView / native glass / overlayView 三层。
  */
 @Composable
-fun NavOverlay(state: AppNavState) {
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .alpha(if (state.overlayOpen) 0f else 1f)
-            // 底部渐变收边：玻璃浮条下方不直接露出列表内容
-            .background(
-                Brush.verticalGradient(
-                    listOf(
-                        AppColor.background.copy(alpha = 0f),
-                        AppColor.background.copy(alpha = 0.86f),
-                        AppColor.background
-                    )
-                )
-            )
-            .navigationBarsPadding()
-            .padding(horizontal = Space.xxl, vertical = Space.s)
-    ) {
-        GlassNavigationBar(
-            selectedTab = state.selectedTab,
-            onTabSelected = { state.select(it) },
-            onDraggingChanged = { state.navDragging = it },
-            onSquash = { sx, sy -> state.glassScaleX = sx; state.glassScaleY = sy }
-        )
-    }
-}
+fun AppRoot(state: AppNavState) {
+    val pageBackdrop = rememberLayerBackdrop()
+    // 下滑（内容向上滚）时收起底栏，上滑（内容向下滚）时恢复
+    var compact by remember { mutableStateOf(false) }
+    var localMode by remember { mutableStateOf(false) }
+    val nestedScroll = remember {
+        object : NestedScrollConnection {
+            private var down = 0f
+            private var up = 0f
 
-/**
- * 玻璃胶囊导航。Material 3 的结构（selectableGroup + Tab 语义 + ≥48dp 触控区），
- * 外观是液态玻璃，选中指示器 spring 横移；整条可横向拖动切换。
- */
-@Composable
-private fun GlassNavigationBar(
-    selectedTab: Int,
-    onTabSelected: (Int) -> Unit,
-    onDraggingChanged: (Boolean) -> Unit = {},
-    onSquash: (Float, Float) -> Unit = { _, _ -> }
-) {
-    var dragPosition by remember { mutableFloatStateOf(selectedTab.toFloat()) }
-    var dragging by remember { mutableStateOf(false) }
-    var dragStretch by remember { mutableFloatStateOf(0f) }
-
-    // pointerInput 的 lambda 只在 key 变化时重建，直接读 selectedTab 会永久捕获首次组合的值
-    val currentTab by rememberUpdatedState(selectedTab)
-    val currentOnSelect by rememberUpdatedState(onTabSelected)
-
-    LaunchedEffect(selectedTab) {
-        if (!dragging) dragPosition = selectedTab.toFloat()
-    }
-
-    val position by animateFloatAsState(
-        targetValue = dragPosition,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = 300f),
-        label = "nav_lens_position"
-    )
-
-    LiquidGlassBox(
-        role = GlassRole.Navigation,
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(NavBarHeight),
-        cornerRadius = NavBarHeight / 2
-    ) {
-        BoxWithConstraints(Modifier.fillMaxSize()) {
-            val density = LocalDensity.current
-            val tabWidthPx = with(density) { maxWidth.toPx() } / TABS.size
-            val lensCx = tabWidthPx * position + tabWidthPx / 2f
-            val lensRadiusPx = with(density) { (NavBarHeight * 0.62f).toPx() }
-
-            // 同一排图标画两遍：底层正常、上层放大裁圆片。
-            // 放大副本 enabled=false，避免出现双份点击热区。
-            NavLensHost(
-                lensCx = lensCx,
-                lensRadius = lensRadiusPx,
-                magnification = 1.65f,
-                dragging = dragging,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(tabWidthPx) {
-                        detectHorizontalDragGestures(
-                            onDragStart = { dragging = true; onDraggingChanged(true) },
-                            onHorizontalDrag = { _, amount ->
-                                dragPosition = (dragPosition + amount / tabWidthPx)
-                                    .coerceIn(0f, (TABS.size - 1).toFloat())
-                                dragStretch = kotlin.math.abs(dragPosition - currentTab)
-                                    .coerceIn(0f, 1f)
-                                onSquash(1f + 0.22f * dragStretch, 1f - 0.11f * dragStretch)
-                            },
-                            onDragEnd = {
-                                val target = dragPosition.roundToInt()
-                                    .coerceIn(0, TABS.size - 1)
-                                dragPosition = target.toFloat()
-                                dragging = false
-                                dragStretch = 0f
-                                onSquash(1f, 1f)
-                                onDraggingChanged(false)
-                                if (target != currentTab) currentOnSelect(target)
-                            },
-                            onDragCancel = {
-                                dragPosition = currentTab.toFloat()
-                                dragging = false
-                                dragStretch = 0f
-                                onSquash(1f, 1f)
-                                onDraggingChanged(false)
-                            }
-                        )
-                    }
-            ) { interactive ->
-                Row(
-                    Modifier
-                        .fillMaxSize()
-                        .selectableGroup()
-                ) {
-                    TABS.forEachIndexed { index, tab ->
-                        NavItem(
-                            tab = tab,
-                            selected = index == selectedTab,
-                            enabled = interactive,
-                            onClick = { if (interactive) currentOnSelect(index) }
-                        )
-                    }
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                val y = available.y
+                if (y < -0.5f) {
+                    down += -y
+                    up = 0f
+                    if (down > 24f) compact = true
+                } else if (y > 0.5f) {
+                    up += y
+                    down = 0f
+                    if (up > 18f) compact = false
                 }
+                return Offset.Zero
+            }
+        }
+    }
+    Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .layerBackdrop(pageBackdrop)
+                .nestedScroll(nestedScroll)
+        ) {
+            AppContent(state, compact, onLocalModeChanged = { localMode = it })
+        }
+        Box(
+            Modifier.fillMaxSize(),
+            contentAlignment = Alignment.BottomCenter
+        ) {
+            AnimatedVisibility(
+                visible = !localMode,
+                enter = slideInVertically(
+                    animationSpec = spring(dampingRatio = 0.82f, stiffness = 380f),
+                    initialOffsetY = { it }
+                ) + fadeIn(tween(180)),
+                exit = slideOutVertically(
+                    animationSpec = spring(dampingRatio = 0.9f, stiffness = 420f),
+                    targetOffsetY = { it }
+                ) + fadeOut(tween(140)),
+                modifier = Modifier.align(Alignment.BottomCenter)
+            ) {
+                NavOverlay(state, pageBackdrop, compact)
             }
         }
     }
 }
 
+/**
+ * 覆盖层：只画底部导航。它不在 layerBackdrop 里，因此不会被自己采样。
+ */
 @Composable
-private fun androidx.compose.foundation.layout.RowScope.NavItem(
-    tab: NavTab,
-    selected: Boolean,
-    enabled: Boolean = true,
-    onClick: () -> Unit
-) {
-    val labelColor = if (selected) AppColor.textPrimary else AppColor.textMuted
-    val iconColor = if (selected) AppColor.accent else AppColor.textMuted
-    val labelAlpha = if (selected) 1f else Alpha.secondary
-    val iconScale by animateFloatAsState(
-        targetValue = if (selected) 1.08f else 1f,
-        animationSpec = spring(dampingRatio = 0.55f, stiffness = 700f),
-        label = "nav_icon_scale"
+fun NavOverlay(state: AppNavState, backdrop: LayerBackdrop, compact: Boolean = false) {
+    val navScale by animateFloatAsState(
+        targetValue = if (compact) 0.85f else 1f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 380f),
+        label = "nav_compact"
     )
-
     Box(
-        modifier = Modifier
-            .weight(1f)
-            .fillMaxSize()
-            .then(
-                if (enabled) {
-                    Modifier.selectable(
-                        selected = selected,
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        role = Role.Tab,
-                        onClick = onClick
-                    )
-                } else {
-                    Modifier
-                }
-            ),
-        contentAlignment = Alignment.Center
+        Modifier
+            .fillMaxWidth()
+            .alpha(if (state.overlayOpen) 0f else 1f)
+            .navigationBarsPadding()
+            .padding(horizontal = 18.dp, vertical = 10.dp)
+            .graphicsLayer {
+                scaleX = navScale
+                scaleY = navScale
+                transformOrigin = TransformOrigin(0.5f, 1f)
+            }
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(1.dp)
-        ) {
-            Icon(
-                imageVector = if (selected) tab.iconSelected else tab.iconIdle,
-                contentDescription = null,
-                modifier = Modifier
-                    .size(22.dp)
-                    .scale(iconScale),
-                tint = iconColor
-            )
-            Text(
-                text = tab.label,
-                style = MaterialTheme.typography.labelSmall,
-                fontSize = FontSize.caption,
-                lineHeight = 12.sp,
-                letterSpacing = 0.6.sp,
-                color = labelColor.copy(alpha = labelAlpha)
-            )
-        }
+        GlassNavigationBar(state = state, backdrop = backdrop)
     }
 }
 
+/**
+ * 液态玻璃导航栏。
+ *
+ * 一个关键取舍：不再自己画"选中色块"。选中的颜色来自那块隐藏的 accent 副本，
+ * 由指示器玻璃采样出来——所以颜色只出现在玻璃里，边缘、模糊、折射都是真的。
+ */
+@Composable
+private fun GlassNavigationBar(state: AppNavState, backdrop: LayerBackdrop) {
+    val dark = AppColor.isDark
+    LiquidBottomTabs(
+        selectedTabIndex = { state.selectedTab },
+        onTabSelected = { state.select(it) },
+        backdrop = backdrop,
+        tabsCount = TABS.size,
+        modifier = Modifier.fillMaxWidth(),
+        isDark = dark,
+        accentColor = AppColor.accent,
+        containerColor = if (dark) Color(0xFF121214).copy(alpha = 0.46f)
+        else Color.White.copy(alpha = 0.42f)
+    ) {
+        // 浅色：所有文字保持黑色，只有透镜里的副本是蓝色；
+        // 深色：文字全白，透镜里是亮的品牌蓝。
+        val textBase = if (dark) Color.White else AppColor.textPrimary
+        val unselectedText = textBase.copy(alpha = if (dark) 0.86f else 0.84f)
+        val unselectedIcon = if (dark) Color.White.copy(alpha = 0.78f) else AppColor.textSecondary
+        // 深色下不要给黑字加黑阴影，否则白字会被压成灰色
+        val labelShadow: Shadow? = if (dark) null else {
+            Shadow(color = Color.White.copy(alpha = 0.55f), offset = Offset.Zero, blurRadius = 5f)
+        }
+
+        TABS.forEachIndexed { index, tab ->
+            LiquidBottomTab(onClick = { state.select(index) }) {
+                val selected = index == state.selectedTab
+                Icon(
+                    imageVector = if (selected) tab.iconSelected else tab.iconIdle,
+                    contentDescription = null,
+                    modifier = Modifier.size(22.dp),
+                    tint = if (selected) AppColor.accent else unselectedIcon
+                )
+                Text(
+                    text = tab.label,
+                    style = MaterialTheme.typography.labelSmall.copy(shadow = labelShadow),
+                    fontSize = FontSize.caption,
+                    lineHeight = 12.sp,
+                    letterSpacing = 0.6.sp,
+                    color = if (selected) textBase else unselectedText
+                )
+            }
+        }
+    }
+}

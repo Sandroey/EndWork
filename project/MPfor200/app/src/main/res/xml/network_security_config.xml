@@ -34,4 +34,16 @@
         <domain includeSubdomains="true">127.0.0.1</domain>
     </domain-config>
 
+    <!-- 樱花 frp 穿透节点：节点侧「自动 HTTPS」用的是自签证书，
+         Android 默认不认，这里把该证书作为信任锚固定下来。
+         证书文件 = res/raw/frp_six_frp.crt（从 frp-six.com:60445 导出，有效期到 2027-07-16）。
+         节点换证书或换节点时必须同步更新这个文件，否则请求会报 SSLHandshakeException。 -->
+    <domain-config>
+        <domain includeSubdomains="true">frp-six.com</domain>
+        <trust-anchors>
+            <certificates src="@raw/frp_six_frp" />
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+
 </network-security-config>

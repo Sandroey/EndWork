@@ -96,10 +96,17 @@
 
 
         <!-- 帖子详情 -->
+        <!--
+          adjustNothing：键盘弹出时让系统既不 resize 也不 pan。
+          详情页的评论输入框是"浮在内容上的玻璃底栏"，位置由 WindowInsets.ime 驱动；
+          一旦让系统再 pan 一次，整个页面会被顶上去，输入框跑到屏幕中间。
+        -->
         <activity
             android:name=".screens.FeedPostDetailActivity"
             android:exported="false"
             android:theme="@style/Theme.MPfor200"
+            android:windowSoftInputMode="adjustNothing"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:screenOrientation="unspecified" />
 
 
@@ -126,6 +133,10 @@
             android:screenOrientation="unspecified" />
 
         <!-- 发布作品（相册选图 -> 文案 -> 定位 -> 发布）-->
+        <activity
+            android:name=".screens.StudioActivity"
+            android:exported="false"
+            android:theme="@style/Theme.MPfor200" />
         <activity
             android:name=".screens.CreatePostActivity"
             android:exported="false"

@@ -63,6 +63,22 @@ object SettingsManager {
         get() = sp().getBoolean("autoPublish", false)
         set(value) = sp().edit().putBoolean("autoPublish", value).apply()
 
+    /** 出片是否压署名水印（发布链路开关） */
+    /** 相机内实时构图教练（AI 构图） */
+    var aiCoachEnabled: Boolean
+        get() = sp().getBoolean("aiCoachEnabled", true)
+        set(value) = sp().edit().putBoolean("aiCoachEnabled", value).apply()
+
+    /** AI 建议取景框时是否自动调整倍率（默认开） */
+    /** 教练是否语音播报（默认关，避免公共场合尴尬） */
+    var aiCoachVoice: Boolean
+        get() = sp().getBoolean("aiCoachVoice", false)
+        set(value) = sp().edit().putBoolean("aiCoachVoice", value).apply()
+
+    var watermarkEnabled: Boolean
+        get() = sp().getBoolean("watermarkEnabled", false)
+        set(value) = sp().edit().putBoolean("watermarkEnabled", value).apply()
+
     var jimengApiKey: String
         get() = sp().getString("jimengApiKey", "") ?: ""
         set(value) = sp().edit().putString("jimengApiKey", value).apply()
@@ -76,6 +92,13 @@ object SettingsManager {
     var compositionMode: String
         get() = sp().getString("compositionMode", "thirds") ?: "thirds"
         set(value) = sp().edit().putString("compositionMode", value).apply()
+
+    // ==================== 外观 ====================
+
+    /** 主题模式：light / dark / system。默认浅色（"留白" 本身就是浅色设计）。 */
+    var themeMode: String
+        get() = sp().getString("themeMode", "light") ?: "light"
+        set(value) = sp().edit().putString("themeMode", value).apply()
 
     // ==================== 地图标记 ====================
 

@@ -249,6 +249,86 @@ object ImageQuality {
     /** 结构相似度的开方，方便某些论文表格用 */
     fun ssimPercent(a: Bitmap, b: Bitmap): Double = ssim(a, b) * 100.0
 
+    // ==================== 评价口径：保真类 / 调色类 ====================
+
+    /**
+     * 处理目的不同，评价口径就不能一样。
+     *
+     * · [FIDELITY] 保真类：降噪、曝光校正、白平衡这类"尽量别改内容"的处理，
+     *   要求结果与输入高度一致，所以看 PSNR / SSIM。
+     * · [GRADING] 调色类：套滤镜、风格匹配这类"就是要把颜色改掉"的处理，
+     *   PSNR 天然会掉，用它判优是在惩罚正确行为；这类要看综合质量分、
+     *   清晰度/噪声的走向与影调是否到位。
+     *
+     * 论文里这一段必须写清楚，否则"处理后 PSNR 下降"会被误读成效果变差。
+     */
+    enum class EvalMode(val label: String) {
+        FIDELITY("保真类"),
+        GRADING("调色类")
+    }
+
+    /** 一次评价的结论：给 TimeLine / 论文表格直接用 */
+    data class Verdict(
+        val mode: EvalMode,
+        val passed: Boolean,
+        val title: String,
+        val detail: String
+    )
+
+    /** 计划里只要出现"改颜色"的步骤，就按调色类口径评价 */
+    fun modeOf(hasGradingStep: Boolean): EvalMode =
+        if (hasGradingStep) EvalMode.GRADING else EvalMode.FIDELITY
+
+    /**
+     * 按口径给出结论。
+     *
+     * 保真类阈值取工程上常用的"视觉无损"档：PSNR ≥ 32dB、SSIM ≥ 0.92，
+     * 且综合质量分不掉超过 2 分。
+     * 调色类不看 PSNR，只看有没有实际收益：质量分提升、噪声下降或细节增强三者之一。
+     */
+    fun evaluate(delta: Delta, mode: EvalMode): Verdict {
+        val gain = delta.qualityGain
+        val sharpGain = delta.sharpnessAfter - delta.sharpnessBefore
+        val noiseDrop = delta.noiseBefore - delta.noiseAfter
+        return when (mode) {
+            EvalMode.FIDELITY -> {
+                val psnrOk = delta.psnr >= 32.0
+                val ssimOk = delta.ssim >= 0.92
+                val qualityOk = gain >= -2
+                val passed = psnrOk && ssimOk && qualityOk
+                val misses = buildList {
+                    if (!psnrOk) add("PSNR ${"%.1f".format(delta.psnr)}dB < 32dB")
+                    if (!ssimOk) add("SSIM ${"%.3f".format(delta.ssim)} < 0.92")
+                    if (!qualityOk) add("质量分下降 ${-gain}")
+                }
+                Verdict(
+                    mode = mode,
+                    passed = passed,
+                    title = if (passed) "保真通过" else "保真指标不达标",
+                    detail = if (passed) {
+                        "PSNR ${"%.1f".format(delta.psnr)}dB · SSIM ${"%.3f".format(delta.ssim)} · " +
+                                "质量分 ${if (gain >= 0) "+" else ""}$gain"
+                    } else {
+                        misses.joinToString("；") + "。若处理本身包含风格化，请改用调色类口径评价。"
+                    }
+                )
+            }
+
+            EvalMode.GRADING -> {
+                val passed = gain >= 2 || noiseDrop > 0.004f || sharpGain > 4f
+                Verdict(
+                    mode = mode,
+                    passed = passed,
+                    title = if (passed) "调色有效" else "调色收益不明显",
+                    detail = "调色类不以 PSNR 判优（本次 ${"%.1f".format(delta.psnr)}dB 仅作记录）：" +
+                            "质量分 ${if (gain >= 0) "+" else ""}$gain · " +
+                            "清晰度 ${sharpGain.toInt()} · " +
+                            "噪声 ${"%.4f".format(noiseDrop)}↓"
+                )
+            }
+        }
+    }
+
     @Suppress("unused")
     private fun sqrtSafe(v: Double): Double = if (v <= 0) 0.0 else sqrt(v)
 }

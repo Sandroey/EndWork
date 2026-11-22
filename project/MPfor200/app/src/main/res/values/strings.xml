@@ -1,3 +1,4 @@
 <resources>
-    <string name="app_name">MPfor200</string>
+    <!-- 品牌名：「留白」。英文名 NEGATIVE SPACE 见 Brand.kt，图标见 res/drawable/ic_launcher_* -->
+    <string name="app_name">留白</string>
 </resources>

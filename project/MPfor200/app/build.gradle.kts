@@ -12,8 +12,8 @@ android {
         applicationId = "com.example.mpfor200"
         minSdk = 28
         targetSdk = 36
-        versionCode = 2
-        versionName = "2.0"
+        versionCode = 3
+        versionName = "1.2.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // 后端地址不再硬编码在 ApiService.kt 里。
@@ -30,6 +30,12 @@ android {
             "IMAGE_BASE_URL",
             "\"${project.findProperty("imageBaseUrl") ?: ""}\""
         )
+    }
+
+    testOptions {
+        // android.util.Log 等方法在 JVM 单测里没有实现，返回默认值即可，
+        // 否则调度器打一行日志就会把测试打挂
+        unitTests.isReturnDefaultValues = true
     }
 
     buildTypes {

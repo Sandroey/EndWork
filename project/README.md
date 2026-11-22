@@ -3,7 +3,7 @@
 > 基于**数字图像智能处理**与**智能 Agent**的移动端摄影社区
 > Android (Jetpack Compose) · FastAPI · MySQL
 
-![backend tests](https://img.shields.io/badge/backend_tests-40_passed-4ADE80)
+![backend tests](https://img.shields.io/badge/backend_tests-66_passed-4ADE80)
 ![android build](https://img.shields.io/badge/assembleDebug-BUILD_SUCCESSFUL-4ADE80)
 ![api](https://img.shields.io/badge/API-v3.2-00D2FC)
 
@@ -11,7 +11,7 @@
 |---|---|
 | 组成 | `backend/`（FastAPI）+ `database/`（MySQL DDL）+ `MPfor200/`（Android） |
 | 规模 | Kotlin 13.8k 行 / Python 2.7k 行 / SQL 200 行 |
-| 验证状态 | `pytest` 40 passed · `assembleDebug` 通过 · 真机（Android 16）跑通主流程 |
+| 验证状态 | `pytest` 66 passed · `assembleDebug` 通过 · 真机（Android 16）跑通主流程 |
 | 文档 | 仓库顶层 `docs/`（架构、变更清单、评审、截图） |
 
 ---
@@ -89,14 +89,15 @@
 ## 4 仓库结构
 
 ```
-graduation-project/
-├── docs/                       文档与图片
+D:\EndWork\                    工作区根（本仓库根，文档在 ../docs）
+├── docs/                       文档、设计说明、截图、品牌资产
 │   ├── ARCHITECTURE.md           架构与算法说明
 │   ├── CHANGELOG-v3.md           v2 → v3 改造清单
 │   ├── CHANGELOG-v3.1.md         v3 → v3.2 改造清单
 │   ├── *评审与改进方案.md
 │   ├── *工程化整改方案.md
-│   └── images/dev-screens/       开发期截图
+│   ├── images/                   开发期与验收截图
+│   └── screenshots/lab/          液态玻璃迭代实验截图
 │
 └── project/                    本目录：后端 + 数据库 + Android
     ├── backend/                FastAPI 后端
@@ -112,7 +113,7 @@ graduation-project/
     │   │   │   └── llm.py          大模型接入 + 确定性本地兜底
     │   │   └── routers/          auth · users · posts · upload · ai
     │   ├── static/uploads/       上传落盘目录（运行时生成）
-    │   └── tests/                pytest（40 用例）
+    │   └── tests/                pytest（66 用例）
     │
     ├── database/
     │   ├── schema.sql            ★ 数据库结构的唯一真相
@@ -230,7 +231,7 @@ pytest -v                             # 也可 cd .. 后在 project/ 下直接 p
 ```
 
 - 自动创建 `mpfor200_pytest` 测试库，不会污染正式库
-- 40 个用例覆盖认证 / 作品 / 社交 / 上传 / 地图视口 / AI / Agent
+- 66 个用例覆盖认证 / 作品 / 社交 / 上传 / 地图视口 / AI / Agent
 - 大模型未配置时全部走本地规则，**断网也能全绿**
 
 ---

@@ -42,3 +42,13 @@ venv/
 local.properties
 *.jks
 *.keystore
+
+# ===== 工作区大件：历史版本 / 交付物 / 打包产物 / 第三方参考 =====
+# 这些目录体积大且可再生成，不随仓库走（本机保留，不影响编译与运行）
+snapshots/
+releases/
+package/
+references/
+docs/screenshots/
+*.apk
+*.aab

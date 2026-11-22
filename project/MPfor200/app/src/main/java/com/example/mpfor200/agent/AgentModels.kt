@@ -69,6 +69,27 @@ class AgentRun(val intent: String = "自动处理并发部") {
     var statsAfter by mutableStateOf<ImageStats?>(null)
     var delta by mutableStateOf<ImageQuality.Delta?>(null)
 
+    /**
+     * 评价口径与结论。
+     * 保真类看 PSNR/SSIM，调色类看质量分与噪声/清晰度走向——两者不能混着判。
+     */
+    var evalMode by mutableStateOf<ImageQuality.EvalMode?>(null)
+    var verdict by mutableStateOf<ImageQuality.Verdict?>(null)
+
+    /**
+     * 回滚与断点。
+     * [rolledBackTo] >= 0 表示发生了回滚，值是回滚到的执行步下标（-1 = 没回滚）。
+     * [checkpointPath] 非空表示可以从这里续跑。
+     */
+    var rolledBackTo by mutableStateOf(-1)
+    var checkpointPath by mutableStateOf<String?>(null)
+    /** 每一步处理后的中间图（step_<n>.jpg），用于回滚到任意一步 */
+    var snapshotPaths by mutableStateOf<List<String>>(emptyList())
+    /** 这次运行套用的自定义配方名（空 = 走规划器） */
+    var recipeName by mutableStateOf("")
+    /** 续跑时从第几步开始（0 表示全新运行） */
+    var resumedFrom by mutableStateOf(-1)
+
     /** 成品 */
     var sourcePath by mutableStateOf<String?>(null)
     var outputPath by mutableStateOf<String?>(null)
@@ -123,6 +144,13 @@ class AgentRun(val intent: String = "自动处理并发部") {
         statsBefore = null
         statsAfter = null
         delta = null
+        evalMode = null
+        verdict = null
+        rolledBackTo = -1
+        checkpointPath = null
+        snapshotPaths = emptyList()
+        recipeName = ""
+        resumedFrom = -1
         outputPath = null
         thumbnailPath = null
         sourcePath = null
@@ -160,5 +188,9 @@ data class AgentOptions(
     /** 最长边，控制内存与耗时 */
     val maxEdge: Int = 2560,
     /** 用户意图描述，会带给 LLM 规划器 */
-    val userIntent: String = "自动优化这张照片并配一段文案"
+    val userIntent: String = "自动优化这张照片并配一段文案",
+    /** 出片时是否压水印（发布链路里的一个开关） */
+    val watermark: Boolean = false,
+    /** 水印主文字；空则用"留白 NEGATIVE SPACE" */
+    val watermarkText: String = ""
 )

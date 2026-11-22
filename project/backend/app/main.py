@@ -18,6 +18,7 @@ from sqlalchemy import text
 
 from app.config import DEFAULT_JWT_SECRET, JWT_SECRET, STRICT_SECRET_CHECK, UPLOAD_DIR
 from app.database import engine
+from app.routers import agents
 from app.routers import ai, auth, posts, upload, users
 
 logging.basicConfig(
@@ -70,6 +71,7 @@ app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(posts.router)
 app.include_router(ai.router)
+app.include_router(agents.router)
 app.include_router(upload.router)
 
 

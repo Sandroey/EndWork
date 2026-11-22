@@ -193,6 +193,54 @@ object ImageIo {
         }
     }
 
+    /**
+     * 把原始图片字节写入系统相册（作品导出用）。
+     *
+     * 和 [saveToMediaStore] 的区别：不经过 Bitmap 解码重压缩，
+     * 保存的就是后端给的 JPEG 原字节——零画质损失、内存占用恒定。
+     * Android 10+ 走 IS_PENDING，避免相册扫到写了一半的文件。
+     */
+    fun saveBytesToMediaStore(
+        ctx: Context,
+        bytes: ByteArray,
+        fileName: String,
+        relativePath: String = "Pictures/NegativeSpace"
+    ): String? {
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+            val uri: Uri = ctx.contentResolver.insert(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+                values
+            ) ?: return null
+            try {
+                ctx.contentResolver.openOutputStream(uri)?.use { stream ->
+                    stream.write(bytes)
+                } ?: return null
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val done = ContentValues().apply {
+                        put(MediaStore.Images.Media.IS_PENDING, 0)
+                    }
+                    ctx.contentResolver.update(uri, done, null, null)
+                }
+                uri.toString()
+            } catch (e: Exception) {
+                // 写失败把半成品条目一起清掉，别在相册里留坏文件
+                runCatching { ctx.contentResolver.delete(uri, null, null) }
+                throw e
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "保存字节到相册失败", e)
+            null
+        }
+    }
+
     /** 存到 App 内部目录（不污染相册），返回 File */
     fun saveToCache(ctx: Context, bitmap: Bitmap, name: String, quality: Int = 95): File {
         val file = File(ctx.cacheDir, name)

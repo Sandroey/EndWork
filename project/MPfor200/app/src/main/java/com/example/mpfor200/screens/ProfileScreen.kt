@@ -293,7 +293,7 @@ private fun LoginPromptCard(onLogin: () -> Unit) {
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
             Text(
-                text = "欢迎来到 Black & White",
+                text = "欢迎来到「留白」",
                 color = AppColor.textPrimary,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Medium

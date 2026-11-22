@@ -35,6 +35,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -154,6 +155,31 @@ fun CreatePostScreen(
     // 已上传结果的缓存：key 是「uri + 风格」，风格一变就要重传
     var uploaded by remember { mutableStateOf<UploadResult?>(null) }
     var uploadedKey by remember { mutableStateOf("") }
+
+    // 调色盘 / 智能构图：处理完把图交回来，当作新的草稿（风格归零，因为已经手动调过）
+    val studioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        val path = result.data?.getStringExtra(StudioActivity.EXTRA_RESULT_PATH).orEmpty()
+        if (path.isBlank()) return@rememberLauncherForActivityResult
+        decoding = true
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                val bmp = ImageIo.decodeSampled(path, maxEdge = 2048)
+                if (bmp == null) null else DraftImage(Uri.fromFile(java.io.File(path)), bmp, draft?.exif ?: emptyMap())
+            }
+            decoding = false
+            if (loaded != null) {
+                draft = loaded
+                styleIndex = -1
+                uploaded = null
+                uploadedKey = ""
+            } else {
+                error = "调色结果读取失败"
+            }
+        }
+    }
 
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -413,6 +439,26 @@ fun CreatePostScreen(
                             text = PhotoStyle.fromIndex(styleIndex).desc,
                             color = AppColor.textMuted,
                             fontSize = FontSize.caption
+                        )
+                    }
+                    Spacer(Modifier.height(Space.s))
+                    // 调色盘与智能构图：比"选一个滤镜"更细的手动控制
+                    Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                        CompactButton(
+                            text = "调色盘 · 构图",
+                            onClick = {
+                                draft?.uri?.let { uri ->
+                                    studioLauncher.launch(StudioActivity.intent(ctx, uri))
+                                }
+                            },
+                            enabled = !decoding && !uploading,
+                            icon = Icons.Rounded.Tune
+                        )
+                        Text(
+                            text = "色温/分离色调 + 水平与三分校正",
+                            color = AppColor.textMuted,
+                            fontSize = FontSize.caption,
+                            modifier = Modifier.align(Alignment.CenterVertically)
                         )
                     }
                 }

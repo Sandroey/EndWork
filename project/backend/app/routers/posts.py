@@ -11,7 +11,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
@@ -29,9 +29,13 @@ from app.schemas import (
     PostCreateRequest,
     PostItem,
     PostUpdateRequest,
+    ReviewRequest,
+    ReviewResponse,
 )
 from app.services.post_service import count_likes, post_query, to_items
+from app.config import REVIEW_TOKEN
 from app.services.images import remove_stored
+from app.services.review import apply_review, manual_review
 
 router = APIRouter(prefix="/api/posts", tags=["posts"])
 
@@ -164,8 +168,11 @@ def get_post(
     user: User | None = Depends(get_optional_user),
     db: Session = Depends(get_db),
 ):
-    post = post_query(db).filter(Post.id == post_id).first()
+    post = post_query(db, include_unapproved=user is not None).filter(Post.id == post_id).first()
     if post is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+    # 未通过审核的作品只有作者本人看得到；别人拿到的是 404，而不是"存在但被拒"
+    if (post.status or "approved") != "approved" and (user is None or user.id != post.user_id):
         raise HTTPException(status_code=404, detail="作品不存在")
 
     # 浏览数：作者自己看自己的作品不计数，避免刷新刷量
@@ -232,6 +239,10 @@ def create_post(
         try:
             db.commit()
             db.refresh(post)
+            # 规则初审：新作品先过一遍审核，结论写回 status / review_note
+            apply_review(post, db)
+            db.commit()
+            db.refresh(post)
             return to_items(db, [post], user)[0]
         except IntegrityError as exc:  # 撞 num，重试
             db.rollback()
@@ -256,7 +267,7 @@ def update_post(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    post = post_query(db).filter(Post.id == post_id).first()
+    post = post_query(db, include_unapproved=True).filter(Post.id == post_id).first()
     if post is None:
         raise HTTPException(status_code=404, detail="作品不存在")
     if post.user_id != user.id:
@@ -266,9 +277,50 @@ def update_post(
     for name, value in body.model_dump(exclude_unset=True).items():
         setattr(post, name, value)
 
+    # 文案/图片改了就要重新审核：结论可能从 rejected 变 approved（作者改好了）
+    apply_review(post, db, force=True)
+
     db.commit()
     db.refresh(post)
     return to_items(db, [post], user)[0]
+
+
+# ==================== 人工复核 ====================
+
+@router.post("/{post_id}/review", response_model=ReviewResponse)
+def review_post(
+    post_id: int,
+    body: ReviewRequest,
+    x_review_token: str | None = Header(default=None, alias="X-Review-Token"),
+    db: Session = Depends(get_db),
+):
+    """人工复核：管理员带 X-Review-Token 直接把作品判为通过/不通过。
+
+    没有审核后台时，这就是"人工"的入口：可以用 curl 调，也可以在论文里
+    作为"规则初审 + 人工复核"两级的证据。
+    """
+    if not x_review_token or x_review_token != REVIEW_TOKEN:
+        raise HTTPException(status_code=403, detail="需要有效的复核令牌")
+
+    post = (
+        db.query(Post)
+        .filter(Post.id == post_id, Post.deleted_at.is_(None))
+        .first()
+    )
+    if post is None:
+        raise HTTPException(status_code=404, detail="作品不存在")
+
+    try:
+        manual_review(post, db, body.status, body.note)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    return ReviewResponse(
+        id=post.id,
+        status=post.status,
+        review_note=post.review_note or "",
+        reviewed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    )
 
 
 # ==================== 删除作品（软删除） ====================
@@ -279,7 +331,7 @@ def delete_post(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    post = post_query(db).filter(Post.id == post_id).first()
+    post = post_query(db, include_unapproved=True).filter(Post.id == post_id).first()
     if post is None:
         raise HTTPException(status_code=404, detail="作品不存在")
     if post.user_id != user.id:

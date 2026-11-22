@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.mpfor200.screens.CreatePostActivity
 import com.example.mpfor200.server.ApiClient
+import com.example.mpfor200.screens.FeedPostDetailActivity
 import com.example.mpfor200.server.PostItem
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
@@ -154,25 +155,9 @@ private fun MyPhotoCard(post: PostItem, index: Int, loaded: Boolean) {
 
     Column(
         Modifier.alpha(a).offset(y = y.dp).clickable(remember { MutableInteractionSource() }, null) {
-            ctx.startActivity(android.content.Intent(ctx, PhotoDetailActivity::class.java).apply {
-                putExtra("postId", post.id)
-                putExtra("userId", post.user_id)
-                putExtra("num", post.num)
-                putExtra("user", post.username)
-                putExtra("location", post.location_name)
-                putExtra("desc", post.description)
-                putExtra("aperture", post.aperture)
-                putExtra("shutter", post.shutter_speed)
-                putExtra("iso", post.iso)
-                putExtra("focal", post.focal_length)
-                putExtra("style", post.style)
-                putExtra("likes", post.like_count)
-                putExtra("comments", post.comment_count)
-                putExtra("time", post.created_at.take(10))
-                putExtra("gradR", post.grad_r)
-                putExtra("gradG", post.grad_g)
-                putExtra("gradB", post.grad_b)
-            })
+            ctx.startActivity(
+                com.example.mpfor200.screens.FeedPostDetailActivity.intent(ctx, post.id.toInt())
+            )
         }
     ) {
         // 照片区

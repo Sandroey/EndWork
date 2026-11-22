@@ -1,5 +1,6 @@
-﻿package com.example.mpfor200.agent
+package com.example.mpfor200.agent
 
+import com.example.mpfor200.imaging.ImageQuality
 import com.example.mpfor200.ui.theme.AppColor
 
 import androidx.compose.animation.AnimatedVisibility
@@ -62,6 +63,9 @@ fun AgentTimeline(
     onConfirmPublish: () -> Unit = {},
     onRegenerateCaption: () -> Unit = {},
     onRetry: () -> Unit = {},
+    onRollback: () -> Unit = {},
+    onResume: () -> Unit = {},
+    onSaveRecipe: () -> Unit = {},
     onDismiss: () -> Unit = {}
 ) {
     Column(
@@ -118,6 +122,11 @@ fun AgentTimeline(
                         lineHeight = 17.sp
                     )
                 }
+                // 评价口径：保真类看 PSNR/SSIM，调色类看质量分与噪声/清晰度走向
+                run.verdict?.let { verdict ->
+                    Spacer(Modifier.height(8.dp))
+                    VerdictRow(verdict)
+                }
             }
         }
 
@@ -154,6 +163,9 @@ fun AgentTimeline(
             onCancel = onCancel,
             onConfirmPublish = onConfirmPublish,
             onRetry = onRetry,
+            onRollback = onRollback,
+            onResume = onResume,
+            onSaveRecipe = onSaveRecipe,
             onDismiss = onDismiss
         )
     }
@@ -353,74 +365,155 @@ private fun CompareTile(
 }
 
 @Composable
+private fun VerdictRow(verdict: ImageQuality.Verdict) {
+    val tone = if (verdict.passed) AgentOk else AgentFail
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(tone.copy(alpha = 0.10f))
+            .border(0.8.dp, tone.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Text(
+            text = if (verdict.passed) "✓" else "⚠",
+            color = tone,
+            fontSize = 12.sp
+        )
+        Spacer(Modifier.width(8.dp))
+        Column {
+            Text(
+                text = "${verdict.mode.label} · ${verdict.title}",
+                color = tone,
+                fontSize = 11.sp,
+                lineHeight = 16.sp
+            )
+            Text(
+                text = verdict.detail,
+                color = AgentSub,
+                fontSize = 10.sp,
+                lineHeight = 15.sp
+            )
+        }
+    }
+}
+
+@Composable
 private fun AgentActions(
     run: AgentRun,
     onCancel: () -> Unit,
     onConfirmPublish: () -> Unit,
     onRetry: () -> Unit,
+    onRollback: () -> Unit,
+    onResume: () -> Unit,
+    onSaveRecipe: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        when (run.status) {
-            AgentStatus.AWAITING_CONFIRM -> {
-                ActionButton(
-                    text = if (run.postId != null) "已发布" else "就这么发",
-                    primary = true,
-                    enabled = run.postId == null,
-                    modifier = Modifier.weight(1f),
-                    onClick = onConfirmPublish
-                )
-                ActionButton(
-                    text = "再调调",
-                    primary = false,
-                    modifier = Modifier.weight(1f),
-                    onClick = onDismiss
-                )
+    val canRollback = run.rolledBackTo < 0 && run.steps.count { it.status == StepStatus.OK } > 3
+    Column {
+        if (run.status == AgentStatus.AWAITING_CONFIRM && canRollback) {
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                MiniAction("回滚一步", onRollback)
+                MiniAction("存为配方", onSaveRecipe)
             }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            when (run.status) {
+                AgentStatus.AWAITING_CONFIRM -> {
+                    ActionButton(
+                        text = if (run.postId != null) "已发布" else "就这么发",
+                        primary = true,
+                        enabled = run.postId == null,
+                        modifier = Modifier.weight(1f),
+                        onClick = onConfirmPublish
+                    )
+                    ActionButton(
+                        text = "再调调",
+                        primary = false,
+                        modifier = Modifier.weight(1f),
+                        onClick = onDismiss
+                    )
+                }
 
-            AgentStatus.FAILED -> {
-                ActionButton(
-                    text = "重试",
-                    primary = true,
-                    modifier = Modifier.weight(1f),
-                    onClick = onRetry
-                )
-                ActionButton(
-                    text = "放弃",
-                    primary = false,
-                    modifier = Modifier.weight(1f),
-                    onClick = onDismiss
-                )
-            }
+                AgentStatus.FAILED -> {
+                    if (run.checkpointPath != null) {
+                        ActionButton(
+                            text = "从断点继续",
+                            primary = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = onResume
+                        )
+                        ActionButton(
+                            text = "放弃",
+                            primary = false,
+                            modifier = Modifier.weight(1f),
+                            onClick = onDismiss
+                        )
+                    } else {
+                        ActionButton(
+                            text = "重试",
+                            primary = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = onRetry
+                        )
+                        ActionButton(
+                            text = "放弃",
+                            primary = false,
+                            modifier = Modifier.weight(1f),
+                            onClick = onDismiss
+                        )
+                    }
+                }
 
-            AgentStatus.DONE -> {
-                ActionButton(
-                    text = "完成",
-                    primary = true,
-                    modifier = Modifier.weight(1f),
-                    onClick = onDismiss
-                )
-            }
+                AgentStatus.DONE -> {
+                    ActionButton(
+                        text = "完成",
+                        primary = true,
+                        modifier = Modifier.weight(1f),
+                        onClick = onDismiss
+                    )
+                }
 
-            AgentStatus.RUNNING, AgentStatus.PUBLISHING -> {
-                ActionButton(
-                    text = "取消处理",
-                    primary = false,
-                    modifier = Modifier.weight(1f),
-                    onClick = onCancel
-                )
-            }
+                AgentStatus.RUNNING, AgentStatus.PUBLISHING -> {
+                    ActionButton(
+                        text = "取消处理",
+                        primary = false,
+                        modifier = Modifier.weight(1f),
+                        onClick = onCancel
+                    )
+                }
 
-            else -> {
-                ActionButton(
-                    text = "关闭",
-                    primary = false,
-                    modifier = Modifier.weight(1f),
-                    onClick = onDismiss
-                )
+                else -> {
+                    ActionButton(
+                        text = "关闭",
+                        primary = false,
+                        modifier = Modifier.weight(1f),
+                        onClick = onDismiss
+                    )
+                }
             }
         }
     }
+}
+
+/** 时间线里的小号文字动作（回滚 / 存配方） */
+@Composable
+private fun MiniAction(text: String, onClick: () -> Unit) {
+    Text(
+        text = text,
+        color = AgentAccent,
+        fontSize = 10.5.sp,
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .clickable { onClick() }
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+    )
 }
 
 @Composable

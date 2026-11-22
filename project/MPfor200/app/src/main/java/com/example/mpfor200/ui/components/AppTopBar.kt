@@ -40,6 +40,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.mpfor200.ui.glass.LiquidGlassBox
+import com.example.mpfor200.ui.glass.LiquidGlassSurface
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.GlassRole
 import com.example.mpfor200.ui.theme.Space
@@ -189,32 +190,35 @@ fun TopBarTextButton(
     enabled: Boolean = true,
     highlight: Boolean = true
 ) {
-    val interaction = remember { MutableInteractionSource() }
-    Box(
+    LiquidGlassSurface(
+        backdrop = null,
+        shape = RoundedCornerShape(20.dp),
+        tint = if (enabled && highlight) AppColor.accentSoft.copy(alpha = 0.55f)
+        else AppColor.surfaceRaised.copy(alpha = 0.50f),
         modifier = Modifier
             .minimumInteractiveComponentSize()
             .height(40.dp)
-            .widthIn(min = 56.dp)
-            .clip(RoundedCornerShape(20.dp))
-            .background(if (enabled && highlight) AppColor.accentSoft else Color.Transparent)
-            .clickable(
-                interactionSource = interaction,
-                indication = null,
-                enabled = enabled,
-                onClick = onClick
-            )
-            .padding(horizontal = Space.m),
-        contentAlignment = Alignment.Center
+            .widthIn(min = 56.dp),
+        onClick = if (enabled) onClick else null,
+        pressScale = 1.06f,
+        shadowElevation = 0.dp
     ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelLarge,
-            color = when {
-                !enabled -> AppColor.textDisabled
-                highlight -> AppColor.accent
-                else -> AppColor.textSecondary
-            },
-            fontWeight = FontWeight.Medium
-        )
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(horizontal = Space.m),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.labelLarge,
+                color = when {
+                    !enabled -> AppColor.textDisabled
+                    highlight -> AppColor.accent
+                    else -> AppColor.textSecondary
+                },
+                fontWeight = FontWeight.Medium
+            )
+        }
     }
 }

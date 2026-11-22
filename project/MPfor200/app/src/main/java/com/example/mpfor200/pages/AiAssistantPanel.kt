@@ -1,4 +1,4 @@
-﻿package com.example.mpfor200.pages
+package com.example.mpfor200.pages
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.activity.compose.BackHandler
@@ -81,6 +81,36 @@ import androidx.compose.ui.text.TextStyle
 
 data class AiMessage(val content: String, val isUser: Boolean)
 
+/** 工具 id → 时间线中文名（与 Agent 时间线同一套命名，便于用户对照） */
+private val PLAN_TOOL_TITLES = mapOf(
+    "analyze" to "分析画面",
+    "auto_exposure" to "自动曝光",
+    "auto_white_balance" to "白平衡校正",
+    "denoise" to "降噪",
+    "clahe" to "局部对比度",
+    "sharpen" to "锐化",
+    "apply_filter" to "影调风格",
+    "match_style" to "风格匹配",
+    "vignette" to "暗角",
+    "upscale" to "2× 超分",
+    "caption" to "生成文案",
+    "upload" to "上传",
+    "publish" to "发布"
+)
+
+private fun planSummaryOf(plan: com.example.mpfor200.server.AiPlanData): String {
+    val lines = plan.steps.mapIndexed { i, s ->
+        val title = PLAN_TOOL_TITLES[s.tool] ?: s.tool
+        "${i + 1}. $title"
+    }
+    return buildString {
+        append("已按你的描述排好处理计划：\n")
+        append(lines.joinToString("\n"))
+        append("\n\n拍摄页开启「AI」拍一张就会照着执行；")
+        append("也可以直接在拍摄页把这句话告诉 AI。")
+    }
+}
+
 /**
  * 首页悬浮 AI 助手。
  *
@@ -137,6 +167,12 @@ fun AiAssistantPanel(
             try {
                 val resp = ApiClient.api.chatWithAi(body = AiChatRequest(message = text))
                 messages.add(AiMessage(resp.reply.ifBlank { "（没有回复）" }, false))
+                // 处理指令 → 后端附了结构化计划：追加一条"计划摘要"气泡，
+                // 让用户看到自然语言是怎么落成工具步骤的（P0-3）。
+                val plan = resp.plan
+                if (plan != null && plan.steps.isNotEmpty()) {
+                    messages.add(AiMessage(planSummaryOf(plan), false))
+                }
             } catch (e: Exception) {
                 messages.add(AiMessage("网络不太行：${e.message ?: "请稍后再试"}", false))
             } finally {

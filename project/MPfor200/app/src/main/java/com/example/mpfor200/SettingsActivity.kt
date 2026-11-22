@@ -1,4 +1,4 @@
-﻿package com.example.mpfor200
+package com.example.mpfor200
 
 import com.example.mpfor200.ui.theme.AppColor
 
@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.mpfor200.tools.SettingsManager
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
+import com.example.mpfor200.ui.theme.ThemeRuntime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import android.widget.Toast
@@ -76,6 +77,9 @@ private fun SettingsContent(onBack: () -> Unit) {
     var autoCaption by remember { mutableStateOf(SettingsManager.autoCaption) }
     var autoBeautify by remember { mutableStateOf(SettingsManager.autoBeautify) }
     var autoPublish by remember { mutableStateOf(SettingsManager.autoPublish) }
+    var watermarkEnabled by remember { mutableStateOf(SettingsManager.watermarkEnabled) }
+    var aiCoach by remember { mutableStateOf(SettingsManager.aiCoachEnabled) }
+    var aiCoachVoice by remember { mutableStateOf(SettingsManager.aiCoachVoice) }
 
     // 构图辅助
     var compositionEnabled by remember { mutableStateOf(SettingsManager.compositionEnabled) }
@@ -91,6 +95,7 @@ private fun SettingsContent(onBack: () -> Unit) {
     var showModePicker by remember { mutableStateOf(false) }
     var showJimengDialog by remember { mutableStateOf(false) }
     var showAboutDialog by remember { mutableStateOf(false) }
+    var showThemePicker by remember { mutableStateOf(false) }
 
     val ctx = LocalContext.current
     // 真实缓存体积（之前这里写死成"约 128 MB"，纯装饰）
@@ -140,6 +145,13 @@ private fun SettingsContent(onBack: () -> Unit) {
                 }
                 Spacer(Modifier.height(24.dp))
 
+                // ===================== 外观 =====================
+                SectionTitle("外观", Icons.Default.Palette)
+                SectionCard {
+                    SelectRow("主题", ThemeRuntime.label()) { showThemePicker = true }
+                }
+                Spacer(Modifier.height(8.dp))
+
                 // ===================== 智能图像处理 =====================
                 SectionTitle("智能图像处理", Icons.Default.AutoFixHigh)
                 SectionCard {
@@ -169,6 +181,12 @@ private fun SettingsContent(onBack: () -> Unit) {
                     ToggleRow("拍摄后自动美化", "自动应用智能滤镜和色彩优化", autoBeautify) { autoBeautify = it; SettingsManager.autoBeautify = it }
                     Divider()
                     ToggleRow("自动发布作品", "美化完成后直接发布到我的作品", autoPublish) { autoPublish = it; SettingsManager.autoPublish = it }
+                    Divider()
+                    ToggleRow(
+                        "署名水印",
+                        "出片时在右下角压上「留白」与账号名，随图幅等比",
+                        watermarkEnabled
+                    ) { watermarkEnabled = it; SettingsManager.watermarkEnabled = it }
                 }
                 Spacer(Modifier.height(8.dp))
 
@@ -180,6 +198,15 @@ private fun SettingsContent(onBack: () -> Unit) {
                     }
                     Divider()
                     SelectRow("构图模式", compositionModeLabel(compositionMode)) { showCompositionPicker = true }
+                    Divider()
+                    ToggleRow(
+                        "AI 构图教练", "实时给构图分与“往右半步”这类建议（需登录）", aiCoach
+                    ) { aiCoach = it; SettingsManager.aiCoachEnabled = it }
+                    Divider()
+                    ToggleRow(
+                        "语音播报", "把建议读出来；公共场合建议关闭", aiCoachVoice
+                    ) { aiCoachVoice = it; SettingsManager.aiCoachVoice = it }
+                    Divider()
                 }
                 Spacer(Modifier.height(8.dp))
 
@@ -212,6 +239,24 @@ private fun SettingsContent(onBack: () -> Unit) {
         }
 
         // ========== 选择弹窗 ==========
+        if (showThemePicker) {
+            PickerDialog(
+                title = "主题",
+                options = listOf("浅色", "深色", "跟随系统"),
+                selected = ThemeRuntime.label(),
+                onSelect = { label ->
+                    ThemeRuntime.set(
+                        when (label) {
+                            "深色" -> ThemeRuntime.DARK
+                            "跟随系统" -> ThemeRuntime.SYSTEM
+                            else -> ThemeRuntime.LIGHT
+                        }
+                    )
+                    showThemePicker = false
+                },
+                onDismiss = { showThemePicker = false }
+            )
+        }
         if (showFilterPicker) {
             PickerDialog(
                 title = "默认滤镜风格",
@@ -505,7 +550,7 @@ private fun AboutDialog(onDismiss: () -> Unit) {
         title = { Text("关于", color = SWhite, fontSize = 17.sp) },
         text = {
             Column {
-                Text("Black & White", fontSize = 20.sp, color = SWhite, fontWeight = FontWeight.Medium)
+                Text("留白 NEGATIVE SPACE", fontSize = 20.sp, color = SWhite, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(6.dp))
                 Text("版本 1.0.0", fontSize = 13.sp, color = SMuted)
                 Spacer(Modifier.height(16.dp))

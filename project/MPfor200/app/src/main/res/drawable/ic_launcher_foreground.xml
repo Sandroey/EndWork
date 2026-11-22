@@ -1,30 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  「留白」自适应图标 · 前景层（108dp 画布，内容全部落在中心 72dp 安全区内）
+  ===========================================================================
+  一个没画满的取景框：右上角整段圆弧缺失，一颗青色的太阳正好从缺口里溢出去。
+  框内什么都没有 —— 留白本身就是内容。
+  几何与 docs/brand/render_icon.py 完全一致：框 30..78、圆角 11、描边 5.6、
+  太阳圆心 (70,37) 半径 9。
+-->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path android:pathData="M31,63.928c0,0 6.4,-11 12.1,-13.1c7.2,-2.6 26,-1.4 26,-1.4l38.1,38.1L107,108.928l-32,-1L31,63.928z">
+
+    <!-- 太阳外圈柔光：让青色在深底上"发光"而不是一坨实心球 -->
+    <path android:pathData="M46,37a24,24 0 1,0 48,0a24,24 0 1,0 -48,0z">
         <aapt:attr name="android:fillColor">
             <gradient
-                android:endX="85.84757"
-                android:endY="92.4963"
-                android:startX="42.9492"
-                android:startY="49.59793"
-                android:type="linear">
+                android:type="radial"
+                android:centerX="70"
+                android:centerY="37"
+                android:gradientRadius="24">
                 <item
-                    android:color="#44000000"
+                    android:color="#5A00ACE0"
                     android:offset="0.0" />
                 <item
-                    android:color="#00000000"
+                    android:color="#1E00ACE0"
+                    android:offset="0.45" />
+                <item
+                    android:color="#0000ACE0"
                     android:offset="1.0" />
             </gradient>
         </aapt:attr>
     </path>
+
+    <!-- 取景框：左上、左下、右下三个圆角，右上角留缺口 -->
     <path
-        android:fillColor="#FFFFFF"
-        android:fillType="nonZero"
-        android:pathData="M65.3,45.828l3.8,-6.6c0.2,-0.4 0.1,-0.9 -0.3,-1.1c-0.4,-0.2 -0.9,-0.1 -1.1,0.3l-3.9,6.7c-6.3,-2.8 -13.4,-2.8 -19.7,0l-3.9,-6.7c-0.2,-0.4 -0.7,-0.5 -1.1,-0.3C38.8,38.328 38.7,38.828 38.9,39.228l3.8,6.6C36.2,49.428 31.7,56.028 31,63.928h46C76.3,56.028 71.8,49.428 65.3,45.828zM43.4,57.328c-0.8,0 -1.5,-0.5 -1.8,-1.2c-0.3,-0.7 -0.1,-1.5 0.4,-2.1c0.5,-0.5 1.4,-0.7 2.1,-0.4c0.7,0.3 1.2,1 1.2,1.8C45.3,56.528 44.5,57.328 43.4,57.328L43.4,57.328zM64.6,57.328c-0.8,0 -1.5,-0.5 -1.8,-1.2s-0.1,-1.5 0.4,-2.1c0.5,-0.5 1.4,-0.7 2.1,-0.4c0.7,0.3 1.2,1 1.2,1.8C66.5,56.528 65.6,57.328 64.6,57.328L64.6,57.328z"
-        android:strokeWidth="1"
-        android:strokeColor="#00000000" />
+        android:pathData="M57,30 L41,30 A11,11 0 0,0 30,41 L30,67 A11,11 0 0,0 41,78 L67,78 A11,11 0 0,0 78,67 L78,51"
+        android:strokeWidth="5.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="54"
+                android:startY="30"
+                android:endX="54"
+                android:endY="78">
+                <item
+                    android:color="#FFFFFFFF"
+                    android:offset="0.0" />
+                <item
+                    android:color="#FFD7E1EC"
+                    android:offset="0.55" />
+                <item
+                    android:color="#FFC2CEDC"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 太阳：内亮外深的青色球体 -->
+    <path android:pathData="M61,37a9,9 0 1,0 18,0a9,9 0 1,0 -18,0z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="70"
+                android:centerY="37"
+                android:gradientRadius="9">
+                <item
+                    android:color="#FFA8FCFF"
+                    android:offset="0.0" />
+                <item
+                    android:color="#FF40E6FA"
+                    android:offset="0.55" />
+                <item
+                    android:color="#FF00ACE0"
+                    android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
 </vector>

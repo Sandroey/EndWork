@@ -1,4 +1,4 @@
-﻿package com.example.mpfor200.ui.theme
+package com.example.mpfor200.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
@@ -190,11 +190,20 @@ private fun AppPalette.toColorScheme(dark: Boolean) = if (dark) {
 
 @Composable
 fun NegativeSpaceTheme(
-    /** 跟随系统明暗；两套色板均已令牌化，可在运行时整体切换。 */
-    theme: AppTheme = if (isSystemInDarkTheme()) AppTheme.BLACK else AppTheme.WHITE,
+    /** 显式指定时优先；传 null 则走 [ThemeRuntime]（默认浅色，可切深色/跟随系统）。 */
+    theme: AppTheme? = null,
     content: @Composable () -> Unit
 ) {
-    val dark = theme == AppTheme.BLACK
+    val mode = ThemeRuntime.mode
+    val dark = when (theme) {
+        AppTheme.BLACK -> true
+        AppTheme.WHITE -> false
+        null -> when (mode) {
+            ThemeRuntime.DARK -> true
+            ThemeRuntime.LIGHT -> false
+            else -> isSystemInDarkTheme()
+        }
+    }
     val palette = if (dark) DarkPalette else LightPalette
 
     // 令牌层在进入 content 前写入语义色板。
@@ -207,8 +216,10 @@ fun NegativeSpaceTheme(
     if (!view.isInEditMode) {
         SideEffect {
             val window = (view.context as? android.app.Activity)?.window ?: return@SideEffect
-            WindowCompat.getInsetsController(window, view)
-                .isAppearanceLightStatusBars = !dark
+            WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = !dark
+                isAppearanceLightNavigationBars = !dark
+            }
         }
     }
 

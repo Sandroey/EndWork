@@ -10,4 +10,12 @@
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+<!-- 樱花穿透节点用自签证书，这里把它钉成信任锚（res/raw/frp_six_frp.crt） -->
+    <domain-config>
+        <domain includeSubdomains="true">frp-six.com</domain>
+        <trust-anchors>
+            <certificates src="@raw/frp_six_frp" />
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
 </network-security-config>

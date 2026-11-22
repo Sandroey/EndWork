@@ -86,10 +86,10 @@ private fun LoginContent(onFinish: () -> Unit) {
 
             Box(Modifier.width(32.dp).height(1.dp).background(LWhite))
             Spacer(Modifier.height(16.dp))
-            Text("B L A C K & W H I T E", fontFamily = FontFamily.Serif,
+            Text("N E G A T I V E   S P A C E", fontFamily = FontFamily.Serif,
                 fontWeight = FontWeight.Light, fontSize = 22.sp, color = LWhite, letterSpacing = 4.sp)
             Spacer(Modifier.height(4.dp))
-            Text("黑 白 影 像", fontFamily = FontFamily.SansSerif,
+            Text("留 白", fontFamily = FontFamily.SansSerif,
                 fontSize = 10.sp, color = LMuted, letterSpacing = 8.sp)
             Spacer(Modifier.height(50.dp))
 
@@ -189,7 +189,7 @@ private fun LoginContent(onFinish: () -> Unit) {
             }
 
             Spacer(Modifier.height(24.dp))
-            Text("黑白影像 · 记录每一束光", fontFamily = FontFamily.Serif,
+            Text("留白 · 记录每一束光", fontFamily = FontFamily.Serif,
                 fontSize = 10.sp, color = LMuted.copy(0.5f), letterSpacing = 2.sp)
         }
         LoginGrain()

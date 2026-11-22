@@ -83,6 +83,7 @@ CREATE TABLE IF NOT EXISTS posts (
     view_count    INT UNSIGNED DEFAULT 0,
     ai_enhanced   TINYINT(1)   DEFAULT 0 COMMENT '是否经 AI/Agent 增强',
     status        VARCHAR(20)  DEFAULT 'approved' COMMENT 'pending/approved/rejected',
+    review_note   VARCHAR(200) DEFAULT '' COMMENT '审核结论说明，作者可见',
     deleted_at    DATETIME     DEFAULT NULL COMMENT '软删除时间，NULL 表示未删除',
     created_at    DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
 

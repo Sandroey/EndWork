@@ -1,0 +1,24 @@
+﻿# D:\OSwork 整理清单  2026-11-10 11:22:17
+# 格式: 原路径 -> 新路径
+
+aliyun-coupon-plugin -> aliyun-plugin\src
+dist -> aliyun-plugin\releases
+aliyun-coupon-plugin.rar -> aliyun-plugin\original\aliyun-coupon-plugin.rar
+ksu_adblock_hosts -> kernelsu-modules\adblock-hosts
+ksu_perf_qcom -> kernelsu-modules\perf-qcom
+ksu_thanox_clear -> kernelsu-modules\thanox-clear
+ksu_mod -> kernelsu-modules\sidekey\v5.1-current
+ksu_sidekey -> kernelsu-modules\sidekey\v4.9-legacy
+200MP_最终交付包 -> graduation-project\mpfor200-final
+_200mp -> graduation-project\mpfor200-baseline
+200MP_v3_clean -> graduation-project\archives\200MP_v3_clean
+200MP_v31_clean -> graduation-project\archives\200MP_v31_clean
+_pkg_v32 -> graduation-project\archives\_pkg_v32
+_pkg_v33 -> graduation-project\archives\_pkg_v33
+200MP_v3_交付包.zip -> graduation-project\archives\200MP_v3_交付包.zip
+200MP_v31_交付包.zip -> graduation-project\archives\200MP_v31_交付包.zip
+200MP_最终交付包.zip -> graduation-project\archives\200MP_最终交付包.zip
+MPfor200-项目评审与改进方案.md -> graduation-project\docs\MPfor200-项目评审与改进方案.md
+
+# KernelSU 版本包已按模块归入 kernelsu-modules\releases\<module>\（共 14 个）
+# 已删除 3 个空的 pip-* 临时目录

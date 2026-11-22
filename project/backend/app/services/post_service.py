@@ -26,13 +26,20 @@ class Counts:
     followed_authors: set[int] = field(default_factory=set)
 
 
-def post_query(db: Session):
-    """所有读作品的查询都从这里出发：预加载作者 + 过滤软删除 + 过滤未通过审核。"""
-    return (
+def post_query(db: Session, include_unapproved: bool = False):
+    """所有读作品的查询都从这里出发：预加载作者 + 过滤软删除 + 过滤未通过审核。
+
+    [include_unapproved] 只给"作者看自己的作品"用（我的作品 / 我的收藏里自己那条），
+    公开信息流、搜索、地图一律只看 approved。
+    """
+    query = (
         db.query(Post)
         .options(joinedload(Post.author))
-        .filter(Post.deleted_at.is_(None), Post.status != "rejected")
+        .filter(Post.deleted_at.is_(None))
     )
+    if not include_unapproved:
+        query = query.filter(Post.status == "approved")
+    return query
 
 
 def batch_counts(db: Session, posts: list[Post], viewer: User | None) -> Counts:
@@ -126,6 +133,8 @@ def to_item(post: Post, counts: Counts) -> PostItem:
         ev_value=post.ev_value or "",
         gps_altitude=post.gps_altitude or 0.0,
         gps_accuracy=post.gps_accuracy or 0.0,
+        status=post.status or "approved",
+        review_note=post.review_note or "",
         created_at=post.created_at.strftime("%Y-%m-%d %H:%M:%S")
         if post.created_at
         else "",

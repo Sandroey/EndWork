@@ -30,6 +30,13 @@ from app.schemas import (
     AiPlanRequest,
     AiPlanResponse,
 )
+from app.schemas import (  # noqa: F811 —— 教练相关 schema
+    AestheticRequest,
+    AestheticResponse,
+    CoachRequest,
+    CoachResponse,
+)
+from app.services import coach as coach_service
 from app.services import llm
 from app.services.images import store_image
 
@@ -185,6 +192,27 @@ def chat(
 ):
     start = time.time()
     text, provider = llm.reply(body.message, image_url=body.image_url)
+
+    # 处理意图 → 结构化处理计划（P0-3：自然语言指令落到可执行工具）。
+    # 没有图片上下文时不问云端（面板里问不出有针对性的计划），直接走确定性本地计划；
+    # 带图/带端上统计时交给 LLM 规划，失败自动降级。
+    plan_payload: dict | None = None
+    if llm.is_processing_intent(body.message):
+        if body.image_stats or body.image_url:
+            plan_data, plan_provider = llm.plan_edit(body.image_stats, "", body.message)
+            steps = [s for s in plan_data.get("steps", []) if s.get("tool")]
+        else:
+            plan_data, plan_provider, steps = {}, "local", []
+        if not steps:
+            steps = llm.local_plan(body.message)
+            plan_provider = "local"
+        if steps:
+            plan_payload = {
+                "steps": steps[:6],
+                "expected": plan_data.get("expected", ""),
+                "provider": plan_provider,
+            }
+
     elapsed = int((time.time() - start) * 1000)
 
     record = AiProcessRecord(
@@ -192,6 +220,7 @@ def chat(
         process_type="chat",
         input_url=body.image_url,
         result_text=text,
+        params={"message": body.message, "plan_steps": len((plan_payload or {}).get("steps", []))},
         api_provider=provider,
         status="success",
         duration_ms=elapsed,
@@ -199,7 +228,7 @@ def chat(
     db.add(record)
     db.commit()
 
-    return AiChatResponse(reply=text, provider=provider)
+    return AiChatResponse(reply=text, provider=provider, plan=plan_payload)
 
 
 @router.post("/plan", response_model=AiPlanResponse)
@@ -237,6 +266,56 @@ def plan(
         steps=steps,
         expected=result.get("expected", ""),
         provider=provider,
+    )
+
+
+# ==================== 现场教练 / 美学评分 ====================
+#
+# 这两条接口服务于"拍摄页实时引导"：相机每 3–5 秒调一次。
+# 刻意**不写 ai_process_records**：一条 3 秒的调用会把记录表刷成噪音，
+# 记录留给真正产出成品的操作（enhance / caption / plan）。
+
+@router.post("/coach", response_model=CoachResponse)
+def coach_endpoint(
+    body: CoachRequest,
+    user: User = Depends(get_current_user),
+):
+    """结构化特征 → 中文指导。端上不方便算的话术都放这里，云端挂了走本地阈值。"""
+    started = time.time()
+    result, provider, cached = coach_service.coach(
+        features=body.features.model_dump(),
+        mode=body.mode,
+        scene=body.scene,
+        pose_deltas=body.pose_deltas,
+    )
+    return CoachResponse(
+        tips=result.get("tips", []),
+        style=result.get("style", ""),
+        confidence=float(result.get("confidence", 0.0)),
+        provider=provider,
+        cached=cached,
+        duration_ms=int((time.time() - started) * 1000),
+    )
+
+
+@router.post("/aesthetic", response_model=AestheticResponse)
+def aesthetic_endpoint(
+    body: AestheticRequest,
+    user: User = Depends(get_current_user),
+):
+    """看图校准美学分。端上已有即时分，这条只做"更聪明的裁判"。"""
+    started = time.time()
+    result, provider, cached = coach_service.aesthetic(
+        image_url=body.image_url,
+        features=body.features.model_dump(),
+    )
+    return AestheticResponse(
+        score=int(result.get("score", 0)),
+        tips=result.get("tips", []),
+        style=result.get("style", ""),
+        provider=provider,
+        cached=cached,
+        duration_ms=int((time.time() - started) * 1000),
     )
 
 

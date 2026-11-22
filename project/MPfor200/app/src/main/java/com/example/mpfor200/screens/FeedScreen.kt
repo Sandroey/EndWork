@@ -1,4 +1,4 @@
-﻿package com.example.mpfor200.screens
+package com.example.mpfor200.screens
 import android.app.Application
 import android.os.Bundle
 import android.util.Log
@@ -130,6 +130,8 @@ private fun indexToSection(index: Int): FeedSection = when (index) {
 @Composable
 fun FeedScreen(
     innerPadding: PaddingValues,
+    /** 底部导航条是否处于滚动收缩态（旧版顶栏不使用，保留以匹配调用方） */
+    navCompact: Boolean = false,
     onOpenPost: (Int) -> Unit = {},
     onOpenAi: () -> Unit = {}, // 保留参数，上层调用不变，但按钮不再触发跳转
     onOpenSearch: () -> Unit = {},
@@ -137,7 +139,9 @@ fun FeedScreen(
     /** 外部刷新信号：发布成功后 AppNavigation 自增，用来让取消的列表重新拉取 */
     externalRefreshToken: Int = 0,
     /** 悬浮面板打开时通知外层把底部导航栏淡出（否则导航栏会盖在面板上） */
-    onOverlayVisibilityChanged: (Boolean) -> Unit = {}
+    onOverlayVisibilityChanged: (Boolean) -> Unit = {},
+    /** 切到「本地」地图时通知外层收起底部导航条 */
+    onLocalModeChanged: (Boolean) -> Unit = {}
 ) {
     var selectedSection by rememberSaveable { mutableStateOf(FeedSection.DISCOVER) }
     var showAiAssistant by rememberSaveable { mutableStateOf(false) }
@@ -145,6 +149,10 @@ fun FeedScreen(
     val topInset = innerPadding.calculateTopPadding()
     val bottomInset = innerPadding.calculateBottomPadding()
     val refreshToken = externalRefreshToken
+
+    LaunchedEffect(selectedSection) {
+        onLocalModeChanged(selectedSection == FeedSection.LOCAL)
+    }
 
     // 悬浮玻璃条压在内容上方，高度 76dp（见下方 Box.height(76.dp)）。
     // 列表必须把这一截让出来，否则第一张卡的上半截会藏在玻璃条背后。

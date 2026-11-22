@@ -175,7 +175,23 @@ class PostItem(BaseModel):
     ev_value: str = ""
     gps_altitude: float = 0.0
     gps_accuracy: float = 0.0
+    # 审核状态：pending / approved / rejected；review_note 是结论说明（作者可见）
+    status: str = "approved"
+    review_note: str = ""
     created_at: str = ""
+
+
+class ReviewRequest(BaseModel):
+    """人工复核请求体"""
+    status: str = "approved"
+    note: str = ""
+
+
+class ReviewResponse(BaseModel):
+    id: int = 0
+    status: str = ""
+    review_note: str = ""
+    reviewed_at: str = ""
 
 
 class CommentItem(BaseModel):
@@ -226,6 +242,8 @@ class FollowResponse(BaseModel):
 class AiChatResponse(BaseModel):
     reply: str = ""
     provider: str = "local"
+    # 用户消息是"处理指令"且能排计划时，附上结构化处理计划（客户端可据此引导 Agent 执行）
+    plan: dict | None = None
 
 
 class AiEnhanceResponse(BaseModel):
@@ -257,3 +275,46 @@ class MapPostResponse(BaseModel):
     thumbnail_url: str = ""
     description: str = ""
     like_count: int = 0
+
+# ==================== 现场教练 / 美学评分（P3） ====================
+
+class CoachFeatures(BaseModel):
+    """相机端算好的量化特征。全给默认值，缺字段也不会 422。"""
+    subject_x: float = 0.5
+    subject_y: float = 0.5
+    tilt_degrees: float = 0.0
+    score: int = 0
+    coverage: float = 0.0
+    edge_cut: float = 0.0
+    balance: float = 0.0
+    rules: dict[str, int] = Field(default_factory=dict)
+
+
+class CoachRequest(BaseModel):
+    features: CoachFeatures = Field(default_factory=CoachFeatures)
+    mode: str = "compose"          # compose | pose
+    scene: str = ""
+    pose_deltas: dict[str, float] = Field(default_factory=dict)  # 关节 → 与模板的角度差
+
+
+class CoachResponse(BaseModel):
+    tips: list[str] = Field(default_factory=list)
+    style: str = ""
+    confidence: float = 0.0
+    provider: str = "local"
+    cached: bool = False
+    duration_ms: int = 0
+
+
+class AestheticRequest(BaseModel):
+    image_url: str = ""
+    features: CoachFeatures = Field(default_factory=CoachFeatures)
+
+
+class AestheticResponse(BaseModel):
+    score: int = 0
+    tips: list[str] = Field(default_factory=list)
+    style: str = ""
+    provider: str = "local"
+    cached: bool = False
+    duration_ms: int = 0

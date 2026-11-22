@@ -222,7 +222,7 @@ def get_my_posts(
     db: Session = Depends(get_db),
 ):
     posts = (
-        post_query(db)
+        post_query(db, include_unapproved=True)
         .filter(Post.user_id == user.id)
         .order_by(Post.created_at.desc())
         .offset((page - 1) * limit)

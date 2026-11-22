@@ -23,6 +23,7 @@ from app.config import (
     LLM_BASE_URL,
     LLM_CHAT_MODEL,
     LLM_ENABLED,
+    LLM_DISABLE_REASONING,
     LLM_TIMEOUT,
     LLM_VISION_MODEL,
     UPLOAD_DIR,
@@ -43,9 +44,15 @@ def is_available() -> bool:
     return LLM_ENABLED
 
 
-def _post_chat(payload: dict) -> str:
+def _post_chat(payload: dict, timeout: float | None = None) -> str:
     if not LLM_ENABLED:
         raise LlmUnavailable("LLM 未配置（LLM_BASE_URL / LLM_API_KEY 为空）")
+
+    # 推理型模型（如 deepseek-flash）默认先输出思维链，正文会变成空串、
+    # finish_reason=length。实时场景一律关掉思考，省延迟也省 token。
+    model = str(payload.get("model", "")).lower()
+    if LLM_DISABLE_REASONING and ("deepseek" in model or "reasoner" in model):
+        payload.setdefault("reasoning_effort", "none")
 
     url = f"{LLM_BASE_URL}/chat/completions"
     headers = {
@@ -53,7 +60,10 @@ def _post_chat(payload: dict) -> str:
         "Content-Type": "application/json",
     }
     try:
-        resp = requests.post(url, headers=headers, json=payload, timeout=LLM_TIMEOUT)
+        resp = requests.post(
+            url, headers=headers, json=payload,
+            timeout=timeout if timeout else LLM_TIMEOUT,
+        )
     except requests.RequestException as exc:
         raise LlmUnavailable(f"网络异常: {exc}") from exc
 
@@ -75,6 +85,31 @@ def chat(messages: list[dict], model: str | None = None, temperature: float = 0.
             "temperature": temperature,
         }
     )
+
+
+def chat_json(
+    messages: list[dict],
+    model: str | None = None,
+    max_tokens: int = 400,
+    temperature: float = 0.2,
+    timeout: float | None = None,
+) -> str:
+    """要求模型直接输出 JSON。DeepSeek 的 json_object 模式要求 prompt 里出现 json 字样。"""
+    return _post_chat(
+        {
+            "model": model or LLM_CHAT_MODEL,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+            "response_format": {"type": "json_object"},
+        },
+        timeout=timeout,
+    )
+
+
+def image_part(image_url: str) -> dict | None:
+    """把服务端上传目录里的图片转成 data:image/jpeg;base64,... 供视觉模型使用。"""
+    return _local_image_part(image_url)
 
 
 def _local_image_part(image_url: str) -> dict | None:
@@ -284,6 +319,51 @@ def _extract_json(text: str) -> dict | None:
 CHAT_SYSTEM_PROMPT = """你是「留白」摄影社区的 AI 摄影助手。
 你懂构图、曝光、色彩与镜头语言。回答要简短、具体、可执行，控制在 120 字内。
 如果用户问到图片处理，优先建议使用 App 内的 Agent 一键处理流程。"""
+
+_PROCESS_INTENT_KEYWORDS = (
+    "处理", "修图", "美化", "增强", "调", "滤镜", "风格", "色调", "亮度", "曝光",
+    "对比", "降噪", "锐化", "裁剪", "超分", "放大", "白平衡", "色彩", "饱和",
+    "颗粒", "暗角", "胶片", "通透", "电影", "暗调", "莱卡", "富士", "哈苏", "日系",
+    "变亮", "变暗", "提亮", "压暗", "转成", "变成", "改成", "优化", "清晰",
+)
+
+
+def is_processing_intent(message: str) -> bool:
+    """消息是否在描述图片处理目标（决定 chat 是否附带处理计划）。"""
+    return any(kw in (message or "") for kw in _PROCESS_INTENT_KEYWORDS)
+
+
+def local_plan(message: str) -> list[dict]:
+    """无 LLM 时的确定性处理计划：关键词 → 工具步骤。
+
+    与 [local_reply] 同一原则 —— 断网也给出可执行的答案，且同一条指令
+    任意次调用结果完全一致（论文实验可复现的要求）。
+    """
+    text = (message or "").strip()
+    steps: list[dict] = []
+
+    def has(*kws: str) -> bool:
+        return any(k in text for k in kws)
+
+    if has("提亮", "太暗", "变亮", "曝光不足"):
+        steps.append({"tool": "auto_exposure", "args": {"target_luma": 0.45}, "reason": "画面偏暗，先整体提亮"})
+    elif has("压暗", "太亮", "过曝", "变暗"):
+        steps.append({"tool": "auto_exposure", "args": {"target_luma": 0.32}, "reason": "画面偏亮，先压一档曝光"})
+    if has("色偏", "白平衡", "偏黄", "偏蓝", "偏色"):
+        steps.append({"tool": "auto_white_balance", "args": {}, "reason": "校正色偏，恢复中性白平衡"})
+    if has("降噪", "噪点", "干净"):
+        steps.append({"tool": "denoise", "args": {"level": 2}, "reason": "中等强度降噪，抹平噪点"})
+    if has("锐化", "清晰", "更锐"):
+        steps.append({"tool": "sharpen", "args": {"amount": 0.7}, "reason": "补回高频细节，让主体更清晰"})
+    style = next((s for s in ("胶片", "暗调", "通透", "电影", "莱卡", "富士", "哈苏", "日系") if s in text), None)
+    if has("滤镜", "风格", "调色") and style is None:
+        style = "通透"
+    if style:
+        steps.append({"tool": "apply_filter", "args": {"style": style, "strength": 0.65}, "reason": f"按你的要求套用「{style}」影调"})
+    if has("超分", "放大", "分辨率"):
+        steps.append({"tool": "upscale", "args": {"scale": 2}, "reason": "2× 超分放最后，避免放大前面步骤的残留缺陷"})
+    # 排量上限与端侧 sanitize 一致：最多 6 步，且 upscale 一定在末尾
+    return steps[:6]
 
 
 def reply(message: str, history: list[dict] | None = None, image_url: str = "") -> tuple[str, str]:

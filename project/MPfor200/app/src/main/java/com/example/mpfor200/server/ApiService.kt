@@ -33,6 +33,14 @@ data class AiChatRequest(
 
 data class AiChatResponse(
     val reply: String = "",
+    val provider: String = "local",
+    /** 当消息是处理指令时，后端附上的结构化处理计划 */
+    val plan: AiPlanData? = null
+)
+
+data class AiPlanData(
+    val steps: List<AiPlanStep> = emptyList(),
+    val expected: String = "",
     val provider: String = "local"
 )
 
@@ -68,6 +76,77 @@ data class AiPlanResponse(
     val expected: String = "",
     val provider: String = "local"
 )
+/** 相机端算好的量化特征（与后端 CoachFeatures 一一对应） */
+data class CoachFeatures(
+    val subject_x: Float = 0.5f,
+    val subject_y: Float = 0.5f,
+    val tilt_degrees: Float = 0f,
+    val score: Int = 0,
+    val coverage: Float = 0f,
+    val edge_cut: Float = 0f,
+    val balance: Float = 0f,
+    val rules: Map<String, Int> = emptyMap()
+)
+
+/** 多 agent 编排：一次请求换一个可直接驱动界面的取景方案 */
+data class AgentComposeRequest(
+    val image_b64: String = "",
+    val features: CoachFeatures = CoachFeatures(),
+    val scene: String = "",
+    val client_crop: List<Float>? = null,
+    val mode: String = "compose",
+    val pose_deltas: Map<String, Float> = emptyMap(),
+    /** balanced = 端上主导；cloud = 云端主导 */
+    val prefer: String = "balanced",
+    /** 用户点选的主体位置（归一化 x,y），有值时构图围绕它 */
+    val subject_hint: List<Float>? = null
+)
+
+data class AgentFraming(
+    val crop: List<Float> = emptyList(),
+    val zoom: Float = 1f,
+    val source: String = "none",
+    val reason: String = ""
+)
+
+data class AgentComposeResponse(
+    val framing: AgentFraming? = null,
+    val style: String = "",
+    val tips: List<String> = emptyList(),
+    val latency_ms: Int = 0,
+    val provider: String = "local"
+)
+
+data class CoachRequest(
+    val features: CoachFeatures = CoachFeatures(),
+    val mode: String = "compose",
+    val scene: String = "",
+    val pose_deltas: Map<String, Float> = emptyMap()
+)
+
+data class CoachResponse(
+    val tips: List<String> = emptyList(),
+    val style: String = "",
+    val confidence: Float = 0f,
+    val provider: String = "local",
+    val cached: Boolean = false,
+    val duration_ms: Int = 0
+)
+
+data class AestheticRequest(
+    val image_url: String = "",
+    val features: CoachFeatures = CoachFeatures()
+)
+
+data class AestheticResponse(
+    val score: Int = 0,
+    val tips: List<String> = emptyList(),
+    val style: String = "",
+    val provider: String = "local",
+    val cached: Boolean = false,
+    val duration_ms: Int = 0
+)
+
 
 /** 上传接口返回值 */
 data class UploadResult(
@@ -150,7 +229,10 @@ data class PostItem(
     val pixel_height: Int = 0,
     val ev_value: String = "",
     val gps_altitude: Double = 0.0,
-    val gps_accuracy: Float = 0.0f
+    val gps_accuracy: Float = 0.0f,
+    // 审核状态：pending / approved / rejected；review_note 是结论说明（作者可见）
+    val status: String = "approved",
+    val review_note: String = ""
 )
 
 data class CommentItem(
@@ -427,6 +509,27 @@ interface ApiService {
         @Body body: AiPlanRequest
     ): AiPlanResponse
 
+    /** 多 agent 编排：取景框 + 风格 + 提示，一次拿全 */
+    @POST("api/agent/compose")
+    suspend fun agentCompose(
+        @Header("Authorization") token: String? = null,
+        @Body body: AgentComposeRequest
+    ): AgentComposeResponse
+
+    /** 现场教练：结构化特征 → 中文指导（云端失败时后端会给本地模板） */
+    @POST("api/ai/coach")
+    suspend fun aiCoach(
+        @Header("Authorization") token: String? = null,
+        @Body body: CoachRequest
+    ): CoachResponse
+
+    /** 看图校准美学分；端上已有即时分，这条只是"更聪明的裁判" */
+    @POST("api/ai/aesthetic")
+    suspend fun aiAesthetic(
+        @Header("Authorization") token: String? = null,
+        @Body body: AestheticRequest
+    ): AestheticResponse
+
     @GET("api/ai/records")
     suspend fun getAiRecords(
         @Header("Authorization") token: String? = null,
@@ -508,13 +611,43 @@ object ApiClient {
      * 后端未配置 PUBLIC_BASE_URL 时会返回 /static/uploads/xxx.jpg，
      * 客户端必须拼上服务器地址，否则别人的图一律加载失败。
      */
+    /** 后端可能把 PUBLIC_BASE_URL 写成这些本机地址；真机上 127.0.0.1 指的是手机自己 */
+    private val LOOPBACK_PREFIXES = listOf(
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+        "http://10.0.2.2:8000",
+    )
+
     fun resolveImageUrl(url: String?): String {
         if (url.isNullOrBlank()) return ""
-        if (url.startsWith("http://") || url.startsWith("https://") || url.startsWith("content://")) {
-            return url
-        }
         val host = BuildConfig.IMAGE_BASE_URL.ifBlank { baseUrl }
         val trimmed = host.trimEnd('/')
-        return if (url.startsWith("/")) trimmed + url else "$trimmed/$url"
+        // 后端返回 http://127.0.0.1:8000/static/xxx.jpg 时，改写成当前实际后端地址，
+        // 否则走穿透 / 真机时图片一律 404 或连不上。
+        val normalized = LOOPBACK_PREFIXES.firstOrNull { url.startsWith(it) }
+            ?.let { trimmed + url.removePrefix(it) }
+            ?: url
+        if (normalized.startsWith("http://") || normalized.startsWith("https://") || normalized.startsWith("content://")) {
+            return normalized
+        }
+        return if (normalized.startsWith("/")) trimmed + normalized else "$trimmed/$normalized"
+    }
+
+    /**
+     * 下载图片原始字节（作品导出到相册用）。
+     * 阻塞调用，必须放在 Dispatchers.IO / withContext 里执行。
+     * 非 2xx 或网络异常返回 null，调用方自行提示。
+     */
+    fun downloadBytes(url: String): ByteArray? {
+        val target = resolveImageUrl(url)
+        if (target.isEmpty() || target.startsWith("content://")) return null
+        return try {
+            val request = okhttp3.Request.Builder().url(target).get().build()
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) null else resp.body?.bytes()
+            }
+        } catch (e: Exception) {
+            null
+        }
     }
 }
