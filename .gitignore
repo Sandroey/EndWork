@@ -54,3 +54,6 @@ references/
 docs/screenshots/
 *.apk
 *.aab
+# pytest 与临时上传目录（运行时产物，不入库）
+project/pytest-of-*/
+project/backend/static/uploads/

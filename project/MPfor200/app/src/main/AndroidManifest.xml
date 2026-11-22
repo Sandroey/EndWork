@@ -143,6 +143,12 @@
             android:theme="@style/Theme.MPfor200"
             android:windowSoftInputMode="adjustResize"
             android:screenOrientation="unspecified" />
+        <!-- 自建选图页：相册网格 + 大图浏览（系统 Photo Picker 拿不到拍摄元数据） -->
+        <activity
+            android:name=".screens.gallery.PhotoPickerActivity"
+            android:exported="false"
+            android:theme="@style/Theme.MPfor200"
+            android:screenOrientation="unspecified" />
 
         <!-- 他人主页 -->
         <activity

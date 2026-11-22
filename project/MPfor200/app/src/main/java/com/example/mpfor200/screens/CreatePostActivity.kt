@@ -72,6 +72,7 @@ import com.example.mpfor200.ui.components.CompactButton
 import com.example.mpfor200.ui.components.EmptyState
 import com.example.mpfor200.ui.components.LoadingState
 import com.example.mpfor200.ui.components.TopBarTextButton
+import com.example.mpfor200.screens.gallery.PhotoPickerActivity
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.LineHeight
@@ -181,10 +182,17 @@ fun CreatePostScreen(
         }
     }
 
+    // 选图：走自建相册页（PhotoPickerActivity）
+    // 不用系统 PickVisualMedia —— 系统选择器只给一个 URI，拿不到拍摄时间/分辨率，
+    // 而且 MIUI 等 ROM 会跳去相册 App 的"设为壁纸"流程。自建页能保证
+    // 「浏览 → 大图确认 → 发布」是一条连贯链路，元数据也一并带回来。
     val picker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri: Uri? ->
-        if (uri == null) return@rememberLauncherForActivityResult
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        val uriStr = result.data?.getStringExtra(PhotoPickerActivity.EXTRA_SELECTED_URI).orEmpty()
+        if (uriStr.isBlank()) return@rememberLauncherForActivityResult
+        val uri = Uri.parse(uriStr)
         error = null
         decoding = true
         scope.launch {
@@ -367,7 +375,7 @@ fun CreatePostScreen(
                     .clip(RoundedCornerShape(Radius.l))
                     .background(AppColor.placeholder)
                     .border(0.8.dp, AppColor.stroke, RoundedCornerShape(Radius.l))
-                    .clickable { picker.launch("image/*") },
+                    .clickable { picker.launch(PhotoPickerActivity.intent(ctx)) },
                 contentAlignment = Alignment.Center
             ) {
                 val p = preview
