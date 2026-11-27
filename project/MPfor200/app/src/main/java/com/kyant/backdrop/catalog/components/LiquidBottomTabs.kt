@@ -102,11 +102,18 @@ fun LiquidBottomTabs(
     lensAmount: Dp = 40.dp,
     /** 容器玻璃对背景的模糊半径：给缩小态用，磨砂感更强、底图不会一条条透出来 */
     blurRadius: Dp = 0.dp,
+    /**
+     * 指示器（药丸）的圆角半径。默认 0 = 沿用原来的胶囊形（半高圆角）。
+     * 只留图标后药丸宽高接近 1:1，胶囊形会看起来像个圆，给一个固定值就是圆角矩形。
+     */
+    indicatorCorner: Dp = 0.dp,
     content: @Composable RowScope.() -> Unit
 ) {
     val selected = selectedTabIndex()
     val currentSelected by rememberUpdatedState(selected)
     val currentOnTabSelected by rememberUpdatedState(onTabSelected)
+    val indicatorShape: Shape =
+        if (indicatorCorner > 0.dp) RoundedCornerShape(indicatorCorner) else Capsule
 
     // 容器玻璃也录一层：指示器采样它，被药丸盖住的那段导航条才会一起折射/变细
     val navGlass = rememberLayerBackdrop()
@@ -254,7 +261,15 @@ fun LiquidBottomTabs(
                             val h = pillH * sy
                             val outerRect = Rect(cx - w / 2f, cy - h / 2f, cx + w / 2f, cy + h / 2f)
                             val outer = Path().apply {
-                                addRoundRect(RoundRect(outerRect, CornerRadius(h / 2f)))
+                                addRoundRect(
+                                    RoundRect(
+                                        outerRect,
+                                        CornerRadius(
+                                            if (indicatorCorner > 0.dp) indicatorCorner.toPx()
+                                            else h / 2f
+                                        )
+                                    )
+                                )
                             }
                             // 药丸外：原色
                             clipPath(outer, ClipOp.Difference) {
@@ -328,7 +343,7 @@ fun LiquidBottomTabs(
                     .onGloballyPositioned { lensCoordinates = it }
                     .drawBackdrop(
                         backdrop = backdrop,
-                        shape = { Capsule },
+                        shape = { indicatorShape },
                         effects = {
                             val progress = dampedDragAnimation.pressProgress
                             // 只在薄薄一圈边缘做折射，并带轻微色散；内部保持清楚

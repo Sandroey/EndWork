@@ -51,6 +51,14 @@ import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Place
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.Place
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material.icons.rounded.Repeat
+import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -114,8 +122,11 @@ import com.example.mpfor200.tools.LocationHelper
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.components.ConnectingState
 import com.example.mpfor200.ui.components.EmptyState
+import com.example.mpfor200.ui.components.LineMapMark
+import com.example.mpfor200.tools.FollowManager
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
+import com.example.mpfor200.ui.theme.Motion
 import com.example.mpfor200.ui.theme.Radius
 import com.example.mpfor200.ui.theme.Space
 import com.kyant.backdrop.backdrops.LayerBackdrop
@@ -173,10 +184,9 @@ fun FeedScreen(
     val localBackdrop = rememberLayerBackdrop()
     val refreshToken = externalRefreshToken
 
-    // 悬浮玻璃条压在内容上方，高度 76dp（见下方 Box.height(76.dp)）。
-    // 列表必须把这一截让出来，否则第一张卡的上半截会藏在玻璃条背后。
-    val barHeight = 76.dp
-    val gridTopPadding = barHeight + Space.m
+    // 顶栏高度：状态栏留白 + 图标行（关注/发现/本地 胶囊已去掉）
+    val barHeight = TopBarRowHeight + Space.xs
+    val gridTopPadding = topInset + barHeight + Space.m
     // 底部要让开：导航栏（bottomInset）+ 悬浮发布按钮（52dp）+ 手势区余量
     val gridBottomPadding = bottomInset + 76.dp
 
@@ -247,18 +257,18 @@ fun FeedScreen(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = topInset)
-                    .height(barHeight)
                     .align(Alignment.TopCenter)
+                    .zIndex(6f)
             ) {
                 CompactFeedTopBar(
                     backdrop = if (selectedSection == FeedSection.LOCAL) localBackdrop else feedBackdrop,
-                    compact = navCompact,
-                    selectedSection = selectedSection,
-                    onSectionSelected = { selectedSection = it },
-                    // 点击直接打开本页面悬浮AI面板，不再调用onOpenAi跳转页面
-                    onAiClick = { showAiAssistant = true },
-                    onSearchClick = onOpenSearch
+                    hidden = navCompact,
+                    statusInset = topInset,
+                    // 左侧「导航」图标：暂无抽屉，沿用原来的悬浮 AI 面板入口，避免变成死按钮
+                    onMenuClick = { showAiAssistant = true },
+                    onSearchClick = onOpenSearch,
+                    // 中线地图点击：切到「本地」地图页。顶部胶囊去掉后，这是进地图的入口
+                    onMapClick = { selectedSection = FeedSection.LOCAL }
                 )
             }
         }
@@ -278,99 +288,149 @@ fun FeedScreen(
     }
 }
 
+/** 顶栏第一行（菜单 / 线条地图 / 搜索）的高度 */
+private val TopBarRowHeight = 58.dp
+
+/** 分区胶囊所在行的高度 */
+private val SectionCapsuleHeight = 38.dp
+
+/**
+ * 顶栏：整条高斯模糊玻璃 + 左菜单 / 中线地图 / 右搜索，下方一行分区胶囊。
+ *
+ * 上滑（内容往上滚、正在往下看）整条向上收起，下滑时重新落下。
+ * 中线地图是静态绘制，点击先留空（后续接「跳转地图页」）。
+ */
 @Composable
 private fun CompactFeedTopBar(
     backdrop: LayerBackdrop,
-    compact: Boolean,
-    selectedSection: FeedSection,
-    onSectionSelected: (FeedSection) -> Unit,
-    onAiClick: () -> Unit,
-    onSearchClick: () -> Unit
+    hidden: Boolean,
+    statusInset: Dp,
+    onMenuClick: () -> Unit,
+    onSearchClick: () -> Unit,
+    onMapClick: () -> Unit
 ) {
-    val tabLabels = remember { listOf("关注", "发现", "本地") }
-    val selectedIndex = sectionToIndex(selectedSection)
     val dark = AppColor.isDark
-    val spec = spring<androidx.compose.ui.unit.Dp>(dampingRatio = 0.8f, stiffness = 380f)
-    val capsuleWidth by animateDpAsState(if (compact) 236.dp else 300.dp, spec, label = "top_w")
-    val capsuleHeight by animateDpAsState(if (compact) 40.dp else 44.dp, spec, label = "top_h")
-    val sideSize by animateDpAsState(if (compact) 38.dp else 32.dp, spec, label = "top_side")
-    val iconSize by animateDpAsState(if (compact) 19.dp else 16.dp, spec, label = "top_icon")
-    val searchIcon by animateDpAsState(if (compact) 20.dp else 17.dp, spec, label = "top_search")
-    val sideShift by animateDpAsState(if (compact) 12.dp else 0.dp, spec, label = "top_side_shift")
+    val spec = spring<Dp>(dampingRatio = 0.9f, stiffness = 260f)
+
+    // 关注/发现/本地 那一条已经去掉，顶栏只剩一行图标
+    val totalHeight = TopBarRowHeight + Space.xs + statusInset
+    // 位移用软弹簧（滑下来的过程有惯性），透明度用更长的缓动（逐渐显现，不是"啪"地出现）
+    val shift by animateDpAsState(if (hidden) -totalHeight else 0.dp, spec, label = "top_shift")
+    val reveal by animateFloatAsState(
+        if (hidden) 0f else 1f,
+        tween(durationMillis = 420, easing = FastOutSlowInEasing),
+        label = "top_reveal"
+    )
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(66.dp)
-            .padding(horizontal = 14.dp)
+            .height(totalHeight)
+            .graphicsLayer {
+                translationY = shift.toPx()
+                alpha = reveal
+            }
     ) {
-        GlassIconButton(
+        // 纯磨砂：只做高斯模糊，不加透镜折射（折射会让整块看起来像叠了两层玻璃）
+        // 形状是直角矩形，和参考图一致
+        LiquidGlassSurface(
             backdrop = backdrop,
-            modifier = Modifier
-                .size(sideSize)
-                .align(Alignment.CenterStart)
-                .offset(x = sideShift),
-            onClick = onAiClick
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.AutoAwesome,
-                contentDescription = "AI",
-                tint = AppColor.textPrimary,
-                modifier = Modifier.size(iconSize)
-            )
-        }
+            shape = RoundedCornerShape(0.dp),
+            tint = if (dark) Color(0xFF121214).copy(alpha = 0.52f) else Color.White.copy(alpha = 0.56f),
+            blurRadius = 22.dp,
+            chromaticAberration = false,
+            lensRefraction = 0.dp,
+            lensAmount = 0.dp,
+            shadowElevation = 0.dp,
+            modifier = Modifier.fillMaxSize()
+        ) {}
 
-        GlassIconButton(
-            backdrop = backdrop,
-            modifier = Modifier
-                .size(sideSize)
-                .align(Alignment.CenterEnd)
-                .offset(x = -sideShift),
-            onClick = onSearchClick
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Search,
-                contentDescription = "搜索",
-                tint = AppColor.textPrimary,
-                modifier = Modifier.size(searchIcon)
-            )
-        }
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(TopBarRowHeight)
+                    .padding(horizontal = 12.dp)
+            ) {
+                BarIcon(
+                    icon = Icons.Rounded.Menu,
+                    description = "导航",
+                    onClick = onMenuClick,
+                    modifier = Modifier.align(Alignment.CenterStart)
+                )
 
-        LiquidBottomTabs(
-            selectedTabIndex = { selectedIndex },
-            onTabSelected = { onSectionSelected(indexToSection(it)) },
-            backdrop = backdrop,
-            tabsCount = tabLabels.size,
-            modifier = Modifier
-                .align(Alignment.Center)
-                .width(capsuleWidth)
-                .height(capsuleHeight),
-            isDark = dark,
-            accentColor = AppColor.accent,
-            containerColor = if (dark) Color(0xFF121214).copy(alpha = 0.46f)
-            else Color.White.copy(alpha = 0.42f),
-            barHeight = capsuleHeight,
-            edgeInset = 6.dp,
-            contentPadding = 3.dp
-        ) {
-            tabLabels.forEachIndexed { index, label ->
-                LiquidBottomTab(
-                    onClick = { onSectionSelected(indexToSection(index)) }
+                // 中线地图：细线勾勒，静态；点击预留给地图页
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(width = 118.dp, height = 34.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            if (dark) Color.White.copy(alpha = 0.06f)
+                            else Color.Black.copy(alpha = 0.04f)
+                        )
+                        .border(
+                            width = 0.8.dp,
+                            color = if (dark) Color.White.copy(alpha = 0.16f)
+                            else Color.Black.copy(alpha = 0.08f),
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        .clickable(onClick = onMapClick)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
-                    val selected = index == selectedIndex
-                    Text(
-                        text = label,
-                        color = if (selected) {
-                            if (dark) Color.White else AppColor.textPrimary
-                        } else {
-                            if (dark) Color.White.copy(alpha = 0.86f) else AppColor.textSecondary
-                        },
-                        fontSize = 11.sp,
-                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
-                    )
+                    LineMapMark(modifier = Modifier.fillMaxSize())
                 }
+
+                BarIcon(
+                    icon = Icons.Rounded.Search,
+                    description = "搜索",
+                    onClick = onSearchClick,
+                    modifier = Modifier.align(Alignment.CenterEnd)
+                )
             }
         }
+
+        // 底边向下渐隐：玻璃条和内容之间是渐变过渡而不是硬边，
+        // 顶栏滑下来/收上去时跟着一起淡入淡出
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(56.dp)
+                .offset(y = 46.dp)
+                .background(
+                    Brush.verticalGradient(
+                        0f to (if (dark) Color(0xFF121214) else Color.White).copy(alpha = 0.26f),
+                        0.55f to (if (dark) Color(0xFF121214) else Color.White).copy(alpha = 0.09f),
+                        1f to Color.Transparent
+                    )
+                )
+        )
+    }
+}
+
+/** 顶栏两侧的图标按钮：视觉 40dp，触控区补到 48dp；底已经是玻璃，不再叠一层 */
+@Composable
+private fun BarIcon(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    description: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .minimumInteractiveComponentSize()
+            .size(40.dp)
+            .clip(CircleShape)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = description,
+            tint = AppColor.textPrimary,
+            modifier = Modifier.size(21.dp)
+        )
     }
 }
 
@@ -507,8 +567,7 @@ private fun PostGridSection(
                 modifier = Modifier.align(Alignment.Center)
             )
 
-            else -> LazyVerticalStaggeredGrid(
-                columns = StaggeredGridCells.Fixed(2),
+            else -> LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     start = Space.m,
@@ -516,11 +575,12 @@ private fun PostGridSection(
                     top = contentTopPadding,
                     bottom = contentBottomPadding
                 ),
-                horizontalArrangement = Arrangement.spacedBy(Space.s),
-                verticalItemSpacing = Space.s
+                verticalArrangement = Arrangement.spacedBy(Space.m)
             ) {
-                items(items = posts, key = { it.id }) { post ->
-                    FeedPostCard(post = post, onClick = { onPostClick(post) })
+                posts.forEach { post ->
+                    item(key = post.id) {
+                        FeedPostCard(post = post, onClick = { onPostClick(post) })
+                    }
                 }
             }
         }
@@ -584,6 +644,16 @@ private fun FollowingFeed(
     )
 }
 
+/**
+ * 社区流卡片：头像+关注徽标 / 用户名+发布时间 / 定位 · 多图分页 · 四项交互 · 文案。
+ *
+ * 交互现状（按需求「先用数据库数据、暂不做功能」）：
+ *   · 点赞：沿用原有接口，可用；
+ *   · 评论 / 转发 / 收藏：只展示图标与计数，点击暂不响应；
+ *   · 图片可左右滑动，点击进详情；
+ *   · 右上角定位图标：预留跳转地图，暂不响应；
+ *   · 头像右下角加号：已关注则不显示，点击走现有 FollowManager。
+ */
 @Composable
 private fun FeedPostCard(
     post: PostItem,
@@ -592,45 +662,186 @@ private fun FeedPostCard(
     var liked by remember(post.id, post.liked) { mutableStateOf(post.liked) }
     var likeCount by remember(post.id, post.like_count) { mutableIntStateOf(post.like_count) }
     var likeBusy by remember(post.id) { mutableStateOf(false) }
+    var followed by remember(post.id, post.followed) {
+        mutableStateOf(post.followed || FollowManager.isFollowed(post.user_id))
+    }
+    var followBusy by remember(post.id) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    // 点赞按钮采样卡片图片，玻璃后面就是真实照片
     val cardBackdrop = rememberLayerBackdrop()
+
+    // 多图：原图 + AI 处理图（去重、跳过空值）；都没有时退回缩略图
+    val images = remember(post.id, post.image_url, post.processed_url, post.thumbnail_url) {
+        listOf(post.image_url, post.processed_url, post.thumbnail_url)
+            .filter { it.isNotBlank() }
+            .distinct()
+            .ifEmpty { listOf("") }
+    }
+    val pagerState = rememberPagerState(pageCount = { images.size })
+    val dark = AppColor.isDark
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(Radius.l))
             .background(AppColor.surface)
-            .clickable(onClick = onClick)
     ) {
+        // ---------- 头部 ----------
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = Space.m, end = Space.s, top = Space.s, bottom = Space.s),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // 头像 + 关注徽标（已关注不显示加号）
+            Box {
+                AsyncImage(
+                    model = ApiClient.resolveImageUrl(post.avatar_url),
+                    contentDescription = post.username,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(42.dp)
+                        .clip(CircleShape)
+                        .background(AppColor.surfaceRaised)
+                )
+                if (!followed) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .offset(x = 3.dp, y = 3.dp)
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(AppColor.accent)
+                            .border(1.5.dp, AppColor.surface, CircleShape)
+                            .clickable(enabled = !followBusy && UserManager.isLoggedIn) {
+                                followBusy = true
+                                scope.launch {
+                                    followed = FollowManager.toggle(post.user_id)
+                                    followBusy = false
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "关注 ${post.username}",
+                            tint = Color.White,
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.width(Space.s))
+
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = post.username.ifBlank { "匿名用户" },
+                    color = AppColor.textPrimary,
+                    fontSize = FontSize.label,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = rememberRelativeTime(post.created_at),
+                    color = AppColor.textMuted,
+                    fontSize = FontSize.caption,
+                    maxLines = 1
+                )
+            }
+
+            // 右侧定位（原先是品牌 logo 位）
+            Box(
+                modifier = Modifier
+                    .minimumInteractiveComponentSize()
+                    .size(34.dp)
+                    .clip(CircleShape)
+                    .clickable { /* 预留：跳转地图并定位 */ },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Place,
+                    contentDescription = post.location_name.ifBlank { "位置" },
+                    tint = if (post.location_name.isNotBlank()) AppColor.accent else AppColor.textDisabled,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+        }
+
+        // ---------- 文案（按需求放在图片上方）----------
+        val caption = post.description.ifBlank { post.ai_caption }
+        if (caption.isNotBlank()) {
+            Text(
+                text = caption,
+                color = AppColor.textPrimary,
+                fontSize = FontSize.bodyLarge,
+                lineHeight = 21.sp,
+                maxLines = 4,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = Space.m, end = Space.m, bottom = Space.s)
+                    .clickable(onClick = onClick)
+            )
+        }
+
+        // ---------- 图片：可左右滑，点击进详情 ----------
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(if (post.id % 2L == 0L) 230.dp else 285.dp)
+                .height(300.dp)
         ) {
-            AsyncImage(
-                model = ApiClient.resolveImageUrl(post.thumbnail_url.ifBlank { post.image_url }),
-                contentDescription = post.description.ifBlank { "作品" },
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .clip(RoundedCornerShape(topStart = Radius.l, topEnd = Radius.l))
-                    .layerBackdrop(cardBackdrop)
-            )
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
+                AsyncImage(
+                    model = ApiClient.resolveImageUrl(images[page]),
+                    contentDescription = post.description.ifBlank { "作品" },
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable(onClick = onClick)
+                        .layerBackdrop(cardBackdrop)
+                )
+            }
 
-            // 卡片内直接点赞：现在是一块采样照片的液态玻璃
-            LiquidGlassSurface(
-                backdrop = cardBackdrop,
-                shape = CircleShape,
-                tint = Color.Black.copy(alpha = 0.38f),
-                pressScale = 1.10f,
-                lensRefraction = 5.dp,
-                lensAmount = 10.dp,
-                shadowElevation = 0.dp,
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(Space.s),
-                onClickLabel = if (liked) "取消点赞" else "点赞",
+            if (images.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = Space.s),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    repeat(images.size) { index ->
+                        val active = index == pagerState.currentPage
+                        Box(
+                            Modifier
+                                .size(if (active) 6.dp else 5.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (active) Color.White
+                                    else Color.White.copy(alpha = 0.45f)
+                                )
+                        )
+                    }
+                }
+            }
+        }
+
+        // ---------- 交互行 ----------
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = Space.m, vertical = Space.s),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(Space.l)
+        ) {
+            FeedActionIcon(
+                icon = if (liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                tint = if (liked) AppColor.danger else AppColor.textSecondary,
+                count = likeCount,
+                description = if (liked) "取消点赞" else "点赞",
                 onClick = {
                     if (!likeBusy && UserManager.isLoggedIn) {
                         likeBusy = true
@@ -640,71 +851,99 @@ private fun FeedPostCard(
                                 liked = res.liked
                                 likeCount = res.like_count
                             } catch (_: Exception) {
-                                // 失败保持原状，不弹 Toast 打断浏览
+                                // 失败保持原状
                             } finally {
                                 likeBusy = false
                             }
                         }
                     }
                 }
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = Space.s, vertical = Space.xs + 1.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = if (liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                        contentDescription = if (liked) "取消点赞" else "点赞",
-                        tint = if (liked) AppColor.danger else Color.White,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Spacer(Modifier.width(Space.xxs + 1.dp))
-                    Text(text = likeCount.toString(), color = Color.White, fontSize = FontSize.caption)
-                }
-            }
-        }
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = Space.m, vertical = Space.s + 1.dp)
-        ) {
-            Text(
-                text = post.description.ifBlank { post.ai_caption }.ifBlank { "无题" },
-                color = AppColor.textPrimary,
-                fontSize = FontSize.bodyLarge,
-                fontWeight = FontWeight.Medium,
-                maxLines = 2,
-                lineHeight = 21.sp
             )
-            Spacer(Modifier.height(Space.s))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                AsyncImage(
-                    model = ApiClient.resolveImageUrl(post.avatar_url),
-                    contentDescription = post.username,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(AppColor.surfaceRaised)
-                )
-                Spacer(Modifier.width(Space.xs + 3.dp))
-                Text(
-                    text = post.username,
-                    color = AppColor.textMuted,
-                    fontSize = FontSize.label,
-                    maxLines = 1,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = "评 ${post.comment_count}",
-                    color = AppColor.textDisabled,
-                    fontSize = FontSize.caption
-                )
-            }
+            FeedActionIcon(
+                icon = Icons.Rounded.ChatBubbleOutline,
+                tint = AppColor.textSecondary,
+                count = post.comment_count,
+                description = "评论"
+            )
+            FeedActionIcon(
+                icon = Icons.Rounded.Repeat,
+                tint = AppColor.textSecondary,
+                count = null,
+                description = "转发"
+            )
+            Spacer(Modifier.weight(1f))
+            FeedActionIcon(
+                icon = if (post.favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                tint = if (post.favorited) AppColor.accent else AppColor.textSecondary,
+                count = null,
+                description = "收藏"
+            )
+        }
+    }
+}
+
+/** 底部交互图标：图标 + 计数（count 为 null 时只画图标） */
+@Composable
+private fun FeedActionIcon(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    tint: Color,
+    count: Int?,
+    description: String,
+    onClick: (() -> Unit)? = null
+) {
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .then(
+                if (onClick != null) Modifier.clickable(onClick = onClick)
+                else Modifier
+            )
+            .padding(vertical = Space.xxs, horizontal = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = description,
+            tint = tint,
+            modifier = Modifier.size(19.dp)
+        )
+        if (count != null && count > 0) {
+            Spacer(Modifier.width(5.dp))
+            Text(
+                text = formatCount(count),
+                color = AppColor.textMuted,
+                fontSize = FontSize.caption
+            )
+        }
+    }
+}
+
+private fun formatCount(value: Int): String = when {
+    value >= 10000 -> String.format("%.1fw", value / 10000f)
+    value >= 1000 -> String.format("%.1fk", value / 1000f)
+    else -> value.toString()
+}
+
+/** created_at（后端本地时间字符串）→ 相对时间 */
+@Composable
+private fun rememberRelativeTime(raw: String): String {
+    val now = remember(raw) { System.currentTimeMillis() }
+    return remember(raw, now) {
+        if (raw.isBlank()) return@remember ""
+        val patterns = listOf("yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss")
+        val parsed = patterns.firstNotNullOfOrNull { pattern ->
+            runCatching {
+                java.text.SimpleDateFormat(pattern, java.util.Locale.getDefault()).parse(raw)
+            }.getOrNull()
+        } ?: return@remember raw.take(10)
+
+        val diff = now - parsed.time
+        when {
+            diff < 60_000L -> "刚刚"
+            diff < 3_600_000L -> "${diff / 60_000L} 分钟前"
+            diff < 86_400_000L -> "${diff / 3_600_000L} 小时前"
+            diff < 7 * 86_400_000L -> "${diff / 86_400_000L} 天前"
+            else -> raw.take(10)
         }
     }
 }
