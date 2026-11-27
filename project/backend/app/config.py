@@ -54,3 +54,15 @@ LLM_DISABLE_REASONING = os.getenv("LLM_DISABLE_REASONING", "true").lower() == "t
 LLM_ENABLED = bool(LLM_BASE_URL and LLM_API_KEY) and os.getenv(
     "LLM_ENABLED", "true"
 ).lower() != "false"
+
+# ==================== 图片生成 / 修图（火山方舟 AgentPlan · Seedream 5.0）====================
+# 注意：AgentPlan 套餐走独立路径 /api/plan/v3，不是后付费的 /api/v3；
+# 拿套餐 Key 去请求 /api/v3 会一律返回 401 AuthenticationError。
+ARK_PLAN_BASE = os.getenv("ARK_PLAN_BASE", "https://ark.cn-beijing.volces.com/api/plan/v3").rstrip("/")
+ARK_API_KEY = os.getenv("ARK_API_KEY", "")
+# 模型 ID 用连字符写法（官方 skill 的规范形式）
+ARK_IMAGE_MODEL = os.getenv("ARK_IMAGE_MODEL", "doubao-seedream-5-0-flash")
+ARK_IMAGE_MODEL_PRO = os.getenv("ARK_IMAGE_MODEL_PRO", "doubao-seedream-5-0-pro")
+# Pro 出 2K 图实测要 70 秒以上，超时给足
+ARK_IMAGE_TIMEOUT = int(os.getenv("ARK_IMAGE_TIMEOUT", "300"))
+ARK_ENABLED = bool(ARK_API_KEY)

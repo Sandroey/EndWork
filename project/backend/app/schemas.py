@@ -316,3 +316,72 @@ class AestheticResponse(BaseModel):
     provider: str = "local"
     cached: bool = False
     duration_ms: int = 0
+
+
+# ==================== 生图 / 修图（AgentPlan · Seedream 5.0）====================
+
+class AiGenerateRequest(BaseModel):
+    """生图：只给提示词。"""
+
+    prompt: str = Field(..., min_length=1, max_length=2000)
+    model: str = "auto"  # auto / flash / pro / 完整模型 ID
+    size: str = "2k"  # 2k / 1.5k / 1024x1024 等，按模型 limits 校验
+    watermark: bool = False
+    output_format: str = "jpeg"  # jpeg / png
+
+
+class AiEditRequest(BaseModel):
+    """修图：以已有上传图为参考图，传图即图生图。"""
+
+    image_url: str = Field(..., min_length=1)
+    prompt: str = Field(..., min_length=1, max_length=2000)
+    model: str = "auto"
+    size: str = "2k"
+    watermark: bool = False
+    output_format: str = "jpeg"
+    background: str | None = None  # opaque / transparent
+    layer_decomposition: bool | None = None  # 图层拆分
+    extra_reference_urls: list[str] = Field(default_factory=list)  # 额外参考图，最多合计 10 张
+    optimize_prompt_mode: str | None = None  # standard / fast（fast 仅 Pro）
+
+
+class AiImageResult(BaseModel):
+    """生图 / 修图统一返回。"""
+
+    output_url: str = ""
+    thumbnail_url: str = ""
+    width: int = 0
+    height: int = 0
+    process_id: int = 0
+    provider: str = ""
+    model: str = ""
+    duration_ms: int = 0
+    usage: dict = Field(default_factory=dict)
+    reference_count: int = 0
+
+
+class AgentEditRequest(BaseModel):
+    """自然语言编辑：一句话说清要改什么。"""
+
+    image_url: str = Field(..., min_length=1)
+    instruction: str = Field(..., min_length=1, max_length=1000)
+    model: str = "auto"
+
+
+class AgentEditResponse(BaseModel):
+    """自然语言编辑结果，含规划过程与画风检测结果。"""
+
+    action: str = ""  # grade / erase / add / recolor
+    reply: str = ""
+    plan: dict = Field(default_factory=dict)
+    output_url: str = ""
+    thumbnail_url: str = ""
+    width: int = 0
+    height: int = 0
+    process_id: int = 0
+    provider: str = ""
+    model: str = ""
+    duration_ms: int = 0
+    notes: list[str] = Field(default_factory=list)
+    style_check: dict = Field(default_factory=dict)
+    retried: bool = False

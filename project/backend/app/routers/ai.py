@@ -36,9 +36,20 @@ from app.schemas import (  # noqa: F811 —— 教练相关 schema
     CoachRequest,
     CoachResponse,
 )
+from app.schemas import (  # noqa: F811 —— 生图 / 修图
+    AiEditRequest,
+    AiGenerateRequest,
+    AiImageResult,
+)
+from app.schemas import (  # noqa: F811 —— 自然语言编辑
+    AgentEditRequest,
+    AgentEditResponse,
+)
+from app.services import agent_edit
 from app.services import coach as coach_service
+from app.services import genimg
 from app.services import llm
-from app.services.images import store_image
+from app.services.images import save_bytes, store_image
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
 
@@ -146,6 +157,187 @@ def enhance(
         process_id=record.id,
         provider="local-pillow",
         notes=notes,
+    )
+
+
+def _persist_generated(
+    raw: bytes,
+    result: dict,
+    *,
+    user: User,
+    db: Session,
+    process_type: str,
+    input_url: str,
+    params: dict,
+) -> AiImageResult:
+    try:
+        stored = save_bytes(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail=f"生成结果无法解析: {exc}") from exc
+
+    record = AiProcessRecord(
+        user_id=user.id,
+        process_type=process_type,
+        input_url=input_url,
+        output_url=stored.url,
+        params={**params, "usage": result.get("usage") or {}},
+        api_provider=result["model"],
+        status="success",
+        duration_ms=result["elapsed_ms"],
+    )
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+
+    return AiImageResult(
+        output_url=stored.url,
+        thumbnail_url=stored.thumbnail_url,
+        width=stored.width,
+        height=stored.height,
+        process_id=record.id,
+        provider="volcengine-agentplan",
+        model=result["model"],
+        duration_ms=result["elapsed_ms"],
+        usage=result.get("usage") or {},
+        reference_count=result.get("reference_count", 0),
+    )
+
+
+@router.post("/generate", response_model=AiImageResult)
+def generate_image(
+    body: AiGenerateRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """生图：文本提示词 → 新图（火山方舟 AgentPlan · Seedream 5.0）。"""
+    if not genimg.is_available():
+        raise HTTPException(status_code=503, detail="图片生成未配置：.env 里缺少 ARK_API_KEY")
+
+    try:
+        result = genimg.generate(
+            body.prompt,
+            model=body.model,
+            size=body.size,
+            watermark=body.watermark,
+            output_format=body.output_format,
+        )
+    except genimg.GenImgUnavailable as exc:
+        raise HTTPException(status_code=502, detail=f"生图失败: {exc}") from exc
+
+    return _persist_generated(
+        result["raw"], result,
+        user=user, db=db, process_type="generate", input_url="",
+        params={
+            "prompt": body.prompt,
+            "model": result["model"],
+            "size": body.size,
+            "watermark": body.watermark,
+        },
+    )
+
+
+@router.post("/edit", response_model=AiImageResult)
+def edit_image(
+    body: AiEditRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """修图：以已上传图为参考图做图生图（换背景 / 改风格 / 局部编辑 / 拆图层）。"""
+    if not genimg.is_available():
+        raise HTTPException(status_code=503, detail="图片编辑未配置：.env 里缺少 ARK_API_KEY")
+    if len(body.extra_reference_urls) > 9:
+        raise HTTPException(status_code=400, detail="参考图最多 10 张（含主图）")
+
+    try:
+        result = genimg.generate(
+            body.prompt,
+            model=body.model,
+            size=body.size,
+            image_url=body.image_url,
+            extra_reference_urls=body.extra_reference_urls,
+            watermark=body.watermark,
+            output_format=body.output_format,
+            background=body.background,
+            layer_decomposition=body.layer_decomposition,
+            optimize_prompt_mode=body.optimize_prompt_mode,
+        )
+    except genimg.GenImgUnavailable as exc:
+        raise HTTPException(status_code=502, detail=f"修图失败: {exc}") from exc
+
+    return _persist_generated(
+        result["raw"], result,
+        user=user, db=db, process_type="edit", input_url=body.image_url,
+        params={
+            "prompt": body.prompt,
+            "model": result["model"],
+            "size": body.size,
+            "background": body.background,
+            "layer_decomposition": body.layer_decomposition,
+            "reference_count": result.get("reference_count", 0),
+        },
+    )
+
+
+@router.post("/agent/edit", response_model=AgentEditResponse)
+def agent_edit_endpoint(
+    body: AgentEditRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """一句话自然语言 → agent 规划 → 调色或内容编辑。
+
+    红线：只改内容和色调，任何改变画风的请求都会被拒绝（422），
+    生成结果还会过一遍风格漂移检测，漂了就丢弃、不落盘。
+    """
+    try:
+        result = agent_edit.run(body.instruction, body.image_url, model=body.model)
+    except agent_edit.AgentEditError as exc:
+        status = {"not_found": 404, "invalid": 400, "reject": 422, "drift": 422}.get(exc.code, 502)
+        raise HTTPException(
+            status_code=status,
+            detail={"message": str(exc), "code": exc.code, "plan": exc.plan, **exc.detail},
+        ) from exc
+    except genimg.GenImgUnavailable as exc:
+        raise HTTPException(status_code=502, detail=f"图像编辑失败: {exc}") from exc
+
+    stored = save_bytes(result["raw"])
+    plan = result["plan"]
+
+    record = AiProcessRecord(
+        user_id=user.id,
+        process_type=result["process_type"],
+        input_url=result["input_url"],
+        output_url=stored.url,
+        params={
+            "instruction": body.instruction,
+            "plan": plan,
+            "notes": result["notes"],
+            "style_check": result["style_check"],
+            "retried": result["retried"],
+        },
+        api_provider=result["provider"],
+        status="success",
+        duration_ms=result["duration_ms"],
+    )
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+
+    return AgentEditResponse(
+        action=plan["action"],
+        reply=plan.get("reply", ""),
+        plan=plan,
+        output_url=stored.url,
+        thumbnail_url=stored.thumbnail_url,
+        width=stored.width,
+        height=stored.height,
+        process_id=record.id,
+        provider=result["provider"],
+        model=result["model"],
+        duration_ms=result["duration_ms"],
+        notes=result["notes"],
+        style_check=result["style_check"],
+        retried=result["retried"],
     )
 
 
