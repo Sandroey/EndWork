@@ -14,6 +14,24 @@ from sqlalchemy.orm import Session, joinedload
 from app.models import Comment, Favorite, Follow, Like, Post, User
 from app.schemas import PostItem
 
+#: 一条作品最多 9 张图（发布校验与读取兜底共用这一个数）
+MAX_IMAGES = 9
+
+
+def image_urls(post: Post) -> list[str]:
+    """一条作品的图片列表（有序）。
+
+    旧数据的图只有 posts.image_url 一列，post_images 里没有行，这里兜底成单图，
+    所以不需要为了兼容旧帖去跑数据迁移也能正常显示。
+    """
+    urls = [img.url for img in post.images if img.url]
+    if not urls:
+        urls = [post.image_url] if post.image_url else []
+    # AI 处理图是"同一张的成品版"，挂在最后一张：没有独立多图时它就是第二页
+    if post.processed_url and post.processed_url not in urls and len(urls) < MAX_IMAGES:
+        urls.append(post.processed_url)
+    return urls
+
 
 @dataclass
 class Counts:
@@ -34,7 +52,7 @@ def post_query(db: Session, include_unapproved: bool = False):
     """
     query = (
         db.query(Post)
-        .options(joinedload(Post.author))
+        .options(joinedload(Post.author), joinedload(Post.images))
         .filter(Post.deleted_at.is_(None))
     )
     if not include_unapproved:
@@ -97,15 +115,17 @@ def batch_counts(db: Session, posts: list[Post], viewer: User | None) -> Counts:
 
 def to_item(post: Post, counts: Counts) -> PostItem:
     author = post.author
+    urls = image_urls(post)
     return PostItem(
         id=post.id,
         user_id=post.user_id,
         num=post.num,
         username=author.username if author else "已注销用户",
         avatar_url=author.avatar_url if author else "",
-        image_url=post.image_url,
-        thumbnail_url=post.thumbnail_url or post.image_url,
+        image_url=urls[0] if urls else "",
+        thumbnail_url=post.thumbnail_url or (urls[0] if urls else ""),
         processed_url=post.processed_url or "",
+        images=urls,
         location_name=post.location_name or "",
         latitude=post.latitude or 0.0,
         longitude=post.longitude or 0.0,

@@ -110,6 +110,28 @@ class Post(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_now)
 
     author: Mapped["User"] = relationship(back_populates="posts")
+    images: Mapped[list["PostImage"]] = relationship(
+        back_populates="post",
+        cascade="all, delete-orphan",
+        order_by="PostImage.sort_order",
+    )
+
+
+class PostImage(Base):
+    """一条作品的多张图（1~9 张）。posts.image_url 保留第一张，兼容旧读法。"""
+
+    __tablename__ = "post_images"
+    __table_args__ = (Index("idx_post_sort", "post_id", "sort_order"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    post_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("posts.id", ondelete="CASCADE"), nullable=False
+    )
+    url: Mapped[str] = mapped_column(String(512), nullable=False)
+    thumbnail_url: Mapped[str] = mapped_column(String(512), default="")
+    sort_order: Mapped[int] = mapped_column(Integer, default=0)
+
+    post: Mapped["Post"] = relationship(back_populates="images")
 
 
 class Like(Base):

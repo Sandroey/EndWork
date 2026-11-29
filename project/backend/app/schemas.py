@@ -37,11 +37,12 @@ class CommentRequest(BaseModel):
 class PostCreateRequest(BaseModel):
     """发布作品。
 
-    image_url 必须是 /api/upload 返回的服务端地址；
-    thumbnail_url 留空时服务端会尝试从 image_url 推导（xxx_t.jpg）。
+    image_urls 是 1~9 张图的服务端地址（/api/upload 的返回值），按顺序入库。
+    image_url / thumbnail_url 只为旧客户端保留：只传 image_url 时等同于单图发布。
     """
 
-    image_url: str
+    image_urls: list[str] = []
+    image_url: str = ""
     thumbnail_url: str = ""
     processed_url: str = ""
     ai_caption: str = ""
@@ -148,6 +149,8 @@ class PostItem(BaseModel):
     image_url: str = ""
     thumbnail_url: str = ""
     processed_url: str = ""
+    # 多图（1~9 张），按顺序返回；image_url 始终等于第一张
+    images: list[str] = []
     location_name: str = ""
     latitude: float = 0.0
     longitude: float = 0.0

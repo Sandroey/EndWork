@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.auth import get_current_user, get_optional_user
 from app.database import get_db
-from app.models import Comment, Favorite, Follow, Like, Post, User
+from app.models import Comment, Favorite, Follow, Like, Post, PostImage, User
 from app.schemas import (
     CommentItem,
     CommentRequest,
@@ -32,7 +32,7 @@ from app.schemas import (
     ReviewRequest,
     ReviewResponse,
 )
-from app.services.post_service import count_likes, post_query, to_items
+from app.services.post_service import MAX_IMAGES, count_likes, post_query, to_items
 from app.config import REVIEW_TOKEN
 from app.services.images import remove_stored
 from app.services.review import apply_review, manual_review
@@ -192,13 +192,22 @@ def create_post(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    if not body.image_url or body.image_url.startswith("content://"):
+    # 新客户端传 image_urls（1~9 张）；旧客户端只传 image_url，等同单图
+    urls = [u.strip() for u in body.image_urls if u and u.strip()]
+    if not urls and body.image_url.strip():
+        urls = [body.image_url.strip()]
+    if not urls:
+        raise HTTPException(status_code=400, detail="至少需要 1 张图片")
+    if len(urls) > MAX_IMAGES:
+        raise HTTPException(status_code=400, detail=f"最多只能选 {MAX_IMAGES} 张图片")
+    if any(u.startswith("content://") for u in urls):
         raise HTTPException(
             status_code=400,
-            detail="image_url 必须是 /api/upload 返回的服务端地址，不能是本地 content:// URI",
+            detail="图片必须是 /api/upload 返回的服务端地址，不能是本地 content:// URI",
         )
 
-    thumbnail = body.thumbnail_url or _guess_thumbnail(body.image_url)
+    first_url = urls[0]
+    thumbnail = body.thumbnail_url or _guess_thumbnail(first_url)
 
     # num 有 UNIQUE(user_id, num) 约束，并发时可能撞号，重试即可
     last_error: Exception | None = None
@@ -209,7 +218,7 @@ def create_post(
         post = Post(
             user_id=user.id,
             num=max_num + 1,
-            image_url=body.image_url,
+            image_url=first_url,
             thumbnail_url=thumbnail,
             processed_url=body.processed_url,
             ai_caption=body.ai_caption,
@@ -235,6 +244,10 @@ def create_post(
             gps_accuracy=body.gps_accuracy or None,
             taken_at=datetime.now(),
         )
+        post.images = [
+            PostImage(url=u, thumbnail_url=_guess_thumbnail(u), sort_order=i)
+            for i, u in enumerate(urls)
+        ]
         db.add(post)
         try:
             db.commit()

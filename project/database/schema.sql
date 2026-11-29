@@ -100,6 +100,21 @@ CREATE TABLE IF NOT EXISTS posts (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- ------------------------------------------------------------
+-- 2.1 作品图片表（一条作品 1~9 张，按 sort_order 排序）
+--     posts.image_url 仍保留第一张，旧读法（列表/地图/缩略图）不用改
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS post_images (
+    id            BIGINT       NOT NULL AUTO_INCREMENT,
+    post_id       BIGINT       NOT NULL,
+    url           VARCHAR(512) NOT NULL,
+    thumbnail_url VARCHAR(512) DEFAULT '',
+    sort_order    INT          NOT NULL DEFAULT 0 COMMENT '第几张，从 0 开始',
+    PRIMARY KEY (id),
+    KEY idx_post_sort (post_id, sort_order),
+    CONSTRAINT fk_post_images_post FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ------------------------------------------------------------
 -- 3. 点赞表
 -- ------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS likes (
