@@ -109,6 +109,14 @@
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:screenOrientation="unspecified" />
 
+        <!-- 点图放大：复用相册的缩放手势 -->
+        <activity
+            android:name=".screens.FeedPhotoViewerActivity"
+            android:exported="false"
+            android:theme="@style/Theme.MPfor200"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:screenOrientation="unspecified" />
+
 
         <!-- AI页面 -->
         <activity

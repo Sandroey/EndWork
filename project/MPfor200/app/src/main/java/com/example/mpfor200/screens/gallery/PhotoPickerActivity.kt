@@ -17,6 +17,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,6 +51,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,6 +59,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -88,25 +91,35 @@ import com.example.mpfor200.ui.theme.Space
 class PhotoPickerActivity : ComponentActivity() {
 
     companion object {
-        const val EXTRA_SELECTED_URI = "extra_selected_uri"
+        /** 最多可选 9 张 —— 和后端发布校验用的是同一个上限 */
+        const val MAX_SELECTION = 9
 
-        /** 启动选图页；结果通过 [EXTRA_SELECTED_URI] 返回 */
-        fun intent(context: android.content.Context): Intent =
+        const val EXTRA_SELECTED_URIS = "extra_selected_uris"
+        private const val EXTRA_MAX_COUNT = "extra_max_count"
+
+        /** 启动选图页；结果通过 [EXTRA_SELECTED_URIS] 返回（按选择顺序） */
+        fun intent(context: android.content.Context, maxCount: Int = MAX_SELECTION): Intent =
             Intent(context, PhotoPickerActivity::class.java)
+                .putExtra(EXTRA_MAX_COUNT, maxCount.coerceIn(1, MAX_SELECTION))
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        val activity = this
+        val maxCount = intent.getIntExtra(EXTRA_MAX_COUNT, MAX_SELECTION)
+            .coerceIn(1, MAX_SELECTION)
         setContent {
             NegativeSpaceTheme {
                 PhotoPickerScreen(
+                    maxCount = maxCount,
                     onCancel = { finish() },
-                    onConfirm = { uri ->
+                    onConfirm = { uris ->
                         setResult(
                             RESULT_OK,
-                            Intent().putExtra(EXTRA_SELECTED_URI, uri.toString())
+                            Intent().putStringArrayListExtra(
+                                EXTRA_SELECTED_URIS,
+                                ArrayList(uris.map { it.toString() })
+                            )
                         )
                         finish()
                     }
@@ -118,16 +131,19 @@ class PhotoPickerActivity : ComponentActivity() {
 
 @Composable
 private fun PhotoPickerScreen(
+    maxCount: Int = PhotoPickerActivity.MAX_SELECTION,
     onCancel: () -> Unit,
-    onConfirm: (Uri) -> Unit
+    onConfirm: (List<Uri>) -> Unit
 ) {
     val ctx = LocalContext.current
     var granted by remember { mutableStateOf(hasMediaPermission(ctx)) }
     var loading by remember { mutableStateOf(true) }
     var groups by remember { mutableStateOf(listOf<PhotoDayGroup>()) }
     var flat by remember { mutableStateOf(listOf<GalleryPhoto>()) }
-    var selectedIndex by remember { mutableIntStateOf(-1) }
+    // 选中顺序就是发布顺序：用户先点的那张排在前面
+    val selectedUris = remember { mutableStateListOf<String>() }
     var viewing by remember { mutableStateOf(false) }
+    var viewIndex by remember { mutableIntStateOf(0) }
     var reloadKey by remember { mutableIntStateOf(0) }
 
     val permLauncher = rememberLauncherForActivityResult(
@@ -153,7 +169,20 @@ private fun PhotoPickerScreen(
         loading = false
     }
 
-    val selected = flat.getOrNull(selectedIndex)
+    fun toggle(photo: GalleryPhoto) {
+        val key = photo.uri.toString()
+        if (selectedUris.contains(key)) {
+            selectedUris.remove(key)
+        } else if (selectedUris.size >= maxCount) {
+            android.widget.Toast.makeText(
+                ctx,
+                "最多选 $maxCount 张",
+                android.widget.Toast.LENGTH_SHORT
+            ).show()
+        } else {
+            selectedUris.add(key)
+        }
+    }
 
     Box(
         Modifier
@@ -187,28 +216,37 @@ private fun PhotoPickerScreen(
                     )
                 }
                 Spacer(Modifier.width(Space.s))
-                Text(
-                    text = "选择照片发布",
-                    color = AppColor.textPrimary,
-                    fontSize = 19.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                val enabled = selected != null
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "选择照片",
+                        color = AppColor.textPrimary,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "点图选择 · 长按看大图 · 最多 $maxCount 张",
+                        color = AppColor.textMuted,
+                        fontSize = 11.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                val enabled = selectedUris.isNotEmpty()
                 val btnAlpha by animateFloatAsState(if (enabled) 1f else 0.35f, label = "confirm_alpha")
                 Box(
                     Modifier
                         .clip(RoundedCornerShape(percent = 50))
                         .background(AppColor.accent.copy(alpha = btnAlpha))
                         .clickable(enabled = enabled) {
-                            selected?.let { onConfirm(it.uri) }
+                            val uris = selectedUris.map { Uri.parse(it) }
+                            if (uris.isNotEmpty()) onConfirm(uris)
                         }
                         .padding(horizontal = Space.l, vertical = 9.dp)
                 ) {
                     Text(
-                        text = if (selected == null) "发布" else "发布",
+                        text = if (enabled) "完成 ${selectedUris.size}" else "完成",
                         color = AppColor.accentOn.copy(alpha = btnAlpha),
                         fontSize = 14.sp,
                         fontWeight = FontWeight.Medium
@@ -230,14 +268,12 @@ private fun PhotoPickerScreen(
 
                 else -> PhotoGrid(
                     groups = groups,
-                    flat = flat,
-                    selected = selected,
-                    // 点一下就进大图浏览（同时记为选中）：
-                    // 用户的心智是「点开看看这张行不行」，看完返回时选中态自然保留
+                    selectedUris = selectedUris,
+                    onToggle = { toggle(it) },
                     onOpenViewer = { photo ->
                         val idx = flat.indexOfFirst { it.uri == photo.uri }
                         if (idx >= 0) {
-                            selectedIndex = idx
+                            viewIndex = idx
                             viewing = true
                         }
                     }
@@ -245,57 +281,80 @@ private fun PhotoPickerScreen(
             }
         }
 
-        // 已选提示条
+        // 已选提示条：缩略图按选择顺序排开，点一下从选择里去掉
         AnimatedVisibility(
-            visible = selected != null && !viewing,
+            visible = selectedUris.isNotEmpty() && !viewing,
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier.align(Alignment.BottomCenter)
         ) {
-            Row(
+            Column(
                 Modifier
                     .fillMaxWidth()
                     .background(AppColor.backgroundElevated)
                     .navigationBarsPadding()
-                    .padding(horizontal = Space.l, vertical = Space.m),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = Space.m, vertical = Space.m)
             ) {
-                AsyncImage(
-                    model = selected?.uri,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(RoundedCornerShape(Radius.s))
-                )
-                Spacer(Modifier.width(Space.m))
-                Column(Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = selected?.takenAtText().orEmpty(),
+                        text = "已选 ${selectedUris.size} / $maxCount",
                         color = AppColor.textPrimary,
-                        fontSize = 13.sp
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium
                     )
-                    val res = if (selected?.hasSize == true) {
-                        "${selected?.width} × ${selected?.height}"
-                    } else ""
+                    Spacer(Modifier.weight(1f))
                     Text(
-                        text = res.ifBlank { "已选择 1 张" },
+                        text = "清空",
                         color = AppColor.textMuted,
-                        fontSize = 11.sp
+                        fontSize = 12.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(percent = 50))
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { selectedUris.clear() }
+                            .padding(horizontal = Space.s, vertical = 4.dp)
                     )
                 }
-                Text(
-                    text = "查看大图",
-                    color = AppColor.accent,
-                    fontSize = 13.sp,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(percent = 50))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) { viewing = true }
-                        .padding(horizontal = Space.m, vertical = 6.dp)
-                )
+                Spacer(Modifier.height(Space.s))
+                androidx.compose.foundation.lazy.LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(Space.s)
+                ) {
+                    items(selectedUris.size) { i ->
+                        Box(
+                            Modifier
+                                .size(52.dp)
+                                .clip(RoundedCornerShape(Radius.s))
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { selectedUris.removeAt(i) }
+                        ) {
+                            AsyncImage(
+                                model = Uri.parse(selectedUris[i]),
+                                contentDescription = null,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(2.dp)
+                                    .size(16.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.55f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "×",
+                                    color = Color.White,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -307,7 +366,7 @@ private fun PhotoPickerScreen(
         ) {
             PhotoViewerScreen(
                 photos = flat,
-                initialIndex = selectedIndex.coerceAtLeast(0),
+                initialIndex = viewIndex.coerceAtLeast(0),
                 onClose = { viewing = false },
                 // 三个动作本轮只做 UI：先给出明确反馈，功能后续接
                 onEdit = { },
@@ -325,8 +384,8 @@ private fun PhotoPickerScreen(
 @Composable
 private fun PhotoGrid(
     groups: List<PhotoDayGroup>,
-    flat: List<GalleryPhoto>,
-    selected: GalleryPhoto?,
+    selectedUris: List<String>,
+    onToggle: (GalleryPhoto) -> Unit,
     onOpenViewer: (GalleryPhoto) -> Unit
 ) {
     LazyVerticalGrid(
@@ -355,11 +414,13 @@ private fun PhotoGrid(
                 key = { idx -> "p_${group.photos[idx].id}" }
             ) { idx ->
                 val photo = group.photos[idx]
-                val isSel = selected?.uri == photo.uri
+                // indexOf + 1 就是"第几张"，0 表示没选中
+                val order = selectedUris.indexOf(photo.uri.toString()) + 1
                 PhotoCell(
                     photo = photo,
-                    selected = isSel,
-                    onClick = { onOpenViewer(photo) }
+                    order = order,
+                    onClick = { onToggle(photo) },
+                    onLongClick = { onOpenViewer(photo) }
                 )
             }
         }
@@ -369,19 +430,23 @@ private fun PhotoGrid(
 @Composable
 private fun PhotoCell(
     photo: GalleryPhoto,
-    selected: Boolean,
-    onClick: () -> Unit
+    /** 选中顺序（1 起）；0 = 未选中 */
+    order: Int,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit
 ) {
+    val selected = order > 0
     Box(
         Modifier
             .aspectRatio(1f)
             .clip(RoundedCornerShape(4.dp))
             .background(AppColor.placeholder)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick
-            )
+            .pointerInput(photo.uri) {
+                detectTapGestures(
+                    onTap = { onClick() },
+                    onLongPress = { onLongClick() }
+                )
+            }
     ) {
         AsyncImage(
             model = photo.uri,
@@ -395,9 +460,7 @@ private fun PhotoCell(
                     .fillMaxSize()
                     .background(AppColor.accent.copy(alpha = 0.22f))
             )
-        }
-        // 选中角标
-        if (selected) {
+            // 选中角标：显示是第几张，保证发布顺序可见
             Box(
                 Modifier
                     .align(Alignment.TopEnd)
@@ -407,7 +470,12 @@ private fun PhotoCell(
                     .background(AppColor.accent),
                 contentAlignment = Alignment.Center
             ) {
-                Text("✓", color = AppColor.accentOn, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    text = order.toString(),
+                    color = AppColor.accentOn,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
             }
         }
     }

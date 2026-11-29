@@ -1,5 +1,6 @@
 package com.example.mpfor200.screens
 import android.app.Application
+import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import android.view.ViewGroup
@@ -124,6 +125,8 @@ import com.example.mpfor200.ui.components.ConnectingState
 import com.example.mpfor200.ui.components.EmptyState
 import com.example.mpfor200.ui.components.LineMapMark
 import com.example.mpfor200.tools.FollowManager
+import com.example.mpfor200.tools.FavoriteManager
+import com.example.mpfor200.LoginActivity
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.Motion
@@ -178,9 +181,7 @@ fun FeedScreen(
     // 顶栏固定离屏幕顶部 44dp：不跟随滚动/insets 变化，避免上下跳
     val topInset = 44.dp
     val bottomInset = innerPadding.calculateBottomPadding()
-    // 顶栏 / FAB 采样的内容层：只录列表内容，不录顶栏自己，避免自采样
-    val feedBackdrop = rememberLayerBackdrop()
-    // 本地页地图单独一层：顶部导航/按钮/卡片都从这层采样，才能有地图折射
+    // 本地页地图单独一层：地图上的玻璃按钮/卡片都从这层采样，才有地图折射
     val localBackdrop = rememberLayerBackdrop()
     val refreshToken = externalRefreshToken
 
@@ -225,11 +226,9 @@ fun FeedScreen(
                 label = "feed_section_transition",
                 modifier = Modifier
                     .fillMaxSize()
-                    .layerBackdrop(feedBackdrop)
-                    .padding(
-                        top = topInset + 3.dp,
-                        bottom = 18.dp
-                    )
+                    // 顶部留白只由列表的 contentPadding 负责（gridTopPadding），
+                    // 这里再加一次 topInset 会让第一张卡片离顶栏多空出 47dp
+                    .padding(bottom = 18.dp)
             ) { section ->
                 saveableStateHolder.SaveableStateProvider(key = "feed_${section.name}") {
                     when (section) {
@@ -261,7 +260,6 @@ fun FeedScreen(
                     .zIndex(6f)
             ) {
                 CompactFeedTopBar(
-                    backdrop = if (selectedSection == FeedSection.LOCAL) localBackdrop else feedBackdrop,
                     hidden = navCompact,
                     statusInset = topInset,
                     // 左侧「导航」图标：暂无抽屉，沿用原来的悬浮 AI 面板入口，避免变成死按钮
@@ -295,14 +293,13 @@ private val TopBarRowHeight = 58.dp
 private val SectionCapsuleHeight = 38.dp
 
 /**
- * 顶栏：整条高斯模糊玻璃 + 左菜单 / 中线地图 / 右搜索，下方一行分区胶囊。
+ * 顶栏：纯色实心条 + 底部投影。左菜单 / 中线地图 / 右搜索。
  *
  * 上滑（内容往上滚、正在往下看）整条向上收起，下滑时重新落下。
- * 中线地图是静态绘制，点击先留空（后续接「跳转地图页」）。
+ * 中线地图是静态绘制，点击切到「本地」地图页。
  */
 @Composable
 private fun CompactFeedTopBar(
-    backdrop: LayerBackdrop,
     hidden: Boolean,
     statusInset: Dp,
     onMenuClick: () -> Unit,
@@ -331,19 +328,32 @@ private fun CompactFeedTopBar(
                 alpha = reveal
             }
     ) {
-        // 纯磨砂：只做高斯模糊，不加透镜折射（折射会让整块看起来像叠了两层玻璃）
-        // 形状是直角矩形，和参考图一致
-        LiquidGlassSurface(
-            backdrop = backdrop,
-            shape = RoundedCornerShape(0.dp),
-            tint = if (dark) Color(0xFF121214).copy(alpha = 0.52f) else Color.White.copy(alpha = 0.56f),
-            blurRadius = 22.dp,
-            chromaticAberration = false,
-            lensRefraction = 0.dp,
-            lensAmount = 0.dp,
-            shadowElevation = 0.dp,
-            modifier = Modifier.fillMaxSize()
-        ) {}
+        // 不透明实色：滚动的内容从条下面穿过去被整块挡住
+        val barColor = if (dark) Color(0xFF121216) else Color.White
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(barColor)
+        )
+
+        // 底部投影：紧贴条的下边缘向下渐隐。
+        // 不用 Modifier.shadow —— 直角边缘上 Compose 的 elevation 阴影只有 4 级灰差，
+        // 实机上几乎看不出来；渐变带能精确控制浓度和长度。
+        val shadowHeight = 12.dp
+        Box(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .height(shadowHeight)
+                .offset(y = shadowHeight)
+                .background(
+                    Brush.verticalGradient(
+                        0f to Color.Black.copy(alpha = if (dark) 0.60f else 0.16f),
+                        0.5f to Color.Black.copy(alpha = if (dark) 0.20f else 0.05f),
+                        1f to Color.Transparent
+                    )
+                )
+        )
 
         Column(Modifier.fillMaxSize().statusBarsPadding()) {
             Box(
@@ -389,23 +399,6 @@ private fun CompactFeedTopBar(
                 )
             }
         }
-
-        // 底边向下渐隐：玻璃条和内容之间是渐变过渡而不是硬边，
-        // 顶栏滑下来/收上去时跟着一起淡入淡出
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(56.dp)
-                .offset(y = 46.dp)
-                .background(
-                    Brush.verticalGradient(
-                        0f to (if (dark) Color(0xFF121214) else Color.White).copy(alpha = 0.26f),
-                        0.55f to (if (dark) Color(0xFF121214) else Color.White).copy(alpha = 0.09f),
-                        1f to Color.Transparent
-                    )
-                )
-        )
     }
 }
 
@@ -645,14 +638,15 @@ private fun FollowingFeed(
 }
 
 /**
- * 社区流卡片：头像+关注徽标 / 用户名+发布时间 / 定位 · 多图分页 · 四项交互 · 文案。
+ * 社区流卡片：头像+关注徽标 / 用户名+发布时间 / 定位 · 文案 · 露边轮播 · 四项交互。
  *
- * 交互现状（按需求「先用数据库数据、暂不做功能」）：
- *   · 点赞：沿用原有接口，可用；
- *   · 评论 / 转发 / 收藏：只展示图标与计数，点击暂不响应；
- *   · 图片可左右滑动，点击进详情；
- *   · 右上角定位图标：预留跳转地图，暂不响应；
- *   · 头像右下角加号：已关注则不显示，点击走现有 FollowManager。
+ * 交互：
+ *   · 图片：右侧露出下一张，横滑翻页；点图进全屏看图（缩放/下滑退出）；
+ *   · 卡片其余区域（含评论图标）：进帖子详情；
+ *   · 点赞 / 收藏：走接口并回写本地状态，未登录先跳登录；
+ *   · 关注徽标：已关注则不显示，点击走 FollowManager；
+ *   · 转发：暂无接口，只展示图标（预留）；
+ *   · 右上角定位图标：预留跳转地图，暂不响应。
  */
 @Composable
 private fun FeedPostCard(
@@ -666,24 +660,37 @@ private fun FeedPostCard(
         mutableStateOf(post.followed || FollowManager.isFollowed(post.user_id))
     }
     var followBusy by remember(post.id) { mutableStateOf(false) }
+    var favorited by remember(post.id, post.favorited) {
+        mutableStateOf(post.favorited || FavoriteManager.isFavorited(post.id))
+    }
+    var favoriteBusy by remember(post.id) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-    val cardBackdrop = rememberLayerBackdrop()
+    val context = LocalContext.current
 
-    // 多图：原图 + AI 处理图（去重、跳过空值）；都没有时退回缩略图
-    val images = remember(post.id, post.image_url, post.processed_url, post.thumbnail_url) {
-        listOf(post.image_url, post.processed_url, post.thumbnail_url)
-            .filter { it.isNotBlank() }
-            .distinct()
-            .ifEmpty { listOf("") }
+    // 多图：后端按顺序返回 images（1~9 张），单图老数据兜底成 [image_url]
+    val images = remember(post.id, post.images, post.image_url, post.thumbnail_url) {
+        post.images.filter { it.isNotBlank() }
+            .ifEmpty { listOf(post.image_url.ifBlank { post.thumbnail_url }) }
     }
     val pagerState = rememberPagerState(pageCount = { images.size })
     val dark = AppColor.isDark
+    // 只有一张图就铺满；多图才留出右侧的露边，否则单图右边会空一条
+    val peekPadding = if (images.size > 1) 48.dp else 0.dp
+
+    /** 没登录时统一走登录页：点赞/收藏/关注都依赖 token，静默失败最难排查 */
+    fun requireLogin(): Boolean {
+        if (UserManager.isLoggedIn) return true
+        context.startActivity(Intent(context, LoginActivity::class.java))
+        return false
+    }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(Radius.l))
             .background(AppColor.surface)
+            // 点卡片空白处进详情；图片、头像徽标、交互图标各自消费自己的点击
+            .clickable(onClick = onClick)
     ) {
         // ---------- 头部 ----------
         Row(
@@ -703,7 +710,7 @@ private fun FeedPostCard(
                         .clip(CircleShape)
                         .background(AppColor.surfaceRaised)
                 )
-                if (!followed) {
+                if (!followed && post.user_id != UserManager.userId) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
@@ -712,7 +719,8 @@ private fun FeedPostCard(
                             .clip(CircleShape)
                             .background(AppColor.accent)
                             .border(1.5.dp, AppColor.surface, CircleShape)
-                            .clickable(enabled = !followBusy && UserManager.isLoggedIn) {
+                            .clickable(enabled = !followBusy) {
+                                if (!requireLogin()) return@clickable
                                 followBusy = true
                                 scope.launch {
                                     followed = FollowManager.toggle(post.user_id)
@@ -781,18 +789,21 @@ private fun FeedPostCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(start = Space.m, end = Space.m, bottom = Space.s)
-                    .clickable(onClick = onClick)
             )
         }
 
-        // ---------- 图片：可左右滑，点击进详情 ----------
+        // ---------- 图片：露边轮播（右侧露出下一张），点图放大 ----------
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(300.dp)
+                .padding(horizontal = Space.m)
+                .height(340.dp)
         ) {
             HorizontalPager(
                 state = pagerState,
+                // 一页占满可视宽度减去 peekPadding，下一张就从右边露出约 40dp（扣掉间距）
+                contentPadding = PaddingValues(end = peekPadding),
+                pageSpacing = Space.s,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
                 AsyncImage(
@@ -801,31 +812,17 @@ private fun FeedPostCard(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxSize()
-                        .clickable(onClick = onClick)
-                        .layerBackdrop(cardBackdrop)
-                )
-            }
-
-            if (images.size > 1) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(bottom = Space.s),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    repeat(images.size) { index ->
-                        val active = index == pagerState.currentPage
-                        Box(
-                            Modifier
-                                .size(if (active) 6.dp else 5.dp)
-                                .clip(CircleShape)
-                                .background(
-                                    if (active) Color.White
-                                    else Color.White.copy(alpha = 0.45f)
+                        .clip(RoundedCornerShape(Radius.m))
+                        .clickable {
+                            context.startActivity(
+                                FeedPhotoViewerActivity.intent(
+                                    context,
+                                    images.map { ApiClient.resolveImageUrl(it) },
+                                    page
                                 )
-                        )
-                    }
-                }
+                            )
+                        }
+                )
             }
         }
 
@@ -843,27 +840,29 @@ private fun FeedPostCard(
                 count = likeCount,
                 description = if (liked) "取消点赞" else "点赞",
                 onClick = {
-                    if (!likeBusy && UserManager.isLoggedIn) {
-                        likeBusy = true
-                        scope.launch {
-                            try {
-                                val res = ApiClient.api.toggleLike(postId = post.id)
-                                liked = res.liked
-                                likeCount = res.like_count
-                            } catch (_: Exception) {
-                                // 失败保持原状
-                            } finally {
-                                likeBusy = false
-                            }
+                    if (likeBusy) return@FeedActionIcon
+                    if (!requireLogin()) return@FeedActionIcon
+                    likeBusy = true
+                    scope.launch {
+                        try {
+                            val res = ApiClient.api.toggleLike(postId = post.id)
+                            liked = res.liked
+                            likeCount = res.like_count
+                        } catch (_: Exception) {
+                            // 失败保持原状，不假造计数
+                        } finally {
+                            likeBusy = false
                         }
                     }
                 }
             )
+            // 评论没有单独的浮层，进详情页看列表并发言
             FeedActionIcon(
                 icon = Icons.Rounded.ChatBubbleOutline,
                 tint = AppColor.textSecondary,
                 count = post.comment_count,
-                description = "评论"
+                description = "评论",
+                onClick = onClick
             )
             FeedActionIcon(
                 icon = Icons.Rounded.Repeat,
@@ -873,10 +872,19 @@ private fun FeedPostCard(
             )
             Spacer(Modifier.weight(1f))
             FeedActionIcon(
-                icon = if (post.favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                tint = if (post.favorited) AppColor.accent else AppColor.textSecondary,
+                icon = if (favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                tint = if (favorited) AppColor.accent else AppColor.textSecondary,
                 count = null,
-                description = "收藏"
+                description = if (favorited) "取消收藏" else "收藏",
+                onClick = {
+                    if (favoriteBusy) return@FeedActionIcon
+                    if (!requireLogin()) return@FeedActionIcon
+                    favoriteBusy = true
+                    scope.launch {
+                        favorited = FavoriteManager.toggle(post.id)
+                        favoriteBusy = false
+                    }
+                }
             )
         }
     }
@@ -1664,118 +1672,6 @@ private fun SearchPlaceCard(place: String) {
         Column {
             Text(place, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
             Text("地点", color = Color.White.copy(alpha = 0.4f), fontSize = 11.sp)
-        }
-    }
-}
-
-@Composable
-internal fun FeedAiScreen(onBack: () -> Unit) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var message by rememberSaveable { mutableStateOf("") }
-    var messages by rememberSaveable { mutableStateOf(listOf("欢迎使用Negative Space AI", "你可以描述想要生成的图片风格、场景")) }
-    var sending by remember { mutableStateOf(false) }
-    Column(
-        modifier = Modifier.fillMaxSize().background(Color(0xFF050505)).statusBarsPadding()
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.Rounded.ArrowBack, contentDescription = "返回", tint = Color.White)
-            }
-            Column(modifier = Modifier.padding(start = 4.dp)) {
-                Text("AI创作", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                Text("NEGATIVE SPACE AI", color = Color.White.copy(alpha = 0.38f), fontSize = 9.sp)
-            }
-        }
-        LazyColumn(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 18.dp, vertical = 18.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            items(messages.size) { index ->
-                val text = messages[index]
-                val isUser = index >= 2 && index % 2 == 0
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .widthIn(max = 300.dp)
-                            .clip(RoundedCornerShape(20.dp))
-                            .background(if (isUser) Color.White.copy(alpha = 0.13f) else Color.White.copy(alpha = 0.055f))
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
-                    ) {
-                        Text(
-                            text = text,
-                            color = if (isUser) Color.White.copy(alpha = 0.9f) else Color.White.copy(alpha = 0.72f),
-                            fontSize = 14.sp,
-                            lineHeight = 21.sp
-                        )
-                    }
-                }
-            }
-        }
-        Row(
-            modifier = Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal = 14.dp, vertical = 10.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            TextField(
-                value = message,
-                onValueChange = { message = it },
-                modifier = Modifier.weight(1f),
-                singleLine = true,
-                placeholder = { Text("输入AI提示词", color = Color.White.copy(alpha = 0.35f)) },
-                colors = TextFieldDefaults.colors(
-                    focusedContainerColor = Color.White.copy(alpha = 0.07f),
-                    unfocusedContainerColor = Color.White.copy(alpha = 0.055f),
-                    focusedIndicatorColor = Color.Transparent,
-                    unfocusedIndicatorColor = Color.Transparent,
-                    cursorColor = Color.White,
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White
-                ),
-                shape = RoundedCornerShape(25.dp)
-            )
-            Spacer(modifier = Modifier.width(8.dp))
-            IconButton(
-                onClick = {
-                    val t = message.trim()
-                    if (t.isNotEmpty() && !sending) {
-                        messages = messages + t
-                        message = ""
-                        if (!UserManager.isLoggedIn) {
-                            messages = messages + "请先登录后再使用AI助手"
-                            Toast.makeText(context, "请先登录", Toast.LENGTH_SHORT).show()
-                        } else {
-                            sending = true
-                            scope.launch {
-                                try {
-                                    val resp = withContext(Dispatchers.IO) {
-                                        ApiClient.api.chatWithAi(
-                                            "Bearer ${UserManager.token}",
-                                            AiChatRequest(message = t)
-                                        )
-                                    }
-                                    messages = messages + resp.reply.ifBlank { "（AI暂无回复）" }
-                                } catch (e: Exception) {
-                                    messages = messages + "AI回复失败：${e.message}"
-                                    Toast.makeText(context, "AI回复失败：${e.message}", Toast.LENGTH_SHORT).show()
-                                } finally {
-                                    sending = false
-                                }
-                            }
-                        }
-                    }
-                },
-                enabled = !sending,
-                modifier = Modifier.size(50.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.12f))
-            ) {
-                Icon(Icons.Rounded.AutoAwesome, contentDescription = "发送", tint = Color.White)
-            }
         }
     }
 }

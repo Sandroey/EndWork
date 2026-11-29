@@ -212,6 +212,8 @@ data class PostItem(
     val image_url: String = "",
     val thumbnail_url: String = "",
     val processed_url: String = "",
+    /** 多图（1~9 张），image_url 是其中的第一张 */
+    val images: List<String> = emptyList(),
     val latitude: Double = 0.0,
     val longitude: Double = 0.0,
     val ai_caption: String = "",
@@ -261,7 +263,9 @@ data class PublicUserOverview(
 data class CommentRequest(val content: String)
 
 data class PostCreateRequest(
-    val image_url: String,
+    /** 1~9 张图的 URL，按顺序入库；image_url 留空也可以，后端会用 image_urls[0] */
+    val image_urls: List<String> = emptyList(),
+    val image_url: String = "",
     val thumbnail_url: String = "",
     val processed_url: String = "",
     val ai_caption: String = "",
@@ -527,7 +531,63 @@ interface ApiService {
         @Header("Authorization") token: String? = null,
         @Query("limit") limit: Int = 20
     ): List<AiRecordItem>
+
+    /**
+     * 一句话自然语言修图（毕设核心链路，后端已按 grade/erase/add/recolor/reject 分类）。
+     *
+     * 200 返回操作计划 + 成品图；改画风的请求会返回 422，detail.code = reject / drift。
+     */
+    @POST("api/ai/agent/edit")
+    suspend fun agentEdit(
+        @Header("Authorization") token: String? = null,
+        @Body body: AgentEditRequest
+    ): AgentEditResponse
 }
+
+/** 自然语言编辑请求：image_url 必须是 /api/upload 返回的服务端地址 */
+data class AgentEditRequest(
+    val image_url: String,
+    val instruction: String,
+    val model: String = "auto"
+)
+
+/** agent 规划结果：字段随 action 变化，用默认值兜住 */
+data class AgentPlan(
+    val action: String = "",
+    val preset: String = "",
+    val strength: Double = 0.0,
+    val edit_prompt: String = "",
+    val target: String = "",
+    val reason: String = "",
+    val reply: String = "",
+    val source: String = ""
+)
+
+data class AgentEditResponse(
+    val action: String = "",
+    val reply: String = "",
+    val plan: AgentPlan? = null,
+    val output_url: String = "",
+    val thumbnail_url: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val process_id: Int = 0,
+    val provider: String = "",
+    val model: String = "",
+    val duration_ms: Int = 0,
+    val notes: List<String> = emptyList(),
+    val retried: Boolean = false
+)
+
+/** 422 时的 detail：message + code(reject/drift) + plan */
+data class AgentErrorDetail(
+    val message: String = "",
+    val code: String = "",
+    val plan: AgentPlan? = null,
+    val retried: Boolean = false
+)
+
+data class AgentErrorBody(val detail: AgentErrorDetail? = null)
 
 // ==================== Retrofit ====================
 
@@ -597,6 +657,17 @@ object ApiClient {
     }
 
     val api: ApiService by lazy { retrofit.create(ApiService::class.java) }
+
+    /**
+     * 解析 agent 接口的错误体：后端 422 时 detail 里带 code（reject/drift）和 plan，
+     * 界面要把「为什么没做」直接告诉用户，所以这里单独解出来。
+     */
+    fun parseAgentError(body: String?): AgentErrorDetail? {
+        if (body.isNullOrBlank()) return null
+        return runCatching {
+            moshi.adapter(AgentErrorBody::class.java).fromJson(body)?.detail
+        }.getOrNull()
+    }
 
     /**
      * 把后端返回的相对图片地址补成绝对地址。

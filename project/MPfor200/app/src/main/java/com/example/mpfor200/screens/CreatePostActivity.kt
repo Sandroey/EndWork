@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -44,6 +45,7 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -58,6 +60,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
 import com.example.mpfor200.imaging.FilterProcessor
 import com.example.mpfor200.imaging.ImageIo
 import com.example.mpfor200.imaging.PhotoStyle
@@ -123,10 +126,14 @@ class CreatePostActivity : ComponentActivity() {
     }
 }
 
-/** 选图后的本地状态 */
+/**
+ * 已选图片的本地状态。
+ *
+ * 只存 URI + EXIF，不存 Bitmap：一条作品最多 9 张，9 张 2048px 的原图加起来
+ * 上百 MB，很容易 OOM。预览和上传时按需解码（预览 900、上传 2560），用完即回收。
+ */
 private data class DraftImage(
     val uri: Uri,
-    val original: android.graphics.Bitmap,
     val exif: Map<String, String>
 )
 
@@ -138,7 +145,10 @@ fun CreatePostScreen(
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var draft by remember { mutableStateOf<DraftImage?>(null) }
+    // 多图草稿：1~9 张，和后端校验、选图页用的是同一个上限
+    var drafts by remember { mutableStateOf<List<DraftImage>>(emptyList()) }
+    var currentIndex by remember { mutableIntStateOf(0) }
+    val current = drafts.getOrNull(currentIndex)
     var styleIndex by remember { mutableStateOf(-1) } // -1 = 原图
     var preview by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
 
@@ -149,66 +159,61 @@ fun CreatePostScreen(
 
     var decoding by remember { mutableStateOf(false) }
     var uploading by remember { mutableStateOf(false) }
+    var uploadNote by remember { mutableStateOf("") }
     var publishing by remember { mutableStateOf(false) }
     var captioning by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
-    // 已上传结果的缓存：key 是「uri + 风格」，风格一变就要重传
-    var uploaded by remember { mutableStateOf<UploadResult?>(null) }
-    var uploadedKey by remember { mutableStateOf("") }
+    // 已上传结果的缓存：key 是「uri + 风格」，风格一变就要整批重传
+    var uploads by remember { mutableStateOf<Map<String, UploadResult>>(emptyMap()) }
 
-    // 调色盘 / 智能构图：处理完把图交回来，当作新的草稿（风格归零，因为已经手动调过）
+    // 调色盘 / 智能构图：处理完把图交回来，替换掉当前这一张（风格归零，因为已经手动调过）
     val studioLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
         val path = result.data?.getStringExtra(StudioActivity.EXTRA_RESULT_PATH).orEmpty()
         if (path.isBlank()) return@rememberLauncherForActivityResult
-        decoding = true
-        scope.launch {
-            val loaded = withContext(Dispatchers.IO) {
-                val bmp = ImageIo.decodeSampled(path, maxEdge = 2048)
-                if (bmp == null) null else DraftImage(Uri.fromFile(java.io.File(path)), bmp, draft?.exif ?: emptyMap())
-            }
-            decoding = false
-            if (loaded != null) {
-                draft = loaded
-                styleIndex = -1
-                uploaded = null
-                uploadedKey = ""
-            } else {
-                error = "调色结果读取失败"
-            }
-        }
+        if (drafts.isEmpty()) return@rememberLauncherForActivityResult
+        val replaced = DraftImage(
+            uri = Uri.fromFile(java.io.File(path)),
+            exif = current?.exif ?: emptyMap()
+        )
+        drafts = drafts.toMutableList().also { it[currentIndex] = replaced }
+        styleIndex = -1
+        uploads = emptyMap()
     }
 
-    // 选图：走自建相册页（PhotoPickerActivity）
+    // 选图：走自建相册页（PhotoPickerActivity），支持 1~9 张多选
     // 不用系统 PickVisualMedia —— 系统选择器只给一个 URI，拿不到拍摄时间/分辨率，
-    // 而且 MIUI 等 ROM 会跳去相册 App 的"设为壁纸"流程。自建页能保证
-    // 「浏览 → 大图确认 → 发布」是一条连贯链路，元数据也一并带回来。
+    // 而且 MIUI 等 ROM 会跳去相册 App 的"设为壁纸"流程。
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
-        val uriStr = result.data?.getStringExtra(PhotoPickerActivity.EXTRA_SELECTED_URI).orEmpty()
-        if (uriStr.isBlank()) return@rememberLauncherForActivityResult
-        val uri = Uri.parse(uriStr)
+        val uris = result.data
+            ?.getStringArrayListExtra(PhotoPickerActivity.EXTRA_SELECTED_URIS)
+            .orEmpty()
+            .mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+            .take(PhotoPickerActivity.MAX_SELECTION)
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
         error = null
         decoding = true
         scope.launch {
             val loaded = withContext(Dispatchers.IO) {
-                val bmp = ImageIo.decodeSampledFromUri(ctx, uri, maxEdge = 2048)
-                if (bmp == null) null else DraftImage(uri, bmp, readExif(ctx, uri))
+                uris.map { uri -> DraftImage(uri, readExif(ctx, uri)) }
             }
             decoding = false
-            if (loaded == null) {
-                error = "这张图片读取失败，换一张试试"
-            } else {
-                draft = loaded
-                styleIndex = -1
-                uploaded = null
-                uploadedKey = ""
-                // 自动定位：拿不到就让用户手填，不阻塞主流程
+            if (loaded.isEmpty()) {
+                error = "这些图片读取失败，换几张试试"
+                return@launch
+            }
+            drafts = loaded
+            currentIndex = 0
+            styleIndex = -1
+            uploads = emptyMap()
+            // 自动定位：只在还没填过地点时做，拿不到就让用户手填，不阻塞主流程
+            if (locationName.isBlank()) {
                 locating = true
                 val found = try {
                     LocationHelper.locateWithName(ctx)
@@ -221,16 +226,20 @@ fun CreatePostScreen(
         }
     }
 
-    // 风格变化时重算预览
-    LaunchedEffect(draft, styleIndex) {
-        val source = draft ?: return@LaunchedEffect
+    // 当前这张 + 风格变化时重算预览
+    LaunchedEffect(current, styleIndex) {
+        val source = current ?: run {
+            preview = null
+            return@LaunchedEffect
+        }
         preview = null
         preview = withContext(Dispatchers.Default) {
+            val bmp = ImageIo.decodeSampledFromUri(ctx, source.uri, maxEdge = 900) ?: return@withContext null
             if (styleIndex < 0) {
-                ImageIo.downscale(source.original, maxEdge = 900)
+                bmp
             } else {
                 FilterProcessor.applyPreview(
-                    source.original,
+                    bmp,
                     PhotoStyle.fromIndex(styleIndex),
                     maxEdge = 900
                 )
@@ -238,41 +247,73 @@ fun CreatePostScreen(
         }
     }
 
-    /** 确保当前预览图已经在服务端，返回 URL */
-    suspend fun ensureUploaded(): UploadResult? {
-        val bmp = preview ?: return null
-        val src = draft ?: return null
+    /** 把第 [index] 张按当前风格编码上传，结果按「uri-风格」缓存 */
+    suspend fun uploadOne(index: Int): UploadResult? {
+        val src = drafts.getOrNull(index) ?: return null
         val key = "${src.uri}-$styleIndex"
-        uploaded?.let { if (uploadedKey == key) return it }
+        uploads[key]?.let { return it }
 
-        uploading = true
         return try {
             val bytes = withContext(Dispatchers.Default) {
-                ImageIo.compressToJpeg(bmp, maxEdge = 2560, quality = 92)
+                val full = ImageIo.decodeSampledFromUri(ctx, src.uri, maxEdge = 2560)
+                    ?: return@withContext null
+                val styled = if (styleIndex < 0) {
+                    full
+                } else {
+                    FilterProcessor.applyPreview(
+                        full,
+                        PhotoStyle.fromIndex(styleIndex),
+                        maxEdge = 2560
+                    )
+                }
+                ImageIo.compressToJpeg(styled, maxEdge = 2560, quality = 92)
+            }
+            if (bytes == null) {
+                error = "图片编码失败"
+                return null
             }
             val part = MultipartBody.Part.createFormData(
                 "file",
-                "publish_${System.currentTimeMillis()}.jpg",
+                "publish_${System.currentTimeMillis()}_$index.jpg",
                 bytes.toRequestBody("image/jpeg".toMediaType())
             )
             val result = ApiClient.api.uploadImage(file = part)
-            uploaded = result
-            uploadedKey = key
+            uploads = uploads + (key to result)
             result
         } catch (e: Exception) {
             error = "图片上传失败：${e.message}"
             null
+        }
+    }
+
+    /** 逐张上传全部草稿；任意一张失败就整体失败，避免发出缺图的帖子 */
+    suspend fun uploadAll(): List<UploadResult>? {
+        uploading = true
+        uploadNote = ""
+        return try {
+            val results = mutableListOf<UploadResult>()
+            drafts.forEachIndexed { index, _ ->
+                uploadNote = "上传中 ${index + 1}/${drafts.size}"
+                val up = uploadOne(index) ?: return null
+                results += up
+            }
+            results
         } finally {
             uploading = false
+            uploadNote = ""
         }
     }
 
     fun requestCaption() {
-        if (draft == null || captioning) return
+        if (drafts.isEmpty() || captioning) return
         captioning = true
         scope.launch {
             try {
-                val up = ensureUploaded()
+                uploading = true
+                uploadNote = "上传中 1/${drafts.size}"
+                val up = uploadOne(0)
+                uploading = false
+                uploadNote = ""
                 if (up == null) {
                     captioning = false
                     return@launch
@@ -291,6 +332,8 @@ fun CreatePostScreen(
                 candidates = list
                 if (list.isNotEmpty()) caption = list.first()
             } catch (e: Exception) {
+                uploading = false
+                uploadNote = ""
                 error = "文案生成失败：${e.message}"
             } finally {
                 captioning = false
@@ -299,7 +342,7 @@ fun CreatePostScreen(
     }
 
     fun publish() {
-        if (draft == null || publishing) return
+        if (drafts.isEmpty() || publishing) return
         if (!UserManager.isLoggedIn) {
             error = "请先登录后再发布"
             return
@@ -308,26 +351,27 @@ fun CreatePostScreen(
         error = null
         scope.launch {
             try {
-                val up = ensureUploaded()
-                if (up == null) {
+                val ups = uploadAll()
+                if (ups == null || ups.isEmpty()) {
                     publishing = false
                     return@launch
                 }
-                val src = draft!!
+                val first = ups.first()
                 val post = ApiClient.api.createPost(
                     body = PostCreateRequest(
-                        image_url = up.url,
-                        thumbnail_url = up.thumbnail_url,
+                        image_urls = ups.map { it.url },
+                        image_url = first.url,
+                        thumbnail_url = first.thumbnail_url,
                         description = caption.trim(),
                         ai_caption = caption.trim(),
                         location_name = locationName.trim(),
                         style = if (styleIndex >= 0) PhotoStyle.fromIndex(styleIndex).label else "",
-                        aperture = src.exif["aperture"] ?: "",
-                        shutter_speed = src.exif["shutter"] ?: "",
-                        iso = src.exif["iso"]?.toIntOrNull() ?: 100,
-                        focal_length = src.exif["focal"] ?: "",
-                        pixel_width = up.width,
-                        pixel_height = up.height
+                        aperture = current?.exif?.get("aperture") ?: "",
+                        shutter_speed = current?.exif?.get("shutter") ?: "",
+                        iso = current?.exif?.get("iso")?.toIntOrNull() ?: 100,
+                        focal_length = current?.exif?.get("focal") ?: "",
+                        pixel_width = first.width,
+                        pixel_height = first.height
                     )
                 )
                 onPublished(post.id)
@@ -338,7 +382,7 @@ fun CreatePostScreen(
         }
     }
 
-    val canPublish = draft != null && !publishing && !uploading
+    val canPublish = drafts.isNotEmpty() && !publishing && !uploading && !decoding
 
     Column(
         Modifier
@@ -389,9 +433,24 @@ fun CreatePostScreen(
                     )
 
                     else -> EmptyState(
-                        title = "选择一张照片",
-                        subtitle = "从相册挑选，或先去相机拍一张",
+                        title = "选择照片",
+                        subtitle = "1~9 张，一次可以发布一组",
                         icon = Icons.Rounded.AddPhotoAlternate
+                    )
+                }
+
+                // 多图时标出"第几张 / 共几张"，顺序就是发布顺序
+                if (drafts.size > 1) {
+                    Text(
+                        text = "${currentIndex + 1} / ${drafts.size}",
+                        color = Color.White,
+                        fontSize = FontSize.caption,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(Space.s)
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(Color.Black.copy(alpha = 0.55f))
+                            .padding(horizontal = Space.s, vertical = 2.dp)
                     )
                 }
 
@@ -411,7 +470,7 @@ fun CreatePostScreen(
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(Modifier.width(Space.xs))
-                        Text("更换", color = AppColor.textPrimary, fontSize = FontSize.caption)
+                        Text("重选", color = AppColor.textPrimary, fontSize = FontSize.caption)
                     }
                 }
                 if (uploading) {
@@ -421,13 +480,61 @@ fun CreatePostScreen(
                             .background(Color.Black.copy(alpha = 0.45f)),
                         contentAlignment = Alignment.Center
                     ) {
-                        LoadingState(label = "上传中")
+                        LoadingState(label = uploadNote.ifBlank { "上传中" })
+                    }
+                }
+            }
+
+            // ============ 已选图片：缩略图条（点一下切换预览）============
+            if (drafts.isNotEmpty()) {
+                Spacer(Modifier.height(Space.s))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    items(count = drafts.size) { index ->
+                        Box(
+                            Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(Radius.s))
+                                .background(AppColor.surface)
+                                .then(
+                                    if (index == currentIndex) {
+                                        Modifier.border(2.dp, AppColor.accent, RoundedCornerShape(Radius.s))
+                                    } else Modifier
+                                )
+                                .clickable { currentIndex = index }
+                        ) {
+                            AsyncImage(
+                                model = drafts[index].uri,
+                                contentDescription = "第 ${index + 1} 张",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                    item {
+                        Box(
+                            Modifier
+                                .size(56.dp)
+                                .clip(RoundedCornerShape(Radius.s))
+                                .background(AppColor.surface)
+                                .border(0.8.dp, AppColor.stroke, RoundedCornerShape(Radius.s))
+                                .clickable(enabled = !uploading && !decoding) {
+                                    picker.launch(PhotoPickerActivity.intent(ctx))
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.AddPhotoAlternate,
+                                contentDescription = "重新选择图片",
+                                tint = AppColor.textSecondary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
                     }
                 }
             }
 
             // ============ 风格 ============
-            AnimatedVisibility(visible = draft != null) {
+            AnimatedVisibility(visible = drafts.isNotEmpty()) {
                 Column {
                     Spacer(Modifier.height(Space.l))
                     Row(
@@ -455,7 +562,7 @@ fun CreatePostScreen(
                         CompactButton(
                             text = "调色盘 · 构图",
                             onClick = {
-                                draft?.uri?.let { uri ->
+                                current?.uri?.let { uri ->
                                     studioLauncher.launch(StudioActivity.intent(ctx, uri))
                                 }
                             },
@@ -473,7 +580,7 @@ fun CreatePostScreen(
             }
 
             // ============ 文案 ============
-            AnimatedVisibility(visible = draft != null) {
+            AnimatedVisibility(visible = drafts.isNotEmpty()) {
                 Column {
                     Spacer(Modifier.height(Space.xl))
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -549,7 +656,7 @@ fun CreatePostScreen(
             }
 
             // ============ 位置 ============
-            AnimatedVisibility(visible = draft != null) {
+            AnimatedVisibility(visible = drafts.isNotEmpty()) {
                 Column {
                     Spacer(Modifier.height(Space.xl))
                     Text(
@@ -601,7 +708,7 @@ fun CreatePostScreen(
             }
 
             // ============ 拍摄参数（有 EXIF 才展示）============
-            val exif = draft?.exif
+            val exif = current?.exif
             if (exif != null && exif.isNotEmpty()) {
                 Spacer(Modifier.height(Space.l))
                 Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
@@ -650,7 +757,7 @@ fun CreatePostScreen(
                 Text(
                     text = when {
                         publishing -> "发布中…"
-                        draft == null -> "请先选择照片"
+                        drafts.isEmpty() -> "请先选择照片"
                         else -> "发布作品"
                     },
                     color = if (canPublish) Color.Black else AppColor.textDisabled,

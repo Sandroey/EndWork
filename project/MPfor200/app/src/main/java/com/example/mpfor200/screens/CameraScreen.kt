@@ -4,6 +4,7 @@ import com.example.mpfor200.ui.theme.AppColor
 import android.Manifest
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import java.io.File
@@ -41,6 +42,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -61,6 +64,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.example.mpfor200.imaging.FilterProcessor
+import com.example.mpfor200.GalleryActivity
 import com.example.mpfor200.imaging.CoachDispatcher
 import com.example.mpfor200.imaging.CompositionReport
 import com.example.mpfor200.imaging.CompositionFrameAnalyzer
@@ -760,12 +764,22 @@ private fun CameraContent(innerPadding: PaddingValues) {
             Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+            // 取景框：吃掉剩余高度，且始终保持 3:4（预览比例 = 成片比例）。
+            // 以前是固定 3:4 + 底下 weight 撑开，屏幕一长中间就空出一条带。
             Box(
                 Modifier
+                    .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .aspectRatio(3f / 4f)
-                    .background(Surface, RoundedCornerShape(6.dp))
+                    .padding(horizontal = 20.dp, vertical = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+            Box(
+                Modifier
+                    .fillMaxHeight()
+                    .aspectRatio(3f / 4f, matchHeightConstraintsFirst = true)
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Surface)
+                    .border(0.8.dp, AppColor.stroke, RoundedCornerShape(18.dp))
                     .onSizeChanged { previewSize = it }
             ) {
                 AndroidView(
@@ -878,7 +892,8 @@ private fun CameraContent(innerPadding: PaddingValues) {
                     }
                 }
             }
-            Spacer(Modifier.height(14.dp))
+            }
+            Spacer(Modifier.height(10.dp))
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -1044,23 +1059,51 @@ private fun CameraContent(innerPadding: PaddingValues) {
                     letterSpacing = 1.5.sp
                 )
             }
-            Spacer(Modifier.weight(1f))
+            Spacer(Modifier.height(10.dp))
+
+            // 倍率快捷：1× / 2× / 5× 是这个 App 最常用的三档，直接摆出来
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                zoomOptions.take(3).forEach { zoom ->
+                    ZoomPill(
+                        label = formatZoom(zoom),
+                        active = selectedZoom == zoom,
+                        onClick = {
+                            selectedZoom = zoom
+                            statusText = if (zoom > safeMaxHardwareZoom) {
+                                "${formatZoom(zoom)} 数字裁切"
+                            } else {
+                                "${formatZoom(zoom)} 已切换"
+                            }
+                        }
+                    )
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 36.dp),
+                    .padding(bottom = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Box(
-                    Modifier.fillMaxWidth(),
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 22.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    // 功能键区域：开关都放这里，预览画面保持干净
+                    // 左：相册入口（刚拍完的照片都在系统相册）
+                    GalleryEntry(
+                        modifier = Modifier.align(Alignment.CenterStart),
+                        onClick = { ctx.startActivity(Intent(ctx, GalleryActivity::class.java)) }
+                    )
+                    // 右：功能开关竖排，拇指够得到
                     Column(
-                        Modifier
-                            .align(Alignment.CenterStart)
-                            .padding(start = 20.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        Modifier.align(Alignment.CenterEnd),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         FuncToggle("构图", coachEnabled.value) {
@@ -1094,9 +1137,10 @@ private fun CameraContent(innerPadding: PaddingValues) {
                     }
                     Box(
                         modifier = Modifier
-                            .size(76.dp)
-                            .background(Surface2, CircleShape)
-                            .padding(4.dp)
+                            .size(80.dp)
+                            .clip(CircleShape)
+                            .border(2.5.dp, White, CircleShape)
+                            .padding(7.dp)
                             .clickable(
                                 remember { MutableInteractionSource() },
                                 null
@@ -1345,19 +1389,36 @@ private fun CameraContent(innerPadding: PaddingValues) {
 }
 @Composable
 private fun CameraControlChip(label: String, value: String, expanded: Boolean, onClick: () -> Unit) {
-    Box(
+    // 单行胶囊：标签 + 当前值，比原来两行的方块省下约 30dp 竖向空间
+    Row(
         Modifier
-            .widthIn(min = 64.dp)
-            .background(if (expanded) Surface2 else Surface, RoundedCornerShape(4.dp))
+            .clip(RoundedCornerShape(percent = 50))
+            .background(if (expanded) Surface2 else Surface)
+            .border(
+                width = 0.8.dp,
+                color = if (expanded) AppColor.strokeStrong else AppColor.stroke,
+                shape = RoundedCornerShape(percent = 50)
+            )
             .clickable(remember { MutableInteractionSource() }, null, onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 8.dp),
-        contentAlignment = Alignment.Center
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(label,fontFamily=FontFamily.Monospace,fontSize=7.sp,color=Muted,letterSpacing=1.2.sp)
-            Spacer(Modifier.height(2.dp))
-            Text(value,fontFamily=FontFamily.SansSerif,fontSize=10.sp,color=White,letterSpacing=0.5.sp)
-        }
+        Text(
+            text = label,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 9.sp,
+            color = Muted,
+            letterSpacing = 0.6.sp
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = value,
+            fontFamily = FontFamily.SansSerif,
+            fontSize = 11.sp,
+            color = White,
+            fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+            letterSpacing = 0.3.sp
+        )
     }
 }
 @Composable
@@ -1964,6 +2025,55 @@ private fun CamGrain() {
  * 用户移动手机时，画面在动、主体点在动，框不动——这才可能"移到位"。
  * 判定也从"主体压到框中心"改成"主体进了框（内缩 12%）"，并带滞回防抖。
  */
+/** 倍率快捷胶囊：选中用实心深色，未选是描边浅底 */
+@Composable
+private fun ZoomPill(label: String, active: Boolean, onClick: () -> Unit) {
+    Box(
+        Modifier
+            .size(width = 48.dp, height = 30.dp)
+            .clip(CircleShape)
+            .background(if (active) White else Surface)
+            .border(
+                width = 0.8.dp,
+                color = if (active) Color.Transparent else AppColor.stroke,
+                shape = CircleShape
+            )
+            .clickable(remember { MutableInteractionSource() }, null, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontFamily = FontFamily.SansSerif,
+            fontSize = 11.sp,
+            fontWeight = if (active) androidx.compose.ui.text.font.FontWeight.SemiBold
+            else androidx.compose.ui.text.font.FontWeight.Normal,
+            color = if (active) Bg else Light.copy(alpha = 0.75f),
+            letterSpacing = 0.3.sp
+        )
+    }
+}
+
+/** 左下角相册入口：拍完想马上看一眼时不用绕回首页 */
+@Composable
+private fun GalleryEntry(modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Box(
+        modifier
+            .size(46.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(Surface)
+            .border(0.8.dp, AppColor.stroke, RoundedCornerShape(12.dp))
+            .clickable(remember { MutableInteractionSource() }, null, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        androidx.compose.material3.Icon(
+            imageVector = Icons.Rounded.PhotoLibrary,
+            contentDescription = "相册",
+            tint = Light,
+            modifier = Modifier.size(20.dp)
+        )
+    }
+}
+
 /** 底部功能键：一个小胶囊开关，开启时高亮 */
 @Composable
 private fun FuncToggle(label: String, on: Boolean, onClick: () -> Unit) {

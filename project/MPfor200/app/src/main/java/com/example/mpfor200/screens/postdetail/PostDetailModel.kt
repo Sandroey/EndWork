@@ -76,17 +76,21 @@ data class PhotoPage(
 )
 
 fun pagesOf(post: PostItem): List<PhotoPage> {
-    val list = mutableListOf<PhotoPage>()
-    if (post.processed_url.isNotBlank()) {
-        list += PhotoPage(post.processed_url, "成片", isProcessed = true)
+    // 后端已按顺序给出 images（1~9 张）；老数据没有 images 时退回单图
+    val urls = post.images.filter { it.isNotBlank() }
+        .ifEmpty { listOf(post.image_url, post.thumbnail_url).filter { it.isNotBlank() } }
+    return urls.mapIndexed { index, url ->
+        val isProcessed = post.processed_url.isNotBlank() && url == post.processed_url
+        PhotoPage(
+            url = url,
+            label = when {
+                isProcessed -> "成片"
+                urls.size > 1 -> "${index + 1}/${urls.size}"
+                else -> "作品"
+            },
+            isProcessed = isProcessed
+        )
     }
-    if (post.image_url.isNotBlank()) {
-        list += PhotoPage(post.image_url, if (post.processed_url.isNotBlank()) "原图" else "作品", isProcessed = false)
-    }
-    if (list.isEmpty() && post.thumbnail_url.isNotBlank()) {
-        list += PhotoPage(post.thumbnail_url, "作品", isProcessed = false)
-    }
-    return list
 }
 
 // ============================================================

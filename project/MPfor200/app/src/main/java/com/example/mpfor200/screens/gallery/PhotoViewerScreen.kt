@@ -148,7 +148,8 @@ fun PhotoViewerScreen(
             ) { page ->
                 val photo = photos[page]
                 ZoomablePhoto(
-                    photo = photo,
+                    model = photo.uri,
+                    contentDescription = photo.name,
                     onScaleChanged = { if (page == pagerState.currentPage) currentScale = it },
                     onVerticalDrag = { dy ->
                         // 下滑为正 → 整页跟手；上滑为负 → 拉起详情面板

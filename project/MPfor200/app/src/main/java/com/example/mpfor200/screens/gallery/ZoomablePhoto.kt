@@ -27,7 +27,6 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
-import com.example.mpfor200.tools.GalleryPhoto
 import kotlin.math.abs
 
 /**
@@ -50,7 +49,9 @@ private const val MAX_SCALE = 4f
 
 @Composable
 fun ZoomablePhoto(
-    photo: GalleryPhoto,
+    /** Coil 能吃的任意图片模型：Uri / URL 字符串 / File / Drawable */
+    model: Any?,
+    contentDescription: String?,
     /** 当前缩放；父层要据此决定 Pager 是否可翻页 */
     onScaleChanged: (Float) -> Unit,
     /** 竖向拖动增量（scale≈1 时）：>0 下滑、<0 上滑 */
@@ -61,10 +62,10 @@ fun ZoomablePhoto(
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
-    var scale by remember(photo.uri) { mutableFloatStateOf(1f) }
-    var offset by remember(photo.uri) { mutableStateOf(Offset.Zero) }
+    var scale by remember(model) { mutableFloatStateOf(1f) }
+    var offset by remember(model) { mutableStateOf(Offset.Zero) }
     /** 松手后的目标缩放；非空时由 LaunchedEffect 动画过去 */
-    var settleTo by remember(photo.uri) { mutableStateOf<Float?>(null) }
+    var settleTo by remember(model) { mutableStateOf<Float?>(null) }
 
     val currentOnScale = rememberUpdatedState(onScaleChanged)
     val currentOnVDrag = rememberUpdatedState(onVerticalDrag)
@@ -105,7 +106,7 @@ fun ZoomablePhoto(
                     translationX = offset.x
                     translationY = offset.y
                 }
-                .pointerInput(photo.uri, boxW, boxH) {
+                .pointerInput(model, boxW, boxH) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
                         var multi = false
@@ -185,8 +186,8 @@ fun ZoomablePhoto(
             contentAlignment = Alignment.Center
         ) {
             AsyncImage(
-                model = photo.uri,
-                contentDescription = photo.name,
+                model = model,
+                contentDescription = contentDescription,
                 contentScale = ContentScale.Fit,
                 modifier = Modifier.fillMaxSize()
             )

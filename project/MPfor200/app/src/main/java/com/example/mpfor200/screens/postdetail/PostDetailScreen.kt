@@ -176,7 +176,7 @@ fun PostDetailScreen(
                 )
 
                 else -> {
-                    val pages = remember(post.id, post.image_url, post.processed_url, post.thumbnail_url) {
+                    val pages = remember(post.id, post.images, post.image_url, post.processed_url, post.thumbnail_url) {
                         pagesOf(post)
                     }
                     val stats = remember(
