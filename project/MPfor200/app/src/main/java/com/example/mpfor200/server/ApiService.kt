@@ -542,7 +542,44 @@ interface ApiService {
         @Header("Authorization") token: String? = null,
         @Body body: AgentEditRequest
     ): AgentEditResponse
+
+    /** 多帧超分：连拍多帧 → 服务端配准融合 → 学习型放大 → 高像素图 */
+    @POST("api/ai/superres")
+    suspend fun aiSuperRes(
+        @Header("Authorization") token: String? = null,
+        @Body body: AiSuperResRequest
+    ): AiSuperResResponse
 }
+
+/**
+ * 多帧超分请求。
+ * image_urls 必须是 /api/upload 返回的服务端地址，并且【尺寸完全一致】
+ * —— 端侧连拍时不能中途改分辨率，否则后端会直接拒绝。
+ */
+data class AiSuperResRequest(
+    val image_urls: List<String>,
+    val model: String = "espcn",
+    val target_mp: Int = 50,
+    val robust: Boolean = true,
+    val sharpen: Float = 0f,
+    val quality: Int = 92
+)
+
+data class AiSuperResResponse(
+    val output_url: String = "",
+    val thumbnail_url: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val megapixels: Double = 0.0,
+    val frames: Int = 0,
+    val model: String = "",
+    val robust: Boolean = true,
+    val scale: Double = 0.0,
+    val base_width: Int = 0,
+    val base_height: Int = 0,
+    val elapsed_ms: Long = 0,
+    val process_id: Long = 0
+)
 
 /** 自然语言编辑请求：image_url 必须是 /api/upload 返回的服务端地址 */
 data class AgentEditRequest(
@@ -628,8 +665,11 @@ object ApiClient {
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(30, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS) // 上传大图要更久
+            // 读超时给到 10 分钟：/api/ai/superres 要在服务端做多帧融合 + ESPCN 推理，
+            // 50MP 实测 50~60 秒。原来 30 秒会抛 SocketTimeoutException
+            // （Http2Stream.StreamTimeout），现象是"6 帧传完就卡死、没有任何结果"。
+            .readTimeout(600, TimeUnit.SECONDS)
+            .writeTimeout(120, TimeUnit.SECONDS) // 上传大图要更久
             .addInterceptor(AuthInterceptor { tokenProvider() })
             .addInterceptor(
                 HttpLoggingInterceptor().apply {
@@ -657,6 +697,22 @@ object ApiClient {
     }
 
     val api: ApiService by lazy { retrofit.create(ApiService::class.java) }
+
+    /**
+     * 按字节下载一个服务端地址（不经过 Bitmap）。
+     *
+     * 50MP 结果图解码成位图要 200MB+，手机上必 OOM；
+     * 这里复用同一个 OkHttpClient，因此自动走 network_security_config 里
+     * 给 frp 节点钉的信任锚，不会因为自签证书失败。
+     *
+     * 必须在 IO 线程调用。
+     */
+    fun downloadBytes(url: String): ByteArray? = runCatching {
+        val req = okhttp3.Request.Builder().url(url).build()
+        client.newCall(req).execute().use { resp ->
+            if (resp.isSuccessful) resp.body?.bytes() else null
+        }
+    }.getOrNull()
 
     /**
      * 解析 agent 接口的错误体：后端 422 时 detail 里带 code（reject/drift）和 plan，

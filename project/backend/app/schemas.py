@@ -388,3 +388,39 @@ class AgentEditResponse(BaseModel):
     notes: list[str] = Field(default_factory=list)
     style_check: dict = Field(default_factory=dict)
     retried: bool = False
+
+# ==================== 多帧超分（连拍融合 + 学习型放大）====================
+
+class AiSuperResRequest(BaseModel):
+    """连拍多帧 → 高像素图。
+
+    两条链路：
+      · 鲁棒融合：亚像素配准 + 中值加权的多帧融合（降噪、抗轻微运动）
+      · 学习型放大：ESPCN/FSRCNN/EDSR 把融合结果放大 2 倍
+
+    注意这是"感知清晰度"方案，不是真实光学分辨率。
+    """
+
+    image_urls: list[str] = Field(..., min_length=2, max_length=12)
+    model: str = "espcn"          # espcn / fsrcnn / edsr / none(只用经典放大)
+    target_mp: int = Field(50, ge=8, le=400)   # 目标像素数（百万）：50 / 200
+    robust: bool = True           # False 则退化为等权平均（仅静态场景）
+    sharpen: float = Field(0.0, ge=0.0, le=2.0)   # 融合后的 USM 强度
+    quality: int = Field(92, ge=60, le=100)
+
+
+class AiSuperResResult(BaseModel):
+    output_url: str = ""
+    thumbnail_url: str = ""
+    width: int = 0
+    height: int = 0
+    megapixels: float = 0.0
+    frames: int = 0
+    model: str = ""
+    robust: bool = True
+    scale: float = 0.0
+    shifts: list[list[float]] = Field(default_factory=list)
+    base_width: int = 0
+    base_height: int = 0
+    elapsed_ms: int = 0
+    process_id: int = 0

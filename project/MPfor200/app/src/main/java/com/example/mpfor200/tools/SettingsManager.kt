@@ -41,6 +41,42 @@ object SettingsManager {
         get() = sp().getBoolean("resolutionUpscale", false)
         set(value) = sp().edit().putBoolean("resolutionUpscale", value).apply()
 
+    /**
+     * 拍摄后是否做 32MP 超分（Lanczos3 + 降噪 + USM）。
+     *
+     * 背景：本机主摄的 JPEG 上限被厂商锁在 4096x3072（12.6MP），50MP 通道
+     * 要特权权限才能拿到。所以「高像素」用经典超分补：12.6MP → 约 32MP。
+     * 这是放大算法，不新增真实细节，论文里要与深度超分分开表述。
+     */
+    var superResolution32: Boolean
+        get() = sp().getBoolean("superResolution32", false)
+        set(value) = sp().edit().putBoolean("superResolution32", value).apply()
+
+    /**
+     * 是否启用「50MP 模式」：连拍 6 帧上传服务端做多帧融合 + 学习型放大。
+     *
+     * 为什么不是端侧做：50MP 的 float32 累加器要 576MB，手机必 OOM；
+     * 端侧只负责连拍和上传，重计算在服务端（见 backend/app/services/multiframe.py）。
+     */
+    var multiFrameSuperRes: Boolean
+        get() = sp().getBoolean("multiFrameSuperRes", false)
+        set(value) = sp().edit().putBoolean("multiFrameSuperRes", value).apply()
+    /** 超分目标像素数（百万），默认 32 */
+    /**
+     * 多帧超分的目标像素数（百万）：50 或 200。
+     *
+     * 50  = 融合结果(12.6MP) → ESPCN×2 → 50.3MP，一次网络放大
+     * 200 = 融合结果 → Lanczos×2(50MP) → ESPCN×2 → 201MP，仍只有一次网络放大
+     *
+     * 不走「网络连放两次」：第二遍是在第一遍编出来的细节上再编，误差累积成塑料感。
+     */
+    var superResolutionTargetMp: Int
+        get() = sp().getInt("superResolutionTargetMp", 50)
+        set(value) = sp().edit().putInt("superResolutionTargetMp", value).apply()
+    var superResolutionMegapixels: Float
+        get() = sp().getFloat("superResolutionMegapixels", 32f)
+        set(value) = sp().edit().putFloat("superResolutionMegapixels", value).apply()
+
     var defaultFilter: String
         get() = sp().getString("defaultFilter", "通透自然") ?: "通透自然"
         set(value) = sp().edit().putString("defaultFilter", value).apply()

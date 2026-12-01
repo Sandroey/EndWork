@@ -16,3 +16,10 @@ python-multipart>=0.0.9
 
 # ---- 大模型调用（OpenAI 兼容端点，可选；不配也能跑，自动降级本地规则）----
 requests>=2.31.0
+
+# ---- 多帧超分（services/multiframe.py）----
+numpy>=1.26
+
+# ---- 学习型超分（services/learned_sr.py）----
+# 必须锁 4.x：OpenCV 5 已移除 TensorFlow 冻结图导入器，.pb 模型会报 has_graph 断言失败
+opencv-contrib-python-headless==4.11.0.86

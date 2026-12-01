@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+import logging
+
 import time
 from pathlib import Path
 
@@ -45,11 +47,17 @@ from app.schemas import (  # noqa: F811 —— 自然语言编辑
     AgentEditRequest,
     AgentEditResponse,
 )
+from app.schemas import (  # noqa: F811 —— 多帧超分
+    AiSuperResRequest,
+    AiSuperResResult,
+)
 from app.services import agent_edit
 from app.services import coach as coach_service
-from app.services import genimg
+from app.services import genimg, learned_sr, multiframe
 from app.services import llm
 from app.services.images import save_bytes, store_image
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
 
@@ -486,6 +494,136 @@ def aesthetic_endpoint(
         provider=provider,
         cached=cached,
         duration_ms=int((time.time() - started) * 1000),
+    )
+
+
+@router.post("/superres", response_model=AiSuperResResult)
+def superres(
+    body: AiSuperResRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """连拍多帧 → 高像素图（鲁棒融合 + 学习型放大）。
+
+    链路：
+        1. 各帧按相位相关做亚像素配准
+        2. 原生分辨率鲁棒融合（中值加权，抑制运动/遮挡造成的重影）
+        3. ESPCN/FSRCNN 放大 2 倍 → 12.6MP × 4 ≈ 50MP
+
+    这是「感知清晰度」方案：放大后的高频来自网络先验，不是传感器真实采样。
+    """
+    if len(body.image_urls) < 2:
+        raise HTTPException(status_code=400, detail="至少需要 2 帧")
+
+    paths = [_load_local(u) for u in body.image_urls]
+    frames = []
+    for p in paths:
+        try:
+            with Image.open(p) as raw:
+                raw.load()
+                frames.append(raw.convert("RGB").copy())
+        except OSError as exc:
+            raise HTTPException(status_code=400, detail=f"图片无法解析: {p.name}") from exc
+
+    base_w, base_h = frames[0].size
+    for i, f in enumerate(frames[1:], start=1):
+        if f.size != (base_w, base_h):
+            raise HTTPException(
+                status_code=400,
+                detail=f"第 {i + 1} 帧尺寸 {f.size} 与首帧 {base_w}x{base_h} 不一致",
+            )
+
+    start = time.time()
+
+    # ---- 1/2. 原生分辨率鲁棒融合（不放大，放大交给网络）----
+    try:
+        fused = multiframe.fuse(
+            frames, base_w, base_h,
+            robust=body.robust,
+            sharpen=body.sharpen,
+        )
+    except multiframe.SuperResError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    base_img = fused["image"]
+
+    # ---- 3. 学习型放大 ----
+    # 两条路线（实测见 backend/tools/bench_superres.py 与本文注释）：
+    #   50MP  : 融合结果(12.6MP) --ESPCN x2--> 50.3MP                —— 一次网络
+    #   200MP : 融合结果 --Lanczos x2--> 50.3MP --ESPCN x2--> 201MP  —— 一次网络
+    # 200MP 不走「网络连放两次」：第二遍是在第一遍编出来的细节上再编，
+    # 误差累积成塑料感（实测 1:1 观感明显劣化）。中间那级用经典插值更稳。
+    #
+    # 另外 200MP 这一级【必须分块】：单次推理时 64 通道 × 8192 × 6144 ≈ 3.2e9，
+    # 超过 OpenCV DNN 的 int32 形状上限（2.1e9），会报 total(os[i]) is -1073741824。
+    used_model = "classical"
+    if body.model and body.model.lower() not in ("none", "off", "classical"):
+        try:
+            use_network = True
+            if body.target_mp > 60:
+                # 先经典放大到约 50MP，再交给网络做最后一级
+                mid = base_img.resize(
+                    (base_img.width * 2, base_img.height * 2), Image.LANCZOS
+                )
+                up = learned_sr.upscale(mid, body.model.lower(), tile=1024)
+            else:
+                up = learned_sr.upscale(base_img, body.model.lower())
+            if use_network:
+                final_img = up["image"]
+                used_model = up["model"]
+        except Exception as exc:  # noqa: BLE001
+            # 模型缺失或推理失败 → 明确降级，并在返回里体现，不静默假装成功
+            logger.warning("学习型放大失败，降级为 Lanczos: %s", exc)
+            factor = 4 if body.target_mp > 60 else 2
+            final_img = base_img.resize(
+                (base_img.width * factor, base_img.height * factor), Image.LANCZOS
+            )
+            used_model = "lanczos(降级)"
+    else:
+        factor = 4 if body.target_mp > 60 else 2
+        final_img = base_img.resize(
+            (base_img.width * factor, base_img.height * factor), Image.LANCZOS
+        )
+
+    # ---- 落盘 ----
+    # long_edge=0：不要按 FULL_LONG_EDGE(4096) 再压回去，否则 50MP 会被缩成 12.6MP
+    stored = save_bytes(multiframe.encode_jpeg(final_img, body.quality), long_edge=0)
+    elapsed = int((time.time() - start) * 1000)
+
+    record = AiProcessRecord(
+        user_id=user.id,
+        process_type="superres",
+        input_url=body.image_urls[0],
+        output_url=stored.url,
+        params={
+            "frames": len(frames),
+            "model": used_model,
+            "robust": body.robust,
+            "shifts": fused["shifts"],
+        },
+        api_provider=f"multiframe+{used_model}",
+        status="success",
+        duration_ms=elapsed,
+    )
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+
+    return AiSuperResResult(
+        output_url=stored.url,
+        thumbnail_url=stored.thumbnail_url,
+        width=final_img.width,
+        height=final_img.height,
+        megapixels=round(final_img.width * final_img.height / 1e6, 2),
+        frames=len(frames),
+        model=used_model,
+        robust=body.robust,
+        scale=fused["scale"],
+        shifts=[[round(float(dy), 3), round(float(dx), 3)] for dy, dx in fused["shifts"]],
+        base_width=base_w,
+        base_height=base_h,
+        elapsed_ms=elapsed,
+        process_id=record.id,
     )
 
 

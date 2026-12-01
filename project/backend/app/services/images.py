@@ -96,13 +96,15 @@ def _fit(img: Image.Image, long_edge: int) -> Image.Image:
     )
 
 
-def store_image(img: Image.Image) -> StoredImage:
+def store_image(img: Image.Image, long_edge: int | None = None) -> StoredImage:
     """落盘原图 + 缩略图，返回可访问 URL。"""
     stem = uuid.uuid4().hex
     full_name = f"{stem}.jpg"
     thumb_name = f"{stem}_t.jpg"
 
-    full = _fit(img, FULL_LONG_EDGE)
+    # long_edge 显式传入时以它为准；<=0 表示不缩放（多帧超分要保留 50MP 原始尺寸）
+    edge = FULL_LONG_EDGE if long_edge is None else long_edge
+    full = img.copy() if edge <= 0 else _fit(img, edge)
     thumb = _fit(img, THUMB_LONG_EDGE)
 
     full_path = UPLOAD_DIR / full_name
@@ -114,15 +116,16 @@ def store_image(img: Image.Image) -> StoredImage:
     return StoredImage(
         url=_public_url(full_name),
         thumbnail_url=_public_url(thumb_name),
-        width=img.width,
-        height=img.height,
+        # 返回【实际落盘】的尺寸，不是入参尺寸 —— 两者被 _fit 缩小后会不一致
+        width=full.width,
+        height=full.height,
         size_bytes=full_path.stat().st_size,
     )
 
 
-def save_bytes(raw: bytes) -> StoredImage:
+def save_bytes(raw: bytes, long_edge: int | None = None) -> StoredImage:
     """一步到位：字节 -> 校验 -> 纠正方向 -> 落盘。"""
-    return store_image(load_image(raw))
+    return store_image(load_image(raw), long_edge=long_edge)
 
 
 def remove_stored(url: str) -> None:

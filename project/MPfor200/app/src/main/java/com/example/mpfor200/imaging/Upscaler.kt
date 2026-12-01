@@ -2,6 +2,9 @@ package com.example.mpfor200.imaging
 
 import android.graphics.Bitmap
 import kotlin.math.floor
+import kotlin.math.min
+import kotlin.math.roundToInt
+import kotlin.math.sqrt
 import kotlin.math.sin
 
 /**
@@ -26,6 +29,9 @@ object Upscaler {
     /** Lanczos3 核的支持半径 */
     private const val SUPPORT = 3
     private const val TAPS = SUPPORT * 2
+
+    /** 垂直方向条带行数：越小越省内存，越大则锐化接缝越少 */
+    private const val VERTICAL_STRIP = 256
 
     /**
      * 纯 Lanczos3 放大。
@@ -93,6 +99,136 @@ object Upscaler {
 
         val out = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
         out.setPixels(dst, 0, dstW, 0, 0, dstW, dstH)
+        return out
+    }
+
+    // ==================== 按「目标像素数」超分（12.6MP → 32MP） ====================
+
+    /**
+     * 保持长宽比，算出「目标像素数」对应的输出尺寸。
+     *
+     * 例：主摄原图 3072x4096（12.6MP），目标 32MP → 约 4900x6532。
+     * 注意这不是 2 的整数倍：sqrt(32/12.6) ≈ 1.594，所以必须支持浮点比例。
+     */
+    fun targetSize(srcW: Int, srcH: Int, targetMegapixels: Float): Pair<Int, Int> {
+        require(srcW > 0 && srcH > 0 && targetMegapixels > 0f) { "参数非法" }
+        val srcPx = srcW.toDouble() * srcH
+        val scale = sqrt(targetMegapixels * 1_000_000.0 / srcPx).toFloat()
+        val w = (srcW * scale).roundToInt().coerceAtLeast(1)
+        val h = (srcH * scale).roundToInt().coerceAtLeast(1)
+        return w to h
+    }
+
+    /**
+     * 估算峰值内存（字节），调用方据此决定要不要降档。
+     * 三块大头：源像素数组 + 水平中间结果 + 目标位图。
+     */
+    fun estimatePeakBytes(srcW: Int, srcH: Int, dstW: Int, dstH: Int): Long {
+        val srcBytes = srcW.toLong() * srcH * 4
+        val horizontalBytes = dstW.toLong() * srcH * 4
+        val bitmapBytes = dstW.toLong() * dstH * 4
+        return srcBytes + horizontalBytes + bitmapBytes
+    }
+
+    /**
+     * 任意比例超分：Lanczos3 放大 + 降噪 + USM，输出约 [targetMegapixels] 百万像素。
+     *
+     * 和 [upscaleLanczos] 的两点不同：
+     *  1. 支持浮点比例（12.6 → 32MP 不是 2 倍关系）
+     *  2. 垂直方向按条带写进目标位图，不再额外分配整张 dst IntArray
+     *     —— 32MP 时能省约 128MB，这是不 OOM 的关键
+     *
+     * 已知取舍：降噪/锐化也是按条带做的，条带边界（每 [VERTICAL_STRIP] 行）理论上
+     * 会有极轻微的接缝。半径 1 的 USM 影响很小；要彻底消除需整图处理（多占 128MB）。
+     */
+    fun upscaleSuperTo(
+        src: Bitmap,
+        targetMegapixels: Float,
+        sharpenAmount: Float = 0.5f,
+        denoiseLevel: Int = 1,
+        onProgress: ((Float) -> Unit)? = null
+    ): Bitmap {
+        val (dstW, dstH) = targetSize(src.width, src.height, targetMegapixels)
+        onProgress?.invoke(0.02f)
+
+        val srcW = src.width
+        val srcH = src.height
+        val sx = dstW.toFloat() / srcW
+        val sy = dstH.toFloat() / srcH
+
+        // ---------- 水平扩张 ----------
+        val srcPixels = IntArray(srcW * srcH)
+        src.getPixels(srcPixels, 0, srcW, 0, 0, srcW, srcH)
+
+        val hw = buildWeights(srcW, dstW, sx)
+        val horizontal = IntArray(dstW * srcH)
+        for (y in 0 until srcH) {
+            val srcRow = y * srcW
+            val dstRow = y * dstW
+            for (x in 0 until dstW) {
+                val base = x * TAPS
+                var a = 0f; var r = 0f; var g = 0f; var b = 0f; var sum = 0f
+                val start = hw.start[x]
+                for (k in 0 until TAPS) {
+                    val wt = hw.weights[base + k]
+                    if (wt == 0f) continue
+                    val idx = (start + k).coerceIn(0, srcW - 1)
+                    val sp = srcPixels[srcRow + idx]
+                    a += ((sp ushr 24) and 0xFF) * wt
+                    r += ((sp shr 16) and 0xFF) * wt
+                    g += ((sp shr 8) and 0xFF) * wt
+                    b += (sp and 0xFF) * wt
+                    sum += wt
+                }
+                horizontal[dstRow + x] = pack(a, r, g, b, sum)
+            }
+        }
+        onProgress?.invoke(0.45f)
+
+        // ---------- 垂直扩张 + 降噪锐化，均按条带 ----------
+        val vw = buildWeights(srcH, dstH, sy)
+        val out = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+        val strip = IntArray(dstW * VERTICAL_STRIP)
+
+        var y0 = 0
+        while (y0 < dstH) {
+            val rows = minOf(VERTICAL_STRIP, dstH - y0)
+            for (yy in 0 until rows) {
+                val y = y0 + yy
+                val base = y * TAPS
+                val start = vw.start[y]
+                val outRow = yy * dstW
+                for (x in 0 until dstW) {
+                    var a = 0f; var r = 0f; var g = 0f; var b = 0f; var sum = 0f
+                    for (k in 0 until TAPS) {
+                        val wt = vw.weights[base + k]
+                        if (wt == 0f) continue
+                        val idx = (start + k).coerceIn(0, srcH - 1)
+                        val sp = horizontal[idx * dstW + x]
+                        a += ((sp ushr 24) and 0xFF) * wt
+                        r += ((sp shr 16) and 0xFF) * wt
+                        g += ((sp shr 8) and 0xFF) * wt
+                        b += (sp and 0xFF) * wt
+                        sum += wt
+                    }
+                    strip[outRow + x] = pack(a, r, g, b, sum)
+                }
+            }
+            if (denoiseLevel > 0) ToneOps.denoise(strip, dstW, rows, denoiseLevel)
+            if (sharpenAmount > 0f) {
+                ToneOps.unsharpMask(
+                    strip, dstW, rows,
+                    radius = 1,
+                    amount = sharpenAmount,
+                    threshold = 0.008f
+                )
+            }
+            out.setPixels(strip, 0, dstW, 0, y0, dstW, rows)
+            y0 += rows
+            onProgress?.invoke(0.45f + 0.5f * (y0.toFloat() / dstH))
+        }
+
+        onProgress?.invoke(1f)
         return out
     }
 

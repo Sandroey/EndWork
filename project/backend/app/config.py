@@ -32,7 +32,12 @@ STRICT_SECRET_CHECK = os.getenv("STRICT_SECRET_CHECK", "false").lower() == "true
 REVIEW_TOKEN = os.getenv("REVIEW_TOKEN", "dev-review-token")
 
 # ==================== 上传 ====================
-UPLOAD_DIR = Path(os.getenv("UPLOAD_DIR", str(BASE_DIR / "static" / "uploads")))
+# 注意：必须用 or 兜底。.env 里写 `UPLOAD_DIR=`（空串）时，os.getenv 的默认值
+# 不会生效，Path("") 会解析成当前目录，图片就落到 backend/ 根目录、
+# 而 /static/uploads 静态挂载读不到 —— 表现为上传成功但图片全部 404。
+UPLOAD_DIR = Path(
+    os.getenv("UPLOAD_DIR", "").strip() or str(BASE_DIR / "static" / "uploads")
+)
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
 THUMB_LONG_EDGE = int(os.getenv("THUMB_LONG_EDGE", "512"))

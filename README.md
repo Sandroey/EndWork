@@ -57,6 +57,8 @@ D:\EndWork\
 | JDK | 17+ | 21（`C:\Users\H\.gradle\jdks\eclipse_adoptium-21-amd64-windows.2`） |
 | Android SDK | compileSdk 37 | `C:\Users\H\AppData\Local\Android\Sdk`（platform 37.0 + build-tools 36.0.0） |
 | Gradle | 9.4.1 | wrapper 已配腾讯云镜像，本机已缓存 |
+| numpy | ≥1.26 | 2.5.5（多帧融合） |
+| OpenCV | 4.11 | `opencv-contrib-python-headless==4.11.0.86`（**必须锁 4.x**，5.x 已移除 TF 导入器） |
 
 ---
 
@@ -124,7 +126,33 @@ adb install -r D:\EndWork\project\MPfor200\app\build\outputs\apk\debug\app-debug
 
 ---
 
-## 5 历史版本回溯
+## 5 高像素拍摄（32 / 50 / 200 MP）
+
+机型（motorola edge 70）的传感器确实是 5000 万（`activeArraySizeMaximumResolution`
+= 8208×6160），但 HAL 对非白名单包删掉了高分辨率流配置与
+`ULTRA_HIGH_RESOLUTION_SENSOR` 能力位，第三方应用最大只能拿到 **4096×3072（12.6 MP）**。
+
+门锁在 `ro.camera.cfa.packagelist` 白名单与 `CONTROL_CAMERA`（`signature|privileged`）
+权限上；改包名能解锁超广角副摄，但解不开 CFA 通道。
+
+因此做成三档可选，互斥切换：
+
+| 档位 | 链路 | 耗时 | 细节来源 |
+|---|---|---|---|
+| **32MP** | 端侧 Lanczos3 + 降噪 + USM | 瞬间 | 插值，无新信息 |
+| **50MP** | 连拍 6 帧 → 服务端配准 → 鲁棒融合 → ESPCN×2 | 约 90 s | 网络先验 |
+| **200MP** | 同上 → Lanczos×2 → ESPCN×2 | 约 93 s | 网络先验（只放大一次） |
+
+**这三档提升的都是感知清晰度，不是真实光学分辨率。** 客观评测见
+[CHANGELOG-v3.3](docs/CHANGELOG-v3.3.md)：正常光线下多帧融合甚至略输单帧
+（−0.53 dB），增益只在暗光出现（+1.32 dB），因为四合一合并已经把高频低通掉了。
+
+算法与服务端细节、踩坑记录、接口定义都写在
+[docs/CHANGELOG-v3.3.md](docs/CHANGELOG-v3.3.md)。
+
+---
+
+## 6 历史版本回溯
 
 ```powershell
 cd D:\EndWork\snapshots\liquid-glass-2.0-local
@@ -136,14 +164,14 @@ powershell -ExecutionPolicy Bypass -File .\restore.ps1
 
 ---
 
-## 6 打包产物
+## 7 打包产物
 
 `package\` 下有两个文件：源码包（229 个文件，含 README / 后端 / Android / 数据库 / 文档）
 与本次编译的 APK，校验值见 [package/README.md](package/README.md)。
 
 ---
 
-## 7 验证记录
+## 8 验证记录
 
 | 项 | 结果 | 时间 |
 |---|---|---|
@@ -155,12 +183,17 @@ powershell -ExecutionPolicy Bypass -File .\restore.ps1
 | App 真机启动 | `MainActivity` 进程存活，Feed 拉到真实数据（图片 / 点赞 / 评论），截图见 `docs\screenshots\lab\run-check-20261120.png` | 2026-11-20 20:14 |
 | 源码包解压后独立跑测试 | 66 passed（解压到临时目录用同一 venv 验证） | 2026-11-20 20:12 |
 | git 仓库在新根可用 | `git status` 正常，历史完整（跟踪 `docs/`、`project/`） | 2026-11-20 20:15 |
+| `pytest`（v3.3 改动后全量） | **114 passed**（43 warnings，4.6s） | 2026-12-01 22:30 |
+| 50MP 真机全链路 | 连拍 6 帧 → 融合 38.3s → ESPCN 6.5s → **6144×8192 = 50.33 MP** | 2026-12-01 21:27 |
+| 200MP 真机全链路 | 融合 38.3s → ESPCN 25.2s → **12288×16384 = 201.33 MP** | 2026-12-01 22:09 |
+| 超分接口 `POST /api/ai/superres` | HTTP 200，target_mp=50 返回 50.33MP；=200 返回 201.33MP | 2026-12-01 21:03 |
+| 多帧 SR 客观评测 | 暗光 +1.32 dB；正常光 −0.53 dB；含运动 −2.4 dB | 2026-12-01 14:30 |
 
 > 后端现在仍在 8000 端口运行（从新路径启动）；日志在 `project\backend\uvicorn.*.log`。
 
 ---
 
-## 8 留在 `D:\OSwork` 的东西
+## 9 留在 `D:\OSwork` 的东西
 
 与毕设无关，未迁移：`aliyun-plugin\`（阿里云代金券插件）、`kernelsu-modules\`
 （KernelSU 模块）、`cds_pkg.txt`、`sidekey_capture.log`。后端旧的运行日志

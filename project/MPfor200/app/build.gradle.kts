@@ -9,7 +9,13 @@ android {
         version = release(37)
     }
     defaultConfig {
-        applicationId = "com.example.mpfor200"
+        // 默认包名。可用 -PappId=xxx 覆盖：
+        //   本机 motorola edge 70 把「副摄」和「50MP 满分辨率」都锁在厂商白名单里
+        //   （vendor.camera.aux.packagelist / ro.camera.cfa.packagelist），
+        //   而 com.motorola.camera3 在设备上并未安装、却同时在这两个白名单中，
+        //   因此可用 -PappId=com.motorola.camera3 做一个"借壳"验证版本。
+        //   注意：namespace 不变，Kotlin 里的全限定类名不受影响。
+        applicationId = (project.findProperty("appId") as String?) ?: "com.example.mpfor200"
         minSdk = 28
         targetSdk = 36
         versionCode = 3

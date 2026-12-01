@@ -36,8 +36,20 @@
 
     <!-- 樱花 frp 穿透节点：节点侧「自动 HTTPS」用的是自签证书，
          Android 默认不认，这里把该证书作为信任锚固定下来。
-         证书文件 = res/raw/frp_six_frp.crt（从 frp-six.com:60445 导出，有效期到 2027-07-16）。
-         节点换证书或换节点时必须同步更新这个文件，否则请求会报 SSLHandshakeException。 -->
+         证书文件 = res/raw/frp_six_frp.crt
+           · 来源：frp-six.com:60445 实时导出
+           · 序列号 973560337，有效期至 2027-11-30
+           · SHA-256 指纹 3463A4456C16698FAEE0AAE08EB113C47450036C
+         节点换证书/换节点时必须同步更新这个文件，否则请求会报 SSLHandshakeException。
+         更新方法（PowerShell，从本站点导出 PEM）：
+           $tcp=New-Object Net.Sockets.TcpClient; $tcp.Connect('frp-six.com',60445)
+           $ssl=New-Object Net.Security.SslStream($tcp.GetStream(),$false,({param($a,$b,$c,$d) $true}))
+           $ssl.AuthenticateAsClient('frp-six.com')
+           $c=New-Object Security.Cryptography.X509Certificates.X509Certificate2($ssl.RemoteCertificate)
+           [IO.File]::WriteAllText('<此文件路径>',
+             "-----BEGIN CERTIFICATE-----`r`n" +
+             [Convert]::ToBase64String($c.RawData,[Base64FormattingOptions]::InsertLineBreaks) +
+             "`r`n-----END CERTIFICATE-----`r`n") -->
     <domain-config>
         <domain includeSubdomains="true">frp-six.com</domain>
         <trust-anchors>

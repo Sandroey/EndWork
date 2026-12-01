@@ -19,12 +19,15 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
+import com.example.mpfor200.imaging.Upscaler
+import com.example.mpfor200.tools.CameraHardware
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -91,6 +94,15 @@ import com.example.mpfor200.server.AiCaptionRequest
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.tools.SettingsManager
 import com.example.mpfor200.tools.UserManager
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlin.coroutines.resume
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import com.example.mpfor200.server.AiSuperResRequest
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -172,9 +184,25 @@ private fun CameraContent(innerPadding: PaddingValues) {
     SettingsManager.init(ctx)
     val lifecycleOwner = ctx as androidx.lifecycle.LifecycleOwner
     // 项目叫 200MP，图像质量必须优先：默认 captureMode 会为了速度降分辨率
+    // 目标分辨率固定为硬件上限 4096x3072（12.6MP）—— 这是本机主摄能出的最大 JPEG，
+    // 再往上（8192x6144 / 50MP）被厂商 CFA 白名单锁死，第三方包拿不到。
+    // 不指定目标时 CameraX 会按预览尺寸自己挑，实测会在 1.0~12.6MP 之间乱跳。
     val imageCapture = remember {
         ImageCapture.Builder()
-            .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+// 用低延迟模式：MAXIMIZE_QUALITY 每次拍摄都会清空流水线做 HAL 层的多帧合成，
+            // 单张要接近 1 秒。我们自己就要连拍多帧再融合，HAL 再合成一遍纯属重复，
+            // 而且拖慢连拍（实测 6 帧要 10 秒）。切到 MINIMIZE_LATENCY 后单张几百毫秒。
+            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+            .setResolutionSelector(
+                ResolutionSelector.Builder()
+                    .setResolutionStrategy(
+                        ResolutionStrategy(
+                            android.util.Size(4096, 3072),
+                            ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                        )
+                    )
+                    .build()
+            )
             .build()
     }
     var previewView by remember { mutableStateOf<PreviewView?>(null) }
@@ -183,6 +211,9 @@ private fun CameraContent(innerPadding: PaddingValues) {
     var flashOn by remember { mutableStateOf(false) }
     var selectedStyle by rememberSaveable { mutableIntStateOf(0) }
     var selectedZoom by rememberSaveable { mutableFloatStateOf(1f) }
+    // 后置镜头列表（默认只有主摄；借壳包名后会多出超广角，见 CameraHardware.backLenses）
+    val backLenses = remember { CameraHardware.backLenses(ctx) }
+    var lensId by rememberSaveable { mutableStateOf(backLenses.firstOrNull()?.id ?: "0") }
     var maxHardwareZoom by remember { mutableFloatStateOf(1f) }
     var filterExpanded by remember { mutableStateOf(false) }
     var zoomExpanded by remember { mutableStateOf(false) }
@@ -194,6 +225,14 @@ private fun CameraContent(innerPadding: PaddingValues) {
     var evIndex by rememberSaveable { mutableIntStateOf(EV_DEFAULT_INDEX) }
     // AI 一键处理开关：打开后每次拍照结束都会自动跑一遍 Agent 流水线
     var aiEnabled by rememberSaveable { mutableStateOf(false) }
+    /**
+     * 连拍期间锁定 AE / AWB。
+     *
+     * 为什么必须锁：50MP 模式要连拍 6 帧再做融合，如果每帧的曝光/白平衡还在自动调整，
+     * 帧间亮度与色温会漂移，融合出来就是色块和亮度台阶 —— 中值鲁棒加权能压制一部分，
+     * 但那是补救，不是解决。锁定后所有帧共用同一组曝光与白平衡参数。
+     */
+    var burstLockAeAwb by remember { mutableStateOf(false) }
 
     // ===== Agent 相关状态 =====
     val agentOrchestrator = remember { AgentOrchestrator() }
@@ -529,9 +568,18 @@ private fun CameraContent(innerPadding: PaddingValues) {
             camera = null
         }
     }
-    LaunchedEffect(previewView, cameraProvider) {
+    LaunchedEffect(previewView, cameraProvider, lensId) {
         val provider = cameraProvider ?: return@LaunchedEffect
         val view = previewView ?: return@LaunchedEffect
+        // 按 id 选具体物理镜头（主摄 / 超广角）；该 id 不存在时退回默认后摄
+        val lensSelector = runCatching {
+            CameraSelector.Builder()
+                .addCameraFilter { infos ->
+                    val hit = infos.filter { Camera2CameraInfo.from(it).cameraId == lensId }
+                    if (hit.isNotEmpty()) hit else infos
+                }
+                .build()
+        }.getOrDefault(CameraSelector.DEFAULT_BACK_CAMERA)
         val preview = Preview.Builder()
             .build()
             .also {
@@ -557,7 +605,7 @@ private fun CameraContent(innerPadding: PaddingValues) {
             provider.unbindAll()
             val boundCamera = provider.bindToLifecycle(
                 lifecycleOwner,
-                CameraSelector.DEFAULT_BACK_CAMERA,
+                lensSelector,
                 preview,
                 imageCapture,
                 analysis
@@ -692,12 +740,26 @@ private fun CameraContent(innerPadding: PaddingValues) {
                     android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE_ON
                 )
             }
+
+            // 连拍期间锁 AE/AWB：冻结当前已收敛的曝光与白平衡，保证多帧参数一致。
+            // 手动曝光时 AE_LOCK 无意义（AE 已经 OFF），所以只在 AUTO 下加锁。
+            if (burstLockAeAwb && !isoManual && !shutterManual) {
+                builder.setCaptureRequestOption(
+                    android.hardware.camera2.CaptureRequest.CONTROL_AE_LOCK,
+                    true
+                )
+                builder.setCaptureRequestOption(
+                    android.hardware.camera2.CaptureRequest.CONTROL_AWB_LOCK,
+                    true
+                )
+            }
+
             camera2Control.setCaptureRequestOptions(builder.build())
         } catch (e: Exception) {
             Log.e("CameraPro", "专业参数设置失败", e)
         }
     }
-    LaunchedEffect(shutterValue, isoValue, evIndex, camera) {
+    LaunchedEffect(shutterValue, isoValue, evIndex, camera, burstLockAeAwb) {
         applyCameraControls()
     }
 
@@ -1081,6 +1143,28 @@ private fun CameraContent(innerPadding: PaddingValues) {
                     )
                 }
             }
+
+            // 物理镜头切换：只有真拿到多颗后置镜头时才出现。
+            // 默认包名只放出主摄；借壳厂商白名单包名后超广角才会出现（详见 CameraHardware）。
+            if (backLenses.size > 1) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    backLenses.forEach { lens ->
+                        ZoomPill(
+                            label = lens.label,
+                            active = lensId == lens.id,
+                            onClick = {
+                                lensId = lens.id
+                                selectedZoom = 1f
+                                statusText = "已切到${lens.label}"
+                            }
+                        )
+                    }
+                }
+            }
             Spacer(Modifier.height(14.dp))
 
             Column(
@@ -1134,6 +1218,55 @@ private fun CameraContent(innerPadding: PaddingValues) {
                             flashOn = !flashOn
                             statusText = if (flashOn) "闪光灯已开启" else "闪光灯已关闭"
                         }
+                        // 三档高像素，互斥（同一时刻只能选一档）：
+                        //   32MP  —— 端侧 Lanczos3，拍完立刻出图，离线可用，不产生新细节
+                        //   50MP  —— 连拍 6 帧上传，服务端融合 + ESPCN×1，约 90 秒
+                        //   200MP —— 同上，但中间多一级 Lanczos×2 再 ESPCN×1，约 120 秒
+                        // 50/200 的细节都来自网络先验（感知清晰度），不是真实光学采样。
+                        var superRes32 by remember { mutableStateOf(SettingsManager.superResolution32) }
+                        var multiFrame by remember { mutableStateOf(SettingsManager.multiFrameSuperRes) }
+                        var targetMp by remember { mutableStateOf(SettingsManager.superResolutionTargetMp) }
+
+                        // 统一设置档位：0=关，32/50/200
+                        fun setTier(tier: Int) {
+                            superRes32 = tier == 32
+                            multiFrame = tier == 50 || tier == 200
+                            if (tier == 50 || tier == 200) targetMp = tier
+                            SettingsManager.superResolution32 = superRes32
+                            SettingsManager.multiFrameSuperRes = multiFrame
+                            if (tier == 50 || tier == 200) SettingsManager.superResolutionTargetMp = tier
+                        }
+                        val currentTier = when {
+                            superRes32 -> 32
+                            multiFrame -> targetMp
+                            else -> 0
+                        }
+
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            FuncToggle("32MP", currentTier == 32) {
+                                val next = if (currentTier == 32) 0 else 32
+                                setTier(next)
+                                statusText = if (next == 32)
+                                    "32MP：端侧放大（12.6MP 插值，不新增细节）"
+                                else "高像素已关闭，按 12.6MP 单张保存"
+                            }
+                            Spacer(Modifier.width(5.dp))
+                            FuncToggle("50MP", currentTier == 50) {
+                                val next = if (currentTier == 50) 0 else 50
+                                setTier(next)
+                                statusText = if (next == 50)
+                                    "50MP：连拍 6 帧上传融合，约 90 秒"
+                                else "高像素已关闭，按 12.6MP 单张保存"
+                            }
+                            Spacer(Modifier.width(5.dp))
+                            FuncToggle("200MP", currentTier == 200) {
+                                val next = if (currentTier == 200) 0 else 200
+                                setTier(next)
+                                statusText = if (next == 200)
+                                    "200MP：连拍 6 帧，中间加一级插值，约 120 秒"
+                                else "高像素已关闭，按 12.6MP 单张保存"
+                            }
+                        }
                     }
                     Box(
                         modifier = Modifier
@@ -1146,6 +1279,21 @@ private fun CameraContent(innerPadding: PaddingValues) {
                                 null
                             ) {
                                 flashAnimating = true
+                                // ===== 50MP 模式：连拍 → 上传 → 服务端融合+放大 =====
+                                if (SettingsManager.multiFrameSuperRes) {
+                                    statusText = "准备连拍..."
+                                    hires50Scope.launch {
+                                        captureHires50(
+                                            ctx = ctx,
+                                            imageCapture = imageCapture,
+                                            rotationProvider = { previewView?.display?.rotation ?: android.view.Surface.ROTATION_0 },
+                                            onStatus = { statusText = it },
+                                            onAeAwbLock = { burstLockAeAwb = it },
+                                            targetMp = SettingsManager.superResolutionTargetMp,
+                                        )
+                                    }
+                                    return@clickable
+                                }
                                 statusText = "处理中..."
                                 imageCapture.targetRotation =
                                     previewView?.display?.rotation
@@ -1218,16 +1366,49 @@ private fun CameraContent(innerPadding: PaddingValues) {
                                                         if (styled !== framed) framed.recycle()
                                                         processed = styled
 
-                                                        val savedUri = saveBitmap(ctx, styled)
+                                                        // ---- 12.6MP → 32MP 经典超分（可开关）----
+                                                        // 本机 50MP 通道被厂商 CFA 白名单锁死，用 Lanczos3 补像素。
+                                                        // 内存够才做：32MP 位图约 128MB，加上中间缓冲容易 OOM。
+                                                        var upscaled: Bitmap? = null
+                                                        var upscaleNote = ""
+                                                        if (SettingsManager.superResolution32) {
+                                                            val mp = SettingsManager.superResolutionMegapixels
+                                                            val (dw, dh) = Upscaler.targetSize(styled.width, styled.height, mp)
+                                                            val needBytes = Upscaler.estimatePeakBytes(
+                                                                styled.width, styled.height, dw, dh
+                                                            )
+                                                            val budget = Runtime.getRuntime().maxMemory() * 7L / 10L
+                                                            if (needBytes <= budget) {
+                                                                upscaled = runCatching {
+                                                                    Upscaler.upscaleSuperTo(styled, mp)
+                                                                }.onFailure {
+                                                                    Log.w("CameraX", "超分失败，保留原图", it)
+                                                                }.getOrNull()
+                                                                if (upscaled != null) {
+                                                                    upscaleNote = " · ${upscaled.width}x${upscaled.height}"
+                                                                }
+                                                            } else {
+                                                                Log.w(
+                                                                    "CameraX",
+                                                                    "超分内存不足 need=${needBytes / 1048576}MB budget=${budget / 1048576}MB，跳过"
+                                                                )
+                                                                upscaleNote = " · 内存不足未超分"
+                                                            }
+                                                        }
+                                                        val finalBmp = upscaled ?: styled
+                                                        if (finalBmp !== styled) styled.recycle()
+                                                        processed = finalBmp
+
+                                                        val savedUri = saveBitmap(ctx, finalBmp)
                                                         if (savedUri == null) {
                                                             "保存失败"
                                                         } else {
-                                                            when {
-                                                                snapSelectedZoom > safeMaxHardwareZoom ->
-                                                                    "${formatZoom(snapSelectedZoom)} 已保存 · 数字裁切"
-
-                                                                else -> "${formatZoom(snapSelectedZoom)} 已保存"
+                                                            val zoomNote = if (snapSelectedZoom > safeMaxHardwareZoom) {
+                                                                " · 数字裁切"
+                                                            } else {
+                                                                ""
                                                             }
+                                                            "${formatZoom(snapSelectedZoom)} 已保存$zoomNote$upscaleNote"
                                                         }
                                                     } catch (e: Exception) {
                                                         Log.e("CameraX", "照片处理失败", e)
@@ -1710,6 +1891,180 @@ private fun fixOrientation(
         true
     )
 }
+/**
+ * 50MP 流程专用的应用级作用域。
+ *
+ * 为什么不用 rememberCoroutineScope：它绑定 composition，页面重建（旋转、切后台被回收）
+ * 就会取消任务。50MP 要跑 60 秒，中途被打断的话用户既看不到结果也看不到报错
+ * （实测就是"上传完 6 帧就没了动静"）。挂在应用级作用域上，切后台也能跑完并落盘。
+ */
+private val hires50Scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+/**
+ * 50MP 模式：连拍 6 帧 → 逐帧上传 → 服务端多帧融合 + ESPCN 放大 → 下载落盘。
+ *
+ * 为什么端侧只做"拍+传"：
+ *   50MP 的 float32 累加器要 576MB，手机必 OOM。重计算放服务端
+ *   （backend/app/services/multiframe.py + learned_sr.py）。
+ *
+ * 为什么下载用字节而不解码：
+ *   6144x8192 的 ARGB_8888 位图要 201MB，解码即崩。服务端给的就是成品 JPEG。
+ *
+ * 已知限制：连拍期间没有锁 AE/AWB，帧间曝光可能有轻微漂移；
+ *   后端的中值鲁棒加权能吸收一部分，但暗光下仍可能出色块。
+ */
+private suspend fun captureHires50(
+    ctx: android.content.Context,
+    imageCapture: ImageCapture,
+    rotationProvider: () -> Int,
+    onStatus: (String) -> Unit,
+    onAeAwbLock: (Boolean) -> Unit,
+    targetMp: Int,
+) {
+    val appCtx = ctx.applicationContext
+    fun step(msg: String) {
+        Log.i("Hires50", msg)
+        onStatus(msg)
+    }
+
+    val count = 6
+    val files = ArrayList<File>(count)
+    try {
+        imageCapture.targetRotation = rotationProvider()
+
+        // 先锁 AE/AWB 再拍：保证 6 帧共用同一组曝光与白平衡参数
+        step("锁定曝光与白平衡...")
+        onAeAwbLock(true)
+        // 给相机一点时间让 LOCK 真正生效到下发的帧上，否则第一帧可能还是未锁状态
+        delay(400)
+
+        for (i in 0 until count) {
+            step("连拍 ${i + 1}/$count")
+            val f = File(appCtx.cacheDir, "hires_${System.currentTimeMillis()}_$i.jpg")
+            val frameStart = System.currentTimeMillis()
+            val ok = captureOnce(appCtx, imageCapture, f)
+            if (!ok) {
+                step("连拍第 ${i + 1} 帧失败，请重试")
+                return
+            }
+files.add(f)
+            Log.i("Hires50", "第 ${i + 1} 帧完成，用时 ${System.currentTimeMillis() - frameStart}ms")
+            // 间隔不需要太长：帧间位移来自手持抖动，几十毫秒也够；
+            // 留一点只是为了不和下一帧的 takePicture 撞车
+            delay(60)
+        }
+        Log.i("Hires50", "连拍完成 ${files.size} 帧，开始上传")
+
+        val urls = ArrayList<String>(files.size)
+        for ((i, f) in files.withIndex()) {
+            step("上传 ${i + 1}/${files.size}")
+            val bytes = withContext(Dispatchers.IO) { f.readBytes() }
+            val part = MultipartBody.Part.createFormData(
+                "file",
+                f.name,
+                bytes.toRequestBody("image/jpeg".toMediaType())
+            )
+            val res = ApiClient.api.uploadImage(file = part)
+            urls.add(res.url)
+        }
+        Log.i("Hires50", "上传完成，调用 /api/ai/superres")
+
+        step("云端融合中（${if (targetMp > 60) "约 120" else "约 90"} 秒，可切后台）...")
+        val resp = ApiClient.api.aiSuperRes(
+            body = AiSuperResRequest(image_urls = urls, target_mp = targetMp)
+        )
+        Log.i("Hires50", "融合返回 ${resp.width}x${resp.height} ${resp.megapixels}MP")
+        if (resp.output_url.isBlank()) {
+            step("融合失败：服务端没有返回图片")
+            return
+        }
+
+        step("下载 ${resp.width}x${resp.height}...")
+        val out = withContext(Dispatchers.IO) { ApiClient.downloadBytes(resp.output_url) }
+        if (out == null) {
+            step("下载高像素图失败")
+            return
+        }
+
+        val saved = withContext(Dispatchers.IO) { saveJpegBytes(appCtx, out) }
+        val done = if (saved) "已保存 ${resp.width}x${resp.height}（${resp.megapixels}MP）"
+        else "写入相册失败"
+        step(done)
+        // 页面可能已经不在前台，补一条 Toast 让用户知道结果
+        withContext(Dispatchers.Main) {
+            android.widget.Toast.makeText(appCtx, done, android.widget.Toast.LENGTH_LONG).show()
+        }
+    } catch (e: Exception) {
+        Log.e("Hires50", "50MP 流程失败", e)
+        val msg = "50MP 失败：${e.message?.take(48) ?: e.javaClass.simpleName}"
+        onStatus(msg)
+        withContext(Dispatchers.Main) {
+            android.widget.Toast.makeText(appCtx, msg, android.widget.Toast.LENGTH_LONG).show()
+        }
+    } finally {
+        // 无论成功失败都要解锁，否则回到预览会一直是锁死的曝光
+        onAeAwbLock(false)
+        files.forEach { runCatching { it.delete() } }
+    }
+}
+
+/** 拍一张到指定文件，用协程等待结果。 */
+private suspend fun captureOnce(
+    ctx: android.content.Context,
+    imageCapture: ImageCapture,
+    file: File,
+): Boolean = suspendCancellableCoroutine { cont ->
+    val opts = ImageCapture.OutputFileOptions.Builder(file).build()
+    imageCapture.takePicture(
+        opts,
+        ContextCompat.getMainExecutor(ctx),
+        object : ImageCapture.OnImageSavedCallback {
+            override fun onImageSaved(results: ImageCapture.OutputFileResults) {
+                if (cont.isActive) cont.resume(true)
+            }
+
+            override fun onError(exception: ImageCaptureException) {
+                Log.e("CameraX", "连拍单帧失败", exception)
+                if (cont.isActive) cont.resume(false)
+            }
+        }
+    )
+}
+
+/**
+ * 直接把 JPEG 字节写进相册 —— 不经过 Bitmap。
+ *
+ * 为什么不用 saveBitmap：50MP（6144x8192）解码成 ARGB_8888 要 201MB，
+ * 手机上必然 OOM。服务端已经给了成品 JPEG，原样落盘即可。
+ */
+private fun saveJpegBytes(
+    ctx: android.content.Context,
+    bytes: ByteArray,
+    namePrefix: String = "IMG_HIRES"
+): Boolean {
+    return try {
+        val values = ContentValues().apply {
+            put(
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                "${namePrefix}_${System.currentTimeMillis()}"
+            )
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/BlackWhite")
+            }
+        }
+        val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return false
+        ctx.contentResolver.openOutputStream(uri)?.use { stream ->
+            stream.write(bytes)
+        } ?: return false
+        true
+    } catch (e: Exception) {
+        Log.e("CameraX", "保存高像素图失败", e)
+        false
+    }
+}
+
 private fun saveBitmap(
     ctx: android.content.Context,
     bitmap: Bitmap

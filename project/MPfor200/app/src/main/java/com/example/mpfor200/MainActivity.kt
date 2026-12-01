@@ -40,6 +40,8 @@ class MainActivity : ComponentActivity() {
         com.amap.api.maps.MapsInitializer.updatePrivacyAgree(this, true)
 
         UserManager.init(this)
+        // 临时诊断：把相机真实能力打到 logcat（adb logcat -s CamCap）
+        com.example.mpfor200.tools.CameraHardware.logAll(this)
         SettingsManager.init(this)
         ThemeRuntime.sync()
 
