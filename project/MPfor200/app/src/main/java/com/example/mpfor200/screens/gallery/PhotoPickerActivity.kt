@@ -368,10 +368,28 @@ private fun PhotoPickerScreen(
                 photos = flat,
                 initialIndex = viewIndex.coerceAtLeast(0),
                 onClose = { viewing = false },
-                // 三个动作本轮只做 UI：先给出明确反馈，功能后续接
-                onEdit = { },
-                onGrade = { },
-                onAiEnhance = { }
+                // 三个动作接真实页面：编辑 -> 专业编辑器，调色盘 -> Studio，AI -> AI 修图页
+                onEdit = { photo ->
+                    ctx.startActivity(
+                        android.content.Intent(ctx, com.example.mpfor200.screens.editor.PhotoEditorActivity::class.java)
+                            .putExtra(
+                                com.example.mpfor200.screens.editor.PhotoEditorActivity.EXTRA_IMAGE_URI,
+                                photo.uri.toString()
+                            )
+                    )
+                },
+                onGrade = { photo ->
+                    ctx.startActivity(com.example.mpfor200.screens.StudioActivity.intent(ctx, photo.uri))
+                },
+                onAiEnhance = { photo ->
+                    ctx.startActivity(
+                        android.content.Intent(ctx, com.example.mpfor200.screens.FeedAiActivity::class.java)
+                            .putExtra(
+                                com.example.mpfor200.screens.FeedAiActivity.EXTRA_IMAGE_URI,
+                                photo.uri.toString()
+                            )
+                    )
+                }
             )
         }
     }

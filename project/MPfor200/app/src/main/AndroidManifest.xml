@@ -96,6 +96,13 @@
             android:theme="@style/Theme.MPfor200" />
 
 
+        <!-- 图片编辑器（iPhone 相册风格）：发布页点击图片进入 -->
+        <activity
+            android:name=".screens.editor.PhotoEditorActivity"
+            android:exported="false"
+            android:theme="@style/Theme.MPfor200"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
+            android:screenOrientation="unspecified" />
         <!-- 帖子详情 -->
         <!--
           adjustNothing：键盘弹出时让系统既不 resize 也不 pan。

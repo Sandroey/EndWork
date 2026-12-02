@@ -145,7 +145,10 @@ private val CONTINUE_SUGGESTIONS = listOf(
 )
 
 @Composable
-fun AiEditScreen(onBack: () -> Unit) {
+fun AiEditScreen(
+    initialUri: Uri? = null,
+    onBack: () -> Unit
+) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
@@ -173,6 +176,15 @@ fun AiEditScreen(onBack: () -> Unit) {
         }
     }
 
+    // 从相册「AI 一键美化」带图进来：直接当成已选，省掉再挑一次
+    LaunchedEffect(initialUri) {
+        val uri = initialUri ?: return@LaunchedEffect
+        if (pickedUri != null) return@LaunchedEffect
+        pickedUri = uri
+        uploadedUrl = ""
+        currentUrl = ""
+        turns = emptyList()
+    }
     fun resetAll() {
         pickedUri = null
         uploadedUrl = ""

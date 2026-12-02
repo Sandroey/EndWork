@@ -1,15 +1,36 @@
 package com.example.mpfor200
 
+import android.content.ContentValues
+import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.MediaStore
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -17,8 +38,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.PhotoLibrary
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -26,16 +54,31 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
-import com.example.mpfor200.tools.PhotoItem
-import com.example.mpfor200.tools.loadPhotos
+import com.example.mpfor200.screens.FeedAiActivity
+import com.example.mpfor200.screens.StudioActivity
+import com.example.mpfor200.screens.editor.PhotoEditorActivity
+import com.example.mpfor200.screens.gallery.PhotoViewerScreen
+import com.example.mpfor200.tools.GalleryPhoto
+import com.example.mpfor200.tools.PhotoLibrary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
+/**
+ * 相册页。
+ *
+ * 查看态直接复用 [PhotoViewerScreen] —— 也就是「发布作品 → 长按照片」看到的那套
+ * 大图浏览界面，而不是另做一套。两者的底部动作（编辑 / 调色盘 / AI 一键美化）
+ * 原本在 picker 里是三个空实现，这里一并接上真实功能。
+ *
+ * 相册本身的视觉保持原样（黑色底 + 3 列网格），只把数据源换成 [PhotoLibrary]，
+ * 这样能拿到 [GalleryPhoto]（含宽高、尺寸等），喂给同一个大图浏览页。
+ */
 class GalleryActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -46,15 +89,69 @@ class GalleryActivity : ComponentActivity() {
 @Composable
 private fun GalleryContent(onBack: () -> Unit) {
     val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     var loaded by remember { mutableStateOf(false) }
-    var photos by remember { mutableStateOf(listOf<PhotoItem>()) }
-    var selectedPhoto by remember { mutableStateOf<PhotoItem?>(null) }
+    var photos by remember { mutableStateOf(listOf<GalleryPhoto>()) }
+    var viewerIndex by remember { mutableStateOf(-1) }
+
+    fun reload() {
+        scope.launch {
+            // 保持原相册的范围：只读 App 自己拍的 Pictures/BlackWhite，
+            // 不要退化成整个系统相册（那会把截图、下载图全混进来）
+            photos = PhotoLibrary.load(ctx, onlyAppFolder = true)
+            loaded = true
+        }
+    }
 
     LaunchedEffect(Unit) {
-        delay(150)
-        photos = withContext(Dispatchers.IO) { loadPhotos(ctx) }
-        loaded = true
+        delay(120)
+        reload()
     }
+
+    /** 编辑/调色盘产出的临时文件 -> 写回系统相册，然后刷新网格。 */
+    fun saveResultAndReload(path: String) {
+        if (path.isBlank()) return
+        scope.launch {
+            val ok = withContext(Dispatchers.IO) {
+                runCatching {
+                    val file = File(Uri.parse(path).path!!)
+                    if (!file.exists()) return@runCatching false
+                    saveJpegToGallery(ctx, file.readBytes())
+                }.getOrDefault(false)
+            }
+            if (ok) {
+                viewerIndex = -1
+                Toast.makeText(ctx, "已保存到相册", Toast.LENGTH_SHORT).show()
+                delay(250)
+                reload()
+            } else {
+                Toast.makeText(ctx, "保存失败", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    val editorLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        saveResultAndReload(
+            result.data?.getStringExtra(PhotoEditorActivity.EXTRA_RESULT_URI).orEmpty()
+        )
+    }
+
+    val studioLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        saveResultAndReload(
+            result.data?.getStringExtra(StudioActivity.EXTRA_RESULT_PATH).orEmpty()
+        )
+    }
+
+    val aiLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { /* AI 页自己处理保存，回来只需刷新 */ reload() }
 
     Box(
         modifier = Modifier
@@ -67,7 +164,7 @@ private fun GalleryContent(onBack: () -> Unit) {
                     .fillMaxSize()
                     .statusBarsPadding()
             ) {
-                // 顶部栏
+                // 顶部栏（保持原样式）
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -102,7 +199,6 @@ private fun GalleryContent(onBack: () -> Unit) {
                 }
 
                 if (photos.isEmpty()) {
-                    // 空状态
                     Column(
                         modifier = Modifier.fillMaxSize(),
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -128,7 +224,6 @@ private fun GalleryContent(onBack: () -> Unit) {
                         )
                     }
                 } else {
-                    // 照片网格
                     LazyVerticalGrid(
                         columns = GridCells.Fixed(3),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
@@ -137,6 +232,7 @@ private fun GalleryContent(onBack: () -> Unit) {
                         modifier = Modifier.fillMaxSize()
                     ) {
                         items(photos) { photo ->
+                            val index = photos.indexOf(photo)
                             Box(
                                 modifier = Modifier
                                     .aspectRatio(1f)
@@ -145,7 +241,7 @@ private fun GalleryContent(onBack: () -> Unit) {
                                     .clickable(
                                         interactionSource = remember { MutableInteractionSource() },
                                         indication = null
-                                    ) { selectedPhoto = photo }
+                                    ) { viewerIndex = index }
                             ) {
                                 AsyncImage(
                                     model = photo.uri,
@@ -160,42 +256,51 @@ private fun GalleryContent(onBack: () -> Unit) {
             }
         }
 
-        // 大图预览
-        selectedPhoto?.let { photo ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.95f))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null
-                    ) { selectedPhoto = null },
-                contentAlignment = Alignment.Center
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    AsyncImage(
-                        model = photo.uri,
-                        contentDescription = photo.name,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp)
+        // 大图浏览：与「发布作品 → 长按照片」完全同一套界面
+        AnimatedVisibility(
+            visible = viewerIndex >= 0 && photos.isNotEmpty(),
+            enter = fadeIn(),
+            exit = fadeOut()
+        ) {
+            PhotoViewerScreen(
+                photos = photos,
+                initialIndex = viewerIndex.coerceAtLeast(0),
+                onClose = { viewerIndex = -1 },
+                onEdit = { photo ->
+                    editorLauncher.launch(
+                        Intent(ctx, PhotoEditorActivity::class.java)
+                            .putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI, photo.uri.toString())
                     )
-                    Spacer(modifier = Modifier.height(16.dp))
-                    Text(
-                        text = photo.name,
-                        color = Color.White.copy(alpha = 0.7f),
-                        fontSize = 13.sp,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = "点击任意处关闭",
-                        color = Color.White.copy(alpha = 0.3f),
-                        fontSize = 11.sp
+                },
+                onGrade = { photo ->
+                    studioLauncher.launch(StudioActivity.intent(ctx, photo.uri))
+                },
+                onAiEnhance = { photo ->
+                    aiLauncher.launch(
+                        Intent(ctx, FeedAiActivity::class.java)
+                            .putExtra(FeedAiActivity.EXTRA_IMAGE_URI, photo.uri.toString())
                     )
                 }
+            )
+        }
+    }
+}
+
+/** 把 JPEG 字节写进系统相册（不解码位图，避免大图 OOM）。 */
+private fun saveJpegToGallery(ctx: android.content.Context, bytes: ByteArray): Boolean {
+    return try {
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_EDIT_${System.currentTimeMillis()}")
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/BlackWhite")
             }
         }
+        val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            ?: return false
+        ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
+        true
+    } catch (e: Exception) {
+        false
     }
 }
