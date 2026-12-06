@@ -41,6 +41,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.rounded.Add
@@ -53,12 +54,12 @@ import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Place
+import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Menu
-import androidx.compose.material.icons.rounded.Place
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.BookmarkBorder
@@ -125,6 +126,7 @@ import com.example.mpfor200.ui.theme.GlassRole
 import com.example.mpfor200.server.AiChatRequest
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.MapPostResponse
+import com.example.mpfor200.imaging.PhotoStyle
 import com.example.mpfor200.server.PostItem
 import com.example.mpfor200.tools.LocationHelper
 import com.example.mpfor200.tools.PostInteractions
@@ -132,6 +134,7 @@ import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.components.ConnectingState
 import com.example.mpfor200.ui.components.EmptyState
 import com.example.mpfor200.ui.components.LineMapMark
+import com.example.mpfor200.ui.components.formatCount
 import com.example.mpfor200.ui.components.PostActionIcon
 import com.example.mpfor200.ui.components.PostCard
 import com.example.mpfor200.tools.FollowManager
@@ -295,7 +298,9 @@ fun FeedScreen(
     /** 悬浮面板打开时通知外层把底部导航栏淡出（否则导航栏会盖在面板上） */
     onOverlayVisibilityChanged: (Boolean) -> Unit = {},
     /** 进入/离开本地页时通知外层，让底部导航上下退出/进入 */
-    onLocalModeChanged: (Boolean) -> Unit = {}
+    onLocalModeChanged: (Boolean) -> Unit = {},
+    /** 地图卡片「拍同款」：上层切到相机页并套用这个滤镜下标 */
+    onOpenCameraWithStyle: (Int) -> Unit = {}
 ) {
     var selectedSection by rememberSaveable { mutableStateOf(FeedSection.DISCOVER) }
     // 顶部地图按钮是双向的：进地图前记住原先停在哪一栏，退回来时回到那一栏
@@ -343,7 +348,8 @@ fun FeedScreen(
                     modifier = Modifier.fillMaxSize(),
                     backdrop = localBackdrop,
                     focusPostId = mapFocusPostId,
-                    onFocusConsumed = { mapFocusPostId = null }
+                    onFocusConsumed = { mapFocusPostId = null },
+                    onOpenCameraWithStyle = onOpenCameraWithStyle
                 )
             } else {
             AnimatedContent(
@@ -1037,7 +1043,9 @@ private fun LocalFeed(
     backdrop: LayerBackdrop,
     /** 从首页卡片点地址进来时，要定位到的那条作品 */
     focusPostId: Long? = null,
-    onFocusConsumed: () -> Unit = {}
+    onFocusConsumed: () -> Unit = {},
+    /** 拍同款：把滤镜下标交给上层切到相机页 */
+    onOpenCameraWithStyle: (Int) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1050,6 +1058,8 @@ private fun LocalFeed(
     var recenterTick by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
     var selectedPost by remember { mutableStateOf<MapPostResponse?>(null) }
+    // 地图接口只给缩略图；卡片要展示九宫格、滤镜、点赞/收藏状态，所以选中后再补一次详情
+    var postDetail by remember { mutableStateOf<PostItem?>(null) }
     var didAutoSelect by remember { mutableStateOf(false) }
     var sheetExpanded by remember { mutableStateOf(false) }
     /** 定位按钮正在等 GPS：期间转圈并禁用，避免连点发出多次定位 */
@@ -1069,6 +1079,20 @@ private fun LocalFeed(
     // 新选中/自动选中时先收起，只显示标题和图片
     LaunchedEffect(selectedPost?.id) {
         sheetExpanded = false
+    }
+
+    // 选中变化就补一次详情：多图、滤镜标签、点赞/收藏状态都在这里
+    LaunchedEffect(selectedPost?.id) {
+        val id = selectedPost?.id ?: run {
+            postDetail = null
+            return@LaunchedEffect
+        }
+        postDetail = null
+        postDetail = runCatching {
+            withContext(Dispatchers.IO) {
+                ApiClient.api.getPost(id, "Bearer ${UserManager.token}")
+            }
+        }.getOrNull()
     }
 
     // 附近点位：按离我的距离排序，切换才是"由近到远一个个看"的直觉；
@@ -1357,10 +1381,12 @@ private fun LocalFeed(
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 12.dp),
                 post = post,
+                detail = postDetail,
                 expanded = sheetExpanded,
                 onExpandedChange = { sheetExpanded = it },
                 height = sheetHeight,
-                backdrop = localBackdrop
+                backdrop = localBackdrop,
+                onSameStyle = onOpenCameraWithStyle
             )
         }
     }
@@ -1595,16 +1621,96 @@ private fun LocalMap(
 private fun LocalPostSheet(
     modifier: Modifier,
     post: MapPostResponse,
+    /** 地图接口只给缩略图和一句话；详情接口才有九宫格、滤镜标签、点赞/收藏状态 */
+    detail: PostItem?,
     expanded: Boolean,
     onExpandedChange: (Boolean) -> Unit,
     height: Dp,
-    backdrop: LayerBackdrop? = null
+    backdrop: LayerBackdrop? = null,
+    /** 拍同款：把识别到的滤镜下标交给上层，切到相机页并套用 */
+    onSameStyle: (Int) -> Unit = {}
 ) {
+    val ctx = LocalContext.current
+    val scope = rememberCoroutineScope()
     // 帖子卡固定浅色 UI，不跟随深色主题变暗
     val glassTint = Color.White.copy(alpha = 0.84f)
     val titleColor = Color(0xFF141418)
     val secondary = Color(0xFF4A4A52)
     val muted = Color(0xFF8A8A92)
+
+    // 多图：详情里的 images 优先，老数据退回单张
+    val images = remember(detail?.id, detail?.images, detail?.image_url, post.thumbnail_url) {
+        val d = detail
+        val fromDetail = d?.images?.filter { it.isNotBlank() } ?: emptyList()
+        when {
+            fromDetail.isNotEmpty() -> fromDetail
+            d != null && d.image_url.isNotBlank() -> listOf(d.image_url)
+            else -> listOf(post.thumbnail_url)
+        }
+    }
+    val pagerState = rememberPagerState(pageCount = { images.size })
+    // 换了一条作品，轮播从头开始
+    LaunchedEffect(post.id) { pagerState.scrollToPage(0) }
+
+    // 点赞 / 收藏：先本地乐观更新，再以接口返回为准
+    var liked by remember(detail?.id) { mutableStateOf(detail?.liked ?: false) }
+    var likeCount by remember(detail?.id) { mutableIntStateOf(detail?.like_count ?: post.like_count) }
+    var favorited by remember(detail?.id) { mutableStateOf(detail?.favorited ?: false) }
+    var likeBusy by remember(detail?.id) { mutableStateOf(false) }
+    var favBusy by remember(detail?.id) { mutableStateOf(false) }
+
+    fun toggleLike() {
+        if (likeBusy || !UserManager.isLoggedIn) return
+        likeBusy = true
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    ApiClient.api.toggleLike("Bearer ${UserManager.token}", post.id)
+                }
+                liked = res.liked
+                likeCount = res.like_count
+                PostInteractions.likeChanged(post.id, res.liked, res.like_count)
+            } catch (_: Exception) {
+            } finally {
+                likeBusy = false
+            }
+        }
+    }
+
+    fun toggleFavorite() {
+        if (favBusy || !UserManager.isLoggedIn) return
+        favBusy = true
+        scope.launch {
+            try {
+                val res = withContext(Dispatchers.IO) {
+                    ApiClient.api.toggleFavorite("Bearer ${UserManager.token}", post.id)
+                }
+                favorited = res.favorited
+                PostInteractions.favoriteChanged(post.id, res.favorited)
+                FavoriteManager.update(post.id, res.favorited)
+            } catch (_: Exception) {
+            } finally {
+                favBusy = false
+            }
+        }
+    }
+
+    // 拍同款：优先用作品里记录的滤镜标签；老作品没有这个字段，就靠画面识别
+    val storedStyleIndex = remember(detail?.style) {
+        PhotoStyle.LABELS.indexOf(detail?.style.orEmpty())
+    }
+    var styleBusy by remember(detail?.id) { mutableStateOf(false) }
+
+    // 收起态整卡可上滑展开；展开态只让标题区响应收起，正文要留给滚动
+    val dragToToggle = Modifier.pointerInput(Unit) {
+        detectVerticalDragGestures(
+            onDragEnd = {},
+            onVerticalDrag = { _, dragAmount ->
+                if (dragAmount < -18f) onExpandedChange(true)
+                if (dragAmount > 18f) onExpandedChange(false)
+            }
+        )
+    }
 
     LiquidGlassSurface(
         backdrop = backdrop,
@@ -1620,7 +1726,7 @@ private fun LocalPostSheet(
         shadowElevation = 18.dp,
         isDark = false
     ) {
-        // 更厚的玻璃边缘：32dp 透镜 + 22dp 内缘高光带
+        // 更厚的玻璃边：32dp 透镜 + 22dp 内缘高光带
         Box(
             Modifier
                 .matchParentSize()
@@ -1644,74 +1750,257 @@ private fun LocalPostSheet(
                     )
                 }
         )
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(Unit) {
-                    detectVerticalDragGestures(
-                        onDragEnd = {},
-                        onVerticalDrag = { _, dragAmount ->
-                            if (dragAmount < -18f) onExpandedChange(true)
-                            if (dragAmount > 18f) onExpandedChange(false)
-                        }
-                    )
-                }
+                .then(if (expanded) Modifier else dragToToggle)
                 .padding(horizontal = 18.dp, vertical = 14.dp)
         ) {
-            Box(
-                Modifier
-                    .width(40.dp)
-                    .height(4.dp)
-                    .background(muted.copy(alpha = 0.35f), RoundedCornerShape(4.dp))
-                    .align(Alignment.CenterHorizontally)
-            )
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = post.location_name.ifBlank { post.description },
-                color = titleColor,
-                fontSize = 20.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = if (expanded) 2 else 1
-            )
-            if (expanded) {
-                Spacer(Modifier.height(8.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .background(Color(0xFFE6E6EA))
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = post.username,
-                        color = secondary,
-                        fontSize = 13.sp
-                    )
+            // ---------- 头部：把手 + 标题 + 作者 ----------
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (expanded) dragToToggle else Modifier)
+            ) {
+                Box(
+                    Modifier
+                        .width(40.dp)
+                        .height(4.dp)
+                        .background(muted.copy(alpha = 0.35f), RoundedCornerShape(4.dp))
+                        .align(Alignment.CenterHorizontally)
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(
+                    text = post.location_name.ifBlank { post.description },
+                    color = titleColor,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = if (expanded) 2 else 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (expanded) {
+                    Spacer(Modifier.height(8.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            Modifier
+                                .size(32.dp)
+                                .clip(CircleShape)
+                                .background(Color(0xFFE6E6EA))
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = post.username,
+                            color = secondary,
+                            fontSize = 13.sp
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(12.dp))
-            AsyncImage(
-                model = ApiClient.resolveImageUrl(post.thumbnail_url),
-                contentDescription = null,
+
+            // ---------- 图片：滑动切换，不随正文滚动 ----------
+            HorizontalPager(
+                state = pagerState,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(if (expanded) 210.dp else 150.dp)
-                    .clip(RoundedCornerShape(18.dp)),
-                contentScale = ContentScale.Crop
-            )
-            if (expanded) {
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    text = post.description,
-                    color = secondary,
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
-                    maxLines = 4,
-                    overflow = TextOverflow.Ellipsis
+                    .height(if (expanded) 200.dp else 150.dp),
+                pageSpacing = 8.dp
+            ) { page ->
+                AsyncImage(
+                    model = ApiClient.resolveImageUrl(images.getOrNull(page) ?: post.thumbnail_url),
+                    contentDescription = null,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable {
+                            if (images.isNotEmpty()) {
+                                ctx.startActivity(
+                                    FeedPhotoViewerActivity.intent(
+                                        ctx,
+                                        images.map { ApiClient.viewerImageUrl(it) },
+                                        pagerState.currentPage
+                                    )
+                                )
+                            }
+                        },
+                    contentScale = ContentScale.Crop
                 )
             }
+
+            // ---------- 轮播指示点（Material 3 样式：当前项是加长胶囊）----------
+            if (expanded && images.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(
+                        6.dp, Alignment.CenterHorizontally
+                    )
+                ) {
+                    images.indices.forEach { index ->
+                        val active = index == pagerState.currentPage
+                        val dotWidth by animateDpAsState(
+                            targetValue = if (active) 18.dp else 6.dp,
+                            animationSpec = tween(220),
+                            label = "dot_$index"
+                        )
+                        Box(
+                            Modifier
+                                .height(6.dp)
+                                .width(dotWidth)
+                                .clip(CircleShape)
+                                .background(
+                                    if (active) titleColor else titleColor.copy(alpha = 0.22f)
+                                )
+                        )
+                    }
+                }
+            }
+
+            if (expanded) {
+                Spacer(Modifier.height(10.dp))
+
+                // ---------- 正文：可滚动，图片固定在上方 ----------
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    val meta = buildString {
+                        detail?.style?.takeIf { it.isNotBlank() }?.let { append(it).append(" · ") }
+                        detail?.aperture?.takeIf { it.isNotBlank() }
+                            ?.let { append("f/").append(it.removePrefix("f/")).append(" · ") }
+                        detail?.shutter_speed?.takeIf { it.isNotBlank() }?.let { append(it).append(" · ") }
+                        detail?.iso?.takeIf { it > 0 }?.let { append("ISO ").append(it) }
+                    }.trim().trimEnd('·').trim()
+                    if (meta.isNotBlank()) {
+                        Text(text = meta, color = muted, fontSize = 12.sp)
+                        Spacer(Modifier.height(6.dp))
+                    }
+                    Text(
+                        text = post.description
+                            .ifBlank { detail?.description.orEmpty() }
+                            .ifBlank { "作者没有写配文" },
+                        color = secondary,
+                        fontSize = 14.sp,
+                        lineHeight = 21.sp
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
+
+                Spacer(Modifier.height(10.dp))
+
+                // ---------- 操作行：展开后才有 ----------
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    SheetPillAction(
+                        icon = if (liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                        text = if (likeCount > 0) formatCount(likeCount) else "点赞",
+                        active = liked,
+                        activeColor = Color(0xFFE0364F),
+                        enabled = !likeBusy,
+                        onClick = { toggleLike() }
+                    )
+                    SheetPillAction(
+                        icon = if (favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                        text = if (favorited) "已收藏" else "收藏",
+                        active = favorited,
+                        activeColor = Color(0xFFB07A18),
+                        enabled = !favBusy,
+                        onClick = { toggleFavorite() }
+                    )
+                    Spacer(Modifier.weight(1f))
+                    // 拍同款：识别作品滤镜，切到相机页并套用
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(titleColor)
+                            .clickable(enabled = !styleBusy) {
+                                if (storedStyleIndex >= 0) {
+                                    // 发布时记了滤镜，直接用
+                                    onSameStyle(storedStyleIndex)
+                                } else {
+                                    // 老作品没记：下载缩略图现场判断
+                                    styleBusy = true
+                                    scope.launch {
+                                        val detected = com.example.mpfor200.imaging.StyleDetector
+                                            .detectFromUrl(
+                                                ctx,
+                                                ApiClient.resolveImageUrl(images.firstOrNull().orEmpty())
+                                            )
+                                        styleBusy = false
+                                        onSameStyle(detected?.ordinal ?: PhotoStyle.CLEAR.ordinal)
+                                    }
+                                }
+                            }
+                            .padding(horizontal = 16.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (styleBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                color = Color.White,
+                                strokeWidth = 2.dp
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.CameraAlt,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (styleBusy) "识别中…" else "拍同款",
+                            color = Color.White,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+            }
         }
+    }
+}
+
+/** 卡片操作行里的胶囊按钮（点赞 / 收藏） */
+@Composable
+private fun SheetPillAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    text: String,
+    active: Boolean,
+    activeColor: Color,
+    enabled: Boolean,
+    onClick: () -> Unit
+) {
+    val idleColor = Color(0xFF4A4A52)
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(percent = 50))
+            .background(if (active) activeColor.copy(alpha = 0.12f) else Color(0xFFF1F1F4))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = text,
+            tint = if (active) activeColor else idleColor,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = text,
+            color = if (active) activeColor else idleColor,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Medium
+        )
     }
 }
 

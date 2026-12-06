@@ -137,7 +137,13 @@ class CameraActivity : ComponentActivity() {
     }
 }
 @Composable
-fun CameraScreen(innerPadding: PaddingValues) {
+fun CameraScreen(
+    innerPadding: PaddingValues,
+    /** 「拍同款」请求的滤镜下标；-1 表示没有请求 */
+    initialStyleIndex: Int = -1,
+    /** 请求序号：同一个滤镜连点两次也要能重新应用 */
+    styleRequestToken: Int = 0
+) {
     val ctx = LocalContext.current
     var hasPermission by remember { mutableStateOf(false) }
     val launcher = rememberLauncherForActivityResult(
@@ -159,7 +165,7 @@ fun CameraScreen(innerPadding: PaddingValues) {
         }
     }
     if (hasPermission) {
-        CameraContent(innerPadding)
+        CameraContent(innerPadding, initialStyleIndex, styleRequestToken)
     } else {
         Box(
             Modifier
@@ -179,7 +185,11 @@ fun CameraScreen(innerPadding: PaddingValues) {
 }
 @OptIn(androidx.camera.camera2.interop.ExperimentalCamera2Interop::class)
 @Composable
-private fun CameraContent(innerPadding: PaddingValues) {
+private fun CameraContent(
+    innerPadding: PaddingValues,
+    initialStyleIndex: Int = -1,
+    styleRequestToken: Int = 0
+) {
     val ctx = LocalContext.current
     SettingsManager.init(ctx)
     val lifecycleOwner = ctx as androidx.lifecycle.LifecycleOwner
@@ -289,6 +299,17 @@ private fun CameraContent(innerPadding: PaddingValues) {
         }
     }
     var statusText by remember { mutableStateOf("") }
+
+    // 地图卡片「拍同款」带过来的滤镜：按请求序号只应用一次，
+    // 之后用户自己改滤镜不会被反复套回去；连点两次同一款也能重新应用。
+    var appliedStyleToken by rememberSaveable { mutableIntStateOf(-1) }
+    LaunchedEffect(styleRequestToken, initialStyleIndex) {
+        if (styleRequestToken > appliedStyleToken && initialStyleIndex in PhotoStyle.ALL.indices) {
+            selectedStyle = initialStyleIndex
+            appliedStyleToken = styleRequestToken
+            statusText = "已套用「${PhotoStyle.fromIndex(initialStyleIndex).label}」风格"
+        }
+    }
     val statusAlpha by animateFloatAsState(
         if (statusText.isNotEmpty()) 1f else 0f,
         tween(300)

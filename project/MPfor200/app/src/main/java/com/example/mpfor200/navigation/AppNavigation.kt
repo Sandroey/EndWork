@@ -192,6 +192,9 @@ fun AppContent(
 ) {
     val context = LocalContext.current
     val tabStateHolder = rememberSaveableStateHolder()
+    // 「拍同款」请求：下标 + 序号（同一款连点两次也要能重新应用）
+    var cameraStyleRequest by remember { mutableStateOf(-1) }
+    var cameraStyleToken by remember { mutableStateOf(0) }
 
     Scaffold(
         containerColor = AppColor.background
@@ -237,10 +240,20 @@ fun AppContent(
                         },
                         onCreatePost = onCreatePost,
                         onOverlayVisibilityChanged = { state.overlayOpen = it },
-                        onLocalModeChanged = onLocalModeChanged
+                        onLocalModeChanged = onLocalModeChanged,
+                        onOpenCameraWithStyle = { styleIndex ->
+                            // 拍同款：带上滤镜下标切到相机页
+                            cameraStyleRequest = styleIndex
+                            cameraStyleToken += 1
+                            state.selectedTab = TAB_INDEX_CAMERA
+                        }
                     )
 
-                    1 -> CameraScreen(innerPadding = contentPadding)
+                    1 -> CameraScreen(
+                        innerPadding = contentPadding,
+                        initialStyleIndex = cameraStyleRequest,
+                        styleRequestToken = cameraStyleToken
+                    )
 
                     else -> ProfileScreen(
                         innerPadding = contentPadding,
@@ -309,6 +322,9 @@ fun AppRoot(state: AppNavState) {
             private var up = 0f
 
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                // 地图页不参与导航的收起/展开：那里拖地图、滚卡片正文都很频繁，
+                // 一旦把顶栏收起来，整块地图会顶到状态栏里，观感很跳
+                if (localMode) return Offset.Zero
                 val y = available.y
                 if (y < -0.5f) {
                     down += -y
