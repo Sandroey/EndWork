@@ -34,6 +34,7 @@ import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.screens.FeedPostDetailActivity
 import com.example.mpfor200.server.PostItem
 import com.example.mpfor200.tools.FavoriteManager
+import com.example.mpfor200.tools.PostInteractions
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import kotlin.random.Random
@@ -167,8 +168,9 @@ private fun FavCard(post: PostItem, index: Int, loaded: Boolean, onRemove: (Long
                         scope.launch {
                             try {
                                 val res = ApiClient.api.toggleFavorite("Bearer ${UserManager.token}", post.id)
+                                PostInteractions.favoriteChanged(post.id, res.favorited)
                                 if (!res.favorited) {
-                                    FavoriteManager.load()
+                                    FavoriteManager.update(post.id, false)
                                     onRemove(post.id)
                                 }
                             } catch (_: Exception) {}

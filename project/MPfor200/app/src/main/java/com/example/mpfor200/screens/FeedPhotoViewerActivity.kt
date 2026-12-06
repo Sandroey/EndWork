@@ -115,41 +115,38 @@ private fun FeedPhotoViewer(
     )
     val dismissRatio = (offset / (dismissThreshold * 2.4f)).coerceIn(0f, 1f)
 
-    LaunchedEffect(pagerState.currentPage) { currentScale = 1f }
+    LaunchedEffect(pagerState.currentPage) {
+        currentScale = 1f
+        dragOffset = 0f
+    }
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        Box(
-            Modifier
-                .fillMaxSize()
-                .graphicsLayer {
+        HorizontalPager(
+            state = pagerState,
+            userScrollEnabled = currentScale <= 1.02f,
+            modifier = Modifier.fillMaxSize()
+        ) { page ->
+            ZoomablePhoto(
+                model = urls[page],
+                currentPage = page == pagerState.currentPage,
+                contentDescription = "作品 ${page + 1}",
+                onScaleChanged = { if (page == pagerState.currentPage) currentScale = it },
+                onVerticalDrag = { dy ->
+                    dragOffset = (dragOffset + dy).coerceAtLeast(0f)
+                },
+                onVerticalDragEnd = {
+                    if (dragOffset > dismissThreshold) onClose() else dragOffset = 0f
+                },
+                onVerticalDragCancel = { dragOffset = 0f },
+                onTap = { uiVisible = !uiVisible },
+                imageModifier = Modifier.graphicsLayer {
                     translationY = offset
-                    val s = 1f - dismissRatio * 0.12f
-                    scaleX = s
-                    scaleY = s
+                    val sizeRatio = 1f - dismissRatio * 0.12f
+                    scaleX = sizeRatio
+                    scaleY = sizeRatio
                     alpha = 1f - dismissRatio * 0.55f
                 }
-        ) {
-            HorizontalPager(
-                state = pagerState,
-                // 放大后横滑应该是平移，不是翻页
-                userScrollEnabled = currentScale <= 1.02f,
-                modifier = Modifier.fillMaxSize()
-            ) { page ->
-                ZoomablePhoto(
-                    model = urls[page],
-                    contentDescription = "作品 ${page + 1}",
-                    onScaleChanged = { if (page == pagerState.currentPage) currentScale = it },
-                    onVerticalDrag = { dy ->
-                        if (dy > 0f || dragOffset > 0f) {
-                            dragOffset = (dragOffset + dy).coerceAtLeast(0f)
-                        }
-                    },
-                    onVerticalDragEnd = {
-                        if (dragOffset > dismissThreshold) onClose() else dragOffset = 0f
-                    },
-                    onTap = { uiVisible = !uiVisible }
-                )
-            }
+            )
         }
 
         AnimatedVisibility(

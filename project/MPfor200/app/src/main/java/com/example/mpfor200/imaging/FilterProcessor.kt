@@ -132,7 +132,6 @@ object FilterProcessor {
         val s = strength.coerceIn(0f, 1f)
         if (s <= 0.001f) return bitmap.copy(Bitmap.Config.ARGB_8888, true)
 
-        val source = bitmap.copy(Bitmap.Config.ARGB_8888, false)
         val result = bitmap.copy(Bitmap.Config.ARGB_8888, true)
 
         val canvas = Canvas(result)
@@ -141,8 +140,11 @@ object FilterProcessor {
             // 用 alpha 做强度混合：先画原图（已经在 result 里），再按强度叠加滤镜结果
             alpha = (s * 255f).toInt().coerceIn(0, 255)
         }
+        // 软件位图可直接作为输入，避免发布大图时同时驻留三份像素。
+        val source = if (bitmap.config == Bitmap.Config.ARGB_8888) bitmap
+            else bitmap.copy(Bitmap.Config.ARGB_8888, false)
         canvas.drawBitmap(source, 0f, 0f, paint)
-        source.recycle()
+        if (source !== bitmap) source.recycle()
 
         // 颗粒只在强度足够高时叠加，且强度按比例缩放
         if (style.grainAmount > 0 && s > 0.35f) {

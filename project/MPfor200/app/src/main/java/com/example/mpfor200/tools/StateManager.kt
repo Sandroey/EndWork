@@ -80,6 +80,14 @@ object FavoriteManager {
 
     fun isFavorited(postId: Long): Boolean = _favoritePostIds.contains(postId)
 
+    fun update(postId: Long, favorited: Boolean) {
+        if (favorited) {
+            if (!_favoritePostIds.contains(postId)) _favoritePostIds.add(postId)
+        } else {
+            _favoritePostIds.remove(postId)
+        }
+    }
+
     suspend fun load() {
         if (UserManager.token.isEmpty()) return
         try {
@@ -92,11 +100,7 @@ object FavoriteManager {
     suspend fun toggle(postId: Long): Boolean {
         return try {
             val res = ApiClient.api.toggleFavorite("Bearer ${UserManager.token}", postId)
-            if (res.favorited) {
-                if (!_favoritePostIds.contains(postId)) _favoritePostIds.add(postId)
-            } else {
-                _favoritePostIds.remove(postId)
-            }
+            update(postId, res.favorited)
             res.favorited
         } catch (_: Exception) {
             isFavorited(postId)

@@ -4,6 +4,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
@@ -12,6 +13,7 @@ import android.provider.MediaStore
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
+import kotlin.math.roundToInt
 
 /**
  * 图像 IO —— 解码 / 方向纠正 / 压缩 / 落盘。
@@ -23,6 +25,27 @@ import java.io.File
 object ImageIo {
 
     private const val TAG = "ImageIo"
+
+    // 与服务端常规作品的 FULL_LONG_EDGE 默认值对齐。
+    const val POST_LONG_EDGE = 4096
+
+    /** 发布用图按实际目标尺寸解码。ImageDecoder 会处理 EXIF 方向，包括镜像。 */
+    fun decodeForPost(ctx: Context, uri: Uri): Bitmap {
+        val source = ImageDecoder.createSource(ctx.contentResolver, uri)
+        return ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
+            decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            val width = info.size.width
+            val height = info.size.height
+            val longest = maxOf(width, height)
+            if (longest > POST_LONG_EDGE) {
+                val ratio = POST_LONG_EDGE.toDouble() / longest
+                decoder.setTargetSize(
+                    (width * ratio).roundToInt().coerceAtLeast(1),
+                    (height * ratio).roundToInt().coerceAtLeast(1)
+                )
+            }
+        }
+    }
 
     /**
      * 按目标长边解码，自动算 inSampleSize。

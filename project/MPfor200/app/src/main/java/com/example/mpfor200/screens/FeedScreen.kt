@@ -1,5 +1,6 @@
 package com.example.mpfor200.screens
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import android.util.Log
@@ -121,6 +122,7 @@ import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.MapPostResponse
 import com.example.mpfor200.server.PostItem
 import com.example.mpfor200.tools.LocationHelper
+import com.example.mpfor200.tools.PostInteractions
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.components.ConnectingState
 import com.example.mpfor200.ui.components.EmptyState
@@ -139,9 +141,12 @@ import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.catalog.components.LiquidBottomTab
 import com.kyant.backdrop.catalog.components.LiquidBottomTabs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import retrofit2.HttpException
 
 enum class FeedSection {
     FOLLOWING,
@@ -163,6 +168,112 @@ private fun indexToSection(index: Int): FeedSection = when (index) {
 
 /** 每页条数。后端 limit 上限 100，这里取 12：既能让分页快点触发，也不至于频繁请求 */
 private const val PAGE_SIZE = 12
+
+private enum class FeedInteraction(val label: String) {
+    LIKE("点赞"),
+    FAVORITE("收藏")
+}
+
+// 生命周期跟着列表走。LazyColumn 回收卡片时，已确认的状态和进行中的请求都还在。
+private class FeedInteractionState(
+    private val context: Context,
+    private val scope: CoroutineScope,
+    private val token: String
+) {
+    private val changes = mutableStateMapOf<Long, PostInteractions.Delta>()
+    private val pending = mutableStateMapOf<Pair<Long, FeedInteraction>, Unit>()
+
+    fun display(post: PostItem): PostItem {
+        val change = changes[post.id] ?: return post
+        return post.copy(
+            liked = change.liked ?: post.liked,
+            like_count = change.likeCount ?: post.like_count,
+            favorited = change.favorited ?: post.favorited,
+            comment_count = change.commentCount ?: post.comment_count
+        )
+    }
+
+    fun accept(change: PostInteractions.Delta) {
+        if (token != UserManager.token) return
+        val previous = changes[change.postId]
+        changes[change.postId] = change.copy(
+            liked = change.liked ?: previous?.liked,
+            likeCount = change.likeCount ?: previous?.likeCount,
+            favorited = change.favorited ?: previous?.favorited,
+            commentCount = change.commentCount ?: previous?.commentCount
+        )
+    }
+
+    fun snapshot() = changes.toMap()
+
+    fun reconcile(posts: List<PostItem>, beforeRequest: Map<Long, PostInteractions.Delta>) {
+        // 列表响应覆盖发起请求前的旧变更，保留等待列表响应时刚确认的数据。
+        for (post in posts) {
+            val previous = beforeRequest[post.id] ?: continue
+            if (changes[post.id] === previous) changes.remove(post.id)
+        }
+    }
+
+    fun isPending(postId: Long, interaction: FeedInteraction) = pending.containsKey(postId to interaction)
+
+    fun toggle(postId: Long, interaction: FeedInteraction) {
+        if (token != UserManager.token) return
+        if (token.isBlank()) {
+            context.startActivity(Intent(context, LoginActivity::class.java))
+            return
+        }
+        val key = postId to interaction
+        if (pending.containsKey(key)) return
+        pending[key] = Unit
+        scope.launch {
+            try {
+                val authorization = "Bearer $token"
+                val change = when (interaction) {
+                    FeedInteraction.LIKE -> ApiClient.api.toggleLike(authorization, postId).let {
+                        PostInteractions.Delta(postId, liked = it.liked, likeCount = it.like_count)
+                    }
+                    FeedInteraction.FAVORITE -> ApiClient.api.toggleFavorite(authorization, postId).let {
+                        PostInteractions.Delta(postId, favorited = it.favorited)
+                    }
+                }
+                if (token == UserManager.token) {
+                    change.favorited?.let { FavoriteManager.update(postId, it) }
+                    accept(change)
+                    PostInteractions.publish(change)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (token == UserManager.token) {
+                    val status = (e as? HttpException)?.code()
+                    val message = when (status) {
+                        401 -> "登录已过期，请重新登录"
+                        404 -> "这条作品已不可用"
+                        else -> "${interaction.label}失败，请稍后重试"
+                    }
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+                    if (status == 401) {
+                        UserManager.logout(context)
+                        context.startActivity(Intent(context, LoginActivity::class.java))
+                    }
+                }
+            } finally {
+                pending.remove(key)
+            }
+        }
+    }
+}
+
+@Composable
+private fun rememberFeedInteractions(token: String): FeedInteractionState {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val state = remember(context, scope, token) { FeedInteractionState(context, scope, token) }
+    LaunchedEffect(state) {
+        PostInteractions.events.collect(state::accept)
+    }
+    return state
+}
 
 @Composable
 fun FeedScreen(
@@ -547,21 +658,24 @@ private fun PostGridSection(
     /** 分页拉取：page 从 1 开始，返回空或不足一页即视为到底 */
     load: suspend (page: Int) -> List<PostItem>
 ) {
-    var posts by remember { mutableStateOf(listOf<PostItem>()) }
+    val token = UserManager.token
+    val interactions = rememberFeedInteractions(token)
+    var posts by remember(token) { mutableStateOf(listOf<PostItem>()) }
     /** 是否成功加载过至少一次。没成功过就一直转圈，不显示空态 */
-    var loadedOnce by remember { mutableStateOf(false) }
-    var attempt by remember { mutableIntStateOf(0) }
+    var loadedOnce by remember(token) { mutableStateOf(false) }
+    var attempt by remember(token) { mutableIntStateOf(0) }
 
     // ---- 分页状态 ----
-    var nextPage by remember { mutableIntStateOf(2) }     // 第 1 页由首屏加载负责
-    var endReached by remember { mutableStateOf(false) }  // 已经到底
-    var loadingMore by remember { mutableStateOf(false) }
+    var nextPage by remember(token) { mutableIntStateOf(2) }     // 第 1 页由首屏加载负责
+    var endReached by remember(token) { mutableStateOf(false) }  // 已经到底
+    var loadingMore by remember(token) { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     suspend fun loadMore() {
         if (loadingMore || endReached || !loadedOnce) return
         loadingMore = true
         try {
+            val beforeRequest = interactions.snapshot()
             val more = load(nextPage)
             if (more.isEmpty()) {
                 endReached = true          // 空页 = 到底
@@ -569,6 +683,7 @@ private fun PostGridSection(
                 // 去重：并发点赞/发布可能导致同一条出现在两页交界
                 val existing = posts.map { it.id }.toSet()
                 val fresh = more.filterNot { it.id in existing }
+                interactions.reconcile(fresh, beforeRequest)
                 posts = posts + fresh
                 nextPage += 1
                 if (more.size < PAGE_SIZE) endReached = true
@@ -580,11 +695,14 @@ private fun PostGridSection(
         }
     }
 
-    // refreshToken 变化（发布成功后回来）或静默重试都会重新拉取第一页。
+    // 登录身份变化后重新拉取点赞和收藏标记。
+    // refreshToken 变化（发布成功后回来）或静默重试也会重新拉取第一页。
     // 失败时【不显示任何报错】：隔 2.5 秒自己再试，服务一回来列表就出现了。
-    LaunchedEffect(refreshToken, attempt) {
+    LaunchedEffect(refreshToken, attempt, token) {
+        val beforeRequest = interactions.snapshot()
         val result = runCatching { load(1) }
         result.onSuccess {
+            interactions.reconcile(it, beforeRequest)
             posts = it
             loadedOnce = true
             nextPage = 2
@@ -597,13 +715,13 @@ private fun PostGridSection(
     }
 
     // 滑到接近底部就自动续拉；底部会先显示「向上滑，继续加载」的提示条
-    val shouldLoadMore by remember {
+    val shouldLoadMore by remember(token) {
         derivedStateOf {
             val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             posts.isNotEmpty() && last >= posts.size - 2
         }
     }
-    LaunchedEffect(shouldLoadMore, posts.size) {
+    LaunchedEffect(shouldLoadMore, posts.size, token) {
         if (shouldLoadMore) loadMore()
     }
 
@@ -634,6 +752,7 @@ private fun PostGridSection(
                 items(posts, key = { it.id }) { post ->
                     FeedPostCard(
                         post = post,
+                        interactions = interactions,
                         onClick = { onPostClick(post) },
                         onOpenMap = onOpenMap
                     )
@@ -774,35 +893,16 @@ private fun FollowingFeed(
 @Composable
 private fun FeedPostCard(
     post: PostItem,
+    interactions: FeedInteractionState,
     onClick: () -> Unit,
     onOpenMap: (PostItem) -> Unit = {}
 ) {
-    var liked by remember(post.id, post.liked) { mutableStateOf(post.liked) }
-    var likeCount by remember(post.id, post.like_count) { mutableIntStateOf(post.like_count) }
-    var likeBusy by remember(post.id) { mutableStateOf(false) }
-    // 评论数也做成状态：详情页发了评论会广播过来，这里要能就地更新
-    var commentCount by remember(post.id, post.comment_count) { mutableIntStateOf(post.comment_count) }
+    val displayed = interactions.display(post)
     var followed by remember(post.id, post.followed) {
         mutableStateOf(post.followed || FollowManager.isFollowed(post.user_id))
     }
     var followBusy by remember(post.id) { mutableStateOf(false) }
-    var favorited by remember(post.id, post.favorited) {
-        mutableStateOf(post.favorited || FavoriteManager.isFavorited(post.id))
-    }
-    var favoriteBusy by remember(post.id) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
-
-    // 订阅其它页面的互动变更（详情页点赞/收藏/评论），就地更新，不重新拉列表
-    LaunchedEffect(post.id) {
-        com.example.mpfor200.tools.PostInteractions.events.collect { d ->
-            if (d.postId == post.id) {
-                d.liked?.let { liked = it }
-                d.likeCount?.let { likeCount = it }
-                d.favorited?.let { favorited = it }
-                d.commentCount?.let { commentCount = it }
-            }
-        }
-    }
     val context = LocalContext.current
 
     // 多图：后端按顺序返回 images（1~9 张），单图老数据兜底成 [image_url]
@@ -989,7 +1089,7 @@ private fun FeedPostCard(
                             context.startActivity(
                                 FeedPhotoViewerActivity.intent(
                                     context,
-                                    images.map { ApiClient.resolveImageUrl(it) },
+                                    images.map { ApiClient.viewerImageUrl(it) },
                                     page
                                 )
                             )
@@ -1007,35 +1107,18 @@ private fun FeedPostCard(
             horizontalArrangement = Arrangement.spacedBy(Space.l)
         ) {
             FeedActionIcon(
-                icon = if (liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                tint = if (liked) AppColor.danger else AppColor.textSecondary,
-                count = likeCount,
-                description = if (liked) "取消点赞" else "点赞",
-                onClick = {
-                    if (likeBusy) return@FeedActionIcon
-                    if (!requireLogin()) return@FeedActionIcon
-                    likeBusy = true
-                    scope.launch {
-                        try {
-                            val res = ApiClient.api.toggleLike(postId = post.id)
-                            liked = res.liked
-                            likeCount = res.like_count
-                            com.example.mpfor200.tools.PostInteractions.likeChanged(
-                                post.id, res.liked, res.like_count
-                            )
-                        } catch (_: Exception) {
-                            // 失败保持原状，不假造计数
-                        } finally {
-                            likeBusy = false
-                        }
-                    }
-                }
+                icon = if (displayed.liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                tint = if (displayed.liked) AppColor.danger else AppColor.textSecondary,
+                count = displayed.like_count,
+                description = if (displayed.liked) "取消点赞" else "点赞",
+                enabled = !interactions.isPending(post.id, FeedInteraction.LIKE),
+                onClick = { interactions.toggle(post.id, FeedInteraction.LIKE) }
             )
             // 评论没有单独的浮层，进详情页看列表并发言
             FeedActionIcon(
                 icon = Icons.Rounded.ChatBubbleOutline,
                 tint = AppColor.textSecondary,
-                count = commentCount,
+                count = displayed.comment_count,
                 description = "评论",
                 onClick = onClick
             )
@@ -1047,22 +1130,12 @@ private fun FeedPostCard(
             )
             Spacer(Modifier.weight(1f))
             FeedActionIcon(
-                icon = if (favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                tint = if (favorited) AppColor.accent else AppColor.textSecondary,
+                icon = if (displayed.favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                tint = if (displayed.favorited) AppColor.accent else AppColor.textSecondary,
                 count = null,
-                description = if (favorited) "取消收藏" else "收藏",
-                onClick = {
-                    if (favoriteBusy) return@FeedActionIcon
-                    if (!requireLogin()) return@FeedActionIcon
-                    favoriteBusy = true
-                    scope.launch {
-                        favorited = FavoriteManager.toggle(post.id)
-                        com.example.mpfor200.tools.PostInteractions.favoriteChanged(
-                            post.id, favorited
-                        )
-                        favoriteBusy = false
-                    }
-                }
+                description = if (displayed.favorited) "取消收藏" else "收藏",
+                enabled = !interactions.isPending(post.id, FeedInteraction.FAVORITE),
+                onClick = { interactions.toggle(post.id, FeedInteraction.FAVORITE) }
             )
         }
     }
@@ -1075,13 +1148,14 @@ private fun FeedActionIcon(
     tint: Color,
     count: Int?,
     description: String,
+    enabled: Boolean = true,
     onClick: (() -> Unit)? = null
 ) {
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(10.dp))
             .then(
-                if (onClick != null) Modifier.clickable(onClick = onClick)
+                if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick)
                 else Modifier
             )
             .padding(vertical = Space.xxs, horizontal = 2.dp),
@@ -1730,9 +1804,11 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
     var history by rememberSaveable { mutableStateOf(listOf("风景", "人像", "城市")) }
     val hotSearches = listOf("雪山", "海边", "夜景", "街头纪实", "森林", "日出")
     val searchTypes = listOf("综合", "用户", "地点")
-    var searchResults by remember { mutableStateOf(listOf<PostItem>()) }
-    var searchLoading by remember { mutableStateOf(false) }
-    LaunchedEffect(query) {
+    val token = UserManager.token
+    val interactions = rememberFeedInteractions(token)
+    var searchResults by remember(token) { mutableStateOf(listOf<PostItem>()) }
+    var searchLoading by remember(token) { mutableStateOf(false) }
+    LaunchedEffect(query, token) {
         if (query.isBlank()) {
             searchResults = emptyList()
             searchLoading = false
@@ -1740,9 +1816,14 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
         }
         searchLoading = true
         try {
-            searchResults = withContext(Dispatchers.IO) {
+            val beforeRequest = interactions.snapshot()
+            val results = withContext(Dispatchers.IO) {
                 ApiClient.api.searchPosts(query)
             }
+            interactions.reconcile(results, beforeRequest)
+            searchResults = results
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             Toast.makeText(context, "搜索失败：${e.message}", Toast.LENGTH_SHORT).show()
         } finally {
@@ -1878,7 +1959,7 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
                     }
                 } else if (searchType == "综合") {
                     items(searchResults, key = { "search_${it.id}" }) { post ->
-                        FeedPostCard(post, onClick = {})
+                        FeedPostCard(post, interactions, onClick = {})
                     }
                 } else if (searchType == "用户") {
                     items(searchResults.distinctBy { it.username }.filter { it.username.contains(query, ignoreCase = true) }, key = { "user_${it.id}" }) { post ->

@@ -1,9 +1,11 @@
 package com.example.mpfor200.server
 
 import com.example.mpfor200.BuildConfig
+import com.example.mpfor200.imaging.ImageIo
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import okhttp3.Interceptor
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.logging.HttpLoggingInterceptor
@@ -759,6 +761,14 @@ object ApiClient {
         if (stem.endsWith("_t")) return full
         return full.substring(0, dot) + "_t.jpg"
     }
+    /** 种子作品的 Unsplash 链接指定了信息流宽度，全屏浏览时请求大图。 */
+    fun viewerImageUrl(url: String): String {
+        val resolved = resolveImageUrl(url)
+        val http = resolved.toHttpUrlOrNull() ?: return resolved
+        if (http.host != "images.unsplash.com" || http.encodedQuery != "w=900") return resolved
+        return http.newBuilder().setQueryParameter("w", ImageIo.POST_LONG_EDGE.toString()).build().toString()
+    }
+
     fun resolveImageUrl(url: String?): String {
         if (url.isNullOrBlank()) return ""
         val host = BuildConfig.IMAGE_BASE_URL.ifBlank { baseUrl }

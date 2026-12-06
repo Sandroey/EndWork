@@ -133,7 +133,7 @@ class CreatePostActivity : ComponentActivity() {
  * 已选图片的本地状态。
  *
  * 只存 URI + EXIF，不存 Bitmap：一条作品最多 9 张，9 张 2048px 的原图加起来
- * 上百 MB，很容易 OOM。预览和上传时按需解码（预览 900、上传 2560），用完即回收。
+ * 上百 MB，很容易 OOM。预览和上传独立解码，发布时一次只处理一张。
  */
 private data class DraftImage(
     val uri: Uri,
@@ -304,27 +304,23 @@ fun CreatePostScreen(
     /** 把第 [index] 张按当前风格编码上传，结果按「uri-风格」缓存 */
     suspend fun uploadOne(index: Int): UploadResult? {
         val src = drafts.getOrNull(index) ?: return null
-        val key = "${src.uri}-$styleIndex"
+        val style = styleIndex
+        val key = "${src.uri}-$style"
         uploads[key]?.let { return it }
 
         return try {
             val bytes = withContext(Dispatchers.Default) {
-                val full = ImageIo.decodeSampledFromUri(ctx, src.uri, maxEdge = 2560)
-                    ?: return@withContext null
-                val styled = if (styleIndex < 0) {
-                    full
-                } else {
-                    FilterProcessor.applyPreview(
-                        full,
-                        PhotoStyle.fromIndex(styleIndex),
-                        maxEdge = 2560
-                    )
+                val full = ImageIo.decodeForPost(ctx, src.uri)
+                val styled = try {
+                    if (style < 0) full else FilterProcessor.apply(full, PhotoStyle.fromIndex(style))
+                } finally {
+                    if (style >= 0) full.recycle()
                 }
-                ImageIo.compressToJpeg(styled, maxEdge = 2560, quality = 92)
-            }
-            if (bytes == null) {
-                error = "图片编码失败"
-                return null
+                try {
+                    ImageIo.compressToJpeg(styled, maxEdge = ImageIo.POST_LONG_EDGE, quality = 95)
+                } finally {
+                    styled.recycle()
+                }
             }
             val part = MultipartBody.Part.createFormData(
                 "file",

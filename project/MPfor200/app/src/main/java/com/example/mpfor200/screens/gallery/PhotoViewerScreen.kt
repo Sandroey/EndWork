@@ -116,6 +116,7 @@ fun PhotoViewerScreen(
     // 切页时：缩放归位、详情收起
     LaunchedEffect(pagerState.currentPage) {
         currentScale = 1f
+        dismissOffset = 0f
         sheetProgress = 0f
         thumbState.animateScrollToItem(pagerState.currentPage.coerceAtLeast(0))
     }
@@ -129,57 +130,46 @@ fun PhotoViewerScreen(
             .background(Color.Black)
     ) {
         // ---------- 照片区（随下滑位移/缩放/渐隐） ----------
-        Box(
-            Modifier
-                .fillMaxSize()
-                .graphicsLayer {
+        HorizontalPager(
+            state = pagerState,
+            userScrollEnabled = currentScale <= 1.02f && sheetHeightRatio < 0.05f,
+            modifier = Modifier.fillMaxSize()
+        ) { page ->
+            val photo = photos[page]
+            ZoomablePhoto(
+                model = photo.uri,
+                currentPage = page == pagerState.currentPage,
+                contentDescription = photo.name,
+                onScaleChanged = { if (page == pagerState.currentPage) currentScale = it },
+                onVerticalDrag = { dy ->
+                    // 从当前打开的面板继续拖；其余情况向下拖图片，向上拉起详情。
+                    if (sheetProgress > 0f || (dy < 0f && dismissOffset == 0f)) {
+                        sheetProgress = (sheetProgress - dy / 420f).coerceIn(0f, 1f)
+                    } else {
+                        dismissOffset = (dismissOffset + dy).coerceAtLeast(0f)
+                    }
+                },
+                onVerticalDragEnd = {
+                    if (dismissOffset > threshold * 0.32f) {
+                        onClose()
+                    } else {
+                        dismissOffset = 0f
+                        sheetProgress = if (sheetProgress > 0.35f) 1f else 0f
+                    }
+                },
+                onVerticalDragCancel = {
+                    dismissOffset = 0f
+                    sheetProgress = 0f
+                },
+                onTap = { uiVisible = !uiVisible },
+                imageModifier = Modifier.graphicsLayer {
                     translationY = dismissOffset
-                    val s = 1f - dismissRatio * 0.18f
-                    scaleX = s
-                    scaleY = s
+                    val sizeRatio = 1f - dismissRatio * 0.18f
+                    scaleX = sizeRatio
+                    scaleY = sizeRatio
                     alpha = 1f - dismissRatio * 0.55f
                 }
-        ) {
-            HorizontalPager(
-                state = pagerState,
-                // 放大后禁止翻页，否则"想平移"会变成"翻到下一张"
-                userScrollEnabled = currentScale <= 1.02f && sheetHeightRatio < 0.05f,
-                modifier = Modifier.fillMaxSize()
-            ) { page ->
-                val photo = photos[page]
-                ZoomablePhoto(
-                    model = photo.uri,
-                    contentDescription = photo.name,
-                    onScaleChanged = { if (page == pagerState.currentPage) currentScale = it },
-                    onVerticalDrag = { dy ->
-                        // 下滑为正 → 整页跟手；上滑为负 → 拉起详情面板
-                        if (dy > 0f) {
-                            dismissOffset = (dismissOffset + dy).coerceAtLeast(0f)
-                            sheetProgress = 0f
-                        } else {
-                            if (dismissOffset > 0f) {
-                                dismissOffset = (dismissOffset + dy).coerceAtLeast(0f)
-                            } else {
-                                sheetProgress = (sheetProgress - dy / 420f).coerceIn(0f, 1f)
-                            }
-                        }
-                    },
-                    onVerticalDragEnd = { total ->
-                        if (dismissOffset > 0f) {
-                            if (dismissOffset > threshold * 0.32f) {
-                                onClose()
-                            } else {
-                                dismissOffset = 0f
-                            }
-                        } else if (total < -60f) {
-                            sheetProgress = if (sheetProgress > 0.35f) 1f else 0f
-                        } else if (total > 60f) {
-                            sheetProgress = 0f
-                        }
-                    },
-                    onTap = { uiVisible = !uiVisible }
-                )
-            }
+            )
         }
 
         // ---------- 顶部：返回 + 拍摄时间地点 ----------
