@@ -200,7 +200,15 @@ def get_stats(user: User = Depends(get_current_user), db: Session = Depends(get_
         .scalar()
         or 0
     )
-    favorites = db.query(func.count(Favorite.id)).filter(Favorite.user_id == user.id).scalar() or 0
+    # 收藏数只统计"还看得见"的作品：作品被删/被驳回后收藏记录仍在表里，
+    # 直接 count 会让「我的收藏」标题显示 4 件、列表只有 3 条。
+    favorites = (
+        db.query(func.count(Favorite.id))
+        .join(Post, Favorite.post_id == Post.id)
+        .filter(Favorite.user_id == user.id, *active)
+        .scalar()
+        or 0
+    )
     followers = db.query(func.count(Follow.id)).filter(Follow.following_id == user.id).scalar() or 0
     following = db.query(func.count(Follow.id)).filter(Follow.follower_id == user.id).scalar() or 0
     return UserStats(

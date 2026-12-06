@@ -1,214 +1,391 @@
-﻿package com.example.mpfor200
+package com.example.mpfor200
 
-import com.example.mpfor200.ui.theme.AppColor
-
+import android.content.Intent
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.animation.core.*
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
-import androidx.compose.runtime.*
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.example.mpfor200.server.ApiClient
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.mpfor200.screens.FeedPostDetailActivity
+import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.PostItem
 import com.example.mpfor200.tools.FavoriteManager
 import com.example.mpfor200.tools.PostInteractions
 import com.example.mpfor200.tools.UserManager
+import com.example.mpfor200.ui.components.AppTopBar
+import com.example.mpfor200.ui.components.ConnectingState
+import com.example.mpfor200.ui.components.EmptyState
+import com.example.mpfor200.ui.components.ErrorState
+import com.example.mpfor200.ui.components.PostActionIcon
+import com.example.mpfor200.ui.components.PostCard
+import com.example.mpfor200.ui.theme.AppColor
+import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
-import kotlin.random.Random
-import kotlinx.coroutines.delay
+import com.example.mpfor200.ui.theme.Radius
+import com.example.mpfor200.ui.theme.Space
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-private val FBg: Color get() = AppColor.background
-private val FSurface: Color get() = AppColor.backgroundElevated
-private val FSurface2: Color get() = AppColor.surfaceRaised
-private val FBorder: Color get() = AppColor.stroke
-private val FMuted: Color get() = AppColor.textMuted
-private val FLight: Color get() = AppColor.textSecondary
-private val FBright: Color get() = AppColor.textPrimary
-private val FWhite: Color get() = AppColor.textPrimary
+/** 一次拉多少条：和后端 /api/user/favorites 的默认页大小一致 */
+private const val FAVORITE_PAGE_SIZE = 20
+
+/**
+ * 「我的收藏」。
+ *
+ * 和「我的作品」是一套逻辑：同一个 [AppTopBar] 报真实总数（/api/user/stats 的 favorites），
+ * 同一个 [PostCard] 渲染卡片，同样的分页 / 空态 / 失败重试 / 返回本页自动刷新。
+ *
+ * 区别只在卡片右下角的动作：
+ *   · 我的作品 → 删除（不可恢复，要二次确认）
+ *   · 我的收藏 → 取消收藏（可恢复，点了直接生效，弹 toast 说明）
+ * 取消后本地立即摘除，并广播 [PostInteractions] / [FavoriteManager]，
+ * 首页卡片和详情页的书签状态会同步，不会出现"收藏页没了、首页还亮着"。
+ */
 class MyFavoritesActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            NegativeSpaceTheme{
-                FavContent { finish() }
+            NegativeSpaceTheme {
+                FavoritesScreen(onBack = { finish() })
             }
         }
     }
 }
 
 @Composable
-private fun FavContent(onBack: () -> Unit) {
-    val scope = rememberCoroutineScope()
-    var favorites by remember { mutableStateOf(listOf<PostItem>()) }
-    var loaded by remember { mutableStateOf(false) }
-
-    // 从服务器加载收藏
-    LaunchedEffect(Unit) {
-        try {
-            favorites = ApiClient.api.getFavorites("Bearer ${UserManager.token}")
-        } catch (_: Exception) {}
-        loaded = true
-    }
-
-    Box(Modifier.fillMaxSize().background(FBg)) {
-        Column(Modifier.fillMaxSize().statusBarsPadding()) {
-            // 页头
-            Row(Modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 20.dp),
-                verticalAlignment = Alignment.CenterVertically) {
-                Text("←", fontFamily = FontFamily.Serif, fontSize = 22.sp, color = FLight,
-                    modifier = Modifier.clickable(remember { MutableInteractionSource() }, null) { onBack() }.padding(end = 20.dp))
-                Column {
-                    Box(Modifier.width(24.dp).height(1.dp).background(FWhite))
-                    Spacer(Modifier.height(10.dp))
-                    Text("我 的 收 藏", fontFamily = FontFamily.Serif, fontSize = 20.sp, color = FWhite, letterSpacing = 5.sp)
-                    Text("${favorites.size} photos", fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = FMuted)
-                }
-            }
-            Box(Modifier.fillMaxWidth().height(0.5.dp).background(FBorder))
-
-            when {
-                !loaded -> {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("加载中...", fontFamily = FontFamily.Serif, fontSize = 14.sp, color = FMuted)
-                    }
-                }
-                favorites.isEmpty() -> {
-                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Text("还没有收藏", fontFamily = FontFamily.Serif, fontSize = 18.sp, color = FLight)
-                            Spacer(Modifier.height(10.dp))
-                            Text("在社区浏览时收藏喜欢的照片", fontFamily = FontFamily.SansSerif, fontSize = 12.sp, color = FMuted)
-                        }
-                    }
-                }
-                else -> {
-                    LazyColumn(
-                        Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 4.dp, bottom = 32.dp),
-                        verticalArrangement = Arrangement.spacedBy(20.dp)
-                    ) {
-                        itemsIndexed(favorites, key = { _, p -> p.id }) { i, post ->
-                            FavCard(post, i, loaded, onRemove = { removedId ->
-                                favorites = favorites.filter { it.id != removedId }
-                            })
-                        }
-                    }
-                }
-            }
-        }
-        FavGrain()
-    }
-}
-
-@Composable
-private fun FavCard(post: PostItem, index: Int, loaded: Boolean, onRemove: (Long) -> Unit) {
+private fun FavoritesScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    var show by remember { mutableStateOf(false) }
-    LaunchedEffect(loaded) { if (loaded) { delay(index * 80L); show = true } }
-    val a by animateFloatAsState(if (show) 1f else 0f, tween(500, easing = EaseOutCubic))
-    val y by animateFloatAsState(if (show) 0f else 30f, tween(500, easing = EaseOutCubic))
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val listState = rememberLazyListState()
 
-    val baseColor = Color(0xFF010101 or (post.grad_r.toLong() shl 16) or (post.grad_g.toLong() shl 8) or post.grad_b.toLong())
+    val loggedIn = UserManager.isLoggedIn
+    var favorites by remember { mutableStateOf(listOf<PostItem>()) }
+    /** 服务端统计的收藏总数：列表分页，用 size 当数量会一直停在一页 */
+    var totalCount by remember { mutableIntStateOf(0) }
+    var loading by remember { mutableStateOf(true) }
+    var loadingMore by remember { mutableStateOf(false) }
+    var loadFailed by remember { mutableStateOf(false) }
+    var endReached by remember { mutableStateOf(false) }
+    var nextPage by remember { mutableIntStateOf(2) }
+    /** 每次自增就重新拉第一页（重试、返回本页都会加） */
+    var refreshTick by remember { mutableIntStateOf(0) }
+    /** 正在等接口返回的取消收藏：按钮变灰，避免连点 */
+    var cancelingIds by remember { mutableStateOf(emptySet<Long>()) }
 
-    Column(
-        Modifier
-            .alpha(a)
-            .offset(y = y.dp)
-            .clickable(remember { MutableInteractionSource() }, null) {
-                ctx.startActivity(
-                    com.example.mpfor200.screens.FeedPostDetailActivity.intent(ctx, post.id.toInt())
+    suspend fun loadFirstPage() {
+        if (!UserManager.isLoggedIn) {
+            loading = false
+            return
+        }
+        loading = true
+        loadFailed = false
+        val result = runCatching {
+            withContext(Dispatchers.IO) {
+                val firstPage = ApiClient.api.getFavorites(
+                    "Bearer ${UserManager.token}",
+                    page = 1,
+                    limit = FAVORITE_PAGE_SIZE
                 )
-            }
-    ) {
-        // 照片区
-        Box(Modifier.fillMaxWidth().height(220.dp)) {
-            Canvas(Modifier.fillMaxSize()) {
-                drawRect(Brush.verticalGradient(listOf(baseColor, baseColor.copy(0.5f), Color(0xFF0A0A0A))))
-                drawCircle(Brush.radialGradient(listOf(Color.White.copy(0.05f), Color.Transparent), Offset(size.width * 0.7f, size.height * 0.3f), 150f),
-                    radius = 150f, center = Offset(size.width * 0.7f, size.height * 0.3f))
-            }
-            Canvas(Modifier.fillMaxSize()) {
-                drawRect(Brush.radialGradient(listOf(Color.Transparent, Color.Black.copy(0.5f)),
-                    Offset(size.width * 0.5f, size.height * 0.45f), size.width * 0.9f))
-            }
-            Text("No.${String.format("%02d", post.num)}", fontFamily = FontFamily.Monospace, fontSize = 9.sp,
-                color = FLight.copy(0.25f), modifier = Modifier.align(Alignment.TopStart).padding(12.dp))
-
-            // 取消收藏按钮
-            Box(
-                Modifier.align(Alignment.TopEnd).padding(12.dp)
-                    .size(30.dp).background(Color.Black.copy(0.4f), CircleShape)
-                    .clickable(remember { MutableInteractionSource() }, null) {
-                        scope.launch {
-                            try {
-                                val res = ApiClient.api.toggleFavorite("Bearer ${UserManager.token}", post.id)
-                                PostInteractions.favoriteChanged(post.id, res.favorited)
-                                if (!res.favorited) {
-                                    FavoriteManager.update(post.id, false)
-                                    onRemove(post.id)
-                                }
-                            } catch (_: Exception) {}
-                        }
-                    },
-                contentAlignment = Alignment.Center
-            ) {
-                Text("★", fontSize = 14.sp, color = FWhite)
+                // 统计接口挂了不该影响列表，取不到就用本页条数兜底
+                val stats = runCatching {
+                    ApiClient.api.getUserStats("Bearer ${UserManager.token}")
+                }.getOrNull()
+                firstPage to stats?.favorites
             }
         }
+        result.onSuccess { (firstPage, statCount) ->
+            favorites = firstPage
+            totalCount = statCount ?: firstPage.size
+            nextPage = 2
+            endReached = firstPage.size < FAVORITE_PAGE_SIZE
+            // 把这一页的 id 并进全局收藏标记，首页/详情页的书签状态跟着一致
+            firstPage.forEach { FavoriteManager.update(it.id, true) }
+        }
+        result.onFailure { loadFailed = true }
+        loading = false
+    }
 
-        // 信息区
-        Column(
-            Modifier.fillMaxWidth()
-                .background(FSurface, RoundedCornerShape(bottomStart = 2.dp, bottomEnd = 2.dp))
-                .border(0.5.dp, FBorder.copy(0.5f), RoundedCornerShape(bottomStart = 2.dp, bottomEnd = 2.dp))
-                .padding(16.dp)
-        ) {
-            Text(post.location_name, fontFamily = FontFamily.Serif, fontWeight = FontWeight.Medium,
-                fontSize = 16.sp, color = FWhite, letterSpacing = 1.sp)
-            Spacer(Modifier.height(2.dp))
-            Text(post.description, fontFamily = FontFamily.SansSerif, fontSize = 12.sp, color = FMuted)
-            Spacer(Modifier.height(10.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(Modifier.size(3.dp).background(FLight, CircleShape))
-                Spacer(Modifier.width(8.dp))
-                Text(post.style, fontFamily = FontFamily.SansSerif, fontSize = 11.sp, color = FLight, letterSpacing = 2.sp)
-                Spacer(Modifier.weight(1f))
-                Text(post.username, fontFamily = FontFamily.SansSerif, fontSize = 11.sp, color = FMuted)
+    suspend fun loadMore() {
+        if (loadingMore || endReached || loading || favorites.isEmpty()) return
+        loadingMore = true
+        try {
+            val more = withContext(Dispatchers.IO) {
+                ApiClient.api.getFavorites(
+                    "Bearer ${UserManager.token}",
+                    page = nextPage,
+                    limit = FAVORITE_PAGE_SIZE
+                )
+            }
+            if (more.isEmpty()) {
+                endReached = true
+            } else {
+                // 去重：取消收藏/新收藏期间页边界可能重叠
+                val existing = favorites.map { it.id }.toSet()
+                favorites = favorites + more.filterNot { it.id in existing }
+                nextPage += 1
+                if (more.size < FAVORITE_PAGE_SIZE) endReached = true
+            }
+        } catch (_: Exception) {
+            // 失败不清空已有内容，下次滑到底再试
+        } finally {
+            loadingMore = false
+        }
+    }
+
+    suspend fun cancelFavorite(post: PostItem) {
+        if (post.id in cancelingIds) return
+        cancelingIds = cancelingIds + post.id
+        val result = runCatching {
+            withContext(Dispatchers.IO) {
+                ApiClient.api.toggleFavorite("Bearer ${UserManager.token}", post.id)
+            }
+        }
+        cancelingIds = cancelingIds - post.id
+        result.onSuccess { res ->
+            // 服务端可能因为并发把它又翻回"已收藏"，以接口返回为准
+            if (!res.favorited) {
+                PostInteractions.favoriteChanged(post.id, false)
+                FavoriteManager.update(post.id, false)
+                favorites = favorites.filterNot { it.id == post.id }
+                totalCount = (totalCount - 1).coerceAtLeast(0)
+                Toast.makeText(ctx, "已取消收藏", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(ctx, "取消失败，稍后再试", Toast.LENGTH_SHORT).show()
+            }
+        }
+        result.onFailure {
+            Toast.makeText(ctx, "取消失败，稍后再试", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    LaunchedEffect(refreshTick) { loadFirstPage() }
+
+    // 从详情页取消/恢复收藏后回到本页，列表要跟着变
+    DisposableEffect(lifecycleOwner) {
+        var firstResume = true
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (firstResume) firstResume = false else refreshTick += 1
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // 滑到接近底部自动续拉
+    val shouldLoadMore by remember {
+        derivedStateOf {
+            val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            favorites.isNotEmpty() && last >= favorites.size - 2
+        }
+    }
+    LaunchedEffect(shouldLoadMore, favorites.size) {
+        if (shouldLoadMore) loadMore()
+    }
+
+    Column(Modifier.fillMaxSize().background(AppColor.background)) {
+        AppTopBar(
+            title = "我的收藏",
+            subtitle = when {
+                !loggedIn -> ""
+                loading && favorites.isEmpty() -> "正在加载…"
+                totalCount > 0 -> "共 $totalCount 件收藏"
+                else -> "${favorites.size} 件收藏"
+            },
+            onBack = onBack
+        )
+
+        when {
+            !loggedIn -> EmptyState(
+                title = "登录后查看收藏",
+                subtitle = "在社区里收藏的作品会按时间倒序排在这里",
+                icon = Icons.Rounded.Bookmark,
+                actionLabel = "去登录",
+                onAction = { ctx.startActivity(Intent(ctx, LoginActivity::class.java)) },
+                modifier = Modifier.fillMaxSize()
+            )
+
+            loading && favorites.isEmpty() -> ConnectingState(modifier = Modifier.fillMaxSize())
+
+            loadFailed && favorites.isEmpty() -> ErrorState(
+                message = "没能拿到你的收藏，检查一下网络再试",
+                onRetry = { refreshTick += 1 },
+                modifier = Modifier.fillMaxSize()
+            )
+
+            favorites.isEmpty() -> EmptyState(
+                title = "还没有收藏",
+                subtitle = "在社区看到喜欢的作品，点右下角书签就会收在这里",
+                icon = Icons.Rounded.Bookmark,
+                actionLabel = "去逛逛",
+                onAction = {
+                    ctx.startActivity(
+                        Intent(ctx, MainActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    )
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+
+            else -> LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = Space.m,
+                    end = Space.m,
+                    top = Space.s,
+                    // 底部留出手势区的余量
+                    bottom = Space.xxxl
+                ),
+                verticalArrangement = Arrangement.spacedBy(Space.m)
+            ) {
+                items(favorites, key = { it.id }) { post ->
+                    FavoriteCard(
+                        post = post,
+                        canceling = post.id in cancelingIds,
+                        onCancel = { scope.launch { cancelFavorite(post) } }
+                    )
+                }
+                if (loadingMore) {
+                    item(key = "loading_more") {
+                        Box(
+                            Modifier.fillMaxWidth().padding(vertical = Space.l),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(20.dp),
+                                color = AppColor.textMuted,
+                                strokeWidth = 2.dp
+                            )
+                        }
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun FavGrain() {
-    val d = remember { List(400) { Triple(Random.nextFloat(), Random.nextFloat(), Random.nextFloat() * 1.2f + 0.3f) } }
-    Canvas(Modifier.fillMaxSize()) {
-        d.forEach { (x, y, r) -> drawCircle(Color.White.copy(0.012f), r, Offset(x * size.width, y * size.height)) }
+private fun FavoriteCard(post: PostItem, canceling: Boolean, onCancel: () -> Unit) {
+    val ctx = LocalContext.current
+    val openDetail = {
+        ctx.startActivity(FeedPostDetailActivity.intent(ctx, post.id.toInt()))
+    }
+
+    PostCard(
+        post = post,
+        onClick = openDetail,
+        // 取消收藏时在图片上盖一层进度，避免"点了没反应"的错觉
+        mediaOverlay = {
+            if (canceling) {
+                Box(
+                    Modifier
+                        .matchParentSize()
+                        .clip(RoundedCornerShape(Radius.m))
+                        .background(Color.Black.copy(0.35f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(26.dp),
+                        color = Color.White,
+                        strokeWidth = 2.dp
+                    )
+                }
+            }
+        },
+        actions = {
+            // 收藏页里的点赞/评论同样只做展示，点计数进详情
+            PostActionIcon(
+                icon = Icons.Filled.FavoriteBorder,
+                tint = AppColor.textSecondary,
+                count = post.like_count,
+                description = "点赞",
+                onClick = openDetail
+            )
+            PostActionIcon(
+                icon = Icons.Rounded.ChatBubbleOutline,
+                tint = AppColor.textSecondary,
+                count = post.comment_count,
+                description = "评论",
+                onClick = openDetail
+            )
+            Spacer(Modifier.weight(1f))
+            CancelFavoriteAction(enabled = !canceling, onClick = onCancel)
+        }
+    )
+}
+
+/** 操作行最右侧的"取消收藏"：与「我的作品」的删除键同尺寸、同位置，只换颜色和文案 */
+@Composable
+private fun CancelFavoriteAction(enabled: Boolean, onClick: () -> Unit) {
+    val tint = if (enabled) AppColor.accent else AppColor.accent.copy(alpha = 0.4f)
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(vertical = Space.xxs, horizontal = Space.xs),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Bookmark,
+            contentDescription = "取消收藏",
+            tint = tint,
+            modifier = Modifier.size(19.dp)
+        )
+        Spacer(Modifier.width(5.dp))
+        Text(
+            text = if (enabled) "取消收藏" else "取消中",
+            color = tint,
+            fontSize = FontSize.caption,
+            fontWeight = FontWeight.Medium
+        )
     }
 }
