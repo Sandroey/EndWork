@@ -172,6 +172,10 @@ internal fun PostDetailHost(postId: Long, onBack: () -> Unit) {
                             ApiClient.api.toggleLike("Bearer ${UserManager.token}", postId)
                         }
                         post = post?.copy(liked = res.liked, like_count = res.like_count)
+                        // 广播给列表卡片，避免出现「详情是 1、列表还是 0」
+                        com.example.mpfor200.tools.PostInteractions.likeChanged(
+                            postId, res.liked, res.like_count
+                        )
                     } catch (e: Exception) {
                         post = current
                         toast(messageOf(e))
@@ -190,6 +194,9 @@ internal fun PostDetailHost(postId: Long, onBack: () -> Unit) {
                             ApiClient.api.toggleFavorite("Bearer ${UserManager.token}", postId)
                         }
                         post = post?.copy(favorited = res.favorited)
+                        com.example.mpfor200.tools.PostInteractions.favoriteChanged(
+                            postId, res.favorited
+                        )
                     } catch (e: Exception) {
                         post = current
                         toast(messageOf(e))
@@ -228,8 +235,11 @@ internal fun PostDetailHost(postId: Long, onBack: () -> Unit) {
                             )
                         }
                         comments = listOf(created) + comments
-                        post = post?.copy(comment_count = (post?.comment_count ?: 0) + 1)
+                        val newCount = (post?.comment_count ?: 0) + 1
+                        post = post?.copy(comment_count = newCount)
                         draft = ""
+                        // 列表卡片的评论数同步刷新
+                        com.example.mpfor200.tools.PostInteractions.commentAdded(postId, newCount)
                     } catch (e: Exception) {
                         toast("评论发送失败：${messageOf(e)}")
                     } finally {

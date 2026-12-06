@@ -28,6 +28,7 @@ import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
@@ -160,6 +161,9 @@ private fun indexToSection(index: Int): FeedSection = when (index) {
     else -> FeedSection.LOCAL
 }
 
+/** 每页条数。后端 limit 上限 100，这里取 12：既能让分页快点触发，也不至于频繁请求 */
+private const val PAGE_SIZE = 12
+
 @Composable
 fun FeedScreen(
     innerPadding: PaddingValues,
@@ -176,6 +180,9 @@ fun FeedScreen(
     onLocalModeChanged: (Boolean) -> Unit = {}
 ) {
     var selectedSection by rememberSaveable { mutableStateOf(FeedSection.DISCOVER) }
+
+    // 从首页卡片的地址点进来时，记住要定位的那条作品，交给本地地图消费
+    var mapFocusPostId by remember { mutableStateOf<Long?>(null) }
     var showAiAssistant by rememberSaveable { mutableStateOf(false) }
     val saveableStateHolder = rememberSaveableStateHolder()
     // 顶栏固定离屏幕顶部 44dp：不跟随滚动/insets 变化，避免上下跳
@@ -214,7 +221,9 @@ fun FeedScreen(
                 // 否则 MapView 会在过渡期间按中间尺寸测量，之后不再重新布局。
                 LocalFeed(
                     modifier = Modifier.fillMaxSize(),
-                    backdrop = localBackdrop
+                    backdrop = localBackdrop,
+                    focusPostId = mapFocusPostId,
+                    onFocusConsumed = { mapFocusPostId = null }
                 )
             } else {
             AnimatedContent(
@@ -237,7 +246,11 @@ fun FeedScreen(
                             refreshToken = refreshToken,
                             contentTopPadding = gridTopPadding,
                             contentBottomPadding = gridBottomPadding,
-                            onPostClick = { post -> onOpenPost(post.id.toInt()) }
+                            onPostClick = { post -> onOpenPost(post.id.toInt()) },
+                            onOpenMap = { post ->
+                                mapFocusPostId = post.id
+                                selectedSection = FeedSection.LOCAL
+                            }
                         )
                         FeedSection.DISCOVER -> DiscoverFeed(
                             modifier = Modifier.fillMaxSize(),
@@ -245,6 +258,10 @@ fun FeedScreen(
                             contentTopPadding = gridTopPadding,
                             contentBottomPadding = gridBottomPadding,
                             onPostClick = { post -> onOpenPost(post.id.toInt()) },
+                            onOpenMap = { post ->
+                                mapFocusPostId = post.id
+                                selectedSection = FeedSection.LOCAL
+                            },
                             onCreatePost = onCreatePost
                         )
                         FeedSection.LOCAL -> Unit
@@ -526,25 +543,68 @@ private fun PostGridSection(
     emptyActionLabel: String? = null,
     onEmptyAction: (() -> Unit)? = null,
     onPostClick: (PostItem) -> Unit,
-    load: suspend () -> List<PostItem>
+    onOpenMap: (PostItem) -> Unit = {},
+    /** 分页拉取：page 从 1 开始，返回空或不足一页即视为到底 */
+    load: suspend (page: Int) -> List<PostItem>
 ) {
     var posts by remember { mutableStateOf(listOf<PostItem>()) }
     /** 是否成功加载过至少一次。没成功过就一直转圈，不显示空态 */
     var loadedOnce by remember { mutableStateOf(false) }
     var attempt by remember { mutableIntStateOf(0) }
 
-    // refreshToken 变化（发布成功后回来）或静默重试都会重新拉取。
+    // ---- 分页状态 ----
+    var nextPage by remember { mutableIntStateOf(2) }     // 第 1 页由首屏加载负责
+    var endReached by remember { mutableStateOf(false) }  // 已经到底
+    var loadingMore by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
+
+    suspend fun loadMore() {
+        if (loadingMore || endReached || !loadedOnce) return
+        loadingMore = true
+        try {
+            val more = load(nextPage)
+            if (more.isEmpty()) {
+                endReached = true          // 空页 = 到底
+            } else {
+                // 去重：并发点赞/发布可能导致同一条出现在两页交界
+                val existing = posts.map { it.id }.toSet()
+                val fresh = more.filterNot { it.id in existing }
+                posts = posts + fresh
+                nextPage += 1
+                if (more.size < PAGE_SIZE) endReached = true
+            }
+        } catch (_: Exception) {
+            // 失败不清空已有内容，下次滑到底再试
+        } finally {
+            loadingMore = false
+        }
+    }
+
+    // refreshToken 变化（发布成功后回来）或静默重试都会重新拉取第一页。
     // 失败时【不显示任何报错】：隔 2.5 秒自己再试，服务一回来列表就出现了。
     LaunchedEffect(refreshToken, attempt) {
-        val result = runCatching { load() }
+        val result = runCatching { load(1) }
         result.onSuccess {
             posts = it
             loadedOnce = true
+            nextPage = 2
+            endReached = it.size < PAGE_SIZE
         }
         if (result.isFailure) {
             delay(2500)
             attempt += 1
         }
+    }
+
+    // 滑到接近底部就自动续拉；底部会先显示「向上滑，继续加载」的提示条
+    val shouldLoadMore by remember {
+        derivedStateOf {
+            val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            posts.isNotEmpty() && last >= posts.size - 2
+        }
+    }
+    LaunchedEffect(shouldLoadMore, posts.size) {
+        if (shouldLoadMore) loadMore()
     }
 
     Box(modifier = modifier.fillMaxSize()) {
@@ -561,6 +621,7 @@ private fun PostGridSection(
             )
 
             else -> LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
                     start = Space.m,
@@ -570,16 +631,72 @@ private fun PostGridSection(
                 ),
                 verticalArrangement = Arrangement.spacedBy(Space.m)
             ) {
-                posts.forEach { post ->
-                    item(key = post.id) {
-                        FeedPostCard(post = post, onClick = { onPostClick(post) })
-                    }
+                items(posts, key = { it.id }) { post ->
+                    FeedPostCard(
+                        post = post,
+                        onClick = { onPostClick(post) },
+                        onOpenMap = onOpenMap
+                    )
+                }
+                item(key = "footer") {
+                    LoadMoreFooter(
+                        loading = loadingMore,
+                        endReached = endReached,
+                        onRetry = { attempt += 1 }
+                    )
                 }
             }
         }
     }
 }
 
+/**
+ * 列表底部提示条。
+ *
+ * 三种状态：正在加载 / 已到底 / 还能继续（提示「向上滑，继续加载」）。
+ * 滑到接近底部会自动触发加载，提示条同时存在，让用户知道「下面还有」。
+ */
+@Composable
+private fun LoadMoreFooter(
+    loading: Boolean,
+    endReached: Boolean,
+    onRetry: () -> Unit
+) {
+    Box(
+        Modifier
+            .fillMaxWidth()
+            .padding(vertical = Space.l),
+        contentAlignment = Alignment.Center
+    ) {
+        when {
+            loading -> Row(verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(16.dp),
+                    strokeWidth = 2.dp,
+                    color = AppColor.textSecondary
+                )
+                Spacer(Modifier.width(Space.s))
+                Text("正在加载…", color = AppColor.textMuted, fontSize = FontSize.caption)
+            }
+
+            endReached -> Text(
+                "没有更多了",
+                color = AppColor.textMuted.copy(alpha = 0.6f),
+                fontSize = FontSize.caption
+            )
+
+            else -> Text(
+                "向上滑，继续加载",
+                color = AppColor.textSecondary,
+                fontSize = FontSize.caption,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(50))
+                    .clickable { onRetry() }
+                    .padding(horizontal = Space.m, vertical = Space.xs)
+            )
+        }
+    }
+}
 @Composable
 private fun DiscoverFeed(
     modifier: Modifier = Modifier,
@@ -587,6 +704,7 @@ private fun DiscoverFeed(
     contentTopPadding: Dp = 88.dp,
     contentBottomPadding: Dp = 128.dp,
     onPostClick: (PostItem) -> Unit,
+    onOpenMap: (PostItem) -> Unit = {},
     onCreatePost: () -> Unit = {}
 ) {
     PostGridSection(
@@ -599,9 +717,12 @@ private fun DiscoverFeed(
         emptyActionLabel = "去发布",
         onEmptyAction = onCreatePost,
         onPostClick = onPostClick,
-        load = {
+        onOpenMap = onOpenMap,
+        load = { it ->
             ApiClient.api.getPosts(
-                token = if (UserManager.isLoggedIn) "Bearer ${UserManager.token}" else null
+                token = if (UserManager.isLoggedIn) "Bearer ${UserManager.token}" else null,
+                page = it,
+                limit = PAGE_SIZE
             )
         }
     )
@@ -613,7 +734,8 @@ private fun FollowingFeed(
     refreshToken: Int = 0,
     contentTopPadding: Dp = 88.dp,
     contentBottomPadding: Dp = 128.dp,
-    onPostClick: (PostItem) -> Unit
+    onPostClick: (PostItem) -> Unit,
+    onOpenMap: (PostItem) -> Unit = {}
 ) {
     if (!UserManager.isLoggedIn) {
         Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -633,7 +755,8 @@ private fun FollowingFeed(
         emptyTitle = "还没有关注动态",
         emptySubtitle = "去「发现」看看，找到想关注的人",
         onPostClick = onPostClick,
-        load = { ApiClient.api.getFollowingPosts("Bearer ${UserManager.token}") }
+        onOpenMap = onOpenMap,
+        load = { page -> ApiClient.api.getFollowingPosts("Bearer ${UserManager.token}", page = page, limit = PAGE_SIZE) }
     )
 }
 
@@ -651,11 +774,14 @@ private fun FollowingFeed(
 @Composable
 private fun FeedPostCard(
     post: PostItem,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    onOpenMap: (PostItem) -> Unit = {}
 ) {
     var liked by remember(post.id, post.liked) { mutableStateOf(post.liked) }
     var likeCount by remember(post.id, post.like_count) { mutableIntStateOf(post.like_count) }
     var likeBusy by remember(post.id) { mutableStateOf(false) }
+    // 评论数也做成状态：详情页发了评论会广播过来，这里要能就地更新
+    var commentCount by remember(post.id, post.comment_count) { mutableIntStateOf(post.comment_count) }
     var followed by remember(post.id, post.followed) {
         mutableStateOf(post.followed || FollowManager.isFollowed(post.user_id))
     }
@@ -665,6 +791,18 @@ private fun FeedPostCard(
     }
     var favoriteBusy by remember(post.id) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+
+    // 订阅其它页面的互动变更（详情页点赞/收藏/评论），就地更新，不重新拉列表
+    LaunchedEffect(post.id) {
+        com.example.mpfor200.tools.PostInteractions.events.collect { d ->
+            if (d.postId == post.id) {
+                d.liked?.let { liked = it }
+                d.likeCount?.let { likeCount = it }
+                d.favorited?.let { favorited = it }
+                d.commentCount?.let { commentCount = it }
+            }
+        }
+    }
     val context = LocalContext.current
 
     // 多图：后端按顺序返回 images（1~9 张），单图老数据兜底成 [image_url]
@@ -758,21 +896,46 @@ private fun FeedPostCard(
                 )
             }
 
-            // 右侧定位（原先是品牌 logo 位）
-            Box(
-                modifier = Modifier
-                    .minimumInteractiveComponentSize()
-                    .size(34.dp)
-                    .clip(CircleShape)
-                    .clickable { /* 预留：跳转地图并定位 */ },
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Place,
-                    contentDescription = post.location_name.ifBlank { "位置" },
-                    tint = if (post.location_name.isNotBlank()) AppColor.accent else AppColor.textDisabled,
-                    modifier = Modifier.size(18.dp)
-                )
+            // 右侧定位：显示地名，点击进「本地」地图并定位到这条作品
+            if (post.location_name.isNotBlank()) {
+                Row(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(50))
+                        .clickable { onOpenMap(post) }
+                        .padding(horizontal = Space.xs, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Place,
+                        contentDescription = null,
+                        tint = AppColor.accent,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Spacer(Modifier.width(2.dp))
+                    Text(
+                        text = post.location_name,
+                        color = AppColor.textSecondary,
+                        fontSize = FontSize.caption,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 132.dp)
+                    )
+                }
+            } else {
+                Box(
+                    modifier = Modifier
+                        .minimumInteractiveComponentSize()
+                        .size(34.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Place,
+                        contentDescription = "位置",
+                        tint = AppColor.textDisabled,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         }
 
@@ -806,8 +969,17 @@ private fun FeedPostCard(
                 pageSpacing = Space.s,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
+                // 缩略图优先：只有「当前正在看的那一页」才拉全像素，
+                // 其余页（露边的那几张、还没滑到的）用 720px 缩略图，省流量也省内存。
+                // 滑到哪一页，哪一页自动升级成全像素。
+                val isActive = page == pagerState.currentPage
+                val model = if (isActive) {
+                    ApiClient.resolveImageUrl(images[page])
+                } else {
+                    ApiClient.thumbnailOf(images[page])
+                }
                 AsyncImage(
-                    model = ApiClient.resolveImageUrl(images[page]),
+                    model = model,
                     contentDescription = post.description.ifBlank { "作品" },
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
@@ -848,6 +1020,9 @@ private fun FeedPostCard(
                             val res = ApiClient.api.toggleLike(postId = post.id)
                             liked = res.liked
                             likeCount = res.like_count
+                            com.example.mpfor200.tools.PostInteractions.likeChanged(
+                                post.id, res.liked, res.like_count
+                            )
                         } catch (_: Exception) {
                             // 失败保持原状，不假造计数
                         } finally {
@@ -860,7 +1035,7 @@ private fun FeedPostCard(
             FeedActionIcon(
                 icon = Icons.Rounded.ChatBubbleOutline,
                 tint = AppColor.textSecondary,
-                count = post.comment_count,
+                count = commentCount,
                 description = "评论",
                 onClick = onClick
             )
@@ -882,6 +1057,9 @@ private fun FeedPostCard(
                     favoriteBusy = true
                     scope.launch {
                         favorited = FavoriteManager.toggle(post.id)
+                        com.example.mpfor200.tools.PostInteractions.favoriteChanged(
+                            post.id, favorited
+                        )
                         favoriteBusy = false
                     }
                 }
@@ -959,11 +1137,20 @@ private fun rememberRelativeTime(raw: String): String {
 @Composable
 private fun LocalFeed(
     modifier: Modifier = Modifier,
-    backdrop: LayerBackdrop
+    backdrop: LayerBackdrop,
+    /** 从首页卡片点地址进来时，要定位到的那条作品 */
+    focusPostId: Long? = null,
+    onFocusConsumed: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var mapPosts by remember { mutableStateOf(listOf<MapPostResponse>()) }
+
+    // 我的位置：进图时用它把镜头拉到「区」这一级，而不是停在全国视图
+    var myLat by remember { mutableStateOf<Double?>(null) }
+    var myLng by remember { mutableStateOf<Double?>(null) }
+    // 点「定位」按钮时自增，用来强制相机再飞一次（坐标相同时 state 不会触发 LaunchedEffect）
+    var recenterTick by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
     var selectedPost by remember { mutableStateOf<MapPostResponse?>(null) }
     var didAutoSelect by remember { mutableStateOf(false) }
@@ -1001,6 +1188,11 @@ private fun LocalFeed(
             mapPosts = result
             // 保留当前选中的帖子：相机为选中点做动画/用户拖动时，
             // 帖子可能短暂离开视口，直接清掉会让卡片突然消失。
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 拖动地图时会 cancel 上一个 job，取消是正常流程。
+            // 以前这里被 catch(Exception) 接住，弹出
+            // 「地图数据加载失败：StandaloneCoroutine was cancelled」，纯属误报。
+            throw e
         } catch (e: Exception) {
             Toast.makeText(context, "地图数据加载失败：${e.message}", Toast.LENGTH_SHORT).show()
         }
@@ -1008,9 +1200,32 @@ private fun LocalFeed(
 
     LaunchedEffect(Unit) {
         loading = true
-        // 首次加载全国范围（视口回调会紧接着按真实视口刷新一次）
-        fetchForBounds(-85.0, -180.0, 85.0, 180.0)
+        // 先定位，拿当前所在区作为初始视口（约 ±0.06 度 ≈ 6~7 公里，正好一个区）
+        // 定不到才退回全国范围，避免开图是一片空白的大陆
+        val fix = com.example.mpfor200.tools.LocationHelper.locateDetailed(context, timeoutMs = 5000L)
+        if (fix != null && !fix.isCoarse) {
+            myLat = fix.latitude
+            myLng = fix.longitude
+            fetchForBounds(
+                fix.latitude - 0.06, fix.longitude - 0.06,
+                fix.latitude + 0.06, fix.longitude + 0.06
+            )
+        } else {
+            fetchForBounds(-85.0, -180.0, 85.0, 180.0)
+        }
         loading = false
+    }
+
+    // 从首页地址点进来：等点位到位后选中目标作品，相机会跟着飞过去
+    LaunchedEffect(focusPostId, mapPosts) {
+        val target = focusPostId ?: return@LaunchedEffect
+        val hit = mapPosts.firstOrNull { it.id == target }
+        if (hit != null) {
+            selectedPost = hit
+            didAutoSelect = true
+            sheetExpanded = true
+            onFocusConsumed()
+        }
     }
 
     // 进入本地页：默认选中离当前定位最近的帖子，并展开底部卡片
@@ -1050,6 +1265,9 @@ private fun LocalFeed(
                 posts = mapPosts,
                 selectedPost = selectedPost,
                 onMarkerClick = { selectedPost = it },
+                centerLat = myLat,
+                centerLng = myLng,
+                recenterTick = recenterTick,
                 onBoundsChanged = { minLat, minLng, maxLat, maxLng ->
                     fetchJob?.cancel()
                     fetchJob = scope.launch {
@@ -1122,11 +1340,24 @@ private fun LocalFeed(
                 isDark = dark,
                 onClick = {
                     scope.launch {
-                        val loc = LocationHelper.locateOnce(context) ?: return@launch
+                        val fix = com.example.mpfor200.tools.LocationHelper
+                            .locateDetailed(context, timeoutMs = 4000L)
+                        if (fix == null) {
+                            Toast.makeText(context, "定位失败，检查是否开启定位服务", Toast.LENGTH_SHORT).show()
+                            return@launch
+                        }
+                        // 先把我拉回自己所在区，再看附近有没有帖子
+                        myLat = fix.latitude
+                        myLng = fix.longitude
+                        recenterTick += 1
+                        fetchForBounds(
+                            fix.latitude - 0.06, fix.longitude - 0.06,
+                            fix.latitude + 0.06, fix.longitude + 0.06
+                        )
                         val nearest = mapPosts.minByOrNull { post ->
                             val out = FloatArray(1)
                             android.location.Location.distanceBetween(
-                                loc.first, loc.second, post.latitude, post.longitude, out
+                                fix.latitude, fix.longitude, post.latitude, post.longitude, out
                             )
                             out[0]
                         }
@@ -1173,6 +1404,11 @@ private fun LocalMap(
     posts: List<MapPostResponse>,
     selectedPost: MapPostResponse?,
     onMarkerClick: (MapPostResponse) -> Unit,
+    /** 进入地图时的中心点（当前定位）。null 表示还没定位到 */
+    centerLat: Double? = null,
+    centerLng: Double? = null,
+    /** 自增计数：同样的中心点也要能再次触发相机动画 */
+    recenterTick: Int = 0,
     onBoundsChanged: (Double, Double, Double, Double) -> Unit = { _, _, _, _ -> }
 ) {
     val context = LocalContext.current
@@ -1217,15 +1453,35 @@ private fun LocalMap(
         }
     }
 
+    // 进图先飞到自己所在区：zoom 13 ≈ 区级视野（约 4~8 公里）
+    LaunchedEffect(centerLat, centerLng, aMap, recenterTick) {
+        val map = aMap ?: return@LaunchedEffect
+        val lat = centerLat ?: return@LaunchedEffect
+        val lng = centerLng ?: return@LaunchedEffect
+        if (lat == 0.0 && lng == 0.0) return@LaunchedEffect
+        runCatching {
+            val (gLat, gLng) = com.example.mpfor200.tools.CoordConv.wgs84ToGcj02(lat, lng)
+            map.animateCamera(
+                CameraUpdateFactory.newLatLngZoom(
+                    com.amap.api.maps.model.LatLng(gLat, gLng),
+                    13f
+                )
+            )
+        }
+    }
+
     // 选中点位变化时移动相机
     LaunchedEffect(selectedPost, aMap) {
         val map = aMap ?: return@LaunchedEffect
         val post = selectedPost ?: return@LaunchedEffect
         runCatching {
             if (post.latitude in -90.0..90.0 && post.longitude in -180.0..180.0) {
+                // GPS 是 WGS-84，高德要 GCJ-02，不转的话点位会偏几百米
+                val (pLat, pLng) = com.example.mpfor200.tools.CoordConv
+                    .wgs84ToGcj02(post.latitude, post.longitude)
                 map.animateCamera(
                     CameraUpdateFactory.newLatLngZoom(
-                        LatLng(post.latitude, post.longitude),
+                        LatLng(pLat, pLng),
                         12f
                     ),
                     300,
@@ -1248,7 +1504,9 @@ private fun LocalMap(
             val bounds = com.amap.api.maps.model.LatLngBounds.Builder()
             posts.forEach { post ->
                 if (post.latitude != 0.0 && post.longitude != 0.0 && post.latitude in -90.0..90.0 && post.longitude in -180.0..180.0) {
-                    val pos = LatLng(post.latitude, post.longitude)
+                    val (mLat, mLng) = com.example.mpfor200.tools.CoordConv
+                    .wgs84ToGcj02(post.latitude, post.longitude)
+                val pos = LatLng(mLat, mLng)
                     // TODO(缩略图 Marker): 目前用统一色标，后续可换成点位缩略图
                     //   BitmapDescriptorFactory.fromBitmap(圆形裁切的 48dp 缩略图)
                     val marker = map.addMarker(

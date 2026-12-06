@@ -1,5 +1,6 @@
 package com.example.mpfor200.screens
 
+import android.Manifest
 import android.content.Intent
 import android.media.ExifInterface
 import android.net.Uri
@@ -45,6 +46,8 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableDoubleStateOf
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -157,6 +160,13 @@ fun CreatePostScreen(
     var locationName by remember { mutableStateOf("") }
     var locating by remember { mutableStateOf(false) }
 
+    // 经纬度必须跟着地名一起提交：以前只发了名字、没发坐标，
+    // 后端 latitude/longitude 落的是 0.0，地图上所有自己发的帖子都堆在几内亚湾。
+    var latitude by remember { mutableDoubleStateOf(0.0) }
+    var longitude by remember { mutableDoubleStateOf(0.0) }
+    var accuracyM by remember { mutableFloatStateOf(0f) }
+    var locationDenied by remember { mutableStateOf(!LocationHelper.hasPermission(ctx)) }
+
     var decoding by remember { mutableStateOf(false) }
     var uploading by remember { mutableStateOf(false) }
     var uploadNote by remember { mutableStateOf("") }
@@ -166,6 +176,57 @@ fun CreatePostScreen(
 
     // 已上传结果的缓存：key 是「uri + 风格」，风格一变就要整批重传
     var uploads by remember { mutableStateOf<Map<String, UploadResult>>(emptyMap()) }
+
+    /** 定位动作：拿坐标 + 反查地名，一并写进状态 */
+    fun resolveLocation() {
+        if (!LocationHelper.hasPermission(ctx)) {
+            locationDenied = true
+            return
+        }
+        locating = true
+        locationDenied = false
+        scope.launch {
+            val found = LocationHelper.locateWithName(ctx, timeoutMs = 6000L)
+            if (found != null) {
+                val (fix, name) = found
+                latitude = fix.latitude
+                longitude = fix.longitude
+                accuracyM = fix.accuracyM
+                locationName = name
+            } else {
+                // 手机定不出来（室内/没权限/飞行模式）就用照片自带的 GPS，
+                // 总比提交 (0,0) 让帖子全堆到海里强
+                val exifLat = current?.exif?.get("gps_lat")?.toDoubleOrNull()
+                val exifLon = current?.exif?.get("gps_lon")?.toDoubleOrNull()
+                if (exifLat != null && exifLon != null) {
+                    latitude = exifLat
+                    longitude = exifLon
+                    if (locationName.isBlank()) {
+                        locationName = LocationHelper.reverseGeocode(ctx, exifLat, exifLon)
+                    }
+                }
+            }
+            locating = false
+        }
+    }
+
+    // 定位权限：首次进入就申请，拒绝后界面会显示「开启定位」按钮可以再试
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { granted ->
+        val ok = granted[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            granted[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
+            LocationHelper.hasPermission(ctx)
+        locationDenied = !ok
+        if (ok) resolveLocation()
+    }
+
+    // 进入发布页先申请一次（用户已经授权过就不会弹窗，直接定位）
+    LaunchedEffect(Unit) {
+        if (!LocationHelper.hasPermission(ctx)) {
+            locationPermissionLauncher.launch(LocationHelper.requiredPermissions())
+        }
+    }
 
     // 调色盘 / 智能构图：处理完把图交回来，替换掉当前这一张（风格归零，因为已经手动调过）
     val studioLauncher = rememberLauncherForActivityResult(
@@ -212,16 +273,9 @@ fun CreatePostScreen(
             currentIndex = 0
             styleIndex = -1
             uploads = emptyMap()
-            // 自动定位：只在还没填过地点时做，拿不到就让用户手填，不阻塞主流程
-            if (locationName.isBlank()) {
-                locating = true
-                val found = try {
-                    LocationHelper.locateWithName(ctx)
-                } catch (e: Exception) {
-                    null
-                }
-                locationName = found?.third.orEmpty()
-                locating = false
+            // 自动定位：只在还没拿到坐标时做，拿不到就让用户手填/重试，不阻塞主流程
+            if (latitude == 0.0 && longitude == 0.0) {
+                resolveLocation()
             }
         }
     }
@@ -365,6 +419,8 @@ fun CreatePostScreen(
                         description = caption.trim(),
                         ai_caption = caption.trim(),
                         location_name = locationName.trim(),
+                        latitude = latitude,
+                        longitude = longitude,
                         style = if (styleIndex >= 0) PhotoStyle.fromIndex(styleIndex).label else "",
                         aperture = current?.exif?.get("aperture") ?: "",
                         shutter_speed = current?.exif?.get("shutter") ?: "",
@@ -688,7 +744,11 @@ fun CreatePostScreen(
                             singleLine = true,
                             placeholder = {
                                 Text(
-                                    if (locating) "正在定位…" else "未标注地点",
+                                    when {
+                                        locating -> "正在定位…"
+                                        locationDenied -> "未授权定位，点右侧按钮开启"
+                                        else -> "未标注地点，可手动填写"
+                                    },
                                     color = AppColor.textDisabled,
                                     fontSize = FontSize.body
                                 )
@@ -703,6 +763,40 @@ fun CreatePostScreen(
                                 unfocusedTextColor = AppColor.textPrimary
                             )
                         )
+                        // 右侧动作：没权限就申请，有权限就重新定位
+                        Text(
+                            text = if (locationDenied) "开启定位" else "重定位",
+                            color = AppColor.accent,
+                            fontSize = FontSize.caption,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(50))
+                                .clickable(enabled = !locating) {
+                                    if (locationDenied) {
+                                        locationPermissionLauncher.launch(LocationHelper.requiredPermissions())
+                                    } else {
+                                        resolveLocation()
+                                    }
+                                }
+                                .padding(horizontal = Space.s, vertical = Space.xs)
+                        )
+                    }
+                    // 坐标行：让用户知道「定位到底成没成」，而不是只看一个可能为空的地名
+                    if (latitude != 0.0 || longitude != 0.0) {
+                        Spacer(Modifier.height(Space.xs))
+                        Text(
+                            text = buildString {
+                                append("纬度 %.5f".format(latitude))
+                                append("   ")
+                                append("经度 %.5f".format(longitude))
+                                if (accuracyM in 0.1f..99_999f) {
+                                    append("   ±")
+                                    append(if (accuracyM >= 1000) "%.1fkm".format(accuracyM / 1000) else "%.0fm".format(accuracyM))
+                                }
+                            },
+                            color = AppColor.textMuted,
+                            fontSize = FontSize.caption,
+                            modifier = Modifier.padding(start = 26.dp)
+                        )
                     }
                 }
             }
@@ -715,6 +809,14 @@ fun CreatePostScreen(
                     exif["aperture"]?.let { ExifChip("光圈", it) }
                     exif["shutter"]?.let { ExifChip("快门", it) }
                     exif["iso"]?.let { ExifChip("ISO", it) }
+                    exif["ev"]?.let { ExifChip("曝光补偿", it) }
+                }
+                Spacer(Modifier.height(Space.s))
+                Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    exif["focal35"]?.let { ExifChip("等效焦距", it) }
+                        ?: exif["focal"]?.let { ExifChip("焦距", it) }
+                    exif["lens"]?.let { ExifChip("镜头", it.take(14)) }
+                        ?: exif["model"]?.let { ExifChip("机身", it.take(14)) }
                 }
             }
 
@@ -810,17 +912,35 @@ private fun ExifChip(label: String, value: String) {
 }
 
 /** 读取 EXIF 里的拍摄参数；读不到就返回空 Map，页面自动隐藏这一块 */
+/** EXIF 的度分秒字符串（"32/1,3/1,1234/100" + "N"/"E"）→ 十进制度数 */
+private fun dmsToDecimal(dms: String?, ref: String?): Double? {
+    if (dms.isNullOrBlank()) return null
+    val parts = dms.split(",").mapNotNull { seg ->
+        val p = seg.trim().split("/")
+        if (p.size == 2) {
+            p[0].toDoubleOrNull()?.div(p[1].toDoubleOrNull() ?: 1.0)
+        } else {
+            seg.trim().toDoubleOrNull()
+        }
+    }
+    if (parts.isEmpty()) return null
+    val deg = parts.getOrElse(0) { 0.0 }
+    val min = parts.getOrElse(1) { 0.0 }
+    val sec = parts.getOrElse(2) { 0.0 }
+    val value = deg + min / 60.0 + sec / 3600.0
+    return if (ref.equals("S", true) || ref.equals("W", true)) -value else value
+}
 private fun readExif(ctx: android.content.Context, uri: Uri): Map<String, String> {
     return try {
         ctx.contentResolver.openInputStream(uri)?.use { stream ->
             val exif = ExifInterface(stream)
             val result = mutableMapOf<String, String>()
 
-            exif.getAttribute(ExifInterface.TAG_F_NUMBER)?.let {
-                result["aperture"] = "f/$it"
-            }
+            // 光圈
+            exif.getAttribute(ExifInterface.TAG_F_NUMBER)?.let { result["aperture"] = "f/$it" }
+
+            // 快门：框架给的是秒数（0.008），转成摄影师习惯的 1/125
             exif.getAttribute(ExifInterface.TAG_EXPOSURE_TIME)?.let { raw ->
-                // 框架返回的是秒数（如 0.008），转成摄影师习惯的 1/125
                 val seconds = raw.toDoubleOrNull()
                 if (seconds != null && seconds > 0) {
                     result["shutter"] = if (seconds >= 1.0) {
@@ -832,21 +952,70 @@ private fun readExif(ctx: android.content.Context, uri: Uri): Map<String, String
                     result["shutter"] = raw
                 }
             }
-            @Suppress("DEPRECATION")
-            exif.getAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS)?.let {
-                result["iso"] = it
-            }
+
+            // ISO：新机型写 PhotographicSensitivity，老机型写 ISOSpeedRatings，两个都试
+            val iso = exif.getAttribute("PhotographicSensitivity")
+                ?: exif.getAttribute("ISOSpeed")
+                ?: run {
+                    @Suppress("DEPRECATION")
+                    exif.getAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS)
+                }
+            iso?.takeIf { it.isNotBlank() }?.let { result["iso"] = it }
+
+            // 焦距：优先真实焦距，另外记一份 35mm 等效
             exif.getAttribute(ExifInterface.TAG_FOCAL_LENGTH)?.let { raw ->
                 val mm = raw.split("/").let { parts ->
                     if (parts.size == 2) {
-                        parts[0].toDoubleOrNull()
-                            ?.div(parts[1].toDoubleOrNull() ?: 1.0)
+                        parts[0].toDoubleOrNull()?.div(parts[1].toDoubleOrNull() ?: 1.0)
                     } else {
                         raw.toDoubleOrNull()
                     }
                 }
                 if (mm != null) result["focal"] = "${mm.toInt()}mm"
             }
+            exif.getAttribute("FocalLengthIn35mmFilm")
+                ?.takeIf { it.isNotBlank() && it != "0" }
+                ?.let { result["focal35"] = "${it}mm" }
+
+            // 机身与镜头
+            exif.getAttribute(ExifInterface.TAG_MAKE)?.takeIf { it.isNotBlank() }?.let {
+                result["make"] = it
+            }
+            exif.getAttribute(ExifInterface.TAG_MODEL)?.takeIf { it.isNotBlank() }?.let {
+                result["model"] = it
+            }
+            exif.getAttribute("LensModel")?.takeIf { it.isNotBlank() }?.let {
+                result["lens"] = it
+            }
+
+            // 曝光补偿
+            exif.getAttribute(ExifInterface.TAG_EXPOSURE_BIAS_VALUE)?.let { raw ->
+                val v = raw.toDoubleOrNull() ?: raw.split("/").let { p ->
+                    p.getOrNull(0)?.toDoubleOrNull()?.div(p.getOrNull(1)?.toDoubleOrNull() ?: 1.0)
+                }
+                v?.let { result["ev"] = if (it > 0) "+%.1f".format(it) else "%.1f".format(it) }
+            }
+
+            // 拍摄时间
+            exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)?.takeIf { it.isNotBlank() }?.let {
+                result["taken_at"] = it
+            }
+
+            // 图中自带的 GPS：手机定位不可用时的兜底。
+            // 平台 ExifInterface 只给 DMS 字符串（"32/1,3/1,1234/100"），要自己换算。
+            val lat = dmsToDecimal(
+                exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE),
+                exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE_REF)
+            )
+            val lon = dmsToDecimal(
+                exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE),
+                exif.getAttribute(ExifInterface.TAG_GPS_LONGITUDE_REF)
+            )
+            if (lat != null && lon != null && (lat != 0.0 || lon != 0.0)) {
+                result["gps_lat"] = lat.toString()
+                result["gps_lon"] = lon.toString()
+            }
+
             result
         } ?: emptyMap()
     } catch (e: Exception) {

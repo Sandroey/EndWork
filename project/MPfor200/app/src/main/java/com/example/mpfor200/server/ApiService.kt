@@ -737,6 +737,28 @@ object ApiClient {
         "http://10.0.2.2:8000",
     )
 
+    /**
+     * 由原图地址推导缩略图地址。
+     *
+     * 后端 `store_image` 落盘时会同时生成 `{stem}.jpg` 和 `{stem}_t.jpg`（长边 720），
+     * 所以只要把文件名插一个 `_t` 就能拿到缩略图，不需要额外接口。
+     *
+     * 只对本服务的上传目录生效：外链、已经带 `_t` 的、非 jpg 一律原样返回，
+     * 避免拼出不存在的地址导致图片整块空白。
+     */
+    fun thumbnailOf(url: String?): String {
+        val full = resolveImageUrl(url)
+        if (full.isBlank()) return ""
+        if (!full.contains("/static/uploads/")) return full
+        if (!full.endsWith(".jpg")) return full
+
+        val slash = full.lastIndexOf('/')
+        val dot = full.lastIndexOf('.')
+        if (dot <= slash) return full
+        val stem = full.substring(slash + 1, dot)
+        if (stem.endsWith("_t")) return full
+        return full.substring(0, dot) + "_t.jpg"
+    }
     fun resolveImageUrl(url: String?): String {
         if (url.isNullOrBlank()) return ""
         val host = BuildConfig.IMAGE_BASE_URL.ifBlank { baseUrl }

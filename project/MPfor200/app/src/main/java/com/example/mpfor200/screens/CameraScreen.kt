@@ -1328,6 +1328,14 @@ private fun CameraContent(innerPadding: PaddingValues) {
                                                 // 之前写在 IO lambda 内部，出了作用域就是三个编译错误。
                                                 var processed: Bitmap? = null
 
+                                                // 拍摄地：只用于写进 EXIF，拿不到不影响出片
+                                                val shootFix = try {
+                                                    com.example.mpfor200.tools.LocationHelper
+                                                        .locateDetailed(ctx, timeoutMs = 2500L)
+                                                } catch (e: Exception) {
+                                                    null
+                                                }
+
                                                 val result = withContext(Dispatchers.IO) {
                                                     try {
                                                         val decoded = ImageIo.decodeSampled(
@@ -1399,7 +1407,27 @@ private fun CameraContent(innerPadding: PaddingValues) {
                                                         if (finalBmp !== styled) styled.recycle()
                                                         processed = finalBmp
 
-                                                        val savedUri = saveBitmap(ctx, finalBmp)
+                                                        // 先把原始 JPEG 的 EXIF 读出来。
+                                                        // 成品是 Bitmap 重新压缩的，EXIF 会被全部丢掉：
+                                                        // 之前照片信息里光圈/快门/ISO 一直空，就是因为这一步没补回去。
+                                                        val shotExif = readShootingExif(tempFile.absolutePath)
+                                                            .toMutableMap()
+                                                            .apply {
+                                                                shootFix?.let {
+                                                                    put("lat", it.latitude.toString())
+                                                                    put("lon", it.longitude.toString())
+                                                                }
+                                                                // HAL 没写 ISO/光圈时，退回界面上的手动值
+                                                                if (get("iso").isNullOrBlank() && snapIso != "AUTO") {
+                                                                    put("iso", snapIso)
+                                                                }
+                                                                if (get("shutterSeconds").isNullOrBlank() && snapShutter != "AUTO") {
+                                                                    shutterNanos(snapShutter)?.let {
+                                                                        put("shutterSeconds", (it / 1_000_000_000.0).toString())
+                                                                    }
+                                                                }
+                                                            }
+                                                        val savedUri = saveBitmap(ctx, finalBmp, shotExif)
                                                         if (savedUri == null) {
                                                             "保存失败"
                                                         } else {
@@ -2065,9 +2093,99 @@ private fun saveJpegBytes(
     }
 }
 
+/**
+ * 把拍摄参数写回刚保存的 JPEG。
+ *
+ * Bitmap.compress 只产出像素，不产出任何元数据；不补这一步，
+ * 成片在任何看图软件里都显示「无参数」。
+ */
+private fun writeExifToUri(
+    ctx: android.content.Context,
+    uri: android.net.Uri,
+    exif: Map<String, String>
+) {
+    if (exif.isEmpty()) return
+    try {
+        ctx.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+            val e = android.media.ExifInterface(pfd.fileDescriptor)
+
+            exif["aperture"]?.removePrefix("f/")?.toDoubleOrNull()
+                ?.let { e.setAttribute(android.media.ExifInterface.TAG_F_NUMBER, it.toString()) }
+
+            exif["shutterSeconds"]?.toDoubleOrNull()
+                ?.let { e.setAttribute(android.media.ExifInterface.TAG_EXPOSURE_TIME, it.toString()) }
+
+            exif["iso"]?.toIntOrNull()
+                ?.let { e.setAttribute("PhotographicSensitivity", it.toString()) }
+
+            exif["focalMm"]?.toDoubleOrNull()
+                ?.let { e.setAttribute(android.media.ExifInterface.TAG_FOCAL_LENGTH, "$it/1") }
+
+            e.setAttribute(android.media.ExifInterface.TAG_MAKE, android.os.Build.MANUFACTURER ?: "")
+            e.setAttribute(android.media.ExifInterface.TAG_MODEL, android.os.Build.MODEL ?: "")
+            e.setAttribute(
+                android.media.ExifInterface.TAG_DATETIME_ORIGINAL,
+                java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss", java.util.Locale.US)
+                    .format(java.util.Date())
+            )
+            e.setAttribute(android.media.ExifInterface.TAG_SOFTWARE, "留白 MPfor200")
+
+            // GPS：有坐标就一并写进去，外部相册也能看到拍摄地
+            exif["lat"]?.toDoubleOrNull()?.let { lat ->
+                exif["lon"]?.toDoubleOrNull()?.let { lon ->
+                    if (lat != 0.0 || lon != 0.0) {
+                        e.setAttribute(android.media.ExifInterface.TAG_GPS_LATITUDE, decimalToDms(lat))
+                        e.setAttribute(android.media.ExifInterface.TAG_GPS_LATITUDE_REF, if (lat >= 0) "N" else "S")
+                        e.setAttribute(android.media.ExifInterface.TAG_GPS_LONGITUDE, decimalToDms(lon))
+                        e.setAttribute(android.media.ExifInterface.TAG_GPS_LONGITUDE_REF, if (lon >= 0) "E" else "W")
+                    }
+                }
+            }
+
+            e.saveAttributes()
+        }
+    } catch (e: Exception) {
+        Log.w("CameraX", "写入拍摄参数失败", e)
+    }
+}
+
+/** 十进制度数 → EXIF 的 度/分/秒 字符串 */
+private fun decimalToDms(value: Double): String {
+    val abs = kotlin.math.abs(value)
+    val deg = abs.toInt()
+    val minFloat = (abs - deg) * 60
+    val min = minFloat.toInt()
+    val sec = (minFloat - min) * 60
+    return "$deg/1,$min/1,${String.format(java.util.Locale.US, "%.4f", sec)}/1"
+}
+
+/** 从 CameraX 落盘的原始 JPEG 里读拍摄参数（HAL 会写真实的 3A 结果） */
+private fun readShootingExif(path: String): Map<String, String> {
+    return try {
+        val e = android.media.ExifInterface(path)
+        val out = mutableMapOf<String, String>()
+        e.getAttribute(android.media.ExifInterface.TAG_F_NUMBER)?.let { out["aperture"] = it }
+        e.getAttribute(android.media.ExifInterface.TAG_EXPOSURE_TIME)?.let { out["shutterSeconds"] = it }
+        (e.getAttribute("PhotographicSensitivity")
+            ?: e.getAttribute("ISOSpeed"))
+            ?.let { out["iso"] = it }
+        e.getAttribute(android.media.ExifInterface.TAG_FOCAL_LENGTH)?.let { raw ->
+            val mm = if (raw.contains("/")) {
+                raw.split("/").let { p -> p.getOrNull(0)?.toDoubleOrNull()?.div(p.getOrNull(1)?.toDoubleOrNull() ?: 1.0) }
+            } else raw.toDoubleOrNull()
+            mm?.let { out["focalMm"] = it.toString() }
+        }
+        out
+    } catch (e: Exception) {
+        Log.w("CameraX", "读取原始 EXIF 失败", e)
+        emptyMap()
+    }
+}
+
 private fun saveBitmap(
     ctx: android.content.Context,
-    bitmap: Bitmap
+    bitmap: Bitmap,
+    exif: Map<String, String> = emptyMap()
 ): String? {
     return try {
         val values = ContentValues().apply {
@@ -2098,6 +2216,8 @@ private fun saveBitmap(
                     stream
                 )
             }
+            // 压缩完再补元数据（顺序不能反：compress 会重写整个文件）
+            writeExifToUri(ctx, it, exif)
             it.toString()
         }
     } catch (e: Exception) {

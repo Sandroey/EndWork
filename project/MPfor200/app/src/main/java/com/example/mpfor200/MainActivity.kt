@@ -38,6 +38,12 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         com.amap.api.maps.MapsInitializer.updatePrivacyShow(this, true, true)
         com.amap.api.maps.MapsInitializer.updatePrivacyAgree(this, true)
+        // 搜索 SDK（逆地理编码）有独立的隐私合规开关，
+        // 只设地图那一套的话，GeocodeSearch 会以鉴权失败的形式报错。
+        runCatching {
+            com.amap.api.services.core.ServiceSettings.updatePrivacyShow(this, true, true)
+            com.amap.api.services.core.ServiceSettings.updatePrivacyAgree(this, true)
+        }
 
         UserManager.init(this)
         // 临时诊断：把相机真实能力打到 logcat（adb logcat -s CamCap）
