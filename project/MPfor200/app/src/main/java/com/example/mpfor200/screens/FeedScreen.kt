@@ -53,6 +53,9 @@ import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Place
+import androidx.compose.material.icons.rounded.ChevronLeft
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Place
@@ -89,7 +92,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -293,6 +298,8 @@ fun FeedScreen(
     onLocalModeChanged: (Boolean) -> Unit = {}
 ) {
     var selectedSection by rememberSaveable { mutableStateOf(FeedSection.DISCOVER) }
+    // 顶部地图按钮是双向的：进地图前记住原先停在哪一栏，退回来时回到那一栏
+    var sectionBeforeMap by rememberSaveable { mutableStateOf(FeedSection.DISCOVER) }
 
     // 从首页卡片的地址点进来时，记住要定位的那条作品，交给本地地图消费
     var mapFocusPostId by remember { mutableStateOf<Long?>(null) }
@@ -395,8 +402,16 @@ fun FeedScreen(
                     // 左侧「导航」图标：暂无抽屉，沿用原来的悬浮 AI 面板入口，避免变成死按钮
                     onMenuClick = { showAiAssistant = true },
                     onSearchClick = onOpenSearch,
-                    // 中线地图点击：切到「本地」地图页。顶部胶囊去掉后，这是进地图的入口
-                    onMapClick = { selectedSection = FeedSection.LOCAL }
+                    // 中线地图：首页 ⇄ 地图 的同一个按钮（在地图里变成「回首页」）
+                    onMapClick = {
+                        if (selectedSection == FeedSection.LOCAL) {
+                            selectedSection = sectionBeforeMap
+                        } else {
+                            sectionBeforeMap = selectedSection
+                            selectedSection = FeedSection.LOCAL
+                        }
+                    },
+                    inMap = selectedSection == FeedSection.LOCAL
                 )
             }
         }
@@ -434,7 +449,9 @@ private fun CompactFeedTopBar(
     statusInset: Dp,
     onMenuClick: () -> Unit,
     onSearchClick: () -> Unit,
-    onMapClick: () -> Unit
+    onMapClick: () -> Unit,
+    /** 当前是否已经在地图里：中线按钮要在「去地图」和「回首页」之间切换 */
+    inMap: Boolean = false
 ) {
     val dark = AppColor.isDark
     val spec = spring<Dp>(dampingRatio = 0.9f, stiffness = 260f)
@@ -499,7 +516,7 @@ private fun CompactFeedTopBar(
                     modifier = Modifier.align(Alignment.CenterStart)
                 )
 
-                // 中线地图：细线勾勒，静态；点击预留给地图页
+                // 中线按钮：首页态画出细线地图（点我去地图），地图态变成「回首页」
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
@@ -518,7 +535,36 @@ private fun CompactFeedTopBar(
                         .clickable(onClick = onMapClick)
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
-                    LineMapMark(modifier = Modifier.fillMaxSize())
+                    AnimatedContent(
+                        targetState = inMap,
+                        transitionSpec = {
+                            fadeIn(tween(180)) togetherWith fadeOut(tween(120))
+                        },
+                        label = "map_button_state"
+                    ) { mapMode ->
+                        if (mapMode) {
+                            Row(
+                                modifier = Modifier.fillMaxSize(),
+                                horizontalArrangement = Arrangement.Center,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Home,
+                                    contentDescription = null,
+                                    tint = AppColor.textPrimary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Spacer(Modifier.width(6.dp))
+                                Text(
+                                    text = "回首页",
+                                    color = AppColor.textPrimary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        } else {
+                            LineMapMark(modifier = Modifier.fillMaxSize())
+                        }
+                    }
                 }
 
                 BarIcon(
@@ -1006,6 +1052,9 @@ private fun LocalFeed(
     var selectedPost by remember { mutableStateOf<MapPostResponse?>(null) }
     var didAutoSelect by remember { mutableStateOf(false) }
     var sheetExpanded by remember { mutableStateOf(false) }
+    /** 定位按钮正在等 GPS：期间转圈并禁用，避免连点发出多次定位 */
+    var locating by remember { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
     // 收起高度 = 图片高度 + 标题/把手/内边距，不再用固定 260dp
     val collapsedImageHeight = 150.dp
     val collapsedCardHeight = collapsedImageHeight + 92.dp
@@ -1020,6 +1069,35 @@ private fun LocalFeed(
     // 新选中/自动选中时先收起，只显示标题和图片
     LaunchedEffect(selectedPost?.id) {
         sheetExpanded = false
+    }
+
+    // 附近点位：按离我的距离排序，切换才是"由近到远一个个看"的直觉；
+    // 没定位到时退回接口返回的顺序，不至于一个都切不了。
+    val nearby = remember(mapPosts, myLat, myLng) {
+        val lat = myLat
+        val lng = myLng
+        if (lat == null || lng == null) {
+            mapPosts
+        } else {
+            mapPosts.sortedBy { p ->
+                val out = FloatArray(1)
+                android.location.Location.distanceBetween(lat, lng, p.latitude, p.longitude, out)
+                out[0]
+            }
+        }
+    }
+    val nearbyIndex = nearby.indexOfFirst { it.id == selectedPost?.id }
+
+    /** 上一个 / 下一个点位：循环切换，选中后地图自己飞过去，卡片跟着换 */
+    fun stepPoint(delta: Int) {
+        if (nearby.isEmpty()) return
+        val next = when {
+            nearbyIndex < 0 -> if (delta > 0) 0 else nearby.lastIndex
+            else -> (nearbyIndex + delta + nearby.size) % nearby.size
+        }
+        selectedPost = nearby[next]
+        sheetExpanded = false
+        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
     // 视口拉取的并发保护：地图快速拖动时只保留最后一次请求
     var fetchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
@@ -1140,6 +1218,9 @@ private fun LocalFeed(
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
+                // 提到卡片之上：卡片是后绘制的，不提层时它的顶边会把这一行盖住，
+                // 表现就是"定位按钮点不动"（点击被卡片吃掉了）
+                .zIndex(1f)
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp)
                 .padding(
@@ -1148,6 +1229,7 @@ private fun LocalFeed(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            // 附近点位切换：‹ 3/12 › —— 用按钮而不是手势，地图本身要留手势给拖动/缩放
             LiquidGlassSurface(
                 backdrop = localBackdrop,
                 modifier = Modifier.height(38.dp),
@@ -1161,21 +1243,31 @@ private fun LocalFeed(
                 Row(
                     modifier = Modifier
                         .align(Alignment.Center)
-                        .padding(horizontal = 14.dp),
+                        .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Place,
-                        contentDescription = null,
-                        tint = glassText.copy(alpha = 0.9f),
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(Modifier.width(6.dp))
+                    PointStepButton(
+                        icon = Icons.Rounded.ChevronLeft,
+                        description = "上一个点位",
+                        enabled = nearby.size > 1,
+                        tint = glassText
+                    ) { stepPoint(-1) }
                     Text(
-                        text = "${mapPosts.size} 个附近点位",
+                        text = when {
+                            nearby.isEmpty() -> "附近暂无点位"
+                            nearbyIndex >= 0 -> "${nearbyIndex + 1} / ${nearby.size}"
+                            else -> "${nearby.size} 个附近点位"
+                        },
                         color = glassText,
-                        fontSize = 12.sp
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 2.dp)
                     )
+                    PointStepButton(
+                        icon = Icons.Rounded.ChevronRight,
+                        description = "下一个点位",
+                        enabled = nearby.size > 1,
+                        tint = glassText
+                    ) { stepPoint(1) }
                 }
             }
 
@@ -1189,41 +1281,66 @@ private fun LocalFeed(
                 lensAmount = 16.dp,
                 shadowElevation = 6.dp,
                 isDark = dark,
-                onClick = {
-                    scope.launch {
-                        val fix = com.example.mpfor200.tools.LocationHelper
-                            .locateDetailed(context, timeoutMs = 4000L)
-                        if (fix == null) {
-                            Toast.makeText(context, "定位失败，检查是否开启定位服务", Toast.LENGTH_SHORT).show()
-                            return@launch
+                // 定位中禁用点击：连点会排队发出多次定位请求，反而更慢
+                onClick = if (locating) null else {
+                    {
+                        locating = true
+                        scope.launch {
+                            val startedAt = android.os.SystemClock.elapsedRealtime()
+                            try {
+                                val fix = com.example.mpfor200.tools.LocationHelper
+                                    .locateDetailed(context, timeoutMs = 4000L)
+                                if (fix == null) {
+                                    Toast.makeText(context, "定位失败，检查是否开启定位服务", Toast.LENGTH_SHORT).show()
+                                    return@launch
+                                }
+                                // 先把我拉回自己所在区，再看附近有没有帖子
+                                myLat = fix.latitude
+                                myLng = fix.longitude
+                                recenterTick += 1
+                                fetchForBounds(
+                                    fix.latitude - 0.06, fix.longitude - 0.06,
+                                    fix.latitude + 0.06, fix.longitude + 0.06
+                                )
+                                val nearest = mapPosts.minByOrNull { post ->
+                                    val out = FloatArray(1)
+                                    android.location.Location.distanceBetween(
+                                        fix.latitude, fix.longitude, post.latitude, post.longitude, out
+                                    )
+                                    out[0]
+                                }
+                                if (nearest != null) selectedPost = nearest
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            } finally {
+                                // 常走缓存时定位几十毫秒就返回，转圈一闪而过等于没有反馈；
+                                // 这里补足最短可见时间，只影响"看得见"，不拖慢真正的定位。
+                                val spent = android.os.SystemClock.elapsedRealtime() - startedAt
+                                if (spent < 420L) kotlinx.coroutines.delay(420L - spent)
+                                locating = false
+                            }
                         }
-                        // 先把我拉回自己所在区，再看附近有没有帖子
-                        myLat = fix.latitude
-                        myLng = fix.longitude
-                        recenterTick += 1
-                        fetchForBounds(
-                            fix.latitude - 0.06, fix.longitude - 0.06,
-                            fix.latitude + 0.06, fix.longitude + 0.06
-                        )
-                        val nearest = mapPosts.minByOrNull { post ->
-                            val out = FloatArray(1)
-                            android.location.Location.distanceBetween(
-                                fix.latitude, fix.longitude, post.latitude, post.longitude, out
-                            )
-                            out[0]
-                        }
-                        if (nearest != null) selectedPost = nearest
                     }
                 }
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.MyLocation,
-                    contentDescription = "定位最近帖子",
-                    tint = glassText,
-                    modifier = Modifier
-                        .align(Alignment.Center)
-                        .size(18.dp)
-                )
+                // 定位要等 GPS + 逆地理，期间给明确反馈，而不是点了没反应
+                if (locating) {
+                    CircularProgressIndicator(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(17.dp),
+                        color = glassText,
+                        strokeWidth = 2.dp
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.MyLocation,
+                        contentDescription = "定位到我的位置",
+                        tint = glassText,
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(18.dp)
+                    )
+                }
             }
         }
 
@@ -1246,6 +1363,31 @@ private fun LocalFeed(
                 backdrop = localBackdrop
             )
         }
+    }
+}
+
+/** 玻璃胶囊里的点位切换箭头：视觉 18dp，触控区 32dp（胶囊本身只有 38dp 高） */
+@Composable
+private fun PointStepButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    description: String,
+    enabled: Boolean,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .clip(CircleShape)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = description,
+            tint = tint.copy(alpha = if (enabled) 0.92f else 0.28f),
+            modifier = Modifier.size(18.dp)
+        )
     }
 }
 
