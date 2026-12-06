@@ -57,7 +57,8 @@
             android:exported="true"
             android:label="@string/app_name"
             android:theme="@style/Theme.MPfor200"
-            android:windowSoftInputMode="adjustResize">
+            android:windowSoftInputMode="adjustResize"
+            android:screenOrientation="portrait">
 
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
@@ -70,31 +71,38 @@
 
         <activity
             android:name=".MyPhotosActivity"
-            android:theme="@style/Theme.MPfor200" />
+            android:theme="@style/Theme.MPfor200"
+            android:screenOrientation="portrait" />
 
         <activity
             android:name=".LoginActivity"
-            android:theme="@style/Theme.MPfor200" />
+            android:theme="@style/Theme.MPfor200"
+            android:screenOrientation="portrait" />
 
         <activity
             android:name=".SettingsActivity"
-            android:theme="@style/Theme.MPfor200" />
+            android:theme="@style/Theme.MPfor200"
+            android:screenOrientation="portrait" />
 
         <activity
             android:name=".UserInfoActivity"
-            android:theme="@style/Theme.MPfor200" />
+            android:theme="@style/Theme.MPfor200"
+            android:screenOrientation="portrait" />
 
         <activity
             android:name=".GalleryActivity"
-            android:theme="@style/Theme.MPfor200" />
+            android:theme="@style/Theme.MPfor200"
+            android:screenOrientation="portrait" />
 
         <activity
             android:name=".PhotoDetailActivity"
-            android:theme="@style/Theme.MPfor200" />
+            android:theme="@style/Theme.MPfor200"
+            android:screenOrientation="portrait" />
 
         <activity
             android:name=".MyFavoritesActivity"
-            android:theme="@style/Theme.MPfor200" />
+            android:theme="@style/Theme.MPfor200"
+            android:screenOrientation="portrait" />
 
 
         <!-- 图片编辑器（iPhone 相册风格）：发布页点击图片进入 -->
@@ -103,7 +111,7 @@
             android:exported="false"
             android:theme="@style/Theme.MPfor200"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
-            android:screenOrientation="unspecified" />
+            android:screenOrientation="portrait" />
         <!-- 帖子详情 -->
         <!--
           adjustNothing：键盘弹出时让系统既不 resize 也不 pan。
@@ -116,7 +124,7 @@
             android:theme="@style/Theme.MPfor200"
             android:windowSoftInputMode="adjustNothing"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
-            android:screenOrientation="unspecified" />
+            android:screenOrientation="portrait" />
 
         <!-- 点图放大：复用相册的缩放手势 -->
         <activity
@@ -124,7 +132,7 @@
             android:exported="false"
             android:theme="@style/Theme.MPfor200"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
-            android:screenOrientation="unspecified" />
+            android:screenOrientation="portrait" />
 
 
         <!-- AI页面 -->
@@ -132,7 +140,7 @@
             android:name=".screens.FeedAiActivity"
             android:exported="false"
             android:theme="@style/Theme.MPfor200"
-            android:screenOrientation="unspecified" />
+            android:screenOrientation="portrait" />
 
 
         <!-- 搜索页面 -->
@@ -140,39 +148,40 @@
             android:name=".screens.FeedSearchActivity"
             android:exported="false"
             android:theme="@style/Theme.MPfor200"
-            android:screenOrientation="unspecified" />
+            android:screenOrientation="portrait" />
 
         <!-- 相机页面 -->
         <activity
             android:name=".screens.CameraActivity"
             android:exported="false"
             android:theme="@style/Theme.MPfor200"
-            android:screenOrientation="unspecified" />
+            android:screenOrientation="portrait" />
 
         <!-- 发布作品（相册选图 -> 文案 -> 定位 -> 发布）-->
         <activity
             android:name=".screens.StudioActivity"
             android:exported="false"
-            android:theme="@style/Theme.MPfor200" />
+            android:theme="@style/Theme.MPfor200"
+            android:screenOrientation="portrait" />
         <activity
             android:name=".screens.CreatePostActivity"
             android:exported="false"
             android:theme="@style/Theme.MPfor200"
             android:windowSoftInputMode="adjustResize"
-            android:screenOrientation="unspecified" />
+            android:screenOrientation="portrait" />
         <!-- 自建选图页：相册网格 + 大图浏览（系统 Photo Picker 拿不到拍摄元数据） -->
         <activity
             android:name=".screens.gallery.PhotoPickerActivity"
             android:exported="false"
             android:theme="@style/Theme.MPfor200"
-            android:screenOrientation="unspecified" />
+            android:screenOrientation="portrait" />
 
         <!-- 他人主页 -->
         <activity
             android:name=".screens.UserProfileActivity"
             android:exported="false"
             android:theme="@style/Theme.MPfor200"
-            android:screenOrientation="unspecified" />
+            android:screenOrientation="portrait" />
 
 
     </application>
