@@ -27,6 +27,7 @@ from app.config import (
     LLM_TIMEOUT,
     LLM_VISION_MODEL,
     UPLOAD_DIR,
+    network_hint,
 )
 
 logger = logging.getLogger(__name__)
@@ -65,7 +66,7 @@ def _post_chat(payload: dict, timeout: float | None = None) -> str:
             timeout=timeout if timeout else LLM_TIMEOUT,
         )
     except requests.RequestException as exc:
-        raise LlmUnavailable(f"网络异常: {exc}") from exc
+        raise LlmUnavailable(f"网络异常: {exc}{network_hint(str(exc))}") from exc
 
     if resp.status_code >= 400:
         raise LlmUnavailable(f"HTTP {resp.status_code}: {resp.text[:200]}")

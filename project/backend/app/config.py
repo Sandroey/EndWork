@@ -71,3 +71,56 @@ ARK_IMAGE_MODEL_PRO = os.getenv("ARK_IMAGE_MODEL_PRO", "doubao-seedream-5-0-pro"
 # Pro 出 2K 图实测要 70 秒以上，超时给足
 ARK_IMAGE_TIMEOUT = int(os.getenv("ARK_IMAGE_TIMEOUT", "300"))
 ARK_ENABLED = bool(ARK_API_KEY)
+
+
+# ==================== 出站代理 ====================
+# 本机开着 Clash / FlClash 时，系统环境变量 HTTPS_PROXY 会指向 127.0.0.1:7890。
+# 代理一关，requests 就会去连这个已经不存在的端口，报：
+#   ProxyError('Unable to connect to proxy', ... 127.0.0.1:7890 ...)
+# 调用方把它包装成「生图失败: 网络异常」，用户看到的是「AI 挂了 / Key 丢了」，
+# 但真实原因是出站请求压根没发出去。DeepSeek 与火山方舟都在国内，直连最稳，
+# 所以这里把 AI 域名从代理里摘掉（合并进 NO_PROXY，不覆盖已有的值）。
+def _exclude_hosts_from_proxy(base_urls: list[str]) -> None:
+    from urllib.parse import urlparse
+
+    hosts: list[str] = []
+    for raw in base_urls:
+        if not raw:
+            continue
+        # 既接受完整 URL（https://api.deepseek.com/v1），也接受裸域名（volces.com）：
+        # urlparse("volces.com").hostname 是 None，直接用它会把裸域名整条漏掉。
+        host = urlparse(raw).hostname or raw.strip().strip("/").lower()
+        if host and host not in hosts:
+            hosts.append(host)
+    if not hosts:
+        return
+    current = os.getenv("NO_PROXY") or os.getenv("no_proxy") or ""
+    parts = [p.strip() for p in current.split(",") if p.strip()]
+    for host in hosts:
+        if host not in parts:
+            parts.append(host)
+    merged = ",".join(parts)
+    os.environ["NO_PROXY"] = merged
+    os.environ["no_proxy"] = merged
+
+
+_exclude_hosts_from_proxy(
+    [
+        LLM_BASE_URL,
+        ARK_PLAN_BASE,
+        # 生图接口返回的是 TOS 对象存储的签名链接（ark-acg-cn-beijing.tos-cn-beijing.volces.com），
+        # 下载结果图是第二个请求，同样必须绕开代理，所以按域名后缀一起豁免。
+        "volces.com",
+        "deepseek.com",
+    ]
+)
+
+
+def network_hint(message: str) -> str:
+    """把「连不上代理」翻译成人话，避免被误判成 API Key 失效。"""
+    text = (message or "").lower()
+    if "proxy" in text and "127.0.0.1" in text:
+        return "（本机代理未开启：请求被转发到 127.0.0.1 的代理端口，请启动代理或清掉 HTTPS_PROXY）"
+    if "timed out" in text or "timeout" in text:
+        return "（请求超时：检查网络，或把该域名加入 NO_PROXY 直连）"
+    return ""

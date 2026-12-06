@@ -26,6 +26,7 @@ from app.config import (
     ARK_IMAGE_TIMEOUT,
     ARK_PLAN_BASE,
     UPLOAD_DIR,
+    network_hint,
 )
 
 logger = logging.getLogger(__name__)
@@ -153,7 +154,7 @@ def generate(
             timeout=ARK_IMAGE_TIMEOUT,
         )
     except requests.RequestException as exc:
-        raise GenImgUnavailable(f"网络异常: {exc}") from exc
+        raise GenImgUnavailable(f"网络异常: {exc}{network_hint(str(exc))}") from exc
 
     if resp.status_code >= 400:
         raise GenImgUnavailable(f"HTTP {resp.status_code}: {resp.text[:300]}")
