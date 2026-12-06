@@ -43,6 +43,7 @@ import coil.compose.AsyncImage
 import com.example.mpfor200.screens.FeedPhotoViewerActivity
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.PostItem
+import com.example.mpfor200.tools.PhotoProvenance
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.Radius
@@ -222,7 +223,10 @@ fun PostCard(
                                 FeedPhotoViewerActivity.intent(
                                     context,
                                     images.map { ApiClient.viewerImageUrl(it) },
-                                    page
+                                    page,
+                                    // 下载用原图地址；看点用的可能是 4096 的看图版本
+                                    originalUrls = images.map { ApiClient.resolveImageUrl(it) },
+                                    provenance = PhotoProvenance.fromPost(post, page).toJson()
                                 )
                             )
                         }

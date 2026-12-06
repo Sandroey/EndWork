@@ -814,6 +814,13 @@ fun CreatePostScreen(
                     exif["lens"]?.let { ExifChip("镜头", it.take(14)) }
                         ?: exif["model"]?.let { ExifChip("机身", it.take(14)) }
                 }
+                // 图片自带出处（从本 App 下载/导出时写入的溯源信息）
+                exif["source"]?.let { source ->
+                    Spacer(Modifier.height(Space.s))
+                    Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                        ExifChip("来源", source.take(28))
+                    }
+                }
             }
 
             // ============ 错误 ============
@@ -1012,6 +1019,16 @@ private fun readExif(ctx: android.content.Context, uri: Uri): Map<String, String
                 result["gps_lon"] = lon.toString()
             }
 
+            // 这张图如果是本 App 导出的（EXIF UserComment 里有溯源 JSON），把出处带出来。
+            // 用户从相册把别人作品下载的图再选回来时，就能看到它是哪条作品、什么风格。
+            runCatching {
+                com.example.mpfor200.tools.PhotoProvenanceStore.readFrom(ctx, uri)?.let { prov ->
+                    val summary = prov.summary()
+                    if (summary.isNotBlank()) result["source"] = summary
+                }
+            }
+
+            android.util.Log.i("PostExif", "readExif $uri -> ${result.keys}")
             result
         } ?: emptyMap()
     } catch (e: Exception) {

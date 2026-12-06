@@ -129,6 +129,7 @@ import com.example.mpfor200.server.MapPostResponse
 import com.example.mpfor200.imaging.PhotoStyle
 import com.example.mpfor200.server.PostItem
 import com.example.mpfor200.tools.LocationHelper
+import com.example.mpfor200.tools.PhotoProvenance
 import com.example.mpfor200.tools.PostInteractions
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.components.ConnectingState
@@ -1819,7 +1820,11 @@ private fun LocalPostSheet(
                                     FeedPhotoViewerActivity.intent(
                                         ctx,
                                         images.map { ApiClient.viewerImageUrl(it) },
-                                        pagerState.currentPage
+                                        pagerState.currentPage,
+                                        originalUrls = images.map { ApiClient.resolveImageUrl(it) },
+                                        provenance = detail?.let {
+                                            PhotoProvenance.fromPost(it, pagerState.currentPage).toJson()
+                                        }
                                     )
                                 )
                             }
