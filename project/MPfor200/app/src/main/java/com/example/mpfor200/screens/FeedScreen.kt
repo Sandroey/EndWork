@@ -127,6 +127,8 @@ import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.components.ConnectingState
 import com.example.mpfor200.ui.components.EmptyState
 import com.example.mpfor200.ui.components.LineMapMark
+import com.example.mpfor200.ui.components.PostActionIcon
+import com.example.mpfor200.ui.components.PostCard
 import com.example.mpfor200.tools.FollowManager
 import com.example.mpfor200.tools.FavoriteManager
 import com.example.mpfor200.LoginActivity
@@ -882,13 +884,14 @@ private fun FollowingFeed(
 /**
  * 社区流卡片：头像+关注徽标 / 用户名+发布时间 / 定位 · 文案 · 露边轮播 · 四项交互。
  *
- * 交互：
+ * 卡片骨架（头部、文案、图片轮播）来自 [com.example.mpfor200.ui.components.PostCard]，
+ * 和「我的作品」共用同一份，所以两个页面的卡片不会再各长一副样子；
+ * 这里只补首页特有的关注徽标和四项交互：
  *   · 图片：右侧露出下一张，横滑翻页；点图进全屏看图（缩放/下滑退出）；
  *   · 卡片其余区域（含评论图标）：进帖子详情；
  *   · 点赞 / 收藏：走接口并回写本地状态，未登录先跳登录；
  *   · 关注徽标：已关注则不显示，点击走 FollowManager；
- *   · 转发：暂无接口，只展示图标（预留）；
- *   · 右上角定位图标：预留跳转地图，暂不响应。
+ *   · 转发：暂无接口，只展示图标（预留）。
  */
 @Composable
 private fun FeedPostCard(
@@ -905,16 +908,6 @@ private fun FeedPostCard(
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
-    // 多图：后端按顺序返回 images（1~9 张），单图老数据兜底成 [image_url]
-    val images = remember(post.id, post.images, post.image_url, post.thumbnail_url) {
-        post.images.filter { it.isNotBlank() }
-            .ifEmpty { listOf(post.image_url.ifBlank { post.thumbnail_url }) }
-    }
-    val pagerState = rememberPagerState(pageCount = { images.size })
-    val dark = AppColor.isDark
-    // 只有一张图就铺满；多图才留出右侧的露边，否则单图右边会空一条
-    val peekPadding = if (images.size > 1) 48.dp else 0.dp
-
     /** 没登录时统一走登录页：点赞/收藏/关注都依赖 token，静默失败最难排查 */
     fun requireLogin(): Boolean {
         if (UserManager.isLoggedIn) return true
@@ -922,191 +915,42 @@ private fun FeedPostCard(
         return false
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(Radius.l))
-            .background(AppColor.surface)
-            // 点卡片空白处进详情；图片、头像徽标、交互图标各自消费自己的点击
-            .clickable(onClick = onClick)
-    ) {
-        // ---------- 头部 ----------
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = Space.m, end = Space.s, top = Space.s, bottom = Space.s),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // 头像 + 关注徽标（已关注不显示加号）
-            Box {
-                AsyncImage(
-                    model = ApiClient.resolveImageUrl(post.avatar_url),
-                    contentDescription = post.username,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .size(42.dp)
-                        .clip(CircleShape)
-                        .background(AppColor.surfaceRaised)
-                )
-                if (!followed && post.user_id != UserManager.userId) {
-                    Box(
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .offset(x = 3.dp, y = 3.dp)
-                            .size(18.dp)
-                            .clip(CircleShape)
-                            .background(AppColor.accent)
-                            .border(1.5.dp, AppColor.surface, CircleShape)
-                            .clickable(enabled = !followBusy) {
-                                if (!requireLogin()) return@clickable
-                                followBusy = true
-                                scope.launch {
-                                    followed = FollowManager.toggle(post.user_id)
-                                    followBusy = false
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = "关注 ${post.username}",
-                            tint = Color.White,
-                            modifier = Modifier.size(12.dp)
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.width(Space.s))
-
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = post.username.ifBlank { "匿名用户" },
-                    color = AppColor.textPrimary,
-                    fontSize = FontSize.label,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = rememberRelativeTime(post.created_at),
-                    color = AppColor.textMuted,
-                    fontSize = FontSize.caption,
-                    maxLines = 1
-                )
-            }
-
-            // 右侧定位：显示地名，点击进「本地」地图并定位到这条作品
-            if (post.location_name.isNotBlank()) {
-                Row(
-                    modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .clip(RoundedCornerShape(50))
-                        .clickable { onOpenMap(post) }
-                        .padding(horizontal = Space.xs, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Place,
-                        contentDescription = null,
-                        tint = AppColor.accent,
-                        modifier = Modifier.size(14.dp)
-                    )
-                    Spacer(Modifier.width(2.dp))
-                    Text(
-                        text = post.location_name,
-                        color = AppColor.textSecondary,
-                        fontSize = FontSize.caption,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 132.dp)
-                    )
-                }
-            } else {
+    PostCard(
+        post = post,
+        onClick = onClick,
+        onOpenMap = onOpenMap,
+        avatarBadge = {
+            // 头像右下角的关注徽标：已关注 / 自己发的不显示
+            if (!followed && post.user_id != UserManager.userId) {
                 Box(
                     modifier = Modifier
-                        .minimumInteractiveComponentSize()
-                        .size(34.dp),
+                        .align(Alignment.BottomEnd)
+                        .offset(x = 3.dp, y = 3.dp)
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .background(AppColor.accent)
+                        .border(1.5.dp, AppColor.surface, CircleShape)
+                        .clickable(enabled = !followBusy) {
+                            if (!requireLogin()) return@clickable
+                            followBusy = true
+                            scope.launch {
+                                followed = FollowManager.toggle(post.user_id)
+                                followBusy = false
+                            }
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.Place,
-                        contentDescription = "位置",
-                        tint = AppColor.textDisabled,
-                        modifier = Modifier.size(18.dp)
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "关注 ${post.username}",
+                        tint = Color.White,
+                        modifier = Modifier.size(12.dp)
                     )
                 }
             }
-        }
-
-        // ---------- 文案（按需求放在图片上方）----------
-        val caption = post.description.ifBlank { post.ai_caption }
-        if (caption.isNotBlank()) {
-            Text(
-                text = caption,
-                color = AppColor.textPrimary,
-                fontSize = FontSize.bodyLarge,
-                lineHeight = 21.sp,
-                maxLines = 4,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = Space.m, end = Space.m, bottom = Space.s)
-            )
-        }
-
-        // ---------- 图片：露边轮播（右侧露出下一张），点图放大 ----------
-        Box(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = Space.m)
-                .height(340.dp)
-        ) {
-            HorizontalPager(
-                state = pagerState,
-                // 一页占满可视宽度减去 peekPadding，下一张就从右边露出约 40dp（扣掉间距）
-                contentPadding = PaddingValues(end = peekPadding),
-                pageSpacing = Space.s,
-                modifier = Modifier.fillMaxSize()
-            ) { page ->
-                // 缩略图优先：只有「当前正在看的那一页」才拉全像素，
-                // 其余页（露边的那几张、还没滑到的）用 720px 缩略图，省流量也省内存。
-                // 滑到哪一页，哪一页自动升级成全像素。
-                val isActive = page == pagerState.currentPage
-                val model = if (isActive) {
-                    ApiClient.resolveImageUrl(images[page])
-                } else {
-                    ApiClient.thumbnailOf(images[page])
-                }
-                AsyncImage(
-                    model = model,
-                    contentDescription = post.description.ifBlank { "作品" },
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(RoundedCornerShape(Radius.m))
-                        .clickable {
-                            context.startActivity(
-                                FeedPhotoViewerActivity.intent(
-                                    context,
-                                    images.map { ApiClient.viewerImageUrl(it) },
-                                    page
-                                )
-                            )
-                        }
-                )
-            }
-        }
-
-        // ---------- 交互行 ----------
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = Space.m, vertical = Space.s),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Space.l)
-        ) {
-            FeedActionIcon(
+        },
+        actions = {
+            PostActionIcon(
                 icon = if (displayed.liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
                 tint = if (displayed.liked) AppColor.danger else AppColor.textSecondary,
                 count = displayed.like_count,
@@ -1115,21 +959,21 @@ private fun FeedPostCard(
                 onClick = { interactions.toggle(post.id, FeedInteraction.LIKE) }
             )
             // 评论没有单独的浮层，进详情页看列表并发言
-            FeedActionIcon(
+            PostActionIcon(
                 icon = Icons.Rounded.ChatBubbleOutline,
                 tint = AppColor.textSecondary,
                 count = displayed.comment_count,
                 description = "评论",
                 onClick = onClick
             )
-            FeedActionIcon(
+            PostActionIcon(
                 icon = Icons.Rounded.Repeat,
                 tint = AppColor.textSecondary,
                 count = null,
                 description = "转发"
             )
             Spacer(Modifier.weight(1f))
-            FeedActionIcon(
+            PostActionIcon(
                 icon = if (displayed.favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                 tint = if (displayed.favorited) AppColor.accent else AppColor.textSecondary,
                 count = null,
@@ -1138,74 +982,7 @@ private fun FeedPostCard(
                 onClick = { interactions.toggle(post.id, FeedInteraction.FAVORITE) }
             )
         }
-    }
-}
-
-/** 底部交互图标：图标 + 计数（count 为 null 时只画图标） */
-@Composable
-private fun FeedActionIcon(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    tint: Color,
-    count: Int?,
-    description: String,
-    enabled: Boolean = true,
-    onClick: (() -> Unit)? = null
-) {
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .then(
-                if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick)
-                else Modifier
-            )
-            .padding(vertical = Space.xxs, horizontal = 2.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = description,
-            tint = tint,
-            modifier = Modifier.size(19.dp)
-        )
-        if (count != null && count > 0) {
-            Spacer(Modifier.width(5.dp))
-            Text(
-                text = formatCount(count),
-                color = AppColor.textMuted,
-                fontSize = FontSize.caption
-            )
-        }
-    }
-}
-
-private fun formatCount(value: Int): String = when {
-    value >= 10000 -> String.format("%.1fw", value / 10000f)
-    value >= 1000 -> String.format("%.1fk", value / 1000f)
-    else -> value.toString()
-}
-
-/** created_at（后端本地时间字符串）→ 相对时间 */
-@Composable
-private fun rememberRelativeTime(raw: String): String {
-    val now = remember(raw) { System.currentTimeMillis() }
-    return remember(raw, now) {
-        if (raw.isBlank()) return@remember ""
-        val patterns = listOf("yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd'T'HH:mm:ss")
-        val parsed = patterns.firstNotNullOfOrNull { pattern ->
-            runCatching {
-                java.text.SimpleDateFormat(pattern, java.util.Locale.getDefault()).parse(raw)
-            }.getOrNull()
-        } ?: return@remember raw.take(10)
-
-        val diff = now - parsed.time
-        when {
-            diff < 60_000L -> "刚刚"
-            diff < 3_600_000L -> "${diff / 60_000L} 分钟前"
-            diff < 86_400_000L -> "${diff / 3_600_000L} 小时前"
-            diff < 7 * 86_400_000L -> "${diff / 86_400_000L} 天前"
-            else -> raw.take(10)
-        }
-    }
+    )
 }
 
 @Composable
