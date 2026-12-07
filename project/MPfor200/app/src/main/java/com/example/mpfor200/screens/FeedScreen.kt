@@ -21,6 +21,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -77,6 +78,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
@@ -108,6 +110,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
+import coil.compose.rememberAsyncImagePainter
 import com.amap.api.maps.AMap
 import com.amap.api.maps.CameraUpdateFactory
 import com.amap.api.maps.MapView
@@ -1808,9 +1812,11 @@ private fun LocalPostSheet(
                     .height(if (expanded) 200.dp else 150.dp),
                 pageSpacing = 8.dp
             ) { page ->
-                AsyncImage(
-                    model = ApiClient.resolveImageUrl(images.getOrNull(page) ?: post.thumbnail_url),
-                    contentDescription = null,
+                // 和首页卡片同样的两层结构：缩略图永远铺在下面，
+                // 原图只给当前页、加载完再淡入，翻页时不会出现空白帧。
+                val isActive = page == pagerState.currentPage
+                val raw = images.getOrNull(page) ?: post.thumbnail_url
+                Box(
                     modifier = Modifier
                         .fillMaxSize()
                         .clip(RoundedCornerShape(18.dp))
@@ -1828,9 +1834,32 @@ private fun LocalPostSheet(
                                     )
                                 )
                             }
-                        },
-                    contentScale = ContentScale.Crop
-                )
+                        }
+                ) {
+                    AsyncImage(
+                        model = ApiClient.thumbnailOf(raw),
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop
+                    )
+                    if (isActive) {
+                        val full = rememberAsyncImagePainter(ApiClient.resolveImageUrl(raw))
+                        val ready = full.state is AsyncImagePainter.State.Success
+                        val alpha by animateFloatAsState(
+                            targetValue = if (ready) 1f else 0f,
+                            animationSpec = tween(180),
+                            label = "sheetFullImageFade"
+                        )
+                        Image(
+                            painter = full,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .alpha(alpha)
+                        )
+                    }
+                }
             }
 
             // ---------- 轮播指示点（Material 3 样式：当前项是加长胶囊）----------

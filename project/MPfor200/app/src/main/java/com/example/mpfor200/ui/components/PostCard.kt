@@ -1,5 +1,8 @@
 package com.example.mpfor200.ui.components
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -27,9 +30,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -40,6 +45,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.compose.AsyncImagePainter
+import coil.compose.rememberAsyncImagePainter
 import com.example.mpfor200.screens.FeedPhotoViewerActivity
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.PostItem
@@ -203,19 +210,15 @@ fun PostCard(
                 pageSpacing = Space.s,
                 modifier = Modifier.fillMaxSize()
             ) { page ->
-                // 缩略图优先：只有「当前正在看的那一页」才拉全像素，
-                // 其余页（露边的那几张、还没滑到的）用 720px 缩略图，省流量也省内存。
+                // 两层图：底层永远是 720px 缩略图（小、到得快），
+                // 只有「本页是当前页」时，才在上面叠一层原图，加载完成后淡入。
+                //
+                // 旧写法是同一个 AsyncImage 在 page == currentPage 时把 model
+                // 从缩略图换成原图：换的那一帧旧图被丢弃、新图还没解码完，于是闪一下。
+                // 拆成两层之后，任何时刻都至少有一张图铺在下面，滑动过程中不会出现空白帧。
                 val isActive = page == pagerState.currentPage
-                val model = if (isActive) {
-                    ApiClient.resolveImageUrl(images[page])
-                } else {
-                    ApiClient.thumbnailOf(images[page])
-                }
-                AsyncImage(
-                    model = model,
-                    contentDescription = post.description.ifBlank { "作品" },
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
+                Box(
+                    Modifier
                         .fillMaxSize()
                         .clip(RoundedCornerShape(Radius.m))
                         .clickable {
@@ -230,7 +233,33 @@ fun PostCard(
                                 )
                             )
                         }
-                )
+                ) {
+                    AsyncImage(
+                        model = ApiClient.thumbnailOf(images[page]),
+                        contentDescription = post.description.ifBlank { "作品" },
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (isActive) {
+                        val full = rememberAsyncImagePainter(
+                            ApiClient.resolveImageUrl(images[page])
+                        )
+                        val ready = full.state is AsyncImagePainter.State.Success
+                        val alpha by animateFloatAsState(
+                            targetValue = if (ready) 1f else 0f,
+                            animationSpec = tween(180),
+                            label = "postFullImageFade"
+                        )
+                        Image(
+                            painter = full,
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .alpha(alpha)
+                        )
+                    }
+                }
             }
 
             mediaOverlay?.invoke(this)
