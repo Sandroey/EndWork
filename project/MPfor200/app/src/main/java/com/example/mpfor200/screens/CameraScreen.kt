@@ -2092,21 +2092,38 @@ private fun saveJpegBytes(
     namePrefix: String = "IMG_HIRES"
 ): Boolean {
     return try {
+        val isQ = Build.VERSION.SDK_INT > Build.VERSION_CODES.P
         val values = ContentValues().apply {
             put(
                 MediaStore.MediaColumns.DISPLAY_NAME,
-                "${namePrefix}_${System.currentTimeMillis()}"
+                "${namePrefix}_${System.currentTimeMillis()}.jpg"
             )
             put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
+            if (isQ) {
                 put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/BlackWhite")
+                // 同 saveBitmap：写完才可见，失败则删掉占位行
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
         }
         val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             ?: return false
-        ctx.contentResolver.openOutputStream(uri)?.use { stream ->
-            stream.write(bytes)
-        } ?: return false
+        try {
+            ctx.contentResolver.openOutputStream(uri)?.use { stream ->
+                stream.write(bytes)
+            } ?: return false
+        } catch (e: Exception) {
+            Log.e("CameraX", "写入高像素图失败，回滚占位行", e)
+            runCatching { ctx.contentResolver.delete(uri, null, null) }
+            return false
+        }
+        if (isQ) {
+            ctx.contentResolver.update(
+                uri,
+                ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                null,
+                null
+            )
+        }
         true
     } catch (e: Exception) {
         Log.e("CameraX", "保存高像素图失败", e)
@@ -2120,53 +2137,59 @@ private fun saveJpegBytes(
  * Bitmap.compress 只产出像素，不产出任何元数据；不补这一步，
  * 成片在任何看图软件里都显示「无参数」。
  */
-private fun writeExifToUri(
-    ctx: android.content.Context,
-    uri: android.net.Uri,
-    exif: Map<String, String>
-) {
-    if (exif.isEmpty()) return
-    try {
-        ctx.contentResolver.openFileDescriptor(uri, "rw")?.use { pfd ->
-            val e = android.media.ExifInterface(pfd.fileDescriptor)
+/**
+ * 把拍摄参数写进一个**普通文件**（缓存目录里的 JPEG）。
+ *
+ * 为什么不在 MediaStore 的 Uri 上原地改：ExifInterface.saveAttributes() 需要
+ * 重写整个文件，通过 content provider 的 fd 做这件事在部分机型上会失败，
+ * 更糟的是可能留下截断的 JPEG（相册里点开是坏的）。改成先落临时文件、
+ * 在这里补 EXIF、最后整体拷进相册，任何一步失败都不会污染相册。
+ *
+ * @return 是否写入成功；失败不影响图片本身
+ */
+private fun writeExifToPath(path: String, exif: Map<String, String>): Boolean {
+    if (exif.isEmpty()) return true
+    return try {
+        val e = android.media.ExifInterface(path)
 
-            exif["aperture"]?.removePrefix("f/")?.toDoubleOrNull()
-                ?.let { e.setAttribute(android.media.ExifInterface.TAG_F_NUMBER, it.toString()) }
+        exif["aperture"]?.removePrefix("f/")?.toDoubleOrNull()
+            ?.let { e.setAttribute(android.media.ExifInterface.TAG_F_NUMBER, it.toString()) }
 
-            exif["shutterSeconds"]?.toDoubleOrNull()
-                ?.let { e.setAttribute(android.media.ExifInterface.TAG_EXPOSURE_TIME, it.toString()) }
+        exif["shutterSeconds"]?.toDoubleOrNull()
+            ?.let { e.setAttribute(android.media.ExifInterface.TAG_EXPOSURE_TIME, it.toString()) }
 
-            exif["iso"]?.toIntOrNull()
-                ?.let { e.setAttribute("PhotographicSensitivity", it.toString()) }
+        exif["iso"]?.toIntOrNull()
+            ?.let { e.setAttribute("PhotographicSensitivity", it.toString()) }
 
-            exif["focalMm"]?.toDoubleOrNull()
-                ?.let { e.setAttribute(android.media.ExifInterface.TAG_FOCAL_LENGTH, "$it/1") }
+        exif["focalMm"]?.toDoubleOrNull()
+            ?.let { e.setAttribute(android.media.ExifInterface.TAG_FOCAL_LENGTH, "$it/1") }
 
-            e.setAttribute(android.media.ExifInterface.TAG_MAKE, android.os.Build.MANUFACTURER ?: "")
-            e.setAttribute(android.media.ExifInterface.TAG_MODEL, android.os.Build.MODEL ?: "")
-            e.setAttribute(
-                android.media.ExifInterface.TAG_DATETIME_ORIGINAL,
-                java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss", java.util.Locale.US)
-                    .format(java.util.Date())
-            )
-            e.setAttribute(android.media.ExifInterface.TAG_SOFTWARE, "留白 MPfor200")
+        e.setAttribute(android.media.ExifInterface.TAG_MAKE, android.os.Build.MANUFACTURER ?: "")
+        e.setAttribute(android.media.ExifInterface.TAG_MODEL, android.os.Build.MODEL ?: "")
+        e.setAttribute(
+            android.media.ExifInterface.TAG_DATETIME_ORIGINAL,
+            java.text.SimpleDateFormat("yyyy:MM:dd HH:mm:ss", java.util.Locale.US)
+                .format(java.util.Date())
+        )
+        e.setAttribute(android.media.ExifInterface.TAG_SOFTWARE, "留白 MPfor200")
 
-            // GPS：有坐标就一并写进去，外部相册也能看到拍摄地
-            exif["lat"]?.toDoubleOrNull()?.let { lat ->
-                exif["lon"]?.toDoubleOrNull()?.let { lon ->
-                    if (lat != 0.0 || lon != 0.0) {
-                        e.setAttribute(android.media.ExifInterface.TAG_GPS_LATITUDE, decimalToDms(lat))
-                        e.setAttribute(android.media.ExifInterface.TAG_GPS_LATITUDE_REF, if (lat >= 0) "N" else "S")
-                        e.setAttribute(android.media.ExifInterface.TAG_GPS_LONGITUDE, decimalToDms(lon))
-                        e.setAttribute(android.media.ExifInterface.TAG_GPS_LONGITUDE_REF, if (lon >= 0) "E" else "W")
-                    }
+        // GPS：有坐标就一并写进去，外部相册也能看到拍摄地
+        exif["lat"]?.toDoubleOrNull()?.let { lat ->
+            exif["lon"]?.toDoubleOrNull()?.let { lon ->
+                if (lat != 0.0 || lon != 0.0) {
+                    e.setAttribute(android.media.ExifInterface.TAG_GPS_LATITUDE, decimalToDms(lat))
+                    e.setAttribute(android.media.ExifInterface.TAG_GPS_LATITUDE_REF, if (lat >= 0) "N" else "S")
+                    e.setAttribute(android.media.ExifInterface.TAG_GPS_LONGITUDE, decimalToDms(lon))
+                    e.setAttribute(android.media.ExifInterface.TAG_GPS_LONGITUDE_REF, if (lon >= 0) "E" else "W")
                 }
             }
-
-            e.saveAttributes()
         }
+
+        e.saveAttributes()
+        true
     } catch (e: Exception) {
         Log.w("CameraX", "写入拍摄参数失败", e)
+        false
     }
 }
 
@@ -2203,55 +2226,83 @@ private fun readShootingExif(path: String): Map<String, String> {
     }
 }
 
+/**
+ * 保存一张成片到相册。
+ *
+ * 事务式写入，任何一步失败都不会在相册里留下半张图：
+ *   1. 先压到缓存目录的临时文件（普通文件，可 seek，便于写 EXIF）；
+ *   2. 在临时文件上补拍摄参数；
+ *   3. 以 IS_PENDING 占位插入 MediaStore，整文件拷进去，最后才置为可见；
+ *   4. 中途抛异常就删掉占位行。
+ *
+ * 旧实现是「先 insert 再直接往 outputStream 压」+「通过 content fd 原地改 EXIF」，
+ * 一旦压缩或改 EXIF 中途失败，相册里就会留下 0 字节/截断的条目，
+ * 表现出来就是「拍了但相册里存不下来」。
+ */
 private fun saveBitmap(
     ctx: android.content.Context,
     bitmap: Bitmap,
     exif: Map<String, String> = emptyMap()
 ): String? {
+    val tmp = java.io.File(ctx.cacheDir, "shot_${System.currentTimeMillis()}.jpg")
+    var inserted: android.net.Uri? = null
     return try {
-        val values = ContentValues().apply {
-            put(
-                MediaStore.MediaColumns.DISPLAY_NAME,
-                "IMG_${System.currentTimeMillis()}"
-            )
-            put(
-                MediaStore.MediaColumns.MIME_TYPE,
-                "image/jpeg"
-            )
-            if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
-                put(
-                    MediaStore.Images.Media.RELATIVE_PATH,
-                    "Pictures/BlackWhite"
-                )
+        java.io.FileOutputStream(tmp).use { out ->
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)) {
+                Log.e("Save", "JPEG 编码失败：Bitmap.compress 返回 false")
+                return null
             }
         }
-        val uri = ctx.contentResolver.insert(
+        if (tmp.length() <= 0L) {
+            Log.e("Save", "JPEG 编码结果为空")
+            return null
+        }
+        if (exif.isNotEmpty() && !writeExifToPath(tmp.absolutePath, exif)) {
+            Log.w("Save", "拍摄参数写入失败，图片照常保存")
+        }
+
+        val isQ = Build.VERSION.SDK_INT > Build.VERSION_CODES.P
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_${System.currentTimeMillis()}.jpg")
+            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+            if (isQ) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/BlackWhite")
+                // 写完之前对相册不可见，避免出现半张图
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+        }
+        inserted = ctx.contentResolver.insert(
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
             values
         )
-        uri?.let {
-            ctx.contentResolver.openOutputStream(it)?.use { stream ->
-                bitmap.compress(
-                    Bitmap.CompressFormat.JPEG,
-                    95,
-                    stream
-                )
-            }
-            // 压缩完再补元数据（顺序不能反：compress 会重写整个文件）
-            writeExifToUri(ctx, it, exif)
-            it.toString()
+        val uri = inserted ?: run {
+            Log.e("Save", "插入 MediaStore 失败")
+            return null
         }
+        ctx.contentResolver.openOutputStream(uri)?.use { out ->
+            tmp.inputStream().use { it.copyTo(out, 64 * 1024) }
+        } ?: run {
+            Log.e("Save", "打开相册输出流失败")
+            return null
+        }
+        if (isQ) {
+            ctx.contentResolver.update(
+                uri,
+                ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
+                null,
+                null
+            )
+        }
+        uri.toString()
     } catch (e: Exception) {
-        Log.e(
-            "Save",
-            "保存失败",
-            e
-        )
+        Log.e("Save", "保存失败", e)
+        // 回滚：别在相册里留下占位/半成品
+        runCatching { inserted?.let { ctx.contentResolver.delete(it, null, null) } }
         null
+    } finally {
+        runCatching { tmp.delete() }
     }
 }
-
-
 
 // ==================== GPS 定位 ====================
 // 无 ACCESS_FINE_LOCATION 权限时跳过 GPS，返回 null（发布时经纬度为 0.0）
