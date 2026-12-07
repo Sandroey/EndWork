@@ -396,11 +396,12 @@ private fun GlassRoundButton(
     LiquidGlassSurface(
         backdrop = backdrop,
         shape = CircleShape,
-        tint = glassFill(dark),
+        // 圆面积小、采样到的背景更杂，白底给得比胶囊实一点才不会发灰
+        tint = if (dark) Color(0xFF1C1C1E).copy(alpha = 0.60f) else Color.White.copy(alpha = 0.62f),
         pressScale = 1.05f,
-        lensRefraction = 8.dp,
-        lensAmount = 16.dp,
-        blurRadius = 7.dp,
+        lensRefraction = 10.dp,
+        lensAmount = 22.dp,
+        blurRadius = 4.dp,
         chromaticAberration = true,
         shadowElevation = 8.dp,
         onClick = onClick,
@@ -431,7 +432,7 @@ private fun GlassRoundButton(
  * 图标会"浮"在内容里；常驻底栏需要始终能分辨出边界，所以不跟着尺寸一起缩小。
  */
 private fun glassFill(dark: Boolean): Color =
-    if (dark) Color(0xFF1C1C1E).copy(alpha = 0.62f) else Color.White.copy(alpha = 0.84f)
+    if (dark) Color(0xFF1C1C1E).copy(alpha = 0.55f) else Color.White.copy(alpha = 0.44f)
 
 /** 药丸（选中块）：参考图里就是一块浅灰实心 */
 private fun pillFill(dark: Boolean): Color =
@@ -478,10 +479,11 @@ private fun GlassTabCapsule(
         barHeight = NavBarHeight,
         contentPadding = 8.dp,
         edgeInset = 8.dp,
-        // 清透玻璃：边缘几 dp 的折射带 + 轻微色散，背景会被"吸"进边缘
-        lensDepth = 9.dp,
-        lensAmount = 18.dp,
-        blurRadius = 7.dp,
+        // 液态折射：几乎不磨砂，靠边缘折射把背景"弯"进去，带色散
+        lensDepth = 14.dp,
+        lensAmount = 32.dp,
+        // 只留一点点磨砂：太多就变"毛玻璃"，完全没有又看不清图标
+        blurRadius = 3.dp,
         containerShape = RoundedCornerShape(percent = 50),
         indicatorShapeOverride = RoundedCornerShape(percent = 50),
         pillColor = pillFill(dark),
