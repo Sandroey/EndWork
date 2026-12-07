@@ -107,13 +107,22 @@ fun LiquidBottomTabs(
      * 只留图标后药丸宽高接近 1:1，胶囊形会看起来像个圆，给一个固定值就是圆角矩形。
      */
     indicatorCorner: Dp = 0.dp,
+    /** 容器外形：默认胶囊，可传苹果式连续圆角 */
+    containerShape: Shape = Capsule,
+    /** 药丸外形：传了就用它，否则按 indicatorCorner 推导 */
+    indicatorShapeOverride: Shape? = null,
+    /**
+     * 药丸填充色。默认透明（纯透镜，靠折射区分选中）；
+     * 传具体颜色就是参考图那种"灰色药丸"，仍可拖动。
+     */
+    pillColor: Color = Color.Transparent,
     content: @Composable RowScope.() -> Unit
 ) {
     val selected = selectedTabIndex()
     val currentSelected by rememberUpdatedState(selected)
     val currentOnTabSelected by rememberUpdatedState(onTabSelected)
-    val indicatorShape: Shape =
-        if (indicatorCorner > 0.dp) RoundedCornerShape(indicatorCorner) else Capsule
+    val indicatorShape: Shape = indicatorShapeOverride
+        ?: if (indicatorCorner > 0.dp) RoundedCornerShape(indicatorCorner) else Capsule
 
     // 容器玻璃也录一层：指示器采样它，被药丸盖住的那段导航条才会一起折射/变细
     val navGlass = rememberLayerBackdrop()
@@ -217,11 +226,11 @@ fun LiquidBottomTabs(
                     .graphicsLayer { translationX = panelOffset }
                     .drawBackdrop(
                         backdrop = backdrop,
-                        shape = { Capsule },
+                        shape = { containerShape },
                         effects = {
                             vibrancy()
                             if (blurRadius > 0.dp) blur(blurRadius.toPx())
-                            lens(lensDepth.toPx(), lensAmount.toPx())
+                            lens(lensDepth.toPx(), lensAmount.toPx(), chromaticAberration = true)
                         },
                         highlight = { Highlight.Default.copy(width = 1.2.dp, alpha = 0.85f) },
                         shadow = { Shadow(radius = 18.dp, alpha = 0.22f) },
@@ -252,7 +261,7 @@ fun LiquidBottomTabs(
                             val v = abs(dampedDragAnimation.velocity).coerceIn(0f, 1f)
                             val pillW = tabWidth - edgeInset.toPx()
                             val pillH = (barHeight - contentPadding * 2).toPx()
-                            val left = edgeInset.toPx() + dampedDragAnimation.value * tabWidth + panelOffset
+                            val left = edgeInset.toPx() + edgeInset.toPx() / 2f + dampedDragAnimation.value * tabWidth + panelOffset
                             val cx = left + pillW / 2f
                             val cy = contentPadding.toPx() + pillH / 2f
                             val sx = dampedDragAnimation.scaleX * (1f + 0.16f * v)
@@ -333,7 +342,8 @@ fun LiquidBottomTabs(
                     .align(Alignment.CenterStart)
                     .graphicsLayer {
                         val velocity = abs(dampedDragAnimation.velocity).coerceIn(0f, 1f)
-                        translationX = edgeInset.toPx() + dampedDragAnimation.value * tabWidth + panelOffset
+                        // + edgeInset/2：药丸宽度比单格窄 edgeInset，不补这一半就会偏左
+                        translationX = edgeInset.toPx() + edgeInset.toPx() / 2f + dampedDragAnimation.value * tabWidth + panelOffset
                         // 只做横向拉伸，不做上下位移/收缩，避免文字在药丸里显得偏下
                         scaleX = dampedDragAnimation.scaleX * (1f + 0.16f * velocity)
                         scaleY = dampedDragAnimation.scaleY * (1f + 0.06f * velocity)
@@ -384,8 +394,12 @@ fun LiquidBottomTabs(
                         },
                         onDrawSurface = {
                             val progress = dampedDragAnimation.pressProgress
-                            // 透镜主体保持透明；选中色来自副本，不铺蓝色块
-                            drawRect(accentColor.copy(alpha = 0.03f + 0.05f * progress))
+                            // 药丸底色：参考图那种浅灰实心块；没指定时退回原来的淡 accent
+                            if (pillColor != Color.Transparent) {
+                                drawRect(pillColor)
+                            } else {
+                                drawRect(accentColor.copy(alpha = 0.03f + 0.05f * progress))
+                            }
                             drawRect(
                                 Brush.verticalGradient(
                                     0f to Color.White.copy(alpha = 0.10f + 0.14f * progress),

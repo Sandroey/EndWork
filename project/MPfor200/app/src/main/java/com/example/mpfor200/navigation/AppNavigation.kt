@@ -30,6 +30,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -47,6 +49,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
@@ -133,49 +136,30 @@ private data class NavTab(
 )
 
 /**
- * 底部导航条的视觉高度（不含系统手势区）。
- * 第一阶段要"高一点大一点"，所以给到 62dp；药丸高度靠 contentPadding 单独压，
- * 免得条变高以后药丸又被顶成 1:1 的正圆（62dp 高、contentPadding 7dp → 药丸 48dp 高、
- * 约 65dp 宽，仍是参考图那种横向椭圆）。
+ * 底部导航条的视觉高度。
+ *
+ * 取原来「第二阶段」的尺寸（展开态 62dp × 0.93 ≈ 58dp）作为**常态**：
+ * 不再随滚动在下沉/收起之间变档，所以这里直接把缩小后的尺寸定死。
  */
-val NavBarHeight = 62.dp
+val NavBarHeight = 54.dp
 
 /** 底部导航占用的总高度（含上下留白与系统手势区），内容需要预留这么多 */
 val NavReservedSpace = NavBarHeight + Space.s * 2
 
-/** 有独立页面的 Tab 索引（其余是动作型 Tab） */
+/** 有独立页面的 Tab 索引（中间胶囊里的三项） */
 private const val TAB_INDEX_FEED = 0
 private const val TAB_INDEX_CAMERA = 1
 private const val TAB_INDEX_PROFILE = 3
 
-private val TABS = listOf(
-    NavTab("首页", Icons.Rounded.Home, Icons.Outlined.Home, TabTarget.Page(TAB_INDEX_FEED)),
-    NavTab("相机", Icons.Rounded.CameraAlt, Icons.Outlined.CameraAlt, TabTarget.Page(TAB_INDEX_CAMERA)),
-    NavTab("AI", Icons.Rounded.AutoAwesome, Icons.Outlined.AutoAwesome, TabTarget.Ai),
-    NavTab("我的", Icons.Rounded.Person, Icons.Outlined.Person, TabTarget.Page(TAB_INDEX_PROFILE)),
-    NavTab("添加", Icons.Rounded.Add, Icons.Rounded.Add, TabTarget.Create)
-)
-
-/** 底部导航的三个阶段，由滚动方向与距离驱动 */
-enum class NavStage {
-    /** 第一阶段：完整展开（静止 / 刚下滑） */
-    EXPANDED,
-
-    /** 第二阶段：略微下沉缩小，磨砂很淡、液态玻璃为主 */
-    SUNK,
-
-    /** 第三阶段：整条收起，只剩右下角的新增按钮 */
-    COLLAPSED
-}
-
-/** 上滑累计多少 dp 后进入「下沉」阶段（onPreScroll 给的是像素，用前要乘 density） */
-private const val SINK_START_DP = 12f
-
 /**
- * 上滑累计多少 dp 后完全收起。
- * 这个值决定「第二阶段」能撑多久：给大一些，用户要连续滑很久才会收到只剩按钮。
+ * 中间胶囊里的三项：首页 / AI / 我的。
+ * 相机与添加不在这里 —— 它们是左右两个独立的圆形按钮。
  */
-private const val SINK_COLLAPSE_DP = 420f
+private val CENTER_TABS = listOf(
+    NavTab("首页", Icons.Rounded.Home, Icons.Outlined.Home, TabTarget.Page(TAB_INDEX_FEED)),
+    NavTab("AI", Icons.Rounded.AutoAwesome, Icons.Outlined.AutoAwesome, TabTarget.Ai),
+    NavTab("我的", Icons.Rounded.Person, Icons.Outlined.Person, TabTarget.Page(TAB_INDEX_PROFILE))
+)
 
 /**
  * 内容层。
@@ -276,8 +260,6 @@ fun AppContent(
 fun AppRoot(state: AppNavState) {
     val pageBackdrop = rememberLayerBackdrop()
     val context = LocalContext.current
-    // 滚动驱动导航条三阶段：上滑（内容往下翻）先下沉、再收起；下滑回展开
-    var stage by remember { mutableStateOf(NavStage.EXPANDED) }
     var localMode by remember { mutableStateOf(false) }
 
     // 发布入口提到根组合：底栏里的发布按钮和页面内入口共用同一套逻辑
@@ -298,65 +280,15 @@ fun AppRoot(state: AppNavState) {
         createPostLauncher.launch(Intent(context, CreatePostActivity::class.java))
     }
 
-    // 进入本地页时把滚动收缩状态复位，离开后 FAB/顶栏能正常恢复
-    LaunchedEffect(localMode) {
-        if (localMode) {
-            stage = NavStage.EXPANDED
-        }
-    }
-
-    // 切换任意页面（点 Tab、拖指示器、发布成功回到首页……）都恢复常规导航条
-    LaunchedEffect(state.selectedTab) {
-        stage = NavStage.EXPANDED
-    }
-    val navDensity = LocalDensity.current.density
-    val nestedScroll = remember {
-        // onPreScroll 的 y 是像素，阈值按 dp 定义，这里换算一次
-        val sinkStart = SINK_START_DP * navDensity
-        val collapseAt = SINK_COLLAPSE_DP * navDensity
-        object : NestedScrollConnection {
-            /** 向上滑动累计（手指上推、内容往下翻） */
-            private var down = 0f
-
-            /** 向下滑动累计（手指下拉） */
-            private var up = 0f
-
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                // 地图页不参与导航的收起/展开：那里拖地图、滚卡片正文都很频繁，
-                // 一旦把顶栏收起来，整块地图会顶到状态栏里，观感很跳
-                if (localMode) return Offset.Zero
-                val y = available.y
-                if (y < -0.5f) {
-                    down += -y
-                    up = 0f
-                    // 三阶段：先下沉，再继续上滑就收起
-                    if (down > collapseAt) {
-                        stage = NavStage.COLLAPSED
-                    } else if (down > sinkStart) {
-                        stage = NavStage.SUNK
-                    }
-                } else if (y > 0.5f) {
-                    up += y
-                    down = 0f
-                    // 只要开始下拉就回到展开
-                    if (up > 12f) {
-                        stage = NavStage.EXPANDED
-                    }
-                }
-                return Offset.Zero
-            }
-        }
-    }
     Box(Modifier.fillMaxSize()) {
         Box(
             Modifier
                 .fillMaxSize()
                 .layerBackdrop(pageBackdrop)
-                .nestedScroll(nestedScroll)
         ) {
             AppContent(
                 state = state,
-                navCompact = stage != NavStage.EXPANDED,
+                navCompact = false,
                 onLocalModeChanged = { localMode = it },
                 onCreatePost = { openCreatePost() }
             )
@@ -380,7 +312,6 @@ fun AppRoot(state: AppNavState) {
                 NavOverlay(
                     state = state,
                     backdrop = pageBackdrop,
-                    stage = stage,
                     onCreatePost = { openCreatePost() },
                     onOpenAi = {
                         context.startActivity(Intent(context, FeedAiActivity::class.java))
@@ -395,15 +326,16 @@ fun AppRoot(state: AppNavState) {
 /**
  * 覆盖层：只画底部导航。它不在 layerBackdrop 里，因此不会被自己采样。
  *
- * 发布按钮就画在这里（不是页面里的悬浮 FAB），这样它和导航条同属一层：
- *   · 收起态：导航条右侧独立的圆形按钮（+）
- *   · 展开态：导航条回到常规宽度，按钮向右上"长"成圆角矩形并显示文字
+ * 从左到右三块，都是常驻的液态玻璃：
+ *   · 左：独立圆形按钮「拍照」
+ *   · 中：胶囊「首页 / AI / 我的」，选中块会滑过去
+ *   · 右：独立圆形按钮「添加」
+ * 尺寸固定（取原来第二阶段缩小后的高度），不随滚动变档。
  */
 @Composable
 fun NavOverlay(
     state: AppNavState,
     backdrop: LayerBackdrop,
-    stage: NavStage = NavStage.EXPANDED,
     onCreatePost: () -> Unit = {},
     onOpenAi: () -> Unit = {},
     onTabSelected: (Int) -> Unit = {}
@@ -417,196 +349,155 @@ fun NavOverlay(
             .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
             .padding(horizontal = 18.dp, vertical = 10.dp)
     ) {
-        // 第一 / 第二阶段：常规导航条（第二阶段会下沉缩小）
-        // 收起动画给足时长：一边缩小、一边向右收、一边淡出，视觉上"并进"右下角那个圆
-        AnimatedVisibility(
-            visible = stage != NavStage.COLLAPSED,
-            enter = fadeIn(tween(240)) + scaleIn(
-                animationSpec = spring(dampingRatio = 0.78f, stiffness = 360f),
-                initialScale = 0.86f,
-                transformOrigin = TransformOrigin(1f, 0.5f)
-            ),
-            exit = fadeOut(tween(300)) + scaleOut(
-                animationSpec = spring(dampingRatio = 0.62f, stiffness = 300f),
-                targetScale = 0.55f,
-                transformOrigin = TransformOrigin(1f, 0.5f)
-            ),
-            modifier = Modifier.fillMaxWidth()
+        // 左右两个圆贴在两侧（保持原来的位置），只把中间胶囊拉长
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            GlassNavigationBar(
+            GlassRoundButton(
+                backdrop = backdrop,
+                icon = Icons.Rounded.CameraAlt,
+                label = "拍照",
+                onClick = {
+                    onTabSelected(TAB_INDEX_CAMERA)
+                    state.select(TAB_INDEX_CAMERA)
+                }
+            )
+            GlassTabCapsule(
                 state = state,
                 backdrop = backdrop,
-                stage = stage,
-                onTabSelected = onTabSelected,
                 onOpenAi = onOpenAi,
-                onCreatePost = onCreatePost
+                onTabSelected = onTabSelected
             )
-        }
-
-        // 第三阶段：整条合并成右侧一个圆形「添加作品」
-        AnimatedVisibility(
-            visible = stage == NavStage.COLLAPSED,
-            enter = fadeIn(tween(220)) + scaleIn(
-                animationSpec = spring(dampingRatio = 0.6f, stiffness = 300f),
-                initialScale = 0.45f,
-                transformOrigin = TransformOrigin(1f, 0.5f)
-            ),
-            exit = fadeOut(tween(160)) + scaleOut(
-                animationSpec = spring(dampingRatio = 0.8f, stiffness = 420f),
-                targetScale = 0.55f,
-                transformOrigin = TransformOrigin(1f, 0.5f)
-            ),
-            modifier = Modifier.align(Alignment.CenterEnd)
-        ) {
-            CircleAddButton(backdrop = backdrop, onClick = onCreatePost)
+            GlassRoundButton(
+                backdrop = backdrop,
+                icon = Icons.Rounded.Add,
+                label = "添加作品",
+                onClick = onCreatePost
+            )
         }
     }
 }
 
 /**
- * 收起态的圆形「添加作品」按钮。
+ * 左右两个独立的圆形按钮（拍照 / 添加）。
  *
- * 上滑浏览时整条导航合并成这一个圆：直径与导航条同高，
- * 贴在右侧（原「添加」Tab 的位置），边缘带彩色折射。
+ * 直径与导航条同高，正圆；玻璃边缘带一点彩色折射，和中间胶囊同一套材质。
  */
 @Composable
-private fun CircleAddButton(
+private fun GlassRoundButton(
     backdrop: LayerBackdrop,
+    icon: ImageVector,
+    label: String,
     onClick: () -> Unit
 ) {
+    val dark = AppColor.isDark
     LiquidGlassSurface(
         backdrop = backdrop,
-        shape = RoundedCornerShape(percent = 50),
-        tint = if (AppColor.isDark) Color(0xFF121214).copy(alpha = 0.62f)
-        else Color.White.copy(alpha = 0.58f),
-        pressScale = 1.08f,
-        // 圆形面积小，折射给太大会在边缘糊出一圈彩虹色斑，收小一些
-        lensRefraction = 7.dp,
-        lensAmount = 14.dp,
+        shape = CircleShape,
+        tint = glassFill(dark),
+        pressScale = 1.05f,
+        lensRefraction = 8.dp,
+        lensAmount = 16.dp,
+        blurRadius = 7.dp,
         chromaticAberration = true,
-        shadowElevation = 10.dp,
+        shadowElevation = 8.dp,
         onClick = onClick,
-        onClickLabel = "添加作品",
+        onClickLabel = label,
         modifier = Modifier
             .minimumInteractiveComponentSize()
             .size(NavBarHeight)
     ) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Icon(
-                imageVector = Icons.Rounded.Add,
-                contentDescription = "添加作品",
-                tint = AppColor.accent,
-                modifier = Modifier.size(26.dp)
+                imageVector = icon,
+                contentDescription = label,
+                tint = when {
+                    dark -> Color.White
+                    icon == Icons.Rounded.CameraAlt -> AppColor.accent
+                    else -> Color(0xFF1C1C1E)
+                },
+                modifier = Modifier.size(23.dp)
             )
         }
     }
 }
 
 /**
- * 液态玻璃导航栏。
+ * 胶囊和圆形按钮共用的玻璃底色。
  *
- * 一个关键取舍：不再自己画"选中色块"。选中的颜色来自那块隐藏的 accent 副本，
- * 由指示器玻璃采样出来——所以颜色只出现在玻璃里，边缘、模糊、折射都是真的。
+ * 取原来「展开态」的浓度（0.5 左右）：下沉态那档（0.24）在浅色照片上几乎看不见边界，
+ * 图标会"浮"在内容里；常驻底栏需要始终能分辨出边界，所以不跟着尺寸一起缩小。
+ */
+private fun glassFill(dark: Boolean): Color =
+    if (dark) Color(0xFF1C1C1E).copy(alpha = 0.62f) else Color.White.copy(alpha = 0.84f)
+
+/** 药丸（选中块）：参考图里就是一块浅灰实心 */
+private fun pillFill(dark: Boolean): Color =
+    if (dark) Color.White.copy(alpha = 0.16f) else Color(0xFFE6E6E8)
+
+/**
+ * 中间的胶囊导航：首页 / AI / 我的。
+ *
+ * 药丸用浅灰实心块（对齐参考图），按住可以横向拖动在两个 Tab 之间滑。
  */
 @Composable
-private fun GlassNavigationBar(
+private fun GlassTabCapsule(
     state: AppNavState,
     backdrop: LayerBackdrop,
-    stage: NavStage = NavStage.EXPANDED,
-    onTabSelected: (Int) -> Unit = {},
-    onOpenAi: () -> Unit = {},
-    onCreatePost: () -> Unit = {}
+    onOpenAi: () -> Unit,
+    onTabSelected: (Int) -> Unit
 ) {
     val dark = AppColor.isDark
-    val sunk = stage == NavStage.SUNK
+    val capsuleWidth = 224.dp
 
-    /** 点击一个 Tab：页面型切页面，动作型走各自入口 */
     fun handleTab(index: Int) {
         onTabSelected(index)
-        when (val target = TABS[index].target) {
+        when (val target = CENTER_TABS[index].target) {
             is TabTarget.Page -> state.select(target.index)
             TabTarget.Ai -> onOpenAi()
-            TabTarget.Create -> onCreatePost()
+            else -> Unit
         }
     }
-    // 缩小态改成"磨砂更浓 + 折射更浅"，并且平滑过渡，避免切换瞬间闪一下
-    val containerColor by animateColorAsState(
-        // 第二阶段磨砂很淡（几乎只剩液态玻璃），第一阶段磨砂适中
-        targetValue = when {
-            dark && sunk -> Color(0xFF121214).copy(alpha = 0.30f)
-            dark -> Color(0xFF121214).copy(alpha = 0.48f)
-            sunk -> Color.White.copy(alpha = 0.24f)
-            else -> Color.White.copy(alpha = 0.50f)
-        },
-        animationSpec = tween(Motion.normal),
-        label = "nav_container_color"
-    )
-    // 边缘折射厚度 / 位移量：整体加大，玻璃边缘和背景扭曲更明显
-    val lensDepth by animateDpAsState(
-        targetValue = if (sunk) 20.dp else 16.dp,
-        animationSpec = tween(Motion.normal),
-        label = "nav_lens_depth"
-    )
-    val lensAmount by animateDpAsState(
-        targetValue = if (sunk) 60.dp else 48.dp,
-        animationSpec = tween(Motion.normal),
-        label = "nav_lens_amount"
-    )
-    val navBlur by animateDpAsState(
-        // 磨砂：展开档适中，下沉档几乎去掉（以液态折射为主）
-        targetValue = if (sunk) 2.dp else 9.dp,
-        animationSpec = tween(Motion.normal),
-        label = "nav_blur"
-    )
-    // 第二阶段：整条略微下沉 + 缩小
-    val navScale by animateFloatAsState(
-        targetValue = if (sunk) 0.93f else 1f,
-        animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
-        label = "nav_stage_scale"
-    )
-    val navOffset by animateDpAsState(
-        targetValue = if (sunk) 6.dp else 0.dp,
-        animationSpec = spring(dampingRatio = 0.85f, stiffness = 420f),
-        label = "nav_stage_offset"
-    )
+
+    // 用仓库里那套 Kyant 组件：药丸是真实玻璃透镜，可以按住横向拖动；
+    // 这里只把外形换成苹果式连续圆角、药丸换成参考图的浅灰实心。
     LiquidBottomTabs(
-        selectedTabIndex = { state.selectedTab },
+        selectedTabIndex = {
+            CENTER_TABS.indexOfFirst { tab ->
+                (tab.target as? TabTarget.Page)?.index == state.selectedTab
+            }.coerceAtLeast(0)
+        },
         onTabSelected = { handleTab(it) },
         backdrop = backdrop,
-        tabsCount = TABS.size,
-        modifier = Modifier
-            .fillMaxWidth()
-            .graphicsLayer {
-                scaleX = navScale
-                scaleY = navScale
-                translationY = navOffset.toPx()
-            },
+        tabsCount = CENTER_TABS.size,
         isDark = dark,
         accentColor = AppColor.accent,
-        containerColor = containerColor,
-        lensDepth = lensDepth,
-        lensAmount = lensAmount,
-        blurRadius = navBlur,
+        containerColor = glassFill(dark),
         barHeight = NavBarHeight,
-        // 条变高了，药丸高度单独压到 48dp，保持横向椭圆的比例
-        contentPadding = 7.dp,
-        edgeInset = 6.dp
+        contentPadding = 8.dp,
+        edgeInset = 8.dp,
+        // 清透玻璃：边缘几 dp 的折射带 + 轻微色散，背景会被"吸"进边缘
+        lensDepth = 9.dp,
+        lensAmount = 18.dp,
+        blurRadius = 7.dp,
+        containerShape = RoundedCornerShape(percent = 50),
+        indicatorShapeOverride = RoundedCornerShape(percent = 50),
+        pillColor = pillFill(dark),
+        modifier = Modifier
+            .width(capsuleWidth)
+            .height(NavBarHeight)
     ) {
-        // 只留图标（底部文字按需求去掉），选中态用品牌色区分
-        val unselectedIcon = if (dark) Color.White.copy(alpha = 0.80f) else AppColor.textSecondary
-
-        TABS.forEachIndexed { index, tab ->
-            LiquidBottomTab(
-                onClick = { handleTab(index) }
-            ) {
-                // 只有页面型 Tab 会有"选中"态；AI / 添加 是动作入口，恒为未选中
-                val pageIndex = (tab.target as? TabTarget.Page)?.index
-                val selected = pageIndex != null && pageIndex == state.selectedTab
+        CENTER_TABS.forEachIndexed { index, tab ->
+            val pageIndex = (tab.target as? TabTarget.Page)?.index
+            val selected = pageIndex != null && pageIndex == state.selectedTab
+            LiquidBottomTab(onClick = { handleTab(index) }) {
                 Icon(
                     imageVector = if (selected) tab.iconSelected else tab.iconIdle,
                     contentDescription = tab.label,
-                    modifier = Modifier.size(23.dp),
-                    tint = if (selected) AppColor.accent else unselectedIcon
+                    modifier = Modifier.size(21.dp),
+                    tint = if (dark) Color.White else Color(0xFF1C1C1E)
                 )
             }
         }
