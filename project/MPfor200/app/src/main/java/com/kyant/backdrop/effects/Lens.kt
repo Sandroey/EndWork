@@ -16,7 +16,9 @@ fun BackdropEffectScope.lens(
     @FloatRange(from = 0.0) refractionHeight: Float,
     @FloatRange(from = 0.0) refractionAmount: Float,
     depthEffect: Boolean = false,
-    chromaticAberration: Boolean = false
+    chromaticAberration: Boolean = false,
+    /** 透镜放大倍数，以形状中心为原点；1 = 原样。放大会让镜内内容整体变大，中心不偏移 */
+    @FloatRange(from = 0.0) magnification: Float = 1f
 ) {
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
     if (refractionHeight <= 0f || refractionAmount <= 0f) return
@@ -47,6 +49,7 @@ fun BackdropEffectScope.lens(
                 setFloatUniform("refractionHeight", refractionHeight)
                 setFloatUniform("refractionAmount", -refractionAmount)
                 setFloatUniform("depthEffect", if (depthEffect) 1f else 0f)
+                setFloatUniform("magnification", magnification)
                 if (chromaticAberration) {
                     setFloatUniform("chromaticAberration", 1f)
                 }

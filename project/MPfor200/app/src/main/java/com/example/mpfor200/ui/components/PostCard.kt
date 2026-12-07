@@ -74,12 +74,19 @@ fun PostCard(
     post: PostItem,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    /** 信息流样式：去掉卡片底/圆角，图片通栏，靠列表的分隔线分帖 */
+    flat: Boolean = false,
     onOpenMap: (PostItem) -> Unit = {},
     avatarBadge: (@Composable BoxScope.() -> Unit)? = null,
     mediaOverlay: (@Composable BoxScope.() -> Unit)? = null,
     actions: @Composable RowScope.() -> Unit
 ) {
     val context = LocalContext.current
+    // 信息流样式下所有元素共用一个左边界（16dp），头像也略放大一点
+    val side = if (flat) Space.l else Space.m
+    val avatarSize = if (flat) 46.dp else 42.dp
+    // 信息流：昵称 / 文案 / 图片 / 操作行共用同一条起始线 —— 头像右侧；头像悬在这条线左边
+    val contentStart = if (flat) side + avatarSize + Space.s else side
 
     // 多图：后端按顺序返回 images（1~9 张），单图老数据兜底成 [image_url]
     val images = remember(post.id, post.images, post.image_url, post.thumbnail_url) {
@@ -93,8 +100,12 @@ fun PostCard(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(Radius.l))
-            .background(AppColor.surface)
+            .then(
+                if (flat) Modifier
+                else Modifier
+                    .clip(RoundedCornerShape(Radius.l))
+                    .background(AppColor.surface)
+            )
             // 点卡片空白处进详情；图片、头像徽标、交互图标各自消费自己的点击
             .clickable(onClick = onClick)
     ) {
@@ -102,7 +113,7 @@ fun PostCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = Space.m, end = Space.s, top = Space.s, bottom = Space.s),
+                .padding(start = side, end = Space.s, top = Space.s, bottom = Space.s),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box {
@@ -111,7 +122,7 @@ fun PostCard(
                     contentDescription = post.username,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
-                        .size(42.dp)
+                        .size(avatarSize)
                         .clip(CircleShape)
                         .background(AppColor.surfaceRaised)
                 )
@@ -192,7 +203,7 @@ fun PostCard(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = Space.m, end = Space.m, bottom = Space.s)
+                    .padding(start = contentStart, end = side, bottom = Space.s)
             )
         }
 
@@ -200,7 +211,7 @@ fun PostCard(
         Box(
             Modifier
                 .fillMaxWidth()
-                .padding(horizontal = Space.m)
+                .padding(start = contentStart, end = side)
                 .height(340.dp)
         ) {
             HorizontalPager(
@@ -269,7 +280,13 @@ fun PostCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = Space.m, vertical = Space.s),
+                .padding(
+                    start = contentStart,
+                    end = side,
+                    // 信息流：上面接图片、下面接分隔线（线距 12dp），上下留白配平后图标正好居中
+                    top = if (flat) Space.l else Space.s,
+                    bottom = if (flat) Space.xs else Space.s
+                ),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(Space.l),
             content = actions
@@ -308,7 +325,7 @@ fun PostActionIcon(
             Text(
                 text = formatCount(count),
                 color = AppColor.textMuted,
-                fontSize = FontSize.caption
+                fontSize = FontSize.label
             )
         }
     }

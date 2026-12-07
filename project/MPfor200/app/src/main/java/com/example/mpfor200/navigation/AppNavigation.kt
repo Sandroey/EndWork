@@ -6,35 +6,21 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
@@ -43,14 +29,10 @@ import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.selection.selectable
-import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CameraAlt
@@ -62,42 +44,23 @@ import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Shadow
-import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
-import androidx.compose.ui.input.nestedscroll.NestedScrollSource
-import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.mpfor200.LoginActivity
 import com.example.mpfor200.screens.CameraScreen
 import com.example.mpfor200.screens.CreatePostActivity
@@ -112,27 +75,15 @@ import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.catalog.components.LiquidBottomTab
 import com.kyant.backdrop.catalog.components.LiquidBottomTabs
-import com.example.mpfor200.ui.theme.Alpha
 import com.example.mpfor200.ui.theme.AppColor
-import com.example.mpfor200.ui.theme.FontSize
-import com.example.mpfor200.ui.theme.GlassRole
 import com.example.mpfor200.ui.theme.Motion
-import com.example.mpfor200.ui.theme.Radius
 import com.example.mpfor200.ui.theme.Space
-import kotlin.math.roundToInt
-
-/** 导航项的行为：切页面 / 打开 AI / 新建作品 */
-private sealed interface TabTarget {
-    data class Page(val index: Int) : TabTarget
-    data object Ai : TabTarget
-    data object Create : TabTarget
-}
 
 private data class NavTab(
     val label: String,
     val iconSelected: ImageVector,
     val iconIdle: ImageVector,
-    val target: TabTarget
+    val pageIndex: Int
 )
 
 /**
@@ -152,13 +103,12 @@ private const val TAB_INDEX_CAMERA = 1
 private const val TAB_INDEX_PROFILE = 3
 
 /**
- * 中间胶囊里的三项：首页 / AI / 我的。
- * 相机与添加不在这里 —— 它们是左右两个独立的圆形按钮。
+ * 中间胶囊里的三个页面：首页、相机、我的。两侧分别是 AI 和添加作品。
  */
 private val CENTER_TABS = listOf(
-    NavTab("首页", Icons.Rounded.Home, Icons.Outlined.Home, TabTarget.Page(TAB_INDEX_FEED)),
-    NavTab("AI", Icons.Rounded.AutoAwesome, Icons.Outlined.AutoAwesome, TabTarget.Ai),
-    NavTab("我的", Icons.Rounded.Person, Icons.Outlined.Person, TabTarget.Page(TAB_INDEX_PROFILE))
+    NavTab("首页", Icons.Rounded.Home, Icons.Rounded.Home, TAB_INDEX_FEED),
+    NavTab("相机", Icons.Rounded.CameraAlt, Icons.Rounded.CameraAlt, TAB_INDEX_CAMERA),
+    NavTab("我的", Icons.Rounded.Person, Icons.Rounded.Person, TAB_INDEX_PROFILE)
 )
 
 /**
@@ -211,7 +161,7 @@ fun AppContent(
                 label = "tab_content"
             ) { tab ->
                 when (tab) {
-                    0 -> FeedScreen(
+                    TAB_INDEX_FEED -> FeedScreen(
                         innerPadding = contentPadding,
                         navCompact = navCompact,
                         externalRefreshToken = state.refreshToken,
@@ -233,17 +183,19 @@ fun AppContent(
                         }
                     )
 
-                    1 -> CameraScreen(
+                    TAB_INDEX_CAMERA -> CameraScreen(
                         innerPadding = contentPadding,
                         initialStyleIndex = cameraStyleRequest,
                         styleRequestToken = cameraStyleToken
                     )
 
-                    else -> ProfileScreen(
+                    TAB_INDEX_PROFILE -> ProfileScreen(
                         innerPadding = contentPadding,
                         onCreatePost = onCreatePost,
                         onPostClick = { state.onPostClick(it) }
                     )
+
+                    else -> Unit
                 }
             }
         }
@@ -268,7 +220,7 @@ fun AppRoot(state: AppNavState) {
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
             state.refreshToken++
-            state.selectedTab = 0
+            state.selectedTab = TAB_INDEX_FEED
         }
     }
 
@@ -315,8 +267,7 @@ fun AppRoot(state: AppNavState) {
                     onCreatePost = { openCreatePost() },
                     onOpenAi = {
                         context.startActivity(Intent(context, FeedAiActivity::class.java))
-                    },
-                    onTabSelected = {}
+                    }
                 )
             }
         }
@@ -327,21 +278,21 @@ fun AppRoot(state: AppNavState) {
  * 覆盖层：只画底部导航。它不在 layerBackdrop 里，因此不会被自己采样。
  *
  * 从左到右三块，都是常驻的液态玻璃：
- *   · 左：独立圆形按钮「拍照」
- *   · 中：胶囊「首页 / AI / 我的」，选中块会滑过去
+ *   · 左：独立圆形按钮「AI 修图」
+ *   · 中：胶囊「首页 / 相机 / 我的」，选中块会滑过去
  *   · 右：独立圆形按钮「添加」
  * 尺寸固定（取原来第二阶段缩小后的高度），不随滚动变档。
  */
 @Composable
-fun NavOverlay(
+private fun NavOverlay(
     state: AppNavState,
     backdrop: LayerBackdrop,
-    onCreatePost: () -> Unit = {},
-    onOpenAi: () -> Unit = {},
-    onTabSelected: (Int) -> Unit = {}
+    onCreatePost: () -> Unit,
+    onOpenAi: () -> Unit
 ) {
     Box(
         Modifier
+            .widthIn(max = 440.dp)
             .fillMaxWidth()
             .alpha(if (state.overlayOpen) 0f else 1f)
             // 只吃"底部"系统栏留白：横屏时左右各有导航栏 inset，
@@ -349,26 +300,22 @@ fun NavOverlay(
             .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Bottom))
             .padding(horizontal = 18.dp, vertical = 10.dp)
     ) {
-        // 左右两个圆贴在两侧（保持原来的位置），只把中间胶囊拉长
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             GlassRoundButton(
                 backdrop = backdrop,
-                icon = Icons.Rounded.CameraAlt,
-                label = "拍照",
-                onClick = {
-                    onTabSelected(TAB_INDEX_CAMERA)
-                    state.select(TAB_INDEX_CAMERA)
-                }
+                icon = Icons.Rounded.AutoAwesome,
+                label = "AI 修图",
+                accented = true,
+                onClick = onOpenAi
             )
             GlassTabCapsule(
                 state = state,
                 backdrop = backdrop,
-                onOpenAi = onOpenAi,
-                onTabSelected = onTabSelected
+                modifier = Modifier.weight(1f)
             )
             GlassRoundButton(
                 backdrop = backdrop,
@@ -381,7 +328,7 @@ fun NavOverlay(
 }
 
 /**
- * 左右两个独立的圆形按钮（拍照 / 添加）。
+ * 左右两个独立的圆形按钮（AI 修图、添加作品）。
  *
  * 直径与导航条同高，正圆；玻璃边缘带一点彩色折射，和中间胶囊同一套材质。
  */
@@ -390,20 +337,20 @@ private fun GlassRoundButton(
     backdrop: LayerBackdrop,
     icon: ImageVector,
     label: String,
+    accented: Boolean = false,
     onClick: () -> Unit
 ) {
     val dark = AppColor.isDark
     LiquidGlassSurface(
         backdrop = backdrop,
         shape = CircleShape,
-        // 圆面积小、采样到的背景更杂，白底给得比胶囊实一点才不会发灰
-        tint = if (dark) Color(0xFF1C1C1E).copy(alpha = 0.60f) else Color.White.copy(alpha = 0.62f),
-        pressScale = 1.05f,
-        lensRefraction = 10.dp,
-        lensAmount = 22.dp,
-        blurRadius = 4.dp,
-        chromaticAberration = true,
-        shadowElevation = 8.dp,
+        tint = glassFill(dark),
+        pressScale = 1.04f,
+        lensRefraction = 11.dp,
+        lensAmount = 25.dp,
+        blurRadius = 2.dp,
+        shadowElevation = 5.dp,
+        isDark = dark,
         onClick = onClick,
         onClickLabel = label,
         modifier = Modifier
@@ -415,9 +362,8 @@ private fun GlassRoundButton(
                 imageVector = icon,
                 contentDescription = label,
                 tint = when {
-                    dark -> Color.White
-                    icon == Icons.Rounded.CameraAlt -> AppColor.accent
-                    else -> Color(0xFF1C1C1E)
+                    accented && !dark -> AppColor.accent
+                    else -> AppColor.textPrimary
                 },
                 modifier = Modifier.size(23.dp)
             )
@@ -426,49 +372,32 @@ private fun GlassRoundButton(
 }
 
 /**
- * 胶囊和圆形按钮共用的玻璃底色。
- *
- * 取原来「展开态」的浓度（0.5 左右）：下沉态那档（0.24）在浅色照片上几乎看不见边界，
- * 图标会"浮"在内容里；常驻底栏需要始终能分辨出边界，所以不跟着尺寸一起缩小。
+ * 三块玻璃共用一层轻染色，亮暗背景下都保留可辨认的图标。
  */
 private fun glassFill(dark: Boolean): Color =
-    if (dark) Color(0xFF1C1C1E).copy(alpha = 0.55f) else Color.White.copy(alpha = 0.44f)
+    if (dark) Color(0xFF16191E).copy(alpha = 0.50f) else Color(0xFFFFFCF9).copy(alpha = 0.43f)
 
-/** 药丸（选中块）：参考图里就是一块浅灰实心 */
+/** 选中透镜用中性色区分，仍能透过它看到背景。 */
 private fun pillFill(dark: Boolean): Color =
-    if (dark) Color.White.copy(alpha = 0.16f) else Color(0xFFE6E6E8)
+    if (dark) Color.White.copy(alpha = 0.14f) else Color(0xFF777D86).copy(alpha = 0.16f)
 
 /**
- * 中间的胶囊导航：首页 / AI / 我的。
- *
- * 药丸用浅灰实心块（对齐参考图），按住可以横向拖动在两个 Tab 之间滑。
+ * 中间的胶囊导航，支持点击和横向拖动。
  */
 @Composable
 private fun GlassTabCapsule(
     state: AppNavState,
     backdrop: LayerBackdrop,
-    onOpenAi: () -> Unit,
-    onTabSelected: (Int) -> Unit
+    modifier: Modifier = Modifier
 ) {
     val dark = AppColor.isDark
-    val capsuleWidth = 224.dp
-
     fun handleTab(index: Int) {
-        onTabSelected(index)
-        when (val target = CENTER_TABS[index].target) {
-            is TabTarget.Page -> state.select(target.index)
-            TabTarget.Ai -> onOpenAi()
-            else -> Unit
-        }
+        state.select(CENTER_TABS[index].pageIndex)
     }
 
-    // 用仓库里那套 Kyant 组件：药丸是真实玻璃透镜，可以按住横向拖动；
-    // 这里只把外形换成苹果式连续圆角、药丸换成参考图的浅灰实心。
     LiquidBottomTabs(
         selectedTabIndex = {
-            CENTER_TABS.indexOfFirst { tab ->
-                (tab.target as? TabTarget.Page)?.index == state.selectedTab
-            }.coerceAtLeast(0)
+            CENTER_TABS.indexOfFirst { it.pageIndex == state.selectedTab }.coerceAtLeast(0)
         },
         onTabSelected = { handleTab(it) },
         backdrop = backdrop,
@@ -477,29 +406,27 @@ private fun GlassTabCapsule(
         accentColor = AppColor.accent,
         containerColor = glassFill(dark),
         barHeight = NavBarHeight,
-        contentPadding = 8.dp,
-        edgeInset = 8.dp,
-        // 液态折射：几乎不磨砂，靠边缘折射把背景"弯"进去，带色散
-        lensDepth = 14.dp,
-        lensAmount = 32.dp,
-        // 只留一点点磨砂：太多就变"毛玻璃"，完全没有又看不清图标
-        blurRadius = 3.dp,
-        containerShape = RoundedCornerShape(percent = 50),
-        indicatorShapeOverride = RoundedCornerShape(percent = 50),
+        contentPadding = 6.dp,
+        edgeInset = 6.dp,
+        lensDepth = 12.dp,
+        lensAmount = 27.dp,
+        blurRadius = 2.dp,
         pillColor = pillFill(dark),
-        modifier = Modifier
-            .width(capsuleWidth)
-            .height(NavBarHeight)
+        modifier = modifier
     ) {
         CENTER_TABS.forEachIndexed { index, tab ->
-            val pageIndex = (tab.target as? TabTarget.Page)?.index
-            val selected = pageIndex != null && pageIndex == state.selectedTab
-            LiquidBottomTab(onClick = { handleTab(index) }) {
+            val isSelected = tab.pageIndex == state.selectedTab
+            LiquidBottomTab(
+                onClick = { handleTab(index) },
+                modifier = Modifier.semantics { selected = isSelected }
+            ) {
                 Icon(
-                    imageVector = if (selected) tab.iconSelected else tab.iconIdle,
+                    imageVector = if (isSelected) tab.iconSelected else tab.iconIdle,
                     contentDescription = tab.label,
-                    modifier = Modifier.size(21.dp),
-                    tint = if (dark) Color.White else Color(0xFF1C1C1E)
+                    // 图标加大加粗：24dp 实心，未选中只降一点透明度
+                    modifier = Modifier.size(24.dp),
+                    tint = if (isSelected) AppColor.textPrimary
+                    else AppColor.textPrimary.copy(alpha = 0.78f)
                 )
             }
         }

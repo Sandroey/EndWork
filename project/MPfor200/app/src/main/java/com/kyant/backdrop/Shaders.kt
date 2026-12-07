@@ -56,6 +56,7 @@ uniform float4 cornerRadii;
 uniform float refractionHeight;
 uniform float refractionAmount;
 uniform float depthEffect;
+uniform float magnification;
 
 $RoundedRectSDF
 
@@ -67,10 +68,13 @@ half4 main(float2 coord) {
     float2 halfSize = size * 0.5;
     float2 centeredCoord = (coord + offset) - halfSize;
     float radius = radiusAt(coord, cornerRadii);
+    // 透镜：整体按 magnification 缩放采样（以形状中心为原点）。
+    // >1 放大、<1 缩小；采样中心永远与形状中心重合，不会偏移
+    float2 zoomedCoord = centeredCoord / max(magnification, 0.001) - offset + halfSize;
     
     float sd = sdRoundedRect(centeredCoord, halfSize, radius);
     if (-sd >= refractionHeight) {
-        return content.eval(coord);
+        return content.eval(zoomedCoord);
     }
     sd = min(sd, 0.0);
     
@@ -78,7 +82,7 @@ half4 main(float2 coord) {
     float gradRadius = min(radius * 1.5, min(halfSize.x, halfSize.y));
     float2 grad = normalize(gradSdRoundedRect(centeredCoord, halfSize, gradRadius) + depthEffect * normalize(centeredCoord));
     
-    float2 refractedCoord = coord + d * grad;
+    float2 refractedCoord = zoomedCoord + d * grad;
     return content.eval(refractedCoord);
 }"""
 
@@ -93,6 +97,7 @@ uniform float refractionHeight;
 uniform float refractionAmount;
 uniform float depthEffect;
 uniform float chromaticAberration;
+uniform float magnification;
 
 $RoundedRectSDF
 
@@ -104,10 +109,13 @@ half4 main(float2 coord) {
     float2 halfSize = size * 0.5;
     float2 centeredCoord = (coord + offset) - halfSize;
     float radius = radiusAt(coord, cornerRadii);
+    // 透镜：整体按 magnification 缩放采样（以形状中心为原点）。
+    // >1 放大、<1 缩小；采样中心永远与形状中心重合，不会偏移
+    float2 zoomedCoord = centeredCoord / max(magnification, 0.001) - offset + halfSize;
     
     float sd = sdRoundedRect(centeredCoord, halfSize, radius);
     if (-sd >= refractionHeight) {
-        return content.eval(coord);
+        return content.eval(zoomedCoord);
     }
     sd = min(sd, 0.0);
     
@@ -115,44 +123,16 @@ half4 main(float2 coord) {
     float gradRadius = min(radius * 1.5, min(halfSize.x, halfSize.y));
     float2 grad = normalize(gradSdRoundedRect(centeredCoord, halfSize, gradRadius) + depthEffect * normalize(centeredCoord));
     
-    float2 refractedCoord = coord + d * grad;
-    float dispersionIntensity = chromaticAberration * ((centeredCoord.x * centeredCoord.y) / (halfSize.x * halfSize.y));
+    float2 refractedCoord = zoomedCoord + d * grad;
+    // 色散按局部位移成比例（不再按到中心的乘积），彩色边绕着整圈镜框走；
+    // 位移小，也不会把远处的图标/文字采样成鬼影
+    // 色散：R/B 各往反方向偏一点，三采样就能出清楚的彩边（原来是 7 采样平均，边缘被冲淡了）
+    float dispersionIntensity = chromaticAberration * 0.10;
     float2 dispersedCoord = d * grad * dispersionIntensity;
-    
-    half4 color = half4(0.0);
-    
-    half4 red = content.eval(refractedCoord + dispersedCoord);
-    color.r += red.r / 3.5;
-    color.a += red.a / 7.0;
-    
-    half4 orange = content.eval(refractedCoord + dispersedCoord * (2.0 / 3.0));
-    color.r += orange.r / 3.5;
-    color.g += orange.g / 7.0;
-    color.a += orange.a / 7.0;
-    
-    half4 yellow = content.eval(refractedCoord + dispersedCoord * (1.0 / 3.0));
-    color.r += yellow.r / 3.5;
-    color.g += yellow.g / 3.5;
-    color.a += yellow.a / 7.0;
-    
-    half4 green = content.eval(refractedCoord);
-    color.g += green.g / 3.5;
-    color.a += green.a / 7.0;
-    
-    half4 cyan = content.eval(refractedCoord - dispersedCoord * (1.0 / 3.0));
-    color.g += cyan.g / 3.5;
-    color.b += cyan.b / 3.0;
-    color.a += cyan.a / 7.0;
-    
-    half4 blue = content.eval(refractedCoord - dispersedCoord * (2.0 / 3.0));
-    color.b += blue.b / 3.0;
-    color.a += blue.a / 7.0;
-    
-    half4 purple = content.eval(refractedCoord - dispersedCoord);
-    color.r += purple.r / 7.0;
-    color.b += purple.b / 3.0;
-    color.a += purple.a / 7.0;
-    
+    half4 base = content.eval(refractedCoord);
+    half4 color = base;
+    color.r = content.eval(refractedCoord + dispersedCoord).r;
+    color.b = content.eval(refractedCoord - dispersedCoord).b;
     return color;
 }"""
 

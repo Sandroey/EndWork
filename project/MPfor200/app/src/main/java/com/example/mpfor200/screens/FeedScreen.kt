@@ -31,6 +31,7 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
@@ -67,6 +68,7 @@ import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
@@ -800,21 +802,30 @@ private fun PostGridSection(
             else -> LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
+                // 通栏：左右不再留白，帖子之间用一条细横线隔断（不再是一帖一卡片）
                 contentPadding = PaddingValues(
-                    start = Space.m,
-                    end = Space.m,
+                    start = 0.dp,
+                    end = 0.dp,
                     top = contentTopPadding,
                     bottom = contentBottomPadding
-                ),
-                verticalArrangement = Arrangement.spacedBy(Space.m)
+                )
             ) {
-                items(posts, key = { it.id }) { post ->
-                    FeedPostCard(
-                        post = post,
-                        interactions = interactions,
-                        onClick = { onPostClick(post) },
-                        onOpenMap = onOpenMap
-                    )
+                itemsIndexed(posts, key = { _, post -> post.id }) { index, post ->
+                    Column {
+                        FeedPostCard(
+                            post = post,
+                            interactions = interactions,
+                            onClick = { onPostClick(post) },
+                            onOpenMap = onOpenMap
+                        )
+                        if (index != posts.lastIndex) {
+                            HorizontalDivider(
+                                thickness = 0.6.dp,
+                                color = AppColor.divider,
+                                modifier = Modifier.padding(vertical = Space.m)
+                            )
+                        }
+                    }
                 }
                 item(key = "footer") {
                     LoadMoreFooter(
@@ -955,7 +966,8 @@ private fun FeedPostCard(
     post: PostItem,
     interactions: FeedInteractionState,
     onClick: () -> Unit,
-    onOpenMap: (PostItem) -> Unit = {}
+    onOpenMap: (PostItem) -> Unit = {},
+    flat: Boolean = true
 ) {
     val displayed = interactions.display(post)
     var followed by remember(post.id, post.followed) {
@@ -976,6 +988,7 @@ private fun FeedPostCard(
         post = post,
         onClick = onClick,
         onOpenMap = onOpenMap,
+        flat = flat,
         avatarBadge = {
             // 头像右下角的关注徽标：已关注 / 自己发的不显示
             if (!followed && post.user_id != UserManager.userId) {
@@ -1023,13 +1036,6 @@ private fun FeedPostCard(
                 description = "评论",
                 onClick = onClick
             )
-            PostActionIcon(
-                icon = Icons.Rounded.Repeat,
-                tint = AppColor.textSecondary,
-                count = null,
-                description = "转发"
-            )
-            Spacer(Modifier.weight(1f))
             PostActionIcon(
                 icon = if (displayed.favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                 tint = if (displayed.favorited) AppColor.accent else AppColor.textSecondary,
@@ -2201,7 +2207,7 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
                     }
                 } else if (searchType == "综合") {
                     items(searchResults, key = { "search_${it.id}" }) { post ->
-                        FeedPostCard(post, interactions, onClick = {})
+                        FeedPostCard(post, interactions, onClick = {}, flat = false)
                     }
                 } else if (searchType == "用户") {
                     items(searchResults.distinctBy { it.username }.filter { it.username.contains(query, ignoreCase = true) }, key = { "user_${it.id}" }) { post ->

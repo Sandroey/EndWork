@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -31,6 +30,7 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.BlendMode
@@ -46,14 +46,16 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.zIndex
 import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.fastRoundToInt
 import com.kyant.backdrop.Backdrop
@@ -69,6 +71,7 @@ import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.roundToInt
 import kotlin.math.sign
 
 /** 圆角胶囊。Kyant 原实现用 com.kyant.shapes.Capsule，这里换成标准 Shape。 */
@@ -113,9 +116,11 @@ fun LiquidBottomTabs(
     indicatorShapeOverride: Shape? = null,
     /**
      * 药丸填充色。默认透明（纯透镜，靠折射区分选中）；
-     * 传具体颜色就是参考图那种"灰色药丸"，仍可拖动。
+     * 也可传入半透明染色来区分选中状态。
      */
     pillColor: Color = Color.Transparent,
+    /** 按下 / 拖动时药丸比导航条高出多少（每边）：药丸"鼓"出条外，导航条同时收窄 */
+    pressOverhang: Dp = 12.dp,
     content: @Composable RowScope.() -> Unit
 ) {
     val selected = selectedTabIndex()
@@ -126,6 +131,8 @@ fun LiquidBottomTabs(
 
     // 容器玻璃也录一层：指示器采样它，被药丸盖住的那段导航条才会一起折射/变细
     val navGlass = rememberLayerBackdrop()
+    // 内容副本：药丸滑过时采样它，图标/文字在玻璃边缘被折弯，并带一点色散
+    val tabsCopy = rememberLayerBackdrop()
 
     val density = LocalDensity.current
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
@@ -137,8 +144,6 @@ fun LiquidBottomTabs(
         modifier,
         contentAlignment = Alignment.CenterStart
     ) {
-        val navWidth = maxWidth
-        val tabWidthDp = (navWidth - edgeInset * 2) / tabsCount
         val tabWidth = with(density) {
             (constraints.maxWidth.toFloat() - edgeInset.toPx() * 2f) / tabsCount
         }
@@ -159,7 +164,9 @@ fun LiquidBottomTabs(
                 valueRange = 0f..(tabsCount - 1).toFloat(),
                 visibilityThreshold = 0.001f,
                 initialScale = 1f,
-                pressedScale = 73f / 56f,
+                // 药丸的放大改成"长个子"（见下面的 basePillH / pressOverhang），不再整体缩放，
+                // 这样玻璃变大、里面的图标还是原来的大小，只是边缘被折射
+                pressedScale = 1f,
                 onDragStarted = {},
                 onDragStopped = {
                     val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
@@ -184,6 +191,11 @@ fun LiquidBottomTabs(
         val isPressed by remember {
             derivedStateOf { dampedDragAnimation.pressProgress > 0.01f }
         }
+
+        // 药丸的常态尺寸；按下时高度 = 常态 + 2 × pressOverhang（上下各鼓出一截）
+        val basePillW = with(density) { tabWidth - edgeInset.toPx() }
+        val basePillH = with(density) { (barHeight - contentPadding * 2).toPx() }
+        val overhangPx = with(density) { pressOverhang.toPx() }
 
         LaunchedEffect(selected) {
             if (dampedDragAnimation.targetValue != selected.toFloat()) {
@@ -223,23 +235,35 @@ fun LiquidBottomTabs(
                 Modifier
                     .matchParentSize()
                     .layerBackdrop(navGlass)
-                    .graphicsLayer { translationX = panelOffset }
+                    .graphicsLayer {
+                        translationX = panelOffset
+                        // 按住 / 拖动时导航条略微收窄，药丸才显得"鼓"在条外
+                        val p = dampedDragAnimation.pressProgress
+                        scaleY = 1f - 0.07f * p
+                        scaleX = 1f - 0.006f * p
+                    }
                     .drawBackdrop(
                         backdrop = backdrop,
                         shape = { containerShape },
                         effects = {
                             vibrancy()
                             if (blurRadius > 0.dp) blur(blurRadius.toPx())
-                            lens(lensDepth.toPx(), lensAmount.toPx(), chromaticAberration = true)
+                            lens(lensDepth.toPx(), lensAmount.toPx(), chromaticAberration = false)
                         },
-                        highlight = { Highlight.Default.copy(width = 1.2.dp, alpha = 0.85f) },
-                        shadow = { Shadow(radius = 18.dp, alpha = 0.22f) },
+                        highlight = {
+                            Highlight.Default.copy(width = 1.0.dp, alpha = if (isDark) 0.68f else 0.88f)
+                        },
+                        shadow = {
+                            Shadow(radius = 12.dp, alpha = if (isDark) 0.18f else 0.12f)
+                        },
                         onDrawSurface = {
                             drawRect(containerColor)
                             drawRect(
                                 Brush.verticalGradient(
-                                    0f to Color.White.copy(alpha = 0.10f),
-                                    0.45f to Color.Transparent
+                                    0f to Color.White.copy(alpha = if (isDark) 0.08f else 0.19f),
+                                    0.34f to Color.Transparent,
+                                    0.80f to Color.Transparent,
+                                    1f to Color.White.copy(alpha = if (isDark) 0.04f else 0.08f)
                                 )
                             )
                         }
@@ -250,7 +274,8 @@ fun LiquidBottomTabs(
             Row(
                 Modifier
                     .fillMaxSize()
-                    .zIndex(2f)
+                    // 录一份内容副本给透镜采样：药丸是画在内容之上的，采样这一层才折射得到图标
+                    .layerBackdrop(tabsCopy)
                     .drawWithContent {
                         val contentDraw = { drawContent() }
                         val active = dampedDragAnimation.pressProgress > 0.01f
@@ -259,15 +284,14 @@ fun LiquidBottomTabs(
                             contentDraw()
                         } else {
                             val v = abs(dampedDragAnimation.velocity).coerceIn(0f, 1f)
-                            val pillW = tabWidth - edgeInset.toPx()
-                            val pillH = (barHeight - contentPadding * 2).toPx()
-                            val left = edgeInset.toPx() + edgeInset.toPx() / 2f + dampedDragAnimation.value * tabWidth + panelOffset
-                            val cx = left + pillW / 2f
-                            val cy = contentPadding.toPx() + pillH / 2f
-                            val sx = dampedDragAnimation.scaleX * (1f + 0.16f * v)
-                            val sy = dampedDragAnimation.scaleY * (1f + 0.06f * v)
-                            val w = pillW * sx
-                            val h = pillH * sy
+                            val press = dampedDragAnimation.pressProgress
+                            // 和透镜同一套几何：按下时上下各鼓出 pressOverhang，横向略宽
+                            val w = basePillW * (1f + 0.49f * press + 0.10f * v)
+                            val h = basePillH + 2f * overhangPx * press + basePillH * 0.03f * v
+                            // 以单格中心为基准放大，左右对称
+                            val cx = edgeInset.toPx() + edgeInset.toPx() / 2f +
+                                dampedDragAnimation.value * tabWidth + panelOffset + basePillW / 2f
+                            val cy = size.height / 2f
                             val outerRect = Rect(cx - w / 2f, cy - h / 2f, cx + w / 2f, cy + h / 2f)
                             val outer = Path().apply {
                                 addRoundRect(
@@ -341,45 +365,70 @@ fun LiquidBottomTabs(
                 Modifier
                     .align(Alignment.CenterStart)
                     .graphicsLayer {
-                        val velocity = abs(dampedDragAnimation.velocity).coerceIn(0f, 1f)
                         // + edgeInset/2：药丸宽度比单格窄 edgeInset，不补这一半就会偏左
-                        translationX = edgeInset.toPx() + edgeInset.toPx() / 2f + dampedDragAnimation.value * tabWidth + panelOffset
-                        // 只做横向拉伸，不做上下位移/收缩，避免文字在药丸里显得偏下
-                        scaleX = dampedDragAnimation.scaleX * (1f + 0.16f * velocity)
-                        scaleY = dampedDragAnimation.scaleY * (1f + 0.06f * velocity)
+                        // 减掉 (实际宽 - 常态宽)/2：按下变宽时向两侧对称长，而不是只往右长
+                        translationX = edgeInset.toPx() + edgeInset.toPx() / 2f +
+                            dampedDragAnimation.value * tabWidth + panelOffset -
+                            (size.width - basePillW) / 2f
                     }
-                    .width(tabWidthDp - edgeInset)
-                    .height(barHeight - contentPadding * 2)
+                    // 药丸“长个子”：按下时高度 = 常态 + 2 × pressOverhang（上下各鼓出条外），
+                    // 横向也宽一点。采样始终 1:1，所以里面的图标不会被放大，只在边缘被折弯。
+                    .layout { measurable, _ ->
+                        val press = dampedDragAnimation.pressProgress
+                        val sway = abs(dampedDragAnimation.velocity).coerceIn(0f, 1f)
+                        val w = (basePillW * (1f + 0.49f * press + 0.10f * sway)).roundToInt()
+                        val h = (basePillH + 2f * overhangPx * press + basePillH * 0.03f * sway).roundToInt()
+                        val placeable = measurable.measure(Constraints.fixed(w, h))
+                        layout(w, h) { placeable.place(0, 0) }
+                    }
                     .onGloballyPositioned { lensCoordinates = it }
                     .drawBackdrop(
                         backdrop = backdrop,
                         shape = { indicatorShape },
                         effects = {
                             val progress = dampedDragAnimation.pressProgress
-                            // 只在薄薄一圈边缘做折射，并带轻微色散；内部保持清楚
+                            // 折射集中在透镜边缘，中央保持通透；边缘带一点色散，压住底下的图标/文字
                             vibrancy()
                             lens(
-                                (6f + 3f * progress).dp.toPx(),
-                                (10f + 6f * progress).dp.toPx(),
-                                chromaticAberration = true
+                                // 折射带更宽、位移更大：贴近镜框的图标和导航条边缘被"压"进镜内，
+                                // 条的头在镜内看起来比外面小一圈
+                                (18f + 4f * progress).dp.toPx(),
+                                (12f + 6f * progress).dp.toPx(),
+                                chromaticAberration = true,
+                                // <1 = 镜内的东西整体"缩一点"：导航条的头和上下边在镜内比外面细，
+                                // 1 就是不缩不放；之前 >1 会变成凸透镜鼓包
+                                magnification = 1f - 0.15f * progress
                             )
                         },
                         highlight = {
                             val progress = dampedDragAnimation.pressProgress
-                            Highlight.Default.copy(alpha = 0.45f + 0.55f * progress)
+                            // 高光压低一点，不然镜框被一条白线盖住，彩边就看不见了
+                            Highlight.Default.copy(width = 0.7.dp, alpha = 0.34f + 0.22f * progress)
                         },
                         shadow = {
                             val progress = dampedDragAnimation.pressProgress
-                            Shadow(alpha = 0.25f + 0.75f * progress)
+                            // 按下才有的一圈投影：玻璃鼓起来、离开导航条，影子才落得下去
+                            Shadow(
+                                radius = (8f + 10f * progress).dp,
+                                offset = DpOffset(0.dp, (1f + 3f * progress).dp),
+                                color = Color.Black.copy(alpha = 0.12f),
+                                alpha = 0.12f + 0.72f * progress
+                            )
                         },
                         innerShadow = {
                             val progress = dampedDragAnimation.pressProgress
-                            InnerShadow(radius = 8f.dp * progress, alpha = progress)
+                            // 内阴影默认 offset=(0, radius)，暗边会全堆在顶部，透镜看起来就"靠上"了；
+                            // 这里居中对称，只留一圈柔和的收边
+                            InnerShadow(
+                                radius = 6f.dp * progress,
+                                offset = DpOffset(0.dp, 0.dp),
+                                alpha = 0.5f * progress
+                            )
                         },
                         onDrawBackdrop = { drawPage ->
                             drawPage()
-                            // 把容器玻璃也画进同一张采样层：药丸放大时，
-                            // 被它盖住的那段导航条边缘会一起被折射，看起来更细
+                            // 把容器玻璃和内容副本也画进同一张采样层：
+                            // 药丸盖住的那段导航条、以及底下的图标/文字，都会在玻璃边缘被折射、色散
                             val coords = lensCoordinates
                             if (coords != null) {
                                 val scope = this
@@ -390,19 +439,40 @@ fun LiquidBottomTabs(
                                         layerBlock = null
                                     )
                                 }
+                                // 图标层：先按 1/mag 预放大，正好抵消镜内的缩小 —— 图标大小、位置保持 1:1，
+                                // 但它在合成之后仍会被边缘的折射/色散折到
+                                val mag = 1f - 0.15f * dampedDragAnimation.pressProgress
+                                withTransform({
+                                    scale(
+                                        1f / mag,
+                                        1f / mag,
+                                        pivot = Offset(size.width / 2f, size.height / 2f)
+                                    )
+                                }) {
+                                    val inner = this
+                                    with(tabsCopy) {
+                                        inner.drawBackdrop(
+                                            density = inner,
+                                            coordinates = coords,
+                                            layerBlock = null
+                                        )
+                                    }
+                                }
                             }
                         },
                         onDrawSurface = {
                             val progress = dampedDragAnimation.pressProgress
-                            // 药丸底色：参考图那种浅灰实心块；没指定时退回原来的淡 accent
+                            // 鼓起时药丸要更像玻璃、不像一块实心色板：底色和白色高光一起退掉，
+                            // 只剩边缘光和折射，底下的导航条与页面透出来
+                            val solid = 1f - 0.45f * progress
                             if (pillColor != Color.Transparent) {
-                                drawRect(pillColor)
+                                drawRect(pillColor.copy(alpha = pillColor.alpha * solid))
                             } else {
-                                drawRect(accentColor.copy(alpha = 0.03f + 0.05f * progress))
+                                drawRect(accentColor.copy(alpha = (0.03f + 0.05f * progress) * solid))
                             }
                             drawRect(
                                 Brush.verticalGradient(
-                                    0f to Color.White.copy(alpha = 0.10f + 0.14f * progress),
+                                    0f to Color.White.copy(alpha = (0.10f + 0.14f * progress) * solid),
                                     0.55f to Color.Transparent
                                 )
                             )
