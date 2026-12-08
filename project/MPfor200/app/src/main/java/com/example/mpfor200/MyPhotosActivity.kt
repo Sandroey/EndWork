@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -30,6 +31,7 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -249,20 +251,28 @@ private fun MyWorksScreen(onBack: () -> Unit) {
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                    start = Space.m,
-                    end = Space.m,
+                    start = 0.dp,
+                    end = 0.dp,
                     top = Space.s,
                     // 底部留出手势区的余量，最后一张卡片才不会被系统条压住
                     bottom = Space.xxxl
                 ),
-                verticalArrangement = Arrangement.spacedBy(Space.m)
             ) {
-                items(posts, key = { it.id }) { post ->
-                    MyWorkCard(
-                        post = post,
-                        deleting = post.id in deletingIds,
-                        onDelete = { pendingDelete = post }
-                    )
+                itemsIndexed(posts, key = { _, post -> post.id }) { index, post ->
+                    Column {
+                        MyWorkCard(
+                            post = post,
+                            deleting = post.id in deletingIds,
+                            onDelete = { pendingDelete = post }
+                        )
+                        if (index != posts.lastIndex) {
+                            HorizontalDivider(
+                                thickness = 0.6.dp,
+                                color = AppColor.divider,
+                                modifier = Modifier.padding(vertical = Space.m)
+                            )
+                        }
+                    }
                 }
                 if (loadingMore) {
                     item(key = "loading_more") {
@@ -338,6 +348,7 @@ private fun MyWorkCard(post: PostItem, deleting: Boolean, onDelete: () -> Unit) 
     PostCard(
         post = post,
         onClick = openDetail,
+        flat = true,
         // 首页只看得到已过审的作品，自己这里的待审/被拒必须标注出来，否则会以为没发出去
         mediaOverlay = {
             val status = post.status.lowercase()

@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -279,20 +281,28 @@ private fun FavoritesScreen(onBack: () -> Unit) {
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(
-                    start = Space.m,
-                    end = Space.m,
+                    start = 0.dp,
+                    end = 0.dp,
                     top = Space.s,
                     // 底部留出手势区的余量
                     bottom = Space.xxxl
                 ),
-                verticalArrangement = Arrangement.spacedBy(Space.m)
             ) {
-                items(favorites, key = { it.id }) { post ->
-                    FavoriteCard(
-                        post = post,
-                        canceling = post.id in cancelingIds,
-                        onCancel = { scope.launch { cancelFavorite(post) } }
-                    )
+                itemsIndexed(favorites, key = { _, post -> post.id }) { index, post ->
+                    Column {
+                        FavoriteCard(
+                            post = post,
+                            canceling = post.id in cancelingIds,
+                            onCancel = { scope.launch { cancelFavorite(post) } }
+                        )
+                        if (index != favorites.lastIndex) {
+                            HorizontalDivider(
+                                thickness = 0.6.dp,
+                                color = AppColor.divider,
+                                modifier = Modifier.padding(vertical = Space.m)
+                            )
+                        }
+                    }
                 }
                 if (loadingMore) {
                     item(key = "loading_more") {
@@ -323,6 +333,7 @@ private fun FavoriteCard(post: PostItem, canceling: Boolean, onCancel: () -> Uni
     PostCard(
         post = post,
         onClick = openDetail,
+        flat = true,
         // 取消收藏时在图片上盖一层进度，避免"点了没反应"的错觉
         mediaOverlay = {
             if (canceling) {
