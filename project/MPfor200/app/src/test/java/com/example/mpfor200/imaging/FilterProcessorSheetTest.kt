@@ -61,7 +61,9 @@ class FilterProcessorSheetTest {
         val h = 240
         val base = scene(w, h)
         val tiles = PhotoStyle.CHOICES.map { style ->
-            base.copyOf().also { FilterProcessor.apply(it, style, style.defaultStrength) }
+            base.copyOf().also {
+                FilterProcessor.apply(it, w, h, style, style.defaultStrength, adaptive = true)
+            }
         }
 
         // 3×3 拼图
@@ -99,10 +101,10 @@ class FilterProcessorSheetTest {
     @Test
     fun benchmarkRough() {
         val px = scene(1080, 1350)
-        repeat(3) { FilterProcessor.apply(px.copyOf(), PhotoStyle.FILM, 0.9f) }
+        repeat(3) { FilterProcessor.apply(px.copyOf(), 1080, 1350, PhotoStyle.FILM, 0.9f) }
         val started = System.nanoTime()
-        repeat(10) { FilterProcessor.apply(px.copyOf(), PhotoStyle.FILM, 0.9f) }
+        repeat(10) { FilterProcessor.apply(px.copyOf(), 1080, 1350, PhotoStyle.FILM, 0.9f) }
         val ms = (System.nanoTime() - started) / 1e6 / 10
-        println("FilterProcessor 1080x1350 avg = ${"%.1f".format(ms)} ms (desktop JVM)")
+        println("FilterProcessor(adaptive) 1080x1350 avg = ${"%.1f".format(ms)} ms (desktop JVM)")
     }
 }

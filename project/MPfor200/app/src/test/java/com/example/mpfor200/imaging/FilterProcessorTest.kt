@@ -187,4 +187,122 @@ class FilterProcessorTest {
         assertEquals(-1, PhotoStyle.indexOf(PhotoStyle.ORIGINAL))
         assertEquals(3, PhotoStyle.indexOf(PhotoStyle.CINEMA))
     }
+
+    // ==================== 智能套用（分块权重） ====================
+
+    /** 左半边暗、右半边亮的测试图 */
+    private fun splitImage(w: Int, h: Int, dark: Int, bright: Int): IntArray {
+        val px = IntArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val v = if (x < w / 2) dark else bright
+                px[y * w + x] = argb(v, v, v)
+            }
+        }
+        return px
+    }
+
+    private fun meanLuma(px: IntArray, w: Int, h: Int, xFrom: Int, xTo: Int): Float {
+        var sum = 0f
+        var n = 0
+        for (y in 0 until h) {
+            for (x in xFrom until xTo) {
+                sum += luma(px[y * w + x])
+                n++
+            }
+        }
+        return if (n == 0) 0f else sum / n
+    }
+
+    @Test
+    fun adaptiveProtectsAlreadyBrightBlocks() {
+        val w = 128
+        val h = 64
+        val base = splitImage(w, h, dark = 60, bright = 200)
+
+        val adaptive = base.copyOf()
+        FilterProcessor.apply(adaptive, w, h, PhotoStyle.JAPANESE, 1f, adaptive = true)
+        val plain = base.copyOf()
+        FilterProcessor.apply(plain, w, h, PhotoStyle.JAPANESE, 1f, adaptive = false)
+
+        val brightAdaptive = meanLuma(adaptive, w, h, w / 2, w)
+        val brightPlain = meanLuma(plain, w, h, w / 2, w)
+        val darkAdaptive = meanLuma(adaptive, w, h, 0, w / 2)
+        val darkPlain = meanLuma(plain, w, h, 0, w / 2)
+
+        assertTrue(
+            "亮块应被保护：adaptive=${"%.1f".format(brightAdaptive)} plain=${"%.1f".format(brightPlain)}",
+            brightAdaptive < brightPlain - 3f
+        )
+        assertTrue(
+            "暗块应正常套用：adaptive=${"%.1f".format(darkAdaptive)} plain=${"%.1f".format(darkPlain)}",
+            kotlin.math.abs(darkAdaptive - darkPlain) < 3f
+        )
+        assertTrue("亮部不应被推爆：${"%.1f".format(brightAdaptive)}", brightAdaptive < 235f)
+    }
+
+    @Test
+    fun adaptiveLeavesBlownHighlightsUntouched() {
+        val w = 64
+        val h = 64
+        val base = IntArray(w * h) { i ->
+            val v = if (i % w >= w / 2) 252 else 120
+            argb(v, v, v)
+        }
+        val out = base.copyOf()
+        FilterProcessor.apply(out, w, h, PhotoStyle.JAPANESE, 1f, adaptive = true)
+        val right = meanLuma(out, w, h, w / 2, w)
+        assertTrue("高光区块应基本不变：${"%.1f".format(right)}", right >= 250f)
+    }
+
+    @Test
+    fun adaptiveKeepsMidtonesCloseToPlain() {
+        val w = 96
+        val h = 96
+        val base = IntArray(w * h) { argb(128, 128, 128) }
+        val adaptive = base.copyOf()
+        FilterProcessor.apply(adaptive, w, h, PhotoStyle.CINEMA, 1f, adaptive = true)
+        val plain = base.copyOf()
+        FilterProcessor.apply(plain, w, h, PhotoStyle.CINEMA, 1f, adaptive = false)
+        for (i in base.indices) {
+            assertTrue(
+                "中间调不应被分块逻辑扰动（像素 $i）",
+                kotlin.math.abs(r(adaptive[i]) - r(plain[i])) <= 3
+            )
+        }
+    }
+
+    @Test
+    fun adaptiveMatchesPlainForUniformDarkImage() {
+        val w = 64
+        val h = 64
+        val base = IntArray(w * h) { argb(40, 40, 40) }
+        val adaptive = base.copyOf()
+        FilterProcessor.apply(adaptive, w, h, PhotoStyle.FILM, 1f, adaptive = true)
+        val plain = base.copyOf()
+        FilterProcessor.apply(plain, w, h, PhotoStyle.FILM, 1f, adaptive = false)
+        assertTrue(
+            "全暗图的分块权重应接近 1",
+            kotlin.math.abs(luma(adaptive[0]) - luma(plain[0])) <= 3f
+        )
+    }
+
+    @Test
+    fun adaptiveHandlesTinyImages() {
+        val w = 5
+        val h = 4
+        val px = IntArray(w * h) { argb(90 + it, 90 + it, 90 + it) }
+        FilterProcessor.apply(px, w, h, PhotoStyle.FUJI, 1f, adaptive = true)
+        assertTrue(px.all { (it ushr 24) == 0xFF })
+    }
+
+    @Test
+    fun threeArgOverloadEqualsNonAdaptive() {
+        val base = testImage()
+        val legacy = base.copyOf().also { FilterProcessor.apply(it, PhotoStyle.LEICA, 0.8f) }
+        val explicit = base.copyOf().also {
+            FilterProcessor.apply(it, 64, 4, PhotoStyle.LEICA, 0.8f, adaptive = false)
+        }
+        assertTrue("三参数重载应等价于 adaptive=false", legacy.contentEquals(explicit))
+    }
 }
