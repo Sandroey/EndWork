@@ -128,7 +128,14 @@ object ImageQuality {
         val meanLumaBefore: Float,
         val meanLumaAfter: Float,
         val psnr: Double,
-        val ssim: Double
+        val ssim: Double,
+        /**
+         * 两张图尺寸是否一致 —— 只有一致才谈得上保真类指标。
+         * 超分/放大类步骤会改变尺寸，此时 PSNR/SSIM 在定义上就不适用，
+         * 不能把"没有可比像素"当成"保真不合格"。
+         * 不可比时 [psnr] / [ssim] 为 NaN。
+         */
+        val fidelityComparable: Boolean = true
     ) {
         val qualityGain: Int get() = qualityAfter - qualityBefore
 
@@ -141,16 +148,9 @@ object ImageQuality {
     }
 
     fun compare(before: Bitmap, after: Bitmap, statsBefore: ImageStats, statsAfter: ImageStats): Delta {
-        val psnrValue = if (before.width == after.width && before.height == after.height) {
-            psnr(before, after)
-        } else {
-            0.0
-        }
-        val ssimValue = if (before.width == after.width && before.height == after.height) {
-            ssim(before, after)
-        } else {
-            0.0
-        }
+        // 尺寸一致才做逐像素比较。超分/放大之后尺寸变了，
+        // 这里给 NaN（"不适用"），而不是 0.0（"零分"）——后者会让保真口径必然判失败。
+        val sameSize = before.width == after.width && before.height == after.height
         return Delta(
             qualityBefore = statsBefore.qualityScore,
             qualityAfter = statsAfter.qualityScore,
@@ -160,8 +160,9 @@ object ImageQuality {
             noiseAfter = statsAfter.noise,
             meanLumaBefore = statsBefore.meanLuma,
             meanLumaAfter = statsAfter.meanLuma,
-            psnr = psnrValue,
-            ssim = ssimValue
+            psnr = if (sameSize) psnr(before, after) else Double.NaN,
+            ssim = if (sameSize) ssim(before, after) else Double.NaN,
+            fidelityComparable = sameSize
         )
     }
 
@@ -292,26 +293,41 @@ object ImageQuality {
         val noiseDrop = delta.noiseBefore - delta.noiseAfter
         return when (mode) {
             EvalMode.FIDELITY -> {
-                val psnrOk = delta.psnr >= 32.0
-                val ssimOk = delta.ssim >= 0.92
                 val qualityOk = gain >= -2
-                val passed = psnrOk && ssimOk && qualityOk
-                val misses = buildList {
-                    if (!psnrOk) add("PSNR ${"%.1f".format(delta.psnr)}dB < 32dB")
-                    if (!ssimOk) add("SSIM ${"%.3f".format(delta.ssim)} < 0.92")
-                    if (!qualityOk) add("质量分下降 ${-gain}")
-                }
-                Verdict(
-                    mode = mode,
-                    passed = passed,
-                    title = if (passed) "保真通过" else "保真指标不达标",
-                    detail = if (passed) {
-                        "PSNR ${"%.1f".format(delta.psnr)}dB · SSIM ${"%.3f".format(delta.ssim)} · " +
-                                "质量分 ${if (gain >= 0) "+" else ""}$gain"
-                    } else {
-                        misses.joinToString("；") + "。若处理本身包含风格化，请改用调色类口径评价。"
+                if (!delta.fidelityComparable) {
+                    // 尺寸变了（超分 / 放大）：逐像素指标在定义上就不适用。
+                    // 此时只按综合质量分判，绝不能把"没有可比像素"记成"保真不合格"。
+                    Verdict(
+                        mode = mode,
+                        passed = qualityOk,
+                        title = if (qualityOk) "保真通过（分辨率已变化）" else "保真指标不达标",
+                        detail = if (qualityOk) {
+                            "分辨率已变化，PSNR/SSIM 不适用；质量分 ${if (gain >= 0) "+" else ""}$gain"
+                        } else {
+                            "分辨率已变化，PSNR/SSIM 不适用；质量分下降 ${-gain}（阈值 2 分）"
+                        }
+                    )
+                } else {
+                    val psnrOk = delta.psnr >= 32.0
+                    val ssimOk = delta.ssim >= 0.92
+                    val passed = psnrOk && ssimOk && qualityOk
+                    val misses = buildList {
+                        if (!psnrOk) add("PSNR ${psnrText(delta.psnr)}dB < 32dB")
+                        if (!ssimOk) add("SSIM ${"%.3f".format(delta.ssim)} < 0.92")
+                        if (!qualityOk) add("质量分下降 ${-gain}")
                     }
-                )
+                    Verdict(
+                        mode = mode,
+                        passed = passed,
+                        title = if (passed) "保真通过" else "保真指标不达标",
+                        detail = if (passed) {
+                            "PSNR ${psnrText(delta.psnr)}dB · SSIM ${"%.3f".format(delta.ssim)} · " +
+                                    "质量分 ${if (gain >= 0) "+" else ""}$gain"
+                        } else {
+                            misses.joinToString("；") + "。若处理本身包含风格化，请改用调色类口径评价。"
+                        }
+                    )
+                }
             }
 
             EvalMode.GRADING -> {
@@ -320,7 +336,7 @@ object ImageQuality {
                     mode = mode,
                     passed = passed,
                     title = if (passed) "调色有效" else "调色收益不明显",
-                    detail = "调色类不以 PSNR 判优（本次 ${"%.1f".format(delta.psnr)}dB 仅作记录）：" +
+                    detail = "调色类不以 PSNR 判优（本次 ${psnrText(delta.psnr)}dB 仅作记录）：" +
                             "质量分 ${if (gain >= 0) "+" else ""}$gain · " +
                             "清晰度 ${sharpGain.toInt()} · " +
                             "噪声 ${"%.4f".format(noiseDrop)}↓"
@@ -328,6 +344,9 @@ object ImageQuality {
             }
         }
     }
+
+    /** PSNR 不可比（NaN）时显示 "—"，避免界面出现 "NaN dB" */
+    private fun psnrText(v: Double): String = if (v.isNaN()) "—" else "%.1f".format(v)
 
     @Suppress("unused")
     private fun sqrtSafe(v: Double): Double = if (v <= 0) 0.0 else sqrt(v)
