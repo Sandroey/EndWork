@@ -70,16 +70,20 @@ object RulePlanner {
         }
 
         // 5) 影调
+        // 用户选了「原图」就不要再套滤镜：这是"不做任何影调"的显式意图，
+        // 不能被自动推荐覆盖。
         val style = options.style ?: AutoEnhancer.suggestStyle(stats)
-        steps += AgentPlanStep(
-            tool = "apply_filter",
-            args = mapOf("style" to style.label, "strength" to style.defaultStrength),
-            reason = if (options.style != null) {
-                "按你选择的风格套用「${style.label}」"
-            } else {
-                "根据画面特征推荐「${style.label}」：${style.desc}"
-            }
-        )
+        if (style != com.example.mpfor200.imaging.PhotoStyle.ORIGINAL) {
+            steps += AgentPlanStep(
+                tool = "apply_filter",
+                args = mapOf("style" to style.label, "strength" to style.defaultStrength),
+                reason = if (options.style != null) {
+                    "按你选择的风格套用「${style.label}」"
+                } else {
+                    "根据画面特征推荐「${style.label}」：${style.desc}"
+                }
+            )
+        }
 
         // 6) 锐化放最后（在滤镜之后，保证边缘是最终状态）
         val sharpen = when {

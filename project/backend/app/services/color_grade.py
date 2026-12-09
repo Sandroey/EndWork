@@ -13,6 +13,7 @@ from PIL import Image, ImageChops, ImageEnhance, ImageFilter
 
 # 预设名 -> (中文说明, 别名)
 PRESETS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "none": ("原图：不做任何调色，保持原始色彩", ("原图", "不调色", "无")),
     "film": ("胶片：提亮暗部、轻微降饱和、暖调高光", ("胶片", "菲林", "复古")),
     "teal_orange": ("青橙：暗部压青、高光偏橙，电影常用", ("青橙", "电影感", "电影色调")),
     "clean": ("通透：提对比、加清晰度、轻提饱和", ("通透", "清新", "干净")),
@@ -88,7 +89,10 @@ def apply_preset(img: Image.Image, preset: str, strength: float = 1.0) -> tuple[
     base = img.convert("RGB")
     notes: list[str] = []
 
-    if key == "film":
+    if key == "none":
+        work = base
+        notes += ["保持原图，不做调色"]
+    elif key == "film":
         work = base.point(_curve(contrast=0.10, lift=0.045, gamma=1.02) * 3)
         work = ImageEnhance.Color(work).enhance(0.94)
         work = _blend_tint(work, (12, 4, -10), 0.18)

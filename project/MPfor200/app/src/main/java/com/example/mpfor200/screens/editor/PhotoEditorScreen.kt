@@ -754,11 +754,11 @@ private fun FilterPanel(
             contentPadding = PaddingValues(horizontal = 16.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // 第 0 个是「无」
+            // 第 0 个是「原图」
             item {
                 FilterThumb(
                     bitmap = thumbs.firstOrNull(),
-                    label = "无",
+                    label = "原图",
                     selected = params.styleIndex < 0,
                     plain = true
                 ) {

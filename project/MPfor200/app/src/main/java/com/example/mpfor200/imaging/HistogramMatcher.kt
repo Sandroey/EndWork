@@ -118,6 +118,7 @@ object HistogramMatcher {
             PhotoStyle.LEICA -> 1.10f
             PhotoStyle.FUJI -> 0.86f
             PhotoStyle.HASSEL -> 0.98f
+            PhotoStyle.ORIGINAL -> 1.00f
         }
         val cdf = FloatArray(256)
         for (v in 0 until 256) {
@@ -132,6 +133,7 @@ object HistogramMatcher {
             PhotoStyle.FUJI -> Triple(0.48f, 0.53f, 0.50f)
             PhotoStyle.HASSEL -> Triple(0.50f, 0.50f, 0.51f)
             PhotoStyle.CLEAR -> Triple(0.48f, 0.50f, 0.54f)
+            PhotoStyle.ORIGINAL -> Triple(0.50f, 0.50f, 0.50f)
         }
         return ToneProfile(cdf, tint.first, tint.second, tint.third)
     }

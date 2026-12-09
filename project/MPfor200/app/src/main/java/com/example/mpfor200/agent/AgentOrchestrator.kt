@@ -353,7 +353,7 @@ class AgentOrchestrator {
                 "caption" to run.caption,
                 "latitude" to currentLat,
                 "longitude" to currentLng,
-                "style" to (currentStyle?.label ?: ""),
+                "style" to (currentStyle?.takeIf { it != PhotoStyle.ORIGINAL }?.label ?: ""),
                 "width" to run.width,
                 "height" to run.height
             )

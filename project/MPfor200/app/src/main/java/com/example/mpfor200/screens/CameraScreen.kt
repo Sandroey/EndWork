@@ -218,7 +218,8 @@ private fun CameraContent(
     var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var camera by remember { mutableStateOf<androidx.camera.core.Camera?>(null) }
     var flashOn by remember { mutableStateOf(false) }
-    var selectedStyle by rememberSaveable { mutableIntStateOf(0) }
+    // 默认「原图」：-1 表示不套滤镜（和发布页、编辑器一致）
+    var selectedStyle by rememberSaveable { mutableIntStateOf(-1) }
     var selectedZoom by rememberSaveable { mutableFloatStateOf(1f) }
     // 后置镜头列表（默认只有主摄；借壳包名后会多出超广角，见 CameraHardware.backLenses）
     val backLenses = remember { CameraHardware.backLenses(ctx) }
@@ -303,7 +304,9 @@ private fun CameraContent(
     // 之后用户自己改滤镜不会被反复套回去；连点两次同一款也能重新应用。
     var appliedStyleToken by rememberSaveable { mutableIntStateOf(-1) }
     LaunchedEffect(styleRequestToken, initialStyleIndex) {
-        if (styleRequestToken > appliedStyleToken && initialStyleIndex in PhotoStyle.ALL.indices) {
+        if (styleRequestToken > appliedStyleToken &&
+            (initialStyleIndex == -1 || initialStyleIndex in PhotoStyle.ALL.indices)
+        ) {
             selectedStyle = initialStyleIndex
             appliedStyleToken = styleRequestToken
             statusText = "已套用「${PhotoStyle.fromIndex(initialStyleIndex).label}」风格"
@@ -679,8 +682,8 @@ private fun CameraContent(
         }
     }
     // 风格统一由 PhotoStyle 枚举驱动，不再靠"列表下标"和 FilterProcessor 对齐
-    val styles = PhotoStyle.LABELS
-    val filterDesc = PhotoStyle.ALL.map { it.desc }
+    // 滤镜选项：-1 = 原图，其余是 PhotoStyle.ALL 的下标（0..7）
+    val styleChoices = remember { listOf(-1) + PhotoStyle.ALL.indices.toList() }
     val zoomOptions = listOf(
         1f,
         2f,
@@ -984,7 +987,7 @@ private fun CameraContent(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 CameraControlChip("倍率", formatZoom(selectedZoom), zoomExpanded) { togglePanel("zoom") }
-                CameraControlChip("滤镜", styles[selectedStyle], filterExpanded) { togglePanel("filter") }
+                CameraControlChip("滤镜", PhotoStyle.fromIndex(selectedStyle).label, filterExpanded) { togglePanel("filter") }
                 CameraControlChip("快门", shutterValue, shutterExpanded) { togglePanel("shutter") }
                 CameraControlChip("ISO", isoValue, isoExpanded) { togglePanel("iso") }
                 CameraControlChip("EV", EV_OPTIONS[evIndex], evExpanded) { togglePanel("ev") }
@@ -1003,7 +1006,7 @@ private fun CameraContent(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        styles.forEachIndexed { i, style ->
+                        styleChoices.forEach { i ->
                             Box(
                                 Modifier
                                     .defaultMinSize(minWidth = 64.dp)
@@ -1025,7 +1028,7 @@ private fun CameraContent(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    style,
+                                    PhotoStyle.fromIndex(i).label,
                                     fontFamily = FontFamily.SansSerif,
                                     fontSize = 10.sp,
                                     color = if (selectedStyle == i) Bg else Light,
@@ -1036,7 +1039,7 @@ private fun CameraContent(
                     }
                     Spacer(Modifier.height(7.dp))
                     Text(
-                        filterDesc[selectedStyle],
+                        PhotoStyle.fromIndex(selectedStyle).desc,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 8.sp,
                         color = Muted.copy(0.7f),
@@ -1131,9 +1134,9 @@ private fun CameraContent(
             if (!filterExpanded && !zoomExpanded && !shutterExpanded && !isoExpanded && !evExpanded) {
                 Text(
                     if (selectedZoom > safeMaxHardwareZoom) {
-                        "硬件 ${formatZoom(safeMaxHardwareZoom)} · 数字 ${formatZoom(digitalZoom)} · ${filterDesc[selectedStyle]}"
+                        "硬件 ${formatZoom(safeMaxHardwareZoom)} · 数字 ${formatZoom(digitalZoom)} · ${PhotoStyle.fromIndex(selectedStyle).desc}"
                     } else {
-                        filterDesc[selectedStyle]
+                        PhotoStyle.fromIndex(selectedStyle).desc
                     },
                     fontFamily = FontFamily.Monospace,
                     fontSize = 9.sp,

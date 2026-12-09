@@ -180,7 +180,7 @@ object AgentTools {
     object ApplyFilter : AgentTool {
         override val id = "apply_filter"
         override val title = "套用影调"
-        override val description = "按风格做确定性调色（日系/胶片/通透/电影/暗调/莱卡/富士/哈苏）"
+        override val description = "按风格做确定性调色（原图=不处理；日系/胶片/通透/电影/暗调/莱卡/富士/哈苏）"
         override val argsDoc = """{"style": "通透", "strength": 0~1}"""
 
         override suspend fun run(ctx: ToolContext, args: Map<String, Any>): ToolOutcome {
@@ -191,6 +191,9 @@ object AgentTools {
                 PhotoStyle.fromLabel(styleName)
             }
             val strength = (args["strength"] as? Number)?.toFloat() ?: style.defaultStrength
+            if (style == PhotoStyle.ORIGINAL) {
+                return ToolOutcome.Skip("选择的是原图，不做影调处理")
+            }
             val newImage = FilterProcessor.apply(ctx.current, style, strength)
             return ToolOutcome.Success(
                 newImage = newImage,
