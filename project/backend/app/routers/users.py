@@ -181,7 +181,10 @@ def change_password(
         raise HTTPException(status_code=400, detail="新密码长度至少6位")
     if not verify_password(body.oldPassword, user.password_hash):
         raise HTTPException(status_code=400, detail="原密码错误")
-    user.password_hash = hash_password(body.newPassword)
+    try:
+        user.password_hash = hash_password(body.newPassword)
+    except ValueError as exc:  # 超过 bcrypt 的 72 字节上限
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     db.commit()
     return MessageResponse(message="密码已修改")
 

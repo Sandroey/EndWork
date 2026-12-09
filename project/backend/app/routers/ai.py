@@ -53,7 +53,7 @@ from app.schemas import (  # noqa: F811 —— 多帧超分
 )
 from app.services import agent_edit
 from app.services import coach as coach_service
-from app.services import genimg, learned_sr, multiframe
+from app.services import genimg, learned_sr, multiframe, style_guard
 from app.services import llm
 from app.services.images import save_bytes, store_image
 
@@ -250,7 +250,18 @@ def edit_image(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """修图：以已上传图为参考图做图生图（换背景 / 改风格 / 局部编辑 / 拆图层）。"""
+    """修图：以已上传图为参考图做图生图（换背景 / 改风格 / 局部编辑 / 拆图层）。
+
+    画风红线与 /agent/edit 一致：只改内容与色调。
+    先查请求文本（命中即 422，不调模型、不花钱），出图后再做一次漂移检测。
+    """
+    blocked = style_guard.detect_style_intent(body.prompt)
+    if blocked:
+        raise HTTPException(
+            status_code=422,
+            detail=f"该描述会改变画风（命中「{blocked}」）；本应用只做写实照片的内容/色调编辑",
+        )
+
     if not genimg.is_available():
         raise HTTPException(status_code=503, detail="图片编辑未配置：.env 里缺少 ARK_API_KEY")
     if len(body.extra_reference_urls) > 9:
@@ -271,6 +282,28 @@ def edit_image(
         )
     except genimg.GenImgUnavailable as exc:
         raise HTTPException(status_code=502, detail=f"修图失败: {exc}") from exc
+
+    # 图生成之后仍要验一次：模型可能"擅自"把写实照片画成插画/赛博朋克。
+    # 拆图层与透明背景的输出本来就带 alpha，统计判据不适用，跳过。
+    if not body.layer_decomposition and body.background != "transparent":
+        verdict = None
+        try:
+            verdict = style_guard.analyze(_load_local(body.image_url).read_bytes(), result["raw"])
+        except HTTPException:
+            # 参考图不在本机（外链或已被清理）时不影响主流程
+            verdict = None
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("画风漂移检测跳过：%s", exc)
+        if verdict is not None and not verdict["passed"]:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "style_drift",
+                    "message": "生成结果画风漂移，已丢弃，请换一种描述再试",
+                    "reasons": verdict["reasons"],
+                    "metrics": verdict["metrics"],
+                },
+            )
 
     return _persist_generated(
         result["raw"], result,
@@ -587,7 +620,13 @@ def superres(
 
     # ---- 落盘 ----
     # long_edge=0：不要按 FULL_LONG_EDGE(4096) 再压回去，否则 50MP 会被缩成 12.6MP
-    stored = save_bytes(multiframe.encode_jpeg(final_img, body.quality), long_edge=0)
+    stored = save_bytes(
+        multiframe.encode_jpeg(final_img, body.quality),
+        long_edge=0,
+        # 200MP 成品超过 PIL 的解压炸弹上限，这里是服务端自己生成的受信图，
+        # 显式豁免（作用域只在这一次调用内，见 images.load_image）
+        allow_huge=True,
+    )
     elapsed = int((time.time() - start) * 1000)
 
     record = AiProcessRecord(

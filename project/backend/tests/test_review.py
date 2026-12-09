@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import uuid
 
+from app.config import REVIEW_TOKEN
+
 
 def _upload(client, auth_headers, sample_jpeg) -> str:
     resp = client.post(
@@ -104,7 +106,7 @@ def test_manual_review_requires_token(client, auth_headers, sample_jpeg):
 
     ok = client.post(
         f"/api/posts/{body['id']}/review",
-        headers={"X-Review-Token": "dev-review-token"},
+        headers={"X-Review-Token": REVIEW_TOKEN},
         json={"status": "approved", "note": "人工复核：作品本身没问题"},
     )
     assert ok.status_code == 200, ok.text
@@ -120,7 +122,7 @@ def test_manual_review_rejects_bad_status(client, auth_headers, sample_jpeg):
     body = _create(client, auth_headers, url, "普通文案").json()
     bad = client.post(
         f"/api/posts/{body['id']}/review",
-        headers={"X-Review-Token": "dev-review-token"},
+        headers={"X-Review-Token": REVIEW_TOKEN},
         json={"status": "whatever"},
     )
     assert bad.status_code == 400

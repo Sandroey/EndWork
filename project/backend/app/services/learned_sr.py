@@ -28,10 +28,10 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-# 200MP 输出（约 201MP = 12288x16384）远超 PIL 默认的 ~89MP 解压炸弹阈值，
-# 之后再读这类图会抛 DecompressionBombError。服务端处理的是自己生成的受信图片，
-# 这里显式放开上限。
-Image.MAX_IMAGE_PIXELS = None
+# 注意：200MP 输出（约 201MP = 12288x16384）远超 PIL 默认的 ~89MP 解压炸弹阈值，
+# 但**不能在这里全局放开** —— 模块在启动时就会被导入，全局设置会把上传接口
+# 的解压炸弹保护一起关掉（20MB 的 30000² PNG 能吃掉 2.7GB）。
+# 需要处理大图时走 images.load_image(raw, allow_huge=True)，作用域限定在单次调用。
 
 logger = logging.getLogger(__name__)
 

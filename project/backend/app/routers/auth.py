@@ -47,11 +47,16 @@ def register(body: RegisterRequest, db: Session = Depends(get_db)):
 
     # account_id 由主键派生，不再用 count() 生成 ——
     # 旧实现删除用户后会复用号段，必然撞号。
+    try:
+        password_hash = hash_password(body.password)
+    except ValueError as exc:  # 超过 bcrypt 的 72 字节上限
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     user = User(
         account_id=f"T{uuid.uuid4().hex}"[:20],
         username=username,
         email=email,
-        password_hash=hash_password(body.password),
+        password_hash=password_hash,
         phone=body.phone,
     )
     db.add(user)

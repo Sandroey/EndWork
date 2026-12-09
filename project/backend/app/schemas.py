@@ -4,21 +4,26 @@ from pydantic import BaseModel, Field
 
 # ==================== 请求体 ====================
 
+# bcrypt 只取前 72 字节，超过会抛 ValueError。这里在 schema 层就挡掉（422），
+# 不让它变成 500。
+PASSWORD_MAX = 72
+
+
 class RegisterRequest(BaseModel):
     username: str
     email: str
-    password: str
+    password: str = Field(max_length=PASSWORD_MAX)
     phone: str = ""
 
 
 class LoginRequest(BaseModel):
     email: str
-    password: str
+    password: str = Field(max_length=PASSWORD_MAX)
 
 
 class PasswordRequest(BaseModel):
-    oldPassword: str
-    newPassword: str
+    oldPassword: str = Field(max_length=PASSWORD_MAX)
+    newPassword: str = Field(max_length=PASSWORD_MAX)
 
 
 class ProfileUpdate(BaseModel):

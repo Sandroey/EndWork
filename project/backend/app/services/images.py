@@ -10,6 +10,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from app.config import (
     FULL_LONG_EDGE,
+    MAX_UPLOAD_PIXELS,
     PUBLIC_BASE_URL,
     THUMB_LONG_EDGE,
     UPLOAD_DIR,
@@ -54,19 +55,40 @@ def _public_url(filename: str) -> str:
     return f"{PUBLIC_BASE_URL}{path}" if PUBLIC_BASE_URL else path
 
 
-def load_image(raw: bytes) -> Image.Image:
+def load_image(raw: bytes, *, allow_huge: bool = False) -> Image.Image:
     """把上传的字节解成 RGB 图像（自动修正 EXIF 方向）。
 
     Android 端拍照后 EXIF 里通常带 Orientation=6/8，如果不在这里烘进像素，
     网页端看到的图会是"躺着的"。这一步必须在生成缩略图之前完成。
+
+    [allow_huge] 只给"服务端自己生成的大图"用（如 200MP 超分成品）：
+    它会临时放开 PIL 的解压炸弹阈值并在函数返回前恢复。
+    以前这个阈值是在 learned_sr 模块导入时**全局**关掉的，
+    等于上传接口也一起失去保护 —— 20MB 的 30000×30000 PNG 能直接吃掉 2.7GB。
     """
     if not raw:
         raise ImageRejected("空文件")
+
+    previous_limit = Image.MAX_IMAGE_PIXELS
+    if allow_huge:
+        Image.MAX_IMAGE_PIXELS = None
     try:
-        img = Image.open(io.BytesIO(raw))
-        img.load()
-    except (UnidentifiedImageError, OSError) as exc:
-        raise ImageRejected("无法解析图片，可能已损坏或不是图片") from exc
+        try:
+            img = Image.open(io.BytesIO(raw))
+            if not allow_huge and img.width * img.height > MAX_UPLOAD_PIXELS:
+                raise ImageRejected(
+                    f"图片像素过多（{img.width}×{img.height}，"
+                    f"上限 {MAX_UPLOAD_PIXELS // 1_000_000}MP），请压缩后再上传"
+                )
+            img.load()
+        except ImageRejected:
+            raise
+        except Image.DecompressionBombError as exc:
+            raise ImageRejected("图片像素超出安全上限，请压缩后再上传") from exc
+        except (UnidentifiedImageError, OSError) as exc:
+            raise ImageRejected("无法解析图片，可能已损坏或不是图片") from exc
+    finally:
+        Image.MAX_IMAGE_PIXELS = previous_limit
 
     if img.format not in ALLOWED_FORMATS:
         raise ImageRejected(f"不支持的图片格式: {img.format}")
@@ -123,9 +145,17 @@ def store_image(img: Image.Image, long_edge: int | None = None) -> StoredImage:
     )
 
 
-def save_bytes(raw: bytes, long_edge: int | None = None) -> StoredImage:
-    """一步到位：字节 -> 校验 -> 纠正方向 -> 落盘。"""
-    return store_image(load_image(raw), long_edge=long_edge)
+def save_bytes(
+    raw: bytes,
+    long_edge: int | None = None,
+    *,
+    allow_huge: bool = False,
+) -> StoredImage:
+    """一步到位：字节 -> 校验 -> 纠正方向 -> 落盘。
+
+    [allow_huge] 仅供服务端自己生成的大图（超分成品）使用，见 [load_image]。
+    """
+    return store_image(load_image(raw, allow_huge=allow_huge), long_edge=long_edge)
 
 
 def remove_stored(url: str) -> None:

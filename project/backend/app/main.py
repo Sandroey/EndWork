@@ -16,7 +16,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 
-from app.config import DEFAULT_JWT_SECRET, JWT_SECRET, STRICT_SECRET_CHECK, UPLOAD_DIR
+from app.config import (
+    DEFAULT_JWT_SECRET,
+    JWT_SECRET,
+    LEGACY_REVIEW_TOKEN,
+    REVIEW_TOKEN,
+    STRICT_SECRET_CHECK,
+    UPLOAD_DIR,
+)
 from app.database import engine
 from app.routers import agents
 from app.routers import ai, auth, posts, upload, users
@@ -30,6 +37,17 @@ logger = logging.getLogger(__name__)
 if STRICT_SECRET_CHECK and JWT_SECRET == DEFAULT_JWT_SECRET:
     raise RuntimeError(
         "JWT_SECRET 仍是开发默认值，生产环境必须通过环境变量覆盖后才能启动"
+    )
+
+# 人工复核令牌没有默认值：宁可起不来，也不要挂一个公开的默认口令。
+if not REVIEW_TOKEN:
+    raise RuntimeError(
+        "REVIEW_TOKEN 未配置：请在 backend/.env 里设置一个随机串"
+        "（人工复核接口 /api/posts/{id}/review 需要它）"
+    )
+if STRICT_SECRET_CHECK and REVIEW_TOKEN == LEGACY_REVIEW_TOKEN:
+    raise RuntimeError(
+        "REVIEW_TOKEN 仍是旧的默认值 dev-review-token，请换成随机串后再启动"
     )
 
 # 开发期兜底：SQLite / 全新 MySQL 没有表时自动建表。

@@ -14,6 +14,9 @@ from app.database import get_db
 from app.models import User
 
 bearer_scheme = HTTPBearer(auto_error=False)
+# bcrypt 只处理前 72 字节，bcrypt>=5 对超长输入直接抛 ValueError（表现为 500）。
+# 在入口显式拦截，返回可读的 4xx。
+MAX_BCRYPT_BYTES = 72
 _credentials_error = HTTPException(
     status_code=status.HTTP_401_UNAUTHORIZED,
     detail="未登录或登录已过期",
@@ -22,7 +25,10 @@ _credentials_error = HTTPException(
 
 
 def hash_password(plain: str) -> str:
-    return bcrypt.hashpw(plain.encode(), bcrypt.gensalt()).decode()
+    raw = plain.encode()
+    if len(raw) > MAX_BCRYPT_BYTES:
+        raise ValueError(f"口令超过 {MAX_BCRYPT_BYTES} 字节（bcrypt 上限）")
+    return bcrypt.hashpw(raw, bcrypt.gensalt()).decode()
 
 
 def verify_password(plain: str, hashed: str) -> bool:

@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import hmac
 from datetime import datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query
@@ -38,6 +39,20 @@ from app.services.images import remove_stored
 from app.services.review import apply_review, manual_review
 
 router = APIRouter(prefix="/api/posts", tags=["posts"])
+
+
+def review_token_ok(provided: str | None) -> bool:
+    """常量时间比较复核令牌。
+
+    两个细节：
+      · 用 hmac.compare_digest 而不是 !=，避免按字节短路带来的时序侧信道；
+      · 两边都先编码成 bytes —— compare_digest 对含非 ASCII 的 str 会抛
+        TypeError（恶意请求可以拿它把接口打成 500）。
+    """
+    expected = (REVIEW_TOKEN or "").encode("utf-8")
+    if not expected:
+        return False
+    return hmac.compare_digest((provided or "").encode("utf-8"), expected)
 
 
 # ==================== 作品列表 ====================
@@ -312,7 +327,7 @@ def review_post(
     没有审核后台时，这就是"人工"的入口：可以用 curl 调，也可以在论文里
     作为"规则初审 + 人工复核"两级的证据。
     """
-    if not x_review_token or x_review_token != REVIEW_TOKEN:
+    if not review_token_ok(x_review_token):
         raise HTTPException(status_code=403, detail="需要有效的复核令牌")
 
     post = (

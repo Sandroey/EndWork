@@ -23,13 +23,16 @@ DEFAULT_JWT_SECRET = "mpfor200-dev-secret-key-not-for-production"
 JWT_SECRET = os.getenv("JWT_SECRET", DEFAULT_JWT_SECRET)
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = int(os.getenv("JWT_EXPIRE_HOURS", "168"))  # 7 天
-# 生产环境下若仍使用默认密钥，启动时直接报错（见 main.py）
-STRICT_SECRET_CHECK = os.getenv("STRICT_SECRET_CHECK", "false").lower() == "true"
+# 默认开启：漏配 JWT_SECRET 时宁可起不来，也不要带着仓库里公开的默认密钥上线。
+# 本地确实要用默认值时显式写 STRICT_SECRET_CHECK=false。
+STRICT_SECRET_CHECK = os.getenv("STRICT_SECRET_CHECK", "true").lower() == "true"
 
 # ==================== 审核 ====================
-# 人工复核令牌：POST /api/posts/{id}/review 必须带请求头 X-Review-Token
-# 默认值只用于本地开发；部署时请在 .env 里改成随机串
-REVIEW_TOKEN = os.getenv("REVIEW_TOKEN", "dev-review-token")
+# 人工复核令牌：POST /api/posts/{id}/review 必须带请求头 X-Review-Token。
+# 没有默认值 —— 未配置时 main.py 会拒绝启动（以前默认 "dev-review-token"，
+# 等于把一个已知口令挂在了公网接口上）。
+REVIEW_TOKEN = os.getenv("REVIEW_TOKEN", "").strip()
+LEGACY_REVIEW_TOKEN = "dev-review-token"
 
 # ==================== 上传 ====================
 # 注意：必须用 or 兜底。.env 里写 `UPLOAD_DIR=`（空串）时，os.getenv 的默认值
@@ -40,6 +43,10 @@ UPLOAD_DIR = Path(
 )
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
 MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "20"))
+# 像素上限（默认 60MP）。体积上限挡不住解压炸弹：20MB 的 PNG 可以解出上亿像素。
+# 取 60MP 是因为产品自己有 50.33MP（6144×8192）的成片档位，卡 50MP 会把它自己挡住；
+# 服务端自己生成的大图（200MP 超分）走 load_image(allow_huge=True) 显式豁免。
+MAX_UPLOAD_PIXELS = int(os.getenv("MAX_UPLOAD_PIXELS", "60000000"))
 THUMB_LONG_EDGE = int(os.getenv("THUMB_LONG_EDGE", "512"))
 FULL_LONG_EDGE = int(os.getenv("FULL_LONG_EDGE", "4096"))
 # 客户端拿到的图片绝对地址前缀，例如 http://10.0.2.2:8000

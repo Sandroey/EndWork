@@ -28,8 +28,15 @@ os.environ["DB_NAME"] = TEST_DB
 os.environ["UPLOAD_DIR"] = str(_TMP_UPLOAD)
 os.environ["PUBLIC_BASE_URL"] = "http://testserver"
 os.environ["LLM_ENABLED"] = "false"  # 单元测试一律走本地规则，保证可复现
+# 单元测试绝不能打到真实的大模型/生图服务（.env 里配了真 Key）：
+# 清空 ARK Key，否则 /api/ai/edit 之类会真的出图并产生费用。
+os.environ["ARK_API_KEY"] = ""
 os.environ["AUTO_CREATE_TABLES"] = "false"
 os.environ.setdefault("JWT_SECRET", "pytest-secret")
+# 复核令牌没有默认值，测试里显式给一个
+os.environ.setdefault("REVIEW_TOKEN", "pytest-review-token")
+# 测试用更小的像素上限：便于用 1600x1200 的图验证"解压炸弹"拦截（真实默认 50MP）
+os.environ.setdefault("MAX_UPLOAD_PIXELS", "1000000")
 
 sys.path.insert(0, str(BACKEND_DIR))
 

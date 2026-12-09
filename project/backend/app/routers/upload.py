@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from starlette.concurrency import run_in_threadpool
 
 from app.auth import get_current_user
 from app.config import MAX_UPLOAD_MB
@@ -41,7 +42,10 @@ async def upload_image(
         raise HTTPException(400, "空文件")
 
     try:
-        stored = save_bytes(raw)
+        # 解码 + 两次 JPEG 编码是 CPU 密集的同步操作（20MB 图 0.3~2s）。
+        # 直接在 async 路由里跑会独占事件循环，期间所有请求排队；
+        # 丢进线程池，读文件的 await 仍不阻塞。
+        stored = await run_in_threadpool(save_bytes, raw)
     except ImageRejected as exc:
         raise HTTPException(400, str(exc)) from exc
     except Exception as exc:  # 兜底，避免 500 泄露堆栈给客户端
