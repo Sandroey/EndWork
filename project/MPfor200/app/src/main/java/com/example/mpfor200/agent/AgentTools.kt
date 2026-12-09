@@ -15,6 +15,7 @@ import com.example.mpfor200.server.AiCaptionRequest
 import com.example.mpfor200.server.AiChatRequest
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.PostCreateRequest
+import kotlinx.coroutines.CancellationException
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -306,6 +307,10 @@ object AgentTools {
                         )
                     )
                 }
+            } catch (ce: CancellationException) {
+                // 取消不是"失败后重试一次"：必须原样抛回编排器，
+                // 否则用户点了取消，重试循环还会再打一次网络请求。
+                throw ce
             } catch (e: Exception) {
                 ToolOutcome.Failure("文案生成失败：${e.message}", retryable = true)
             }
@@ -337,6 +342,8 @@ object AgentTools {
                         "height" to result.height
                     )
                 )
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 ToolOutcome.Failure("上传失败：${e.message}", retryable = true)
             }
@@ -379,6 +386,8 @@ object AgentTools {
                     metrics = "「${post.description.take(16)}」",
                     data = mapOf("post_id" to post.id)
                 )
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 ToolOutcome.Failure("发布失败：${e.message}", retryable = true)
             }
@@ -399,6 +408,8 @@ object AgentTools {
                     body = AiChatRequest(message = message, image_stats = stats)
                 )
                 ToolOutcome.Success(note = resp.reply, metrics = "供应商 ${resp.provider}")
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (e: Exception) {
                 ToolOutcome.Failure("对话失败：${e.message}", retryable = true)
             }

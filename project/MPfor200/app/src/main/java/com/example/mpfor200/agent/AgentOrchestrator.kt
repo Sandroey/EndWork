@@ -42,8 +42,9 @@ class AgentOrchestrator {
     }
 
     private var currentCtx: ToolContext? = null
-    private var currentImageUrl: String = ""
-    private var currentThumbUrl: String = ""
+
+    /** 上传结果；每次运行/续跑都要 [UploadUrls.reset]，否则会串上一张图的 URL */
+    private val uploads = UploadUrls()
     private var currentLat: Double = 0.0
     private var currentLng: Double = 0.0
     private var currentStyle: PhotoStyle? = null
@@ -79,7 +80,9 @@ class AgentOrchestrator {
         run.checkpointPath = null
         run.snapshotPaths = emptyList()
         run.resumedFrom = -1
-        stepImages.clear()
+        // 先清掉上一次运行的残留（尤其是上传 URL）：这一张如果上传失败，
+        // publish 不能拿上一张的地址去发帖。
+        resetTransient()
         currentLat = latitude
         currentLng = longitude
         currentOptions = options
@@ -201,6 +204,8 @@ class AgentOrchestrator {
         run.error = null
         run.rolledBackTo = -1
         run.resumedFrom = checkpoint.completed
+        // 续跑同样要从干净的运行态开始，再按断点回填
+        resetTransient()
         run.caption = checkpoint.caption
         run.uploadedUrl = checkpoint.uploadedUrl
         run.uploadedThumbUrl = checkpoint.uploadedThumbUrl
@@ -211,8 +216,7 @@ class AgentOrchestrator {
         currentOptions = options
         currentPlan = checkpoint.plan
         currentTail = checkpoint.tail
-        currentImageUrl = checkpoint.uploadedUrl
-        currentThumbUrl = checkpoint.uploadedThumbUrl
+        uploads.set(checkpoint.uploadedUrl, checkpoint.uploadedThumbUrl)
         currentLat = checkpoint.latitude
         currentLng = checkpoint.longitude
         currentStyle = options.style ?: checkpoint.styleLabel
@@ -315,7 +319,7 @@ class AgentOrchestrator {
             run.error = "处理上下文已丢失，请重新处理"
             return run
         }
-        val imageUrl = currentImageUrl.ifBlank { run.uploadedUrl }
+        val imageUrl = uploads.image.ifBlank { run.uploadedUrl }
         if (imageUrl.isBlank()) {
             run.status = AgentStatus.FAILED
             run.error = "图片还没上传成功，无法发布"
@@ -338,7 +342,7 @@ class AgentOrchestrator {
             ctx,
             mapOf(
                 "image_url" to imageUrl,
-                "thumbnail_url" to currentThumbUrl,
+                "thumbnail_url" to uploads.thumb,
                 "caption" to run.caption,
                 "latitude" to currentLat,
                 "longitude" to currentLng,
@@ -385,11 +389,22 @@ class AgentOrchestrator {
 
     fun reset() {
         currentCtx = null
-        currentImageUrl = ""
-        currentThumbUrl = ""
+        uploads.reset()
         stepImages.clear()
         currentPlan = emptyList()
         currentTail = emptyList()
+    }
+
+    /**
+     * 清空"只属于上一次运行"的状态。
+     * 调用点只有两个：run() 开头、resume() 开头——两处都必须先清零再回填。
+     */
+    private fun resetTransient() {
+        uploads.reset()
+        currentLat = 0.0
+        currentLng = 0.0
+        currentStyle = null
+        stepImages.clear()
     }
 
     /** 运行目录清理（用户关掉时间线时调用；成品图 agent_<id>.jpg 不删） */
@@ -635,7 +650,9 @@ class AgentOrchestrator {
                 createdAt = System.currentTimeMillis(),
                 sourcePath = File(workDir, "$SOURCE_NAME.jpg").absolutePath,
                 imagePath = imagePath,
-                completed = run.steps.count { it.status == StepStatus.OK || it.status == StepStatus.SKIPPED },
+                // 已完成到第几步：只看第一个未终结的步骤，
+                // 失败点之后被标成 SKIPPED 的步骤不算"已完成"（否则续跑会跳过失败步）
+                completed = AgentProgress.completedCount(run.steps),
                 plan = currentPlan,
                 tail = currentTail,
                 options = currentOptions,
@@ -691,7 +708,7 @@ class AgentOrchestrator {
         }
 
         run.status = AgentStatus.AWAITING_CONFIRM
-        if (options.autoPublish && currentImageUrl.isNotBlank()) {
+        if (options.autoPublish && uploads.hasImage) {
             return publish(run, options)
         }
         return run
@@ -780,13 +797,12 @@ class AgentOrchestrator {
         data["caption"]?.let { run.caption = it.toString() }
         @Suppress("UNCHECKED_CAST")
         (data["candidates"] as? List<String>)?.let { run.candidates = it }
-        data["url"]?.let {
-            currentImageUrl = it.toString()
-            run.uploadedUrl = it.toString()
-        }
-        data["thumbnail_url"]?.let {
-            currentThumbUrl = it.toString()
-            run.uploadedThumbUrl = it.toString()
+        val newUrl = data["url"]?.toString()
+        val newThumb = data["thumbnail_url"]?.toString()
+        if (newUrl != null || newThumb != null) {
+            uploads.set(newUrl ?: uploads.image, newThumb ?: uploads.thumb)
+            newUrl?.let { run.uploadedUrl = it }
+            newThumb?.let { run.uploadedThumbUrl = it }
         }
         data["width"]?.let { w -> (w as? Number)?.toInt()?.let { run.width = it } }
         data["height"]?.let { h -> (h as? Number)?.toInt()?.let { run.height = it } }
