@@ -180,6 +180,36 @@ data class UserData(
 
 data class MessageResponse(val message: String = "", val error: String = "")
 
+// ==================== 搜索 ====================
+
+data class SearchSuggestItem(
+    /** style / place / user / keyword */
+    val type: String = "keyword",
+    val text: String = "",
+    val count: Int = 0
+)
+
+data class SearchSuggestResponse(
+    val query: String = "",
+    val items: List<SearchSuggestItem> = emptyList(),
+    /** 相关搜索：搜风格时给常见地点，搜地点时给常用风格 */
+    val related: List<SearchSuggestItem> = emptyList()
+)
+
+data class SearchUserItem(
+    val id: Long = 0,
+    val username: String = "",
+    val account_id: String = "",
+    val avatar_url: String = "",
+    val bio: String = "",
+    val post_count: Int = 0
+)
+
+data class SearchPlaceItem(
+    val name: String = "",
+    val post_count: Int = 0
+)
+
 data class LikeResponse(val liked: Boolean = false, val like_count: Int = 0)
 
 data class FavoriteResponse(val favorited: Boolean = false)
@@ -415,8 +445,31 @@ interface ApiService {
     @GET("api/posts/search")
     suspend fun searchPosts(
         @Query("q") query: String,
+        @Query("page") page: Int = 1,
+        @Query("limit") limit: Int = 20,
         @Header("Authorization") token: String? = null
-    ): List<PostItem>
+    ): retrofit2.Response<List<PostItem>>
+
+    /** 搜索联想：空关键词给热门标签，有关键词给联想 + 相关搜索 */
+    @GET("api/search/suggest")
+    suspend fun searchSuggest(
+        @Query("q") query: String = "",
+        @Query("limit") limit: Int = 8
+    ): SearchSuggestResponse
+
+    /** 按用户名 / 账号搜人（带公开作品数） */
+    @GET("api/search/users")
+    suspend fun searchUsers(
+        @Query("q") query: String,
+        @Query("limit") limit: Int = 20
+    ): List<SearchUserItem>
+
+    /** 按地点名搜地点（空关键词返回热门地点） */
+    @GET("api/search/places")
+    suspend fun searchPlaces(
+        @Query("q") query: String = "",
+        @Query("limit") limit: Int = 20
+    ): List<SearchPlaceItem>
 
     @GET("api/posts/following")
     suspend fun getFollowingPosts(

@@ -10,10 +10,11 @@
 from __future__ import annotations
 
 import hmac
+import re
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query
-from sqlalchemy import func
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response
+from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
@@ -74,29 +75,61 @@ def get_posts(
     return to_items(db, posts, user)
 
 
+def _like_pattern(term: str) -> str:
+    """把用户输入转成安全的 LIKE 模式。
+
+    % 和 _ 是 LIKE 通配符：不转义时用户输入一个 "%" 就能把全表拉出来，
+    输入 "_" 会匹配任意单字。反斜杠本身也要先转义。
+    """
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
+
+
 @router.get("/search", response_model=list[PostItem])
 def search_posts(
+    response: Response,
     q: str = Query("", max_length=100),
-    limit: int = Query(50, ge=1, le=100),
+    page: int = Query(1, ge=1),
+    limit: int = Query(20, ge=1, le=50),
     user: User | None = Depends(get_optional_user),
     db: Session = Depends(get_db),
 ):
+    """关键词搜索作品（支持分页与多词 AND）。
+
+    · 多个关键词用空格分隔：每个词都要在描述 / AI 文案 / 地点 / 风格 / 作者名里命中；
+    · 返回头 X-Total-Count / X-Has-More，客户端用来显示"共 N 条"与判断是否有下一页；
+    · 按发布时间倒序，同时间按 id 倒序，保证翻页顺序稳定。
+    """
     keyword = q.strip()
     if not keyword:
+        response.headers["X-Total-Count"] = "0"
+        response.headers["X-Has-More"] = "false"
         return []
-    pattern = f"%{keyword}%"
-    posts = (
-        post_query(db)
-        .filter(
-            Post.location_name.like(pattern)
-            | Post.description.like(pattern)
-            | Post.style.like(pattern)
-            | Post.ai_caption.like(pattern)
+
+    terms = [t for t in re.split(r"\s+", keyword) if t][:5]
+    conditions = []
+    for term in terms:
+        pattern = _like_pattern(term)
+        conditions.append(
+            or_(
+                Post.description.like(pattern, escape="\\"),
+                Post.ai_caption.like(pattern, escape="\\"),
+                Post.location_name.like(pattern, escape="\\"),
+                Post.style.like(pattern, escape="\\"),
+                Post.author.has(User.username.like(pattern, escape="\\")),
+            )
         )
-        .order_by(Post.created_at.desc())
+
+    query = post_query(db).filter(*conditions)
+    total = query.count()
+    posts = (
+        query.order_by(Post.created_at.desc(), Post.id.desc())
+        .offset((page - 1) * limit)
         .limit(limit)
         .all()
     )
+    response.headers["X-Total-Count"] = str(total)
+    response.headers["X-Has-More"] = "true" if page * limit < total else "false"
     return to_items(db, posts, user)
 
 

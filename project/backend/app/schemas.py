@@ -429,3 +429,34 @@ class AiSuperResResult(BaseModel):
     base_height: int = 0
     elapsed_ms: int = 0
     process_id: int = 0
+
+
+# ==================== 搜索 ====================
+
+class SearchSuggestItem(BaseModel):
+    """一条搜索联想：类型 + 文本 + 关联作品数。"""
+
+    type: str = "keyword"   # style / place / user / keyword
+    text: str = ""
+    count: int = 0
+
+
+class SearchSuggestResponse(BaseModel):
+    query: str = ""
+    items: list[SearchSuggestItem] = Field(default_factory=list)
+    """与当前关键词相关的搜索（例如搜"日系"时给出常出现的地点）"""
+    related: list[SearchSuggestItem] = Field(default_factory=list)
+
+
+class SearchUserItem(BaseModel):
+    id: int
+    username: str = ""
+    account_id: str = ""
+    avatar_url: str = ""
+    bio: str = ""
+    post_count: int = 0
+
+
+class SearchPlaceItem(BaseModel):
+    name: str = ""
+    post_count: int = 0

@@ -74,6 +74,7 @@ import com.example.mpfor200.screens.CameraScreen
 import com.example.mpfor200.screens.CreatePostActivity
 import com.example.mpfor200.screens.FeedAiActivity
 import com.example.mpfor200.screens.FeedPostDetailActivity
+import com.example.mpfor200.screens.FeedSearchActivity
 import com.example.mpfor200.screens.FeedScreen
 import com.example.mpfor200.screens.ProfileScreen
 import com.example.mpfor200.tools.UserManager
@@ -188,6 +189,10 @@ fun AppContent(
                             )
                         },
                         onCreatePost = onCreatePost,
+                        // 顶栏搜索入口：以前这个回调没人传，按钮是死的（页面存在但进不去）
+                        onOpenSearch = {
+                            context.startActivity(Intent(context, FeedSearchActivity::class.java))
+                        },
                         onOverlayVisibilityChanged = { state.overlayOpen = it },
                         onLocalModeChanged = onLocalModeChanged,
                         onOpenCameraWithStyle = { styleIndex ->

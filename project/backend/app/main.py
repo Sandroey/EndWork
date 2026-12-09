@@ -26,7 +26,7 @@ from app.config import (
 )
 from app.database import engine
 from app.routers import agents
-from app.routers import ai, auth, posts, upload, users
+from app.routers import ai, auth, posts, search, upload, users
 
 logging.basicConfig(
     level=logging.INFO,
@@ -88,6 +88,7 @@ app.mount(
 app.include_router(auth.router)
 app.include_router(users.router)
 app.include_router(posts.router)
+app.include_router(search.router)
 app.include_router(ai.router)
 app.include_router(agents.router)
 app.include_router(upload.router)

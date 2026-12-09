@@ -35,7 +35,11 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
+import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
 import androidx.compose.foundation.lazy.staggeredgrid.items
+import androidx.compose.foundation.lazy.staggeredgrid.rememberLazyStaggeredGridState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -100,8 +104,10 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -134,6 +140,9 @@ import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.MapPostResponse
 import com.example.mpfor200.imaging.PhotoStyle
 import com.example.mpfor200.server.PostItem
+import com.example.mpfor200.server.SearchPlaceItem
+import com.example.mpfor200.server.SearchSuggestItem
+import com.example.mpfor200.server.SearchUserItem
 import com.example.mpfor200.tools.LocationHelper
 import com.example.mpfor200.tools.PhotoProvenance
 import com.example.mpfor200.tools.PostInteractions
@@ -161,6 +170,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import retrofit2.HttpException
@@ -2044,178 +2054,453 @@ private fun SheetPillAction(
     }
 }
 
+// ==================== 搜索页 ====================
+
+private const val SEARCH_HISTORY_KEY = "search_history_v1"
+private const val SEARCH_PAGE_SIZE = 20
+
+private fun readSearchHistory(prefs: android.content.SharedPreferences): List<String> =
+    prefs.getString(SEARCH_HISTORY_KEY, "").orEmpty()
+        .split('\u0001')
+        .map { it.trim() }
+        .filter { it.isNotEmpty() }
+        .take(10)
+
+private fun writeSearchHistory(prefs: android.content.SharedPreferences, list: List<String>) {
+    prefs.edit().putString(SEARCH_HISTORY_KEY, list.take(10).joinToString("\u0001")).apply()
+}
+
 @Composable
 internal fun FeedSearchScreen(onBack: () -> Unit) {
     val context = LocalContext.current
-    var query by rememberSaveable { mutableStateOf("") }
-    var searchType by rememberSaveable { mutableStateOf("综合") }
-    var history by rememberSaveable { mutableStateOf(listOf("风景", "人像", "城市")) }
-    val hotSearches = listOf("雪山", "海边", "夜景", "街头纪实", "森林", "日出")
-    val searchTypes = listOf("综合", "用户", "地点")
+    val prefs = remember { context.getSharedPreferences("mpfor200_search", Context.MODE_PRIVATE) }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val scope = rememberCoroutineScope()
     val token = UserManager.token
     val interactions = rememberFeedInteractions(token)
-    var searchResults by remember(token) { mutableStateOf(listOf<PostItem>()) }
-    var searchLoading by remember(token) { mutableStateOf(false) }
-    LaunchedEffect(query, token) {
-        if (query.isBlank()) {
-            searchResults = emptyList()
-            searchLoading = false
-            return@LaunchedEffect
-        }
-        searchLoading = true
+
+    var query by rememberSaveable { mutableStateOf("") }
+    var searchType by rememberSaveable { mutableStateOf("综合") }
+    var history by remember { mutableStateOf(readSearchHistory(prefs)) }
+    val searchTypes = listOf("综合", "用户", "地点")
+
+    var posts by remember(token) { mutableStateOf(listOf<PostItem>()) }
+    var total by remember(token) { mutableIntStateOf(0) }
+    var page by remember(token) { mutableIntStateOf(1) }
+    var hasMore by remember(token) { mutableStateOf(false) }
+    var users by remember(token) { mutableStateOf(listOf<SearchUserItem>()) }
+    var places by remember(token) { mutableStateOf(listOf<SearchPlaceItem>()) }
+
+    var loading by remember { mutableStateOf(false) }
+    var loadingMore by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<String?>(null) }
+
+    var hot by remember { mutableStateOf(listOf<SearchSuggestItem>()) }
+    var related by remember { mutableStateOf(listOf<SearchSuggestItem>()) }
+
+    val gridState = rememberLazyStaggeredGridState()
+
+    fun rememberQuery(text: String) {
+        val q = text.trim()
+        if (q.isEmpty()) return
+        history = (listOf(q) + history.filter { it != q }).take(10)
+        writeSearchHistory(prefs, history)
+    }
+
+    suspend fun loadFirstPage() {
+        loading = true
+        error = null
         try {
-            val beforeRequest = interactions.snapshot()
-            val results = withContext(Dispatchers.IO) {
-                ApiClient.api.searchPosts(query)
+            when (searchType) {
+                "用户" -> users = withContext(Dispatchers.IO) { ApiClient.api.searchUsers(query) }
+                "地点" -> places = withContext(Dispatchers.IO) { ApiClient.api.searchPlaces(query) }
+                else -> {
+                    val before = interactions.snapshot()
+                    val resp = withContext(Dispatchers.IO) {
+                        ApiClient.api.searchPosts(query, 1, SEARCH_PAGE_SIZE)
+                    }
+                    val body = resp.body().orEmpty()
+                    interactions.reconcile(body, before)
+                    posts = body
+                    total = resp.headers()["X-Total-Count"]?.toIntOrNull() ?: body.size
+                    hasMore = resp.headers()["X-Has-More"]?.toBooleanStrictOrNull()
+                        ?: (body.size >= SEARCH_PAGE_SIZE)
+                    page = 1
+                }
             }
-            interactions.reconcile(results, beforeRequest)
-            searchResults = results
+            // 相关搜索：搜风格给地点、搜地点给风格，由后端按公开作品统计
+            related = withContext(Dispatchers.IO) {
+                runCatching { ApiClient.api.searchSuggest(query) }.getOrNull()
+            }?.related.orEmpty()
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            Toast.makeText(context, "搜索失败：${e.message}", Toast.LENGTH_SHORT).show()
+            error = e.message ?: "搜索失败"
         } finally {
-            searchLoading = false
+            loading = false
         }
     }
-    Column(
-        modifier = Modifier.fillMaxSize().background(Color(0xFF050505)).statusBarsPadding()
-    ) {
+
+    suspend fun loadNextPage() {
+        if (loading || loadingMore || !hasMore || searchType != "综合") return
+        loadingMore = true
+        try {
+            val next = page + 1
+            val before = interactions.snapshot()
+            val resp = withContext(Dispatchers.IO) {
+                ApiClient.api.searchPosts(query, next, SEARCH_PAGE_SIZE)
+            }
+            val body = resp.body().orEmpty()
+            interactions.reconcile(body, before)
+            val seen = posts.map { it.id }.toSet()
+            posts = posts + body.filter { it.id !in seen }
+            page = next
+            hasMore = resp.headers()["X-Has-More"]?.toBooleanStrictOrNull()
+                ?: (body.size >= SEARCH_PAGE_SIZE)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: "加载更多失败"
+        } finally {
+            loadingMore = false
+        }
+    }
+
+    // 热门标签（空关键词）只在进入页面时拉一次
+    LaunchedEffect(Unit) {
+        hot = withContext(Dispatchers.IO) {
+            runCatching { ApiClient.api.searchSuggest("") }.getOrNull()
+        }?.items.orEmpty()
+    }
+
+    // 防抖：新输入会取消上一个协程，280ms 内不再发请求
+    LaunchedEffect(query, searchType, token) {
+        if (query.isBlank()) {
+            posts = emptyList()
+            users = emptyList()
+            total = 0
+            hasMore = false
+            page = 1
+            error = null
+            related = emptyList()
+            // 「地点」是浏览型入口：没有关键词时直接给热门地点
+            if (searchType == "地点") {
+                loading = true
+                places = withContext(Dispatchers.IO) {
+                    runCatching { ApiClient.api.searchPlaces("") }.getOrDefault(emptyList())
+                }
+                loading = false
+            } else {
+                places = emptyList()
+                loading = false
+            }
+            return@LaunchedEffect
+        }
+        delay(280)
+        loadFirstPage()
+    }
+
+    // 滑到倒数第三张自动续页（只有"综合"有分页）
+    LaunchedEffect(gridState, query, searchType, hasMore) {
+        snapshotFlow {
+            val info = gridState.layoutInfo
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
+            last >= info.totalItemsCount - 3
+        }
+            .distinctUntilChanged()
+            .collect { nearEnd -> if (nearEnd) loadNextPage() }
+    }
+
+    Column(Modifier.fillMaxSize().background(AppColor.background).statusBarsPadding()) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onBack) {
-                Icon(Icons.Rounded.ArrowBack, contentDescription = "返回", tint = Color.White)
+                Icon(Icons.Rounded.ArrowBack, contentDescription = "返回", tint = AppColor.textPrimary)
             }
-            Spacer(modifier = Modifier.width(4.dp))
+            Spacer(modifier = Modifier.width(2.dp))
             TextField(
                 value = query,
                 onValueChange = { query = it },
-                modifier = Modifier.weight(1f).height(52.dp),
+                modifier = Modifier.weight(1f).height(50.dp),
                 singleLine = true,
-                placeholder = { Text("搜索内容、用户、地点", color = Color.White.copy(alpha = 0.38f)) },
-                leadingIcon = { Icon(Icons.Rounded.Search, null, tint = Color.White.copy(alpha = 0.5f)) },
+                placeholder = { Text("搜内容、风格、地点、作者", color = AppColor.textMuted, fontSize = 14.sp) },
+                leadingIcon = { Icon(Icons.Rounded.Search, null, tint = AppColor.textMuted) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
                         IconButton(onClick = { query = "" }) {
-                            Icon(Icons.Rounded.Close, null, tint = Color.White.copy(alpha = 0.55f))
+                            Icon(Icons.Rounded.Close, null, tint = AppColor.textSecondary)
                         }
                     }
                 },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = {
+                    rememberQuery(query)
+                    keyboard?.hide()
+                }),
                 colors = TextFieldDefaults.colors(
-                    focusedContainerColor = Color.White.copy(alpha = 0.08f),
-                    unfocusedContainerColor = Color.White.copy(alpha = 0.06f),
+                    focusedContainerColor = AppColor.surfaceRaised,
+                    unfocusedContainerColor = AppColor.surface,
                     disabledContainerColor = Color.Transparent,
                     focusedIndicatorColor = Color.Transparent,
                     unfocusedIndicatorColor = Color.Transparent,
-                    cursorColor = Color.White,
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White
+                    cursorColor = AppColor.accent,
+                    focusedTextColor = AppColor.textPrimary,
+                    unfocusedTextColor = AppColor.textPrimary
                 ),
-                shape = RoundedCornerShape(26.dp)
+                shape = RoundedCornerShape(25.dp)
             )
         }
+
         Row(
-            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 6.dp),
+            modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             searchTypes.forEach { type ->
+                val selected = searchType == type
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
-                        .background(if (searchType == type) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.045f))
+                        .background(if (selected) AppColor.accentSoft else AppColor.surface)
                         .clickable { searchType = type }
                         .padding(horizontal = 18.dp, vertical = 9.dp)
                 ) {
                     Text(
                         text = type,
-                        color = if (searchType == type) Color.White else Color.White.copy(alpha = 0.48f),
+                        color = if (selected) AppColor.accent else AppColor.textSecondary,
                         fontSize = 13.sp,
-                        fontWeight = if (searchType == type) FontWeight.SemiBold else FontWeight.Normal
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
                     )
                 }
             }
         }
-        if (query.isBlank()) {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 18.dp, bottom = 30.dp)
+
+        if (query.isNotBlank() && related.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 18.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                item {
-                    Text("热搜", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                    Spacer(modifier = Modifier.height(14.dp))
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(hotSearches.size) { idx ->
-                            val item = hotSearches[idx]
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .background(Color.White.copy(alpha = 0.06f))
-                                    .clickable {
-                                        query = item
-                                        history = (listOf(item) + history.filter { it != item }).take(8)
+                Text("相关搜索", color = AppColor.textMuted, fontSize = 11.sp)
+                related.forEach { item ->
+                    SuggestionChip(item.text, item.count, AppColor.textSecondary) {
+                        query = item.text
+                        rememberQuery(item.text)
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        when {
+            // 综合/用户：空关键词回到落地页；地点则直接展示热门地点
+            query.isBlank() && searchType != "地点" -> SearchLanding(
+                hot = hot,
+                history = history,
+                onPick = { text ->
+                    query = text
+                    rememberQuery(text)
+                },
+                onClearHistory = {
+                    history = emptyList()
+                    writeSearchHistory(prefs, history)
+                },
+                onRemoveHistory = { text ->
+                    history = history.filter { it != text }
+                    writeSearchHistory(prefs, history)
+                }
+            )
+
+            loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(color = AppColor.accent, strokeWidth = 2.dp)
+            }
+
+            error != null -> EmptyState(
+                title = "搜索失败",
+                subtitle = error.orEmpty(),
+                icon = Icons.Rounded.Refresh,
+                actionLabel = "重试",
+                onAction = { scope.launch { loadFirstPage() } }
+            )
+
+            searchType == "综合" -> {
+                Column(Modifier.fillMaxSize()) {
+                    Text(
+                        text = if (total > 0) "找到 $total 条" else "没有找到相关内容",
+                        color = AppColor.textMuted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp)
+                    )
+                    if (posts.isEmpty()) {
+                        EmptyState(
+                            title = "没有找到「$query」",
+                            subtitle = "换个关键词，或者试试上面的相关搜索",
+                            icon = Icons.Rounded.Search
+                        )
+                    } else {
+                        LazyVerticalStaggeredGrid(
+                            state = gridState,
+                            columns = StaggeredGridCells.Fixed(2),
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 30.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalItemSpacing = 10.dp
+                        ) {
+                            items(posts, key = { "search_${it.id}" }) { post ->
+                                FeedPostCard(
+                                    post,
+                                    interactions,
+                                    onClick = {
+                                        rememberQuery(query)
+                                        context.startActivity(
+                                            FeedPostDetailActivity.intent(context, post.id.toInt())
+                                        )
+                                    },
+                                    flat = false
+                                )
+                            }
+                            if (hasMore || loadingMore) {
+                                item(span = StaggeredGridItemSpan.FullLine) {
+                                    Box(
+                                        modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (loadingMore) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                color = AppColor.textMuted,
+                                                strokeWidth = 2.dp
+                                            )
+                                        } else {
+                                            Text("上滑加载更多", color = AppColor.textMuted, fontSize = 11.sp)
+                                        }
                                     }
-                                    .padding(horizontal = 14.dp, vertical = 9.dp)
-                            ) {
-                                Text("#$item", color = Color.White.copy(alpha = 0.72f), fontSize = 13.sp)
+                                }
                             }
                         }
                     }
                 }
-                item {
-                    Spacer(modifier = Modifier.height(32.dp))
-                    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("搜索历史", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                        if (history.isNotEmpty()) {
-                            Text("清空", color = Color.White.copy(alpha = 0.4f), fontSize = 12.sp, modifier = Modifier.clickable { history = emptyList() })
-                        }
-                    }
-                    Spacer(modifier = Modifier.height(12.dp))
-                }
-                items(history.size) { idx ->
-                    val item = history[idx]
-                    Row(
-                        modifier = Modifier.fillMaxWidth().clickable { query = item }.padding(vertical = 14.dp),
-                        verticalAlignment = Alignment.CenterVertically
+            }
+
+            searchType == "用户" -> {
+                if (users.isEmpty()) {
+                    EmptyState(title = "没有找到相关用户", icon = Icons.Rounded.Person)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(Icons.Rounded.History, null, tint = Color.White.copy(alpha = 0.35f), modifier = Modifier.size(19.dp))
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Text(item, color = Color.White.copy(alpha = 0.68f), fontSize = 14.sp, modifier = Modifier.weight(1f))
-                        IconButton(onClick = { history = history.filter { it != item } }) {
-                            Icon(Icons.Rounded.DeleteOutline, null, tint = Color.White.copy(alpha = 0.3f), modifier = Modifier.size(19.dp))
+                        items(users, key = { "search_user_${it.id}" }) { user ->
+                            SearchUserCard(user) {
+                                rememberQuery(query)
+                                context.startActivity(
+                                    UserProfileActivity.intent(context, user.id, user.username)
+                                )
+                            }
                         }
                     }
                 }
             }
-        } else {
-            LazyVerticalStaggeredGrid(
-                columns = StaggeredGridCells.Fixed(2),
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 12.dp, end = 12.dp, top = 14.dp, bottom = 30.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalItemSpacing = 10.dp
-            ) {
-                if (searchLoading) {
-                    item {
-                        Box(
-                            modifier = Modifier.fillMaxWidth().padding(top = 40.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator(color = Color.White.copy(alpha = 0.6f))
+
+            else -> {
+                if (places.isEmpty()) {
+                    EmptyState(title = "没有找到相关地点", icon = Icons.Rounded.Place)
+                } else {
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(places, key = { "search_place_${it.name}" }) { place ->
+                            SearchPlaceCard(place) {
+                                query = place.name
+                                searchType = "综合"
+                                rememberQuery(place.name)
+                            }
                         }
                     }
-                } else if (searchType == "综合") {
-                    items(searchResults, key = { "search_${it.id}" }) { post ->
-                        FeedPostCard(post, interactions, onClick = {}, flat = false)
+                }
+            }
+        }
+    }
+}
+
+/** 空关键词时的落地页：热门标签 + 搜索历史 */
+@Composable
+private fun SearchLanding(
+    hot: List<SearchSuggestItem>,
+    history: List<String>,
+    onPick: (String) -> Unit,
+    onClearHistory: () -> Unit,
+    onRemoveHistory: (String) -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 30.dp)
+    ) {
+        item {
+            Text("热门搜索", color = AppColor.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(12.dp))
+        }
+        item {
+            if (hot.isEmpty()) {
+                Text("还没有足够的数据，先发几件作品吧", color = AppColor.textMuted, fontSize = 12.sp)
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    hot.forEach { item ->
+                        SuggestionChip(
+                            text = if (item.type == "style") "风格 · ${item.text}" else item.text,
+                            count = item.count,
+                            color = AppColor.textSecondary
+                        ) { onPick(item.text) }
                     }
-                } else if (searchType == "用户") {
-                    items(searchResults.distinctBy { it.username }.filter { it.username.contains(query, ignoreCase = true) }, key = { "user_${it.id}" }) { post ->
-                        SearchUserCard(post)
-                    }
-                } else {
-                    items(searchResults.map { it.location_name }.filter { it.contains(query, ignoreCase = true) }.distinct()) { place ->
-                        SearchPlaceCard(place)
+                }
+            }
+            Spacer(Modifier.height(28.dp))
+        }
+        item {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    "搜索历史",
+                    color = AppColor.textPrimary,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f)
+                )
+                if (history.isNotEmpty()) {
+                    Text(
+                        "清空",
+                        color = AppColor.textMuted,
+                        fontSize = 12.sp,
+                        modifier = Modifier.clickable { onClearHistory() }.padding(6.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+        }
+        if (history.isEmpty()) {
+            item {
+                Text("还没有搜索记录", color = AppColor.textMuted, fontSize = 12.sp)
+            }
+        } else {
+            items(history, key = { "history_$it" }) { text ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().clickable { onPick(text) }.padding(vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Rounded.History, null, tint = AppColor.textDisabled, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(12.dp))
+                    Text(text, color = AppColor.textSecondary, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    IconButton(onClick = { onRemoveHistory(text) }) {
+                        Icon(Icons.Rounded.DeleteOutline, null, tint = AppColor.textDisabled, modifier = Modifier.size(18.dp))
                     }
                 }
             }
@@ -2224,41 +2509,96 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
 }
 
 @Composable
-private fun SearchUserCard(post: PostItem) {
+private fun SuggestionChip(
+    text: String,
+    count: Int,
+    color: Color,
+    onClick: () -> Unit
+) {
     Row(
-        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Color.White.copy(alpha = 0.05f)).padding(14.dp),
+        modifier = Modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(AppColor.surfaceRaised)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text, color = color, fontSize = 13.sp)
+        if (count > 0) {
+            Spacer(Modifier.width(6.dp))
+            Text("$count", color = AppColor.textMuted, fontSize = 10.sp)
+        }
+    }
+}
+
+@Composable
+private fun SearchUserCard(user: SearchUserItem, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(AppColor.surfaceRaised)
+            .clickable(onClick = onClick)
+            .padding(14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         AsyncImage(
-            model = ApiClient.resolveImageUrl(post.avatar_url),
-            contentDescription = post.username,
+            model = ApiClient.resolveImageUrl(user.avatar_url),
+            contentDescription = user.username,
             contentScale = ContentScale.Crop,
-            modifier = Modifier.size(48.dp).clip(CircleShape)
+            modifier = Modifier.size(46.dp).clip(CircleShape)
         )
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(post.username, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-            Text("@${post.username.lowercase()}", color = Color.White.copy(alpha = 0.4f), fontSize = 11.sp)
+            Text(
+                text = user.username.ifBlank { "用户" },
+                color = AppColor.textPrimary,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = listOf(user.account_id, "${user.post_count} 件作品")
+                    .filter { it.isNotBlank() }
+                    .joinToString(" · "),
+                color = AppColor.textMuted,
+                fontSize = 11.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
+        Icon(Icons.Rounded.ChevronRight, null, tint = AppColor.textDisabled, modifier = Modifier.size(18.dp))
     }
 }
 
 @Composable
-private fun SearchPlaceCard(place: String) {
+private fun SearchPlaceCard(place: SearchPlaceItem, onClick: () -> Unit) {
     Row(
-        modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(Color.White.copy(alpha = 0.05f)).padding(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(AppColor.surfaceRaised)
+            .clickable(onClick = onClick)
+            .padding(14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
-            modifier = Modifier.size(44.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.08f)),
+            modifier = Modifier.size(44.dp).clip(CircleShape).background(AppColor.surface),
             contentAlignment = Alignment.Center
         ) {
-            Icon(Icons.Rounded.Place, null, tint = Color.White.copy(alpha = 0.7f))
+            Icon(Icons.Rounded.Place, null, tint = AppColor.textSecondary)
         }
         Spacer(modifier = Modifier.width(12.dp))
-        Column {
-            Text(place, color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Medium)
-            Text("地点", color = Color.White.copy(alpha = 0.4f), fontSize = 11.sp)
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                place.name,
+                color = AppColor.textPrimary,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text("${place.post_count} 件作品", color = AppColor.textMuted, fontSize = 11.sp)
         }
+        Icon(Icons.Rounded.ChevronRight, null, tint = AppColor.textDisabled, modifier = Modifier.size(18.dp))
     }
 }
