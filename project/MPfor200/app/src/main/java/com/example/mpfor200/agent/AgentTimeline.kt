@@ -19,8 +19,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -74,100 +76,115 @@ fun AgentTimeline(
             .clip(RoundedCornerShape(20.dp))
             .background(AgentBg)
             .border(0.8.dp, AgentStroke, RoundedCornerShape(20.dp))
-            .padding(horizontal = 16.dp, vertical = 14.dp)
     ) {
-        AgentHeader(run, onCancel = onCancel)
+        // 内容区自己滚动，动作区钉在卡片底部。
+        // 之前整块面板都套在 verticalScroll 里：一旦失败、步骤一多，
+        // 「从断点继续 / 重新执行」就被挤到屏幕外，用户会以为根本没有这个按钮。
+        Column(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState())
+                .padding(start = 16.dp, end = 16.dp, top = 14.dp)
+        ) {
+            AgentHeader(run, onCancel = onCancel)
 
-        Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(12.dp))
 
-        run.steps.forEachIndexed { index, step ->
-            AgentStepRow(step = step, isLast = index == run.steps.lastIndex)
-        }
+            run.steps.forEachIndexed { index, step ->
+                AgentStepRow(step = step, isLast = index == run.steps.lastIndex)
+            }
 
-        if (run.status == AgentStatus.RUNNING && run.steps.isNotEmpty()) {
-            Spacer(Modifier.height(6.dp))
-            val progress by animateFloatAsState(
-                targetValue = run.steps.count { it.status == StepStatus.OK || it.status == StepStatus.SKIPPED }
-                    .toFloat() / run.steps.size.coerceAtLeast(1),
-                animationSpec = tween(320),
-                label = "agent_progress"
-            )
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(2.dp)
-                    .clip(CircleShape)
-                    .background(Color(0x14FFFFFF))
-            ) {
+            if (run.status == AgentStatus.RUNNING && run.steps.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                val progress by animateFloatAsState(
+                    targetValue = run.steps.count { it.status == StepStatus.OK || it.status == StepStatus.SKIPPED }
+                        .toFloat() / run.steps.size.coerceAtLeast(1),
+                    animationSpec = tween(320),
+                    label = "agent_progress"
+                )
                 Box(
                     Modifier
-                        .fillMaxWidth(progress)
+                        .fillMaxWidth()
                         .height(2.dp)
-                        .background(AgentAccent)
-                )
-            }
-        }
-
-        // 处理前后对比
-        AnimatedVisibility(visible = run.delta != null) {
-            Column {
-                Spacer(Modifier.height(14.dp))
-                BeforeAfter(run)
-                run.delta?.let { d ->
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = d.summary(),
-                        color = AgentSub,
-                        fontSize = 11.sp,
-                        lineHeight = 17.sp
+                        .clip(CircleShape)
+                        .background(Color(0x14FFFFFF))
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth(progress)
+                            .height(2.dp)
+                            .background(AgentAccent)
                     )
                 }
-                // 评价口径：保真类看 PSNR/SSIM，调色类看质量分与噪声/清晰度走向
-                run.verdict?.let { verdict ->
-                    Spacer(Modifier.height(8.dp))
-                    VerdictRow(verdict)
+            }
+
+            // 处理前后对比
+            AnimatedVisibility(visible = run.delta != null) {
+                Column {
+                    Spacer(Modifier.height(14.dp))
+                    BeforeAfter(run)
+                    run.delta?.let { d ->
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            text = d.summary(),
+                            color = AgentSub,
+                            fontSize = 11.sp,
+                            lineHeight = 17.sp
+                        )
+                    }
+                    // 评价口径：保真类看 PSNR/SSIM，调色类看质量分与噪声/清晰度走向
+                    run.verdict?.let { verdict ->
+                        Spacer(Modifier.height(8.dp))
+                        VerdictRow(verdict)
+                    }
                 }
             }
-        }
 
-        // 文案
-        AnimatedVisibility(visible = run.caption.isNotBlank()) {
-            Column {
-                Spacer(Modifier.height(12.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("文案", color = AgentMuted, fontSize = 10.sp)
-                    Spacer(Modifier.width(8.dp))
+            // 文案
+            AnimatedVisibility(visible = run.caption.isNotBlank()) {
+                Column {
+                    Spacer(Modifier.height(12.dp))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("文案", color = AgentMuted, fontSize = 10.sp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            "换一个",
+                            color = AgentAccent,
+                            fontSize = 10.sp,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { onRegenerateCaption() }
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
                     Text(
-                        "换一个",
-                        color = AgentAccent,
-                        fontSize = 10.sp,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { onRegenerateCaption() }
-                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                        text = "「${run.caption}」",
+                        color = AgentText,
+                        fontSize = 14.sp,
+                        lineHeight = 21.sp
                     )
                 }
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = "「${run.caption}」",
-                    color = AgentText,
-                    fontSize = 14.sp,
-                    lineHeight = 21.sp
-                )
             }
         }
 
-        Spacer(Modifier.height(16.dp))
-        AgentActions(
-            run = run,
-            onCancel = onCancel,
-            onConfirmPublish = onConfirmPublish,
-            onRetry = onRetry,
-            onRollback = onRollback,
-            onResume = onResume,
-            onSaveRecipe = onSaveRecipe,
-            onDismiss = onDismiss
-        )
+        // 动作区不参与滚动：任何状态下都在屏幕内
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 14.dp)
+        ) {
+            AgentActions(
+                run = run,
+                onCancel = onCancel,
+                onConfirmPublish = onConfirmPublish,
+                onRetry = onRetry,
+                onRollback = onRollback,
+                onResume = onResume,
+                onSaveRecipe = onSaveRecipe,
+                onDismiss = onDismiss
+            )
+        }
     }
 }
 
@@ -442,12 +459,19 @@ private fun AgentActions(
                 }
 
                 AgentStatus.FAILED -> {
+                    // 有断点：既可以从失败那一步接着跑，也可以整条重来
                     if (run.checkpointPath != null) {
                         ActionButton(
                             text = "从断点继续",
                             primary = true,
                             modifier = Modifier.weight(1f),
                             onClick = onResume
+                        )
+                        ActionButton(
+                            text = "重新执行",
+                            primary = false,
+                            modifier = Modifier.weight(1f),
+                            onClick = onRetry
                         )
                         ActionButton(
                             text = "放弃",
@@ -457,13 +481,49 @@ private fun AgentActions(
                         )
                     } else {
                         ActionButton(
-                            text = "重试",
+                            text = "重新执行",
                             primary = true,
                             modifier = Modifier.weight(1f),
                             onClick = onRetry
                         )
                         ActionButton(
                             text = "放弃",
+                            primary = false,
+                            modifier = Modifier.weight(1f),
+                            onClick = onDismiss
+                        )
+                    }
+                }
+
+                AgentStatus.CANCELLED -> {
+                    if (run.checkpointPath != null) {
+                        ActionButton(
+                            text = "从断点继续",
+                            primary = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = onResume
+                        )
+                        ActionButton(
+                            text = "重新执行",
+                            primary = false,
+                            modifier = Modifier.weight(1f),
+                            onClick = onRetry
+                        )
+                        ActionButton(
+                            text = "关闭",
+                            primary = false,
+                            modifier = Modifier.weight(1f),
+                            onClick = onDismiss
+                        )
+                    } else {
+                        ActionButton(
+                            text = "重新执行",
+                            primary = true,
+                            modifier = Modifier.weight(1f),
+                            onClick = onRetry
+                        )
+                        ActionButton(
+                            text = "关闭",
                             primary = false,
                             modifier = Modifier.weight(1f),
                             onClick = onDismiss

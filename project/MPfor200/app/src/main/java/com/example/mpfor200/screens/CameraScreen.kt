@@ -39,7 +39,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -1529,8 +1528,7 @@ private fun CameraContent(
                     run = run,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 10.dp, vertical = 12.dp)
-                        .verticalScroll(rememberScrollState()),
+                        .padding(horizontal = 10.dp, vertical = 12.dp),
                     onCancel = {
                         agentJob?.cancel()
                         run.status = com.example.mpfor200.agent.AgentStatus.CANCELLED

@@ -174,6 +174,12 @@ class AgentOrchestrator {
             Log.e(TAG, "Agent 执行失败", e)
             run.status = AgentStatus.FAILED
             run.error = e.message ?: e.javaClass.simpleName
+            // 非工具失败（OOM / 磁盘 / 意外异常）也留一个断点：
+            // 界面上才有「从断点继续」，否则只能整条重来。
+            if (run.steps.isNotEmpty() && File(workDir, "$SOURCE_NAME.jpg").isFile) {
+                writeCheckpoint(run, workDir, lastGoodImagePath(Int.MAX_VALUE), locationName, latitude, longitude)
+                run.checkpointPath = AgentCheckpoint.fileIn(workDir).absolutePath
+            }
             return run
         }
     }
@@ -224,8 +230,9 @@ class AgentOrchestrator {
             ?.let { PhotoStyle.fromLabel(it) }
 
         val steps = buildStepTable(
-            AgentStepResult("analyze", "分析画面", "（上次已完成）", status = StepStatus.OK),
-            AgentStepResult("plan", "规划处理方案", "（上次已完成）", status = StepStatus.OK),
+            // reason 留空：续跑时"上次已完成"只需要一行提示，别和下面的 detail 重复
+            AgentStepResult("analyze", "分析画面", "", status = StepStatus.OK),
+            AgentStepResult("plan", "规划处理方案", "", status = StepStatus.OK),
             checkpoint.plan,
             checkpoint.tail,
             options.watermark
