@@ -91,4 +91,18 @@ class FilterProcessorSheetTest {
             assertTrue("「${style.label}」应产生可见变化", !same)
         }
     }
+
+    /**
+     * 粗略测逐像素管线的成本（只打印，不做断言，避免 CI 抖动）。
+     * 编辑器预览是 1080 长边，这里按 1080×1350 跑 10 次取均值。
+     */
+    @Test
+    fun benchmarkRough() {
+        val px = scene(1080, 1350)
+        repeat(3) { FilterProcessor.apply(px.copyOf(), PhotoStyle.FILM, 0.9f) }
+        val started = System.nanoTime()
+        repeat(10) { FilterProcessor.apply(px.copyOf(), PhotoStyle.FILM, 0.9f) }
+        val ms = (System.nanoTime() - started) / 1e6 / 10
+        println("FilterProcessor 1080x1350 avg = ${"%.1f".format(ms)} ms (desktop JVM)")
+    }
 }
