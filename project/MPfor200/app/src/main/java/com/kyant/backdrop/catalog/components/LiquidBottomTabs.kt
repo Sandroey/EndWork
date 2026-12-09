@@ -198,7 +198,10 @@ fun LiquidBottomTabs(
         val overhangPx = with(density) { pressOverhang.toPx() }
 
         LaunchedEffect(selected) {
-            if (dampedDragAnimation.targetValue != selected.toFloat()) {
+            // 比较实际 value 而不是 targetValue：
+            // 首次组合时 value 可能停在最后一个 Tab，而 targetValue 已经等于 selected，
+            // 用 targetValue 判断会把这一帧跳过，于是初始状态下药丸停错位置。
+            if (dampedDragAnimation.value != selected.toFloat()) {
                 dampedDragAnimation.animateToValue(selected.toFloat())
             }
         }

@@ -140,6 +140,7 @@
             android:name=".screens.FeedAiActivity"
             android:exported="false"
             android:theme="@style/Theme.MPfor200"
+            android:windowSoftInputMode="adjustResize"
             android:screenOrientation="portrait" />
 
 

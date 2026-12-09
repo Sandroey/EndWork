@@ -1,7 +1,9 @@
 package com.example.mpfor200.navigation
 
 import android.app.Activity
+import android.app.ActivityOptions
 import android.content.Intent
+import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -16,6 +18,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -50,13 +53,18 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -69,6 +77,10 @@ import com.example.mpfor200.screens.FeedPostDetailActivity
 import com.example.mpfor200.screens.FeedScreen
 import com.example.mpfor200.screens.ProfileScreen
 import com.example.mpfor200.tools.UserManager
+import com.example.mpfor200.ui.glass.sweep.SweepCapture
+import com.example.mpfor200.ui.glass.sweep.SweepHandoff
+import com.example.mpfor200.ui.glass.sweep.SweepLaunch
+import com.example.mpfor200.ui.glass.sweep.findActivity
 import com.example.mpfor200.ui.glass.LiquidGlassSurface
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
@@ -78,6 +90,9 @@ import com.kyant.backdrop.catalog.components.LiquidBottomTabs
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.Motion
 import com.example.mpfor200.ui.theme.Space
+import kotlin.math.min
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 private data class NavTab(
     val label: String,
@@ -212,6 +227,8 @@ fun AppContent(
 fun AppRoot(state: AppNavState) {
     val pageBackdrop = rememberLayerBackdrop()
     val context = LocalContext.current
+    // 转场用：等截图落地再起 Activity
+    val scope = rememberCoroutineScope()
     var localMode by remember { mutableStateOf(false) }
 
     // 发布入口提到根组合：底栏里的发布按钮和页面内入口共用同一套逻辑
@@ -265,8 +282,54 @@ fun AppRoot(state: AppNavState) {
                     state = state,
                     backdrop = pageBackdrop,
                     onCreatePost = { openCreatePost() },
-                    onOpenAi = {
-                        context.startActivity(Intent(context, FeedAiActivity::class.java))
+                    onOpenAi = { at, shortSide ->
+                        // 防连点：一波没走完，第二次按不生效
+                        if (SweepLaunch.tryStart()) {
+                            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                                // 没有 RuntimeShader：不播波，直接进（和网页无 WebGL2 时一致）
+                                SweepLaunch.release()
+                                context.startActivity(Intent(context, FeedAiActivity::class.java))
+                            } else {
+                                // 极端情况：按下时没抓（比如代码触发），这里补一次
+                                if (!SweepHandoff.hasFresh() && !SweepCapture.busy) {
+                                    val activity = context.findActivity()
+                                    if (activity != null) {
+                                        SweepCapture.capture(activity, at, shortSide / 2f, AppColor.isDark) { frame ->
+                                            if (frame != null) SweepHandoff.put(frame)
+                                        }
+                                    }
+                                }
+                                // **等截图落地再切页面**。快点点时抬手离按下只有几毫秒，
+                                // 抢在截图之前 startActivity，新窗口第一帧就没有截图垫底 —— 会闪一下。
+                                // 长按时截图早好了，这里立即返回，不额外等。
+                                scope.launch {
+                                    var waited = 0
+                                    while (!SweepHandoff.hasFresh() && SweepCapture.busy && waited < 600) {
+                                        delay(8)
+                                        waited += 8
+                                    }
+                                    // 关掉系统默认的 Activity 转场：这一波本身就是转场
+                                    val options = ActivityOptions.makeCustomAnimation(context, 0, 0).toBundle()
+                                    runCatching {
+                                        context.startActivity(Intent(context, FeedAiActivity::class.java), options)
+                                    }.onFailure { SweepLaunch.release() }
+                                }
+                            }
+                        }
+                    },
+                    onAiPressed = { at, shortSide ->
+                        // **按下就抓图**。等抬手（onClick）再抓，截图往往赶不上新窗口的第一帧，
+                        // 那一帧里 AI 页是露着的 —— 用户看到的就是"闪一下"。
+                        val activity = context.findActivity()
+                        if (activity != null &&
+                            Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                            !SweepLaunch.isBusy() &&
+                            !SweepHandoff.hasFresh()
+                        ) {
+                            SweepCapture.capture(activity, at, shortSide / 2f, AppColor.isDark) { frame ->
+                                if (frame != null) SweepHandoff.put(frame)
+                            }
+                        }
                     }
                 )
             }
@@ -288,7 +351,10 @@ private fun NavOverlay(
     state: AppNavState,
     backdrop: LayerBackdrop,
     onCreatePost: () -> Unit,
-    onOpenAi: () -> Unit
+    /** (按钮中心在窗口里的坐标, 按钮短边 px)：环形波的波源要用 */
+    onOpenAi: (Offset, Float) -> Unit,
+    /** 手指按下（还没抬手）：在这里先把图抓了 */
+    onAiPressed: (Offset, Float) -> Unit
 ) {
     Box(
         Modifier
@@ -310,7 +376,8 @@ private fun NavOverlay(
                 icon = Icons.Rounded.AutoAwesome,
                 label = "AI 修图",
                 accented = true,
-                onClick = onOpenAi
+                onClick = onOpenAi,
+                onPressed = onAiPressed
             )
             GlassTabCapsule(
                 state = state,
@@ -321,7 +388,7 @@ private fun NavOverlay(
                 backdrop = backdrop,
                 icon = Icons.Rounded.Add,
                 label = "添加作品",
-                onClick = onCreatePost
+                onClick = { _, _ -> onCreatePost() }
             )
         }
     }
@@ -338,9 +405,15 @@ private fun GlassRoundButton(
     icon: ImageVector,
     label: String,
     accented: Boolean = false,
-    onClick: () -> Unit
+    /** 把按钮中心（窗口坐标）和短边一起交出去，AI 转场要用它们当波源 */
+    onClick: (Offset, Float) -> Unit,
+    /** 手指按下时先回调一次（抢在抬手之前抓图），不消费手势，点击照常 */
+    onPressed: (Offset, Float) -> Unit = { _, _ -> }
 ) {
     val dark = AppColor.isDark
+    // 窗口坐标：PixelCopy 抓到的是整窗，两者必须同一个坐标系
+    var center by remember { mutableStateOf(Offset.Zero) }
+    var shortSide by remember { mutableStateOf(0f) }
     LiquidGlassSurface(
         backdrop = backdrop,
         shape = CircleShape,
@@ -351,11 +424,26 @@ private fun GlassRoundButton(
         blurRadius = 2.dp,
         shadowElevation = 5.dp,
         isDark = dark,
-        onClick = onClick,
+        onClick = { onClick(center, shortSide) },
         onClickLabel = label,
         modifier = Modifier
             .minimumInteractiveComponentSize()
             .size(NavBarHeight)
+            .onGloballyPositioned { coords ->
+                val bounds = coords.boundsInWindow()
+                center = bounds.center
+                shortSide = min(bounds.width, bounds.height)
+            }
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        awaitFirstDown(requireUnconsumed = false)
+                        onPressed(center, shortSide)
+                        // 抬起 / 取消之前不再触发
+                        while (awaitPointerEvent().changes.any { it.pressed }) Unit
+                    }
+                }
+            }
     ) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Icon(

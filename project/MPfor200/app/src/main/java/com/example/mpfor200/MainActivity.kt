@@ -81,6 +81,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        // 从 AI 页回来：放开转场闸门，并回收没人消费掉的快照
+        com.example.mpfor200.ui.glass.sweep.SweepLaunch.release()
+        com.example.mpfor200.ui.glass.sweep.SweepHandoff.clear()
         if (needRefresh && UserManager.isLoggedIn) {
             needRefresh = false
             lifecycleScope.launch(Dispatchers.IO) {

@@ -126,7 +126,7 @@ private val NegativeSpaceTypography = Typography(
 )
 
 /** 由语义色板推导 Material 3 ColorScheme —— 保证 MD3 组件与自定义玻璃表面同源。 */
-private fun AppPalette.toColorScheme(dark: Boolean) = if (dark) {
+internal fun AppPalette.toColorScheme(dark: Boolean) = if (dark) {
     darkColorScheme(
         primary = accent,
         onPrimary = accentOn,
@@ -192,10 +192,15 @@ private fun AppPalette.toColorScheme(dark: Boolean) = if (dark) {
 fun NegativeSpaceTheme(
     /** 显式指定时优先；传 null 则走 [ThemeRuntime]（默认浅色，可切深色/跟随系统）。 */
     theme: AppTheme? = null,
+    /**
+     * 整套配色覆盖。AI 页每次进来会生成一套随机配色传进来，
+     * 页面、波浪、余晖都从这一套取 —— 所以它们永远同源。
+     */
+    palette: AppPalette? = null,
     content: @Composable () -> Unit
 ) {
     val mode = ThemeRuntime.mode
-    val dark = when (theme) {
+    val autoDark = when (theme) {
         AppTheme.BLACK -> true
         AppTheme.WHITE -> false
         null -> when (mode) {
@@ -204,12 +209,13 @@ fun NegativeSpaceTheme(
             else -> isSystemInDarkTheme()
         }
     }
-    val palette = if (dark) DarkPalette else LightPalette
+    val resolved = palette ?: if (autoDark) DarkPalette else LightPalette
+    val dark = resolved.isDark
 
     // 令牌层在进入 content 前写入语义色板。
     // 直接赋值（而非 SideEffect）：SideEffect 在组合结束后才执行，
     // 会导致首帧仍读到上一套色板。该赋值幂等且无副作用，可在组合期安全执行。
-    AppColor.palette = palette
+    AppColor.palette = resolved
 
     // 状态栏图标跟随主题明暗，避免深色背景上出现白字看不见
     val view = LocalView.current
@@ -224,7 +230,7 @@ fun NegativeSpaceTheme(
     }
 
     MaterialTheme(
-        colorScheme = palette.toColorScheme(dark),
+        colorScheme = resolved.toColorScheme(dark),
         typography = NegativeSpaceTypography,
         shapes = AppShapes,
         content = content

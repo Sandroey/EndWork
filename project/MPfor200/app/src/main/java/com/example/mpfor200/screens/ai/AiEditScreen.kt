@@ -7,7 +7,14 @@ import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -23,6 +30,9 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
@@ -41,11 +51,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material3.CircularProgressIndicator
@@ -62,12 +74,25 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
+import com.example.mpfor200.ui.glass.LiquidGlassSurface
+import com.kyant.backdrop.backdrops.LayerBackdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import com.kyant.backdrop.catalog.components.LiquidBottomTab
+import com.kyant.backdrop.catalog.components.LiquidBottomTabs
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -85,6 +110,8 @@ import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.Motion
 import com.example.mpfor200.ui.theme.Radius
 import com.example.mpfor200.ui.theme.Space
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -161,6 +188,7 @@ fun AiEditScreen(
     var currentUrl by remember { mutableStateOf("") }
     var turns by remember { mutableStateOf(listOf<AiTurn>()) }
     var input by remember { mutableStateOf("") }
+    var mode by remember { mutableStateOf(AiMode.Chat) }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var needLogin by remember { mutableStateOf(!UserManager.isLoggedIn) }
@@ -328,25 +356,88 @@ fun AiEditScreen(
         }
     }
 
-    Column(
+    // 顶栏和输入坞要"真的"磨砂掉下面的内容：把列表录进 LayerBackdrop，两条玻璃直接采样它。
+    // 这是 Gemini 那种质感的来源 —— 不是加一层半透明白，而是真的把后面的东西糊掉。
+    val aiBackdrop = rememberLayerBackdrop()
+
+    Box(
         Modifier
             .fillMaxSize()
             .background(AppColor.background)
     ) {
-        AiTopBar(
-            onBack = onBack,
-            canReset = hasImage || turns.isNotEmpty(),
-            onReset = { resetAll() }
-        )
-
-        LazyColumn(
-            state = listState,
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            contentPadding = PaddingValues(start = Space.l, end = Space.l, top = Space.s, bottom = Space.l),
-            verticalArrangement = Arrangement.spacedBy(Space.m)
+        // 关键：**渐变底色和列表一起**录进 backdrop。
+        // 只录列表的话，底部栏采样到的是一片空白，玻璃就"透不到颜色"了。
+        Box(
+            Modifier
+                .fillMaxSize()
+                .layerBackdrop(aiBackdrop)
         ) {
+            // 会一直动的背景：竖向渐变打底 + 两团色雾缓慢漂移
+            val bgPhase by rememberInfiniteTransition(label = "ai_bg").animateFloat(
+                initialValue = 0f,
+                targetValue = 1f,
+                animationSpec = infiniteRepeatable(
+                    animation = tween(14000, easing = LinearEasing),
+                    repeatMode = RepeatMode.Restart
+                ),
+                label = "bg_phase"
+            )
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            0f to AppColor.background,
+                            0.45f to AppColor.background,
+                            1f to AppColor.accent.copy(alpha = if (AppColor.isDark) 0.38f else 0.26f)
+                        )
+                    )
+                    .drawBehind {
+                        val a = bgPhase * 6.2831853f
+                        val radius = size.minDimension * 0.9f
+                        val c1 = Offset(
+                            x = size.width * (0.30f + 0.22f * cos(a)),
+                            y = size.height * (0.64f + 0.16f * sin(a))
+                        )
+                        drawRect(
+                            Brush.radialGradient(
+                                colors = listOf(
+                                    AppColor.accent.copy(alpha = if (AppColor.isDark) 0.30f else 0.18f),
+                                    Color.Transparent
+                                ),
+                                center = c1,
+                                radius = radius
+                            )
+                        )
+                        val c2 = Offset(
+                            x = size.width * (0.72f - 0.20f * cos(a)),
+                            y = size.height * (0.32f - 0.14f * sin(a))
+                        )
+                        drawRect(
+                            Brush.radialGradient(
+                                colors = listOf(
+                                    AppColor.accentGlow.copy(alpha = if (AppColor.isDark) 0.22f else 0.14f),
+                                    Color.Transparent
+                                ),
+                                center = c2,
+                                radius = radius * 0.85f
+                            )
+                        )
+                    }
+            )
+
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(
+                    start = Space.l,
+                    end = Space.l,
+                    // 顶栏和输入坞是浮在内容上的，内容要自己让出位置
+                    top = 116.dp,
+                    bottom = 188.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(Space.m)
+            ) {
             if (turns.isEmpty() && !busy) {
                 item { AiEmptyHero(hasImage = hasImage) }
             }
@@ -369,7 +460,7 @@ fun AiEditScreen(
                 }
             }
 
-            items(turns) { turn ->
+            items(if (mode == AiMode.Chat) turns else turns.filter { it.plan != null }) { turn ->
                 TurnUserBubble(turn.instruction)
                 TurnAiCard(turn, onOpenImage = { url ->
                     ctx.startActivity(FeedPhotoViewerActivity.intent(ctx, listOf(url), 0))
@@ -380,21 +471,26 @@ fun AiEditScreen(
                 item { AiBusyCard(status.ifBlank { "正在处理…" }) }
             }
         }
+        }
+
+        AiTopBar(
+            onBack = onBack,
+            onReset = { resetAll() },
+            canReset = hasImage || turns.isNotEmpty(),
+            modifier = Modifier.align(Alignment.TopCenter)
+        )
 
         AiInputDock(
+            backdrop = aiBackdrop,
+            modifier = Modifier.align(Alignment.BottomCenter),
+            mode = mode,
+            onModeChange = { mode = it },
+            onVoice = { toast(ctx, "语音输入还没接入") },
             value = input,
             onValueChange = { input = it },
             busy = busy,
             needLogin = needLogin,
             pickedModel = pickedUri?.toString(),
-            suggestions = if (hasImage) CONTINUE_SUGGESTIONS else START_SUGGESTIONS,
-            onSuggestion = { label ->
-                if (label == "恢复原图") {
-                    if (uploadedUrl.isNotBlank()) currentUrl = uploadedUrl
-                } else {
-                    input = label
-                }
-            },
             onPickImage = { picker.launch(PhotoPickerActivity.intent(ctx, maxCount = 1)) },
             onClearImage = {
                 resetAll()
@@ -412,20 +508,24 @@ fun AiEditScreen(
 @Composable
 private fun AiTopBar(
     onBack: () -> Unit,
+    onReset: () -> Unit,
     canReset: Boolean,
-    onReset: () -> Unit
+    modifier: Modifier = Modifier
 ) {
+    // 严格照 Gemini：左返回圆片 · 标题+灰色模型名 · 右用户头像；整条不铺底，浮在内容上
     Row(
-        Modifier
+        modifier
             .fillMaxWidth()
             .statusBarsPadding()
-            .padding(horizontal = Space.s, vertical = Space.s),
+            .padding(horizontal = Space.l, vertical = Space.s),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
             Modifier
-                .size(44.dp)
+                .size(42.dp)
                 .clip(CircleShape)
+                .background(if (AppColor.isDark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.92f))
+                .border(0.7.dp, AppColor.stroke.copy(alpha = 0.6f), CircleShape)
                 .clickable(onClick = onBack),
             contentAlignment = Alignment.Center
         ) {
@@ -433,40 +533,30 @@ private fun AiTopBar(
                 Icons.AutoMirrored.Rounded.ArrowBack,
                 contentDescription = "返回",
                 tint = AppColor.textPrimary,
-                modifier = Modifier.size(22.dp)
+                modifier = Modifier.size(20.dp)
             )
         }
-        Spacer(Modifier.width(Space.s))
-        Column(Modifier.weight(1f)) {
+
+        Spacer(Modifier.width(Space.m))
+
+        Spacer(Modifier.weight(1f))
+
+        // 头像：取用户名首字母；点一下等于"重新开始"（原来的按钮藏在这里）
+        Box(
+            Modifier
+                .size(38.dp)
+                .clip(CircleShape)
+                .background(AppColor.accent)
+                .clickable(enabled = canReset, onClick = onReset),
+            contentAlignment = Alignment.Center
+        ) {
+            val who = UserManager.username.ifBlank { "S" }
             Text(
-                text = "AI 修图",
-                color = AppColor.textPrimary,
-                fontSize = 19.sp,
+                text = who.take(1).uppercase(),
+                color = AppColor.accentOn,
+                fontSize = 16.sp,
                 fontWeight = FontWeight.SemiBold
             )
-            Text(
-                text = "一句话改照片 · 只改内容和色调",
-                color = AppColor.textMuted,
-                fontSize = FontSize.caption
-            )
-        }
-        if (canReset) {
-            Row(
-                Modifier
-                    .clip(RoundedCornerShape(percent = 50))
-                    .clickable(onClick = onReset)
-                    .padding(horizontal = Space.m, vertical = Space.xs),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    Icons.Rounded.RestartAlt,
-                    contentDescription = null,
-                    tint = AppColor.textSecondary,
-                    modifier = Modifier.size(16.dp)
-                )
-                Spacer(Modifier.width(Space.xs))
-                Text("重新开始", color = AppColor.textSecondary, fontSize = FontSize.caption)
-            }
         }
     }
 }
@@ -477,47 +567,28 @@ private fun AiTopBar(
 
 @Composable
 private fun AiEmptyHero(hasImage: Boolean) {
-    Surface(
-        color = AppColor.backgroundElevated,
-        shape = RoundedCornerShape(Radius.hero),
-        modifier = Modifier.fillMaxWidth()
+    // 严格照参考图：正中一颗星、下面一句大字，别的什么都没有
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(top = 96.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Column(Modifier.padding(Space.xl)) {
-            Box(
-                Modifier
-                    .size(44.dp)
-                    .clip(CircleShape)
-                    .background(AppColor.accentSoft),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    Icons.Rounded.AutoAwesome,
-                    contentDescription = null,
-                    tint = AppColor.accent,
-                    modifier = Modifier.size(22.dp)
-                )
-            }
-            Spacer(Modifier.height(Space.l))
-            Text(
-                text = if (hasImage) "说说想怎么改这张照片" else "用一句话修一张照片",
-                color = AppColor.textPrimary,
-                fontSize = 22.sp,
-                lineHeight = 30.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(Modifier.height(Space.s))
-            Text(
-                text = "选一张照片，然后直接说想怎么改：调色、擦掉杂物、加元素、给某个东西换颜色。",
-                color = AppColor.textSecondary,
-                fontSize = FontSize.body,
-                lineHeight = 22.sp
-            )
-            Spacer(Modifier.height(Space.l))
-            CapabilityRow("调色", "胶片、青橙、通透、暖调…（本地确定性处理，不生成新内容）")
-            CapabilityRow("擦除", "去掉画面里的路人、杂物")
-            CapabilityRow("添加 / 换色", "加一朵云、把屋顶换成蓝色")
-            CapabilityRow("不改画风", "卡通、插画、油画这类会被直接拒绝")
-        }
+        Icon(
+            Icons.Rounded.AutoAwesome,
+            contentDescription = null,
+            tint = AppColor.accent,
+            modifier = Modifier.size(60.dp)
+        )
+        Spacer(Modifier.height(Space.xxl))
+        Text(
+            text = if (hasImage) "这张照片，想怎么改？" else "尽管吩咐，剩下的交给我",
+            color = AppColor.textPrimary,
+            fontSize = 30.sp,
+            lineHeight = 40.sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center
+        )
     }
 }
 
@@ -532,9 +603,9 @@ private fun CapabilityRow(title: String, desc: String) {
         Box(
             Modifier
                 .padding(top = 6.dp)
-                .size(5.dp)
+                .size(6.dp)
                 .clip(CircleShape)
-                .background(AppColor.accent)
+                .border(1.1.dp, AppColor.accent.copy(alpha = 0.75f), CircleShape)
         )
         Spacer(Modifier.width(Space.s))
         Column {
@@ -645,19 +716,23 @@ private fun AiSourceCard(
 
 @Composable
 private fun TurnUserBubble(text: String) {
+    // Gemini：右侧对齐的浅灰气泡，全圆角，文字右对齐，最大宽度约 3/4
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Box(
             Modifier
-                .widthIn(max = 280.dp)
-                .clip(RoundedCornerShape(Radius.l))
-                .background(AppColor.accentSoft)
-                .padding(horizontal = Space.m, vertical = Space.s)
+                .widthIn(max = 300.dp)
+                .clip(RoundedCornerShape(26.dp))
+                .background(
+                    if (AppColor.isDark) Color.White.copy(alpha = 0.10f)
+                    else Color(0xFFF0F1F3)
+                )
+                .padding(horizontal = 18.dp, vertical = 13.dp)
         ) {
             Text(
                 text = text,
                 color = AppColor.textPrimary,
-                fontSize = FontSize.body,
-                lineHeight = 20.sp
+                fontSize = 15.sp,
+                lineHeight = 23.sp
             )
         }
     }
@@ -671,11 +746,11 @@ private fun TurnAiCard(turn: AiTurn, onOpenImage: (String) -> Unit) {
         else -> AppColor.accent
     }
     Surface(
-        color = AppColor.backgroundElevated,
-        shape = RoundedCornerShape(Radius.xl),
+        color = Color.Transparent,
+        shape = RoundedCornerShape(0.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column(Modifier.padding(Space.l)) {
+        Column(Modifier.padding(vertical = Space.xs)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Row(
                     Modifier
@@ -712,9 +787,9 @@ private fun TurnAiCard(turn: AiTurn, onOpenImage: (String) -> Unit) {
             Text(
                 text = turn.reply,
                 color = AppColor.textPrimary,
-                fontSize = FontSize.bodyLarge,
-                lineHeight = 23.sp,
-                fontWeight = FontWeight.Medium
+                fontSize = 16.sp,
+                lineHeight = 27.sp,
+                fontWeight = FontWeight.Normal
             )
 
             val plan = turn.plan
@@ -740,13 +815,28 @@ private fun TurnAiCard(turn: AiTurn, onOpenImage: (String) -> Unit) {
 
             if (turn.notes.isNotEmpty()) {
                 Spacer(Modifier.height(Space.s))
+                // Gemini 的 ○ 悬挂缩进：圆点是空心的，正文和上面一行左对齐
                 turn.notes.forEach { note ->
-                    Text(
-                        text = "· $note",
-                        color = AppColor.textMuted,
-                        fontSize = FontSize.caption,
-                        lineHeight = 17.sp
-                    )
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 4.dp)
+                    ) {
+                        Box(
+                            Modifier
+                                .padding(top = 8.dp)
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .border(1.1.dp, AppColor.textMuted.copy(alpha = 0.7f), CircleShape)
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Text(
+                            text = note,
+                            color = AppColor.textSecondary,
+                            fontSize = 14.sp,
+                            lineHeight = 23.sp
+                        )
+                    }
                 }
             }
         }
@@ -827,53 +917,97 @@ private fun AiBusyCard(status: String) {
 // 底部输入坞（Gemini 那种"一个圆角输入条 + 建议"）
 // ============================================================
 
+/** 底部「聊天 / 任务」两个视图 */
+internal enum class AiMode { Chat, Task }
+
+@Composable
+private fun ModeSwitch(
+    backdrop: LayerBackdrop,
+    mode: AiMode,
+    onChange: (AiMode) -> Unit
+) {
+    // 直接用底部导航那颗组件（LiquidBottomTabs）：胶囊容器 + 会折射的玻璃药丸 + 拖动/按压
+    LiquidBottomTabs(
+        selectedTabIndex = { if (mode == AiMode.Chat) 0 else 1 },
+        onTabSelected = { onChange(if (it == 0) AiMode.Chat else AiMode.Task) },
+        backdrop = backdrop,
+        tabsCount = 2,
+        isDark = AppColor.isDark,
+        // 按下时药丸内的内容会被这个颜色着色；用文字色，字就还是字
+        accentColor = AppColor.textPrimary,
+        containerColor = if (AppColor.isDark) {
+            Color(0xFF16191E).copy(alpha = 0.50f)
+        } else {
+            Color(0xFFFFFCF9).copy(alpha = 0.43f)
+        },
+        barHeight = 44.dp,
+        contentPadding = 5.dp,
+        edgeInset = 4.dp,
+        // 文字会被透镜"复制"一份，位移参数越小重影越轻
+        lensDepth = 4.dp,
+        lensAmount = 6.dp,
+        blurRadius = 3.dp,
+        pillColor = if (AppColor.isDark) {
+            Color.White.copy(alpha = 0.16f)
+        } else {
+            Color.White.copy(alpha = 0.22f)
+        },
+        modifier = Modifier.width(180.dp)
+    ) {
+        ModeTab("聊天", mode == AiMode.Chat) { onChange(AiMode.Chat) }
+        ModeTab("任务", mode == AiMode.Task) { onChange(AiMode.Task) }
+    }
+}
+
+@Composable
+private fun RowScope.ModeTab(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    LiquidBottomTab(
+        onClick = onClick,
+        modifier = Modifier.semantics { this.selected = selected }
+    ) {
+        Text(
+            text = label,
+            color = if (selected) AppColor.textPrimary else AppColor.textSecondary,
+            fontSize = 15.sp,
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal
+        )
+    }
+}
+
 @Composable
 private fun AiInputDock(
+    backdrop: LayerBackdrop,
     value: String,
     onValueChange: (String) -> Unit,
     busy: Boolean,
     needLogin: Boolean,
     pickedModel: String?,
-    suggestions: List<String>,
-    onSuggestion: (String) -> Unit,
+    mode: AiMode,
+    onModeChange: (AiMode) -> Unit,
     onPickImage: () -> Unit,
     onClearImage: () -> Unit,
     onSend: () -> Unit,
-    onLogin: () -> Unit
+    onLogin: () -> Unit,
+    onVoice: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    Surface(
-        color = AppColor.backgroundElevated,
-        shape = RoundedCornerShape(topStart = Radius.hero, topEnd = Radius.hero),
-        shadowElevation = 8.dp,
-        modifier = Modifier.fillMaxWidth()
+    // 底部：聊天/任务 分段 + 一颗大胶囊（严格照 Gemini 图二）
+    Column(
+        modifier
+            .fillMaxWidth()
+            .padding(horizontal = Space.xxl, vertical = Space.s)
+            .navigationBarsPadding()
+            .imePadding(),
+        horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .imePadding()
-                .padding(horizontal = Space.l, vertical = Space.m)
-        ) {
             if (!needLogin) {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-                    items(suggestions) { label ->
-                        Row(
-                            Modifier
-                                .clip(RoundedCornerShape(percent = 50))
-                                .background(AppColor.surface)
-                                .border(0.8.dp, AppColor.stroke, RoundedCornerShape(percent = 50))
-                                .clickable(enabled = !busy) { onSuggestion(label) }
-                                .padding(horizontal = Space.m, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = label,
-                                color = AppColor.textSecondary,
-                                fontSize = FontSize.caption
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(Space.s))
+                // 聊天 / 任务：药丸玻璃开关，滑块是另一颗小玻璃，弹簧滑过去
+                ModeSwitch(backdrop = backdrop, mode = mode, onChange = onModeChange)
+                Spacer(Modifier.height(Space.m))
             }
 
             if (needLogin) {
@@ -905,29 +1039,40 @@ private fun AiInputDock(
                 return@Column
             }
 
+            // 输入胶囊：真玻璃。图三那种"半透、带一点点蓝、边缘有一道亮线"的感觉就是它
+            LiquidGlassSurface(
+                backdrop = backdrop,
+                shape = RoundedCornerShape(percent = 50),
+                tint = Color.White.copy(alpha = if (AppColor.isDark) 0.12f else 0.22f),
+                pressScale = 1f,
+                lensRefraction = 6.dp,
+                lensAmount = 12.dp,
+                blurRadius = 14.dp,
+                shadowElevation = 0.dp,
+                isDark = AppColor.isDark,
+                modifier = Modifier.fillMaxWidth()
+            ) {
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(Radius.hero))
-                    .background(AppColor.surface)
-                    .border(0.8.dp, AppColor.stroke, RoundedCornerShape(Radius.hero))
-                    .padding(start = Space.xs, end = Space.xs, top = Space.xs, bottom = Space.xs),
+                    .heightIn(min = 64.dp)
+                    .padding(start = Space.l, end = Space.m),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 // 左侧：选图 / 已选缩略图
                 if (pickedModel == null) {
                     Box(
                         Modifier
-                            .size(40.dp)
+                            .size(44.dp)
                             .clip(CircleShape)
                             .clickable(enabled = !busy, onClick = onPickImage),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
-                            Icons.Rounded.AddPhotoAlternate,
+                            Icons.Rounded.Add,
                             contentDescription = "选择照片",
-                            tint = AppColor.textSecondary,
-                            modifier = Modifier.size(20.dp)
+                            tint = AppColor.textPrimary,
+                            modifier = Modifier.size(30.dp)
                         )
                     }
                 } else {
@@ -959,12 +1104,17 @@ private fun AiInputDock(
                     }
                 }
 
-                Box(Modifier.weight(1f).padding(horizontal = Space.s)) {
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .padding(horizontal = Space.s),
+                    contentAlignment = Alignment.CenterStart
+                ) {
                     if (value.isEmpty()) {
                         Text(
                             text = "描述你想怎么改…",
                             color = AppColor.textDisabled,
-                            fontSize = FontSize.body
+                            fontSize = 17.sp
                         )
                     }
                     BasicTextField(
@@ -972,64 +1122,43 @@ private fun AiInputDock(
                         onValueChange = { if (it.length <= 300) onValueChange(it) },
                         textStyle = TextStyle(
                             color = AppColor.textPrimary,
-                            fontSize = FontSize.body
+                            fontSize = 17.sp,
+                            lineHeight = 23.sp
                         ),
                         cursorBrush = androidx.compose.ui.graphics.SolidColor(AppColor.accent),
                         maxLines = 4,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(min = 40.dp)
-                            .padding(vertical = 10.dp)
+                        modifier = Modifier.fillMaxWidth()
                     )
                 }
 
                 val enabled = value.isNotBlank() && !busy
-                val alpha by animateFloatAsState(if (enabled) 1f else 0.35f, label = "send_alpha")
+                val alpha by animateFloatAsState(if (enabled) 1f else 0.30f, label = "send_alpha")
+                // 纯图标发送：没有圆底，只留箭头本身
                 Box(
                     Modifier
-                        .size(40.dp)
+                        .size(48.dp)
                         .clip(CircleShape)
-                        .background(AppColor.accent.copy(alpha = alpha))
                         .clickable(enabled = enabled, onClick = onSend),
                     contentAlignment = Alignment.Center
                 ) {
                     if (busy) {
                         CircularProgressIndicator(
-                            color = AppColor.accentOn,
+                            color = AppColor.accent,
                             strokeWidth = 2.dp,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(20.dp)
                         )
                     } else {
                         Icon(
                             Icons.Rounded.Send,
                             contentDescription = "发送",
-                            tint = AppColor.accentOn,
-                            modifier = Modifier.size(18.dp)
+                            tint = AppColor.accent.copy(alpha = alpha),
+                            modifier = Modifier.size(28.dp)
                         )
                     }
                 }
             }
-
-            Spacer(Modifier.height(Space.xs))
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    Icons.Rounded.Delete,
-                    contentDescription = null,
-                    tint = AppColor.textDisabled,
-                    modifier = Modifier.size(11.dp)
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = "只改内容和色调，改画风的请求会被拒绝",
-                    color = AppColor.textDisabled,
-                    fontSize = FontSize.micro
-                )
             }
         }
-    }
 }
 
 private fun providerLabel(raw: String): String = when {
