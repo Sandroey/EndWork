@@ -26,6 +26,7 @@ object PostInteractions {
         val liked: Boolean? = null,
         val likeCount: Int? = null,
         val favorited: Boolean? = null,
+        val favoriteCount: Int? = null,
         val commentCount: Int? = null
     )
 
@@ -43,8 +44,8 @@ object PostInteractions {
     fun likeChanged(postId: Long, liked: Boolean, likeCount: Int) =
         publish(Delta(postId = postId, liked = liked, likeCount = likeCount))
 
-    fun favoriteChanged(postId: Long, favorited: Boolean) =
-        publish(Delta(postId = postId, favorited = favorited))
+    fun favoriteChanged(postId: Long, favorited: Boolean, favoriteCount: Int) =
+        publish(Delta(postId = postId, favorited = favorited, favoriteCount = favoriteCount))
 
     fun commentAdded(postId: Long, commentCount: Int) =
         publish(Delta(postId = postId, commentCount = commentCount))

@@ -28,6 +28,7 @@ object UserManager {
     var phone by mutableStateOf("")
     var location by mutableStateOf("")
     var accountId by mutableStateOf("")
+    var avatarUrl by mutableStateOf("")
     var token by mutableStateOf("")
     var userId by mutableStateOf(0L)
 
@@ -42,6 +43,7 @@ object UserManager {
             phone = p.getString("phone", "") ?: ""
             location = p.getString("location", "") ?: ""
             accountId = p.getString("account_id", "") ?: ""
+            avatarUrl = p.getString("avatar_url", "") ?: ""
             userId = p.getLong("user_id", 0)
         }
     }
@@ -56,6 +58,7 @@ object UserManager {
             .putString("phone", phone)
             .putString("location", location)
             .putString("account_id", accountId)
+            .putString("avatar_url", avatarUrl)
             .putLong("user_id", userId)
             .apply()
     }
@@ -70,6 +73,7 @@ object UserManager {
             phone = user.phone
             location = user.location
             accountId = user.account_id
+            avatarUrl = user.avatar_url
             userId = user.id
         } catch (_: Exception) {}
     }
@@ -85,6 +89,7 @@ object UserManager {
             phone = res.user.phone
             location = res.user.location
             accountId = res.user.account_id
+            avatarUrl = res.user.avatar_url
             isLoggedIn = true
             saveLocal(ctx)
             Result.success("登录成功")
@@ -104,6 +109,7 @@ object UserManager {
             phone = res.user.phone
             location = res.user.location
             accountId = res.user.account_id
+            avatarUrl = res.user.avatar_url
             isLoggedIn = true
             saveLocal(ctx)
             Result.success("注册成功")
@@ -149,6 +155,7 @@ object UserManager {
         phone = ""
         location = ""
         accountId = ""
+        avatarUrl = ""
         userId = 0
     }
 }

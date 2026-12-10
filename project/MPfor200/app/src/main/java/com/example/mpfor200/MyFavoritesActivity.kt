@@ -194,7 +194,7 @@ private fun FavoritesScreen(onBack: () -> Unit) {
         result.onSuccess { res ->
             // 服务端可能因为并发把它又翻回"已收藏"，以接口返回为准
             if (!res.favorited) {
-                PostInteractions.favoriteChanged(post.id, false)
+                PostInteractions.favoriteChanged(post.id, false, res.favorite_count)
                 FavoriteManager.update(post.id, false)
                 favorites = favorites.filterNot { it.id == post.id }
                 totalCount = (totalCount - 1).coerceAtLeast(0)

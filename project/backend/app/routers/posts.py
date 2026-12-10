@@ -34,9 +34,10 @@ from app.schemas import (
     ReviewRequest,
     ReviewResponse,
 )
-from app.services.post_service import MAX_IMAGES, count_likes, post_query, to_items
+from app.services.post_service import MAX_IMAGES, count_favorites, count_likes, post_query, to_items
 from app.config import REVIEW_TOKEN
 from app.services.images import remove_stored
+from app.services.places import CITY_BY_NAME, normalize_city_name, resolve_post_city
 from app.services.review import apply_review, manual_review
 
 router = APIRouter(prefix="/api/posts", tags=["posts"])
@@ -85,52 +86,133 @@ def _like_pattern(term: str) -> str:
     return f"%{escaped}%"
 
 
+def _post_text_contains(post: Post, term_low: str) -> bool:
+    fields = (
+        post.description or "",
+        post.ai_caption or "",
+        post.location_name or "",
+        post.style or "",
+        post.author.username if post.author else "",
+    )
+    return any(term_low in f.lower() for f in fields)
+
+
 @router.get("/search", response_model=list[PostItem])
 def search_posts(
     response: Response,
     q: str = Query("", max_length=100),
+    city: str = Query("", max_length=50),
     page: int = Query(1, ge=1),
     limit: int = Query(20, ge=1, le=50),
     user: User | None = Depends(get_optional_user),
     db: Session = Depends(get_db),
 ):
-    """关键词搜索作品（支持分页与多词 AND）。
+    """关键词搜索作品（支持分页、多词 AND 与城市优先匹配）。
 
-    · 多个关键词用空格分隔：每个词都要在描述 / AI 文案 / 地点 / 风格 / 作者名里命中；
-    · 返回头 X-Total-Count / X-Has-More，客户端用来显示"共 N 条"与判断是否有下一页；
-    · 按发布时间倒序，同时间按 id 倒序，保证翻页顺序稳定。
+    · city 非空时：精准按归属城市过滤（例如点选"南京市"只看南京的作品，
+      不会把"泰州市...南京师范大学泰州学院"混进来）；
+    · 多个关键词用空格分隔：每个词都要在描述 / AI 文案 / 地点 / 风格 / 作者名 / 归属城市里命中；
+    · 若关键词命中城市名（如"南京""泰州"），归属该城市的作品排在前面，
+      其余仅字面包含该词的作品排在后面；
+    · 返回头 X-Total-Count / X-Has-More，客户端用来显示"共 N 条"与判断是否有下一页。
     """
     keyword = q.strip()
-    if not keyword:
+    city_filter = city.strip()
+    if not keyword and not city_filter:
         response.headers["X-Total-Count"] = "0"
         response.headers["X-Has-More"] = "false"
         return []
 
-    terms = [t for t in re.split(r"\s+", keyword) if t][:5]
-    conditions = []
-    for term in terms:
-        pattern = _like_pattern(term)
-        conditions.append(
-            or_(
-                Post.description.like(pattern, escape="\\"),
-                Post.ai_caption.like(pattern, escape="\\"),
-                Post.location_name.like(pattern, escape="\\"),
-                Post.style.like(pattern, escape="\\"),
-                Post.author.has(User.username.like(pattern, escape="\\")),
-            )
-        )
+    # 1) 显式按城市过滤（点选"地点"页的城市项）
+    if city_filter:
+        target_city = normalize_city_name(city_filter) or city_filter
+        extra_terms: list[str] = []
+        if keyword and keyword != city_filter and normalize_city_name(keyword) != target_city:
+            extra_terms = [t for t in re.split(r"\s+", keyword) if t][:5]
 
-    query = post_query(db).filter(*conditions)
-    total = query.count()
-    posts = (
-        query.order_by(Post.created_at.desc(), Post.id.desc())
-        .offset((page - 1) * limit)
-        .limit(limit)
-        .all()
-    )
+        query = post_query(db)
+        for term in extra_terms:
+            pattern = _like_pattern(term)
+            query = query.filter(
+                or_(
+                    Post.description.like(pattern, escape="\\"),
+                    Post.ai_caption.like(pattern, escape="\\"),
+                    Post.location_name.like(pattern, escape="\\"),
+                    Post.style.like(pattern, escape="\\"),
+                    Post.author.has(User.username.like(pattern, escape="\\")),
+                )
+            )
+        candidates = query.order_by(Post.created_at.desc(), Post.id.desc()).all()
+        if target_city in CITY_BY_NAME:
+            matched = [
+                p for p in candidates
+                if resolve_post_city(p.location_name, p.latitude, p.longitude) == target_city
+            ]
+        else:
+            tc_low = target_city.lower()
+            matched = [p for p in candidates if tc_low in (p.location_name or "").lower()]
+
+        total = len(matched)
+        page_posts = matched[(page - 1) * limit : page * limit]
+        response.headers["X-Total-Count"] = str(total)
+        response.headers["X-Has-More"] = "true" if page * limit < total else "false"
+        return to_items(db, page_posts, user)
+
+    terms = [t for t in re.split(r"\s+", keyword) if t][:5]
+    term_cities = [normalize_city_name(t) for t in terms]
+
+    # 2) 不含城市词时走纯 SQL 快路径
+    if not any(term_cities):
+        conditions = []
+        for term in terms:
+            pattern = _like_pattern(term)
+            conditions.append(
+                or_(
+                    Post.description.like(pattern, escape="\\"),
+                    Post.ai_caption.like(pattern, escape="\\"),
+                    Post.location_name.like(pattern, escape="\\"),
+                    Post.style.like(pattern, escape="\\"),
+                    Post.author.has(User.username.like(pattern, escape="\\")),
+                )
+            )
+
+        query = post_query(db).filter(*conditions)
+        total = query.count()
+        posts = (
+            query.order_by(Post.created_at.desc(), Post.id.desc())
+            .offset((page - 1) * limit)
+            .limit(limit)
+            .all()
+        )
+        response.headers["X-Total-Count"] = str(total)
+        response.headers["X-Has-More"] = "true" if page * limit < total else "false"
+        return to_items(db, posts, user)
+
+    # 3) 含城市词时：归属该城市的作品优先，仅字面包含该词的作品排在后面
+    candidates = post_query(db).order_by(Post.created_at.desc(), Post.id.desc()).all()
+    scored: list[tuple[int, Post]] = []
+    for p in candidates:
+        p_city = resolve_post_city(p.location_name, p.latitude, p.longitude)
+        city_hits = 0
+        ok = True
+        for term, t_city in zip(terms, term_cities):
+            is_city_match = bool(t_city and p_city == t_city)
+            is_text_match = _post_text_contains(p, term.lower())
+            if not (is_city_match or is_text_match):
+                ok = False
+                break
+            if is_city_match:
+                city_hits += 1
+        if ok:
+            scored.append((city_hits, p))
+
+    # Timsort 稳定排序：归属城市命中数多的在前，同组保留时间倒序
+    scored.sort(key=lambda item: -item[0])
+    total = len(scored)
+    page_posts = [p for _, p in scored[(page - 1) * limit : page * limit]]
     response.headers["X-Total-Count"] = str(total)
     response.headers["X-Has-More"] = "true" if page * limit < total else "false"
-    return to_items(db, posts, user)
+    return to_items(db, page_posts, user)
 
 
 @router.get("/map", response_model=list[MapPostResponse])
@@ -455,14 +537,14 @@ def toggle_favorite(
     if existing:
         db.delete(existing)
         db.commit()
-        return FavoriteResponse(favorited=False)
+        return FavoriteResponse(favorited=False, favorite_count=count_favorites(db, post_id))
 
     db.add(Favorite(user_id=user.id, post_id=post_id))
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
-    return FavoriteResponse(favorited=True)
+    return FavoriteResponse(favorited=True, favorite_count=count_favorites(db, post_id))
 
 
 # ==================== 评论 ====================
@@ -481,6 +563,7 @@ def get_comments(post_id: int, db: Session = Depends(get_db)):
             id=c.id,
             user_id=c.user_id,
             username=c.author.username if c.author else "已注销用户",
+            avatar_url=(c.author.avatar_url or "") if c.author else "",
             content=c.content,
             created_at=c.created_at.strftime("%Y-%m-%d %H:%M:%S")
             if c.created_at
@@ -513,6 +596,7 @@ def post_comment(
         id=comment.id,
         user_id=user.id,
         username=user.username,
+        avatar_url=user.avatar_url or "",
         content=comment.content,
         created_at=comment.created_at.strftime("%Y-%m-%d %H:%M:%S")
         if comment.created_at

@@ -40,6 +40,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -288,13 +289,17 @@ fun PostCard(
                     bottom = if (flat) Space.xs else Space.s
                 ),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Space.l),
+            horizontalArrangement = Arrangement.spacedBy(Space.xs),
             content = actions
         )
     }
 }
 
-/** 操作行图标：图标 + 计数（count 为 null 或 0 时只画图标） */
+/**
+ * 操作行图标：固定槽宽 + 固定高度 + 等宽数字（tnum）。
+ * 计数在 0 / 1 / 10 间变化，或图标在空心/实心间切换时，
+ * 右侧图标与卡片高度都不会跟着左右/上下抖动。
+ */
 @Composable
 fun PostActionIcon(
     icon: ImageVector,
@@ -306,26 +311,36 @@ fun PostActionIcon(
 ) {
     Row(
         modifier = Modifier
+            .widthIn(min = if (count != null) 52.dp else 40.dp)
+            .height(26.dp)
             .clip(RoundedCornerShape(10.dp))
             .then(
                 if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick)
                 else Modifier
             )
-            .padding(vertical = Space.xxs, horizontal = 2.dp),
+            .padding(horizontal = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = description,
-            tint = tint,
-            modifier = Modifier.size(19.dp)
-        )
-        if (count != null && count > 0) {
+        Box(
+            modifier = Modifier.size(19.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = description,
+                tint = tint,
+                modifier = Modifier.size(19.dp)
+            )
+        }
+        if (count != null) {
             Spacer(Modifier.width(5.dp))
             Text(
-                text = formatCount(count),
+                text = if (count > 0) formatCount(count) else "",
                 color = AppColor.textMuted,
-                fontSize = FontSize.label
+                fontSize = FontSize.label,
+                style = TextStyle(fontFeatureSettings = "tnum"),
+                maxLines = 1,
+                softWrap = false
             )
         }
     }

@@ -39,6 +39,7 @@ class Counts:
 
     likes: dict[int, int] = field(default_factory=dict)
     comments: dict[int, int] = field(default_factory=dict)
+    favorites: dict[int, int] = field(default_factory=dict)
     liked: set[int] = field(default_factory=set)
     favorited: set[int] = field(default_factory=set)
     followed_authors: set[int] = field(default_factory=set)
@@ -81,6 +82,12 @@ def batch_counts(db: Session, posts: list[Post], viewer: User | None) -> Counts:
         db.query(Comment.post_id, func.count(Comment.id))
         .filter(Comment.post_id.in_(post_ids))
         .group_by(Comment.post_id)
+        .all()
+    )
+    result.favorites = dict(
+        db.query(Favorite.post_id, func.count(Favorite.id))
+        .filter(Favorite.post_id.in_(post_ids))
+        .group_by(Favorite.post_id)
         .all()
     )
 
@@ -143,6 +150,7 @@ def to_item(post: Post, counts: Counts) -> PostItem:
         sun_y=post.sun_y,
         like_count=counts.likes.get(post.id, 0),
         comment_count=counts.comments.get(post.id, 0),
+        favorite_count=counts.favorites.get(post.id, 0),
         liked=post.id in counts.liked,
         favorited=post.id in counts.favorited,
         followed=post.user_id in counts.followed_authors,
@@ -170,3 +178,7 @@ def to_items(db: Session, posts: list[Post], viewer: User | None) -> list[PostIt
 
 def count_likes(db: Session, post_id: int) -> int:
     return db.query(func.count(Like.id)).filter(Like.post_id == post_id).scalar() or 0
+
+
+def count_favorites(db: Session, post_id: int) -> int:
+    return db.query(func.count(Favorite.id)).filter(Favorite.post_id == post_id).scalar() or 0

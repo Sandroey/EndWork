@@ -173,6 +173,7 @@ class PostItem(BaseModel):
     sun_y: float = 0.3
     like_count: int = 0
     comment_count: int = 0
+    favorite_count: int = 0
     liked: bool = False
     favorited: bool = False
     followed: bool = False  # 当前登录用户是否已关注作者（旧版缺失，导致关注按钮永远显示"关注"）
@@ -206,6 +207,7 @@ class CommentItem(BaseModel):
     id: int = 0
     user_id: int = 0
     username: str = ""
+    avatar_url: str = ""
     content: str = ""
     created_at: str = ""
 
@@ -241,6 +243,7 @@ class LikeResponse(BaseModel):
 
 class FavoriteResponse(BaseModel):
     favorited: bool = False
+    favorite_count: int = 0
 
 
 class FollowResponse(BaseModel):
@@ -460,3 +463,7 @@ class SearchUserItem(BaseModel):
 class SearchPlaceItem(BaseModel):
     name: str = ""
     post_count: int = 0
+    # "city" = 城市聚合项（优先展示）；"place" = 包含关键词的具体地名
+    kind: str = "place"
+    city: str = ""
+    province: str = ""

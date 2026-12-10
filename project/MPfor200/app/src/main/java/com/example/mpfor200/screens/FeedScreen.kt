@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.LocationCity
 import androidx.compose.material.icons.rounded.MyLocation
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Refresh
@@ -216,6 +217,7 @@ private class FeedInteractionState(
             liked = change.liked ?: post.liked,
             like_count = change.likeCount ?: post.like_count,
             favorited = change.favorited ?: post.favorited,
+            favorite_count = change.favoriteCount ?: post.favorite_count,
             comment_count = change.commentCount ?: post.comment_count
         )
     }
@@ -227,6 +229,7 @@ private class FeedInteractionState(
             liked = change.liked ?: previous?.liked,
             likeCount = change.likeCount ?: previous?.likeCount,
             favorited = change.favorited ?: previous?.favorited,
+            favoriteCount = change.favoriteCount ?: previous?.favoriteCount,
             commentCount = change.commentCount ?: previous?.commentCount
         )
     }
@@ -260,7 +263,7 @@ private class FeedInteractionState(
                         PostInteractions.Delta(postId, liked = it.liked, likeCount = it.like_count)
                     }
                     FeedInteraction.FAVORITE -> ApiClient.api.toggleFavorite(authorization, postId).let {
-                        PostInteractions.Delta(postId, favorited = it.favorited)
+                        PostInteractions.Delta(postId, favorited = it.favorited, favoriteCount = it.favorite_count)
                     }
                 }
                 if (token == UserManager.token) {
@@ -1049,7 +1052,7 @@ private fun FeedPostCard(
             PostActionIcon(
                 icon = if (displayed.favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                 tint = if (displayed.favorited) AppColor.accent else AppColor.textSecondary,
-                count = null,
+                count = displayed.favorite_count,
                 description = if (displayed.favorited) "取消收藏" else "收藏",
                 enabled = !interactions.isPending(post.id, FeedInteraction.FAVORITE),
                 onClick = { interactions.toggle(post.id, FeedInteraction.FAVORITE) }
@@ -1677,6 +1680,7 @@ private fun LocalPostSheet(
     var liked by remember(detail?.id) { mutableStateOf(detail?.liked ?: false) }
     var likeCount by remember(detail?.id) { mutableIntStateOf(detail?.like_count ?: post.like_count) }
     var favorited by remember(detail?.id) { mutableStateOf(detail?.favorited ?: false) }
+    var favoriteCount by remember(detail?.id) { mutableIntStateOf(detail?.favorite_count ?: 0) }
     var likeBusy by remember(detail?.id) { mutableStateOf(false) }
     var favBusy by remember(detail?.id) { mutableStateOf(false) }
 
@@ -1707,7 +1711,8 @@ private fun LocalPostSheet(
                     ApiClient.api.toggleFavorite("Bearer ${UserManager.token}", post.id)
                 }
                 favorited = res.favorited
-                PostInteractions.favoriteChanged(post.id, res.favorited)
+                favoriteCount = res.favorite_count
+                PostInteractions.favoriteChanged(post.id, res.favorited, res.favorite_count)
                 FavoriteManager.update(post.id, res.favorited)
             } catch (_: Exception) {
             } finally {
@@ -1958,7 +1963,7 @@ private fun LocalPostSheet(
                     )
                     SheetPillAction(
                         icon = if (favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                        text = if (favorited) "已收藏" else "收藏",
+                        text = if (favoriteCount > 0) formatCount(favoriteCount) else "收藏",
                         active = favorited,
                         activeColor = Color(0xFFB07A18),
                         enabled = !favBusy,
@@ -2019,7 +2024,7 @@ private fun LocalPostSheet(
     }
 }
 
-/** 卡片操作行里的胶囊按钮（点赞 / 收藏） */
+/** 卡片操作行里的胶囊按钮（点赞 / 收藏）：固定最小宽高 + 等宽数字，切换状态不抖动 */
 @Composable
 private fun SheetPillAction(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
@@ -2032,24 +2037,35 @@ private fun SheetPillAction(
     val idleColor = Color(0xFF4A4A52)
     Row(
         modifier = Modifier
+            .widthIn(min = 84.dp)
+            .height(34.dp)
             .clip(RoundedCornerShape(percent = 50))
             .background(if (active) activeColor.copy(alpha = 0.12f) else Color(0xFFF1F1F4))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = text,
-            tint = if (active) activeColor else idleColor,
-            modifier = Modifier.size(18.dp)
-        )
+        Box(
+            modifier = Modifier.size(18.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = text,
+                tint = if (active) activeColor else idleColor,
+                modifier = Modifier.size(18.dp)
+            )
+        }
         Spacer(Modifier.width(6.dp))
         Text(
             text = text,
             color = if (active) activeColor else idleColor,
             fontSize = 13.sp,
-            fontWeight = FontWeight.Medium
+            fontWeight = FontWeight.Medium,
+            style = TextStyle(fontFeatureSettings = "tnum"),
+            maxLines = 1,
+            softWrap = false
         )
     }
 }
@@ -2081,6 +2097,7 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
 
     var query by rememberSaveable { mutableStateOf("") }
     var searchType by rememberSaveable { mutableStateOf("综合") }
+    var selectedCity by rememberSaveable { mutableStateOf<String?>(null) }
     var history by remember { mutableStateOf(readSearchHistory(prefs)) }
     val searchTypes = listOf("综合", "用户", "地点")
 
@@ -2117,7 +2134,7 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
                 else -> {
                     val before = interactions.snapshot()
                     val resp = withContext(Dispatchers.IO) {
-                        ApiClient.api.searchPosts(query, 1, SEARCH_PAGE_SIZE)
+                        ApiClient.api.searchPosts(query, 1, SEARCH_PAGE_SIZE, city = selectedCity)
                     }
                     val body = resp.body().orEmpty()
                     interactions.reconcile(body, before)
@@ -2148,7 +2165,7 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
             val next = page + 1
             val before = interactions.snapshot()
             val resp = withContext(Dispatchers.IO) {
-                ApiClient.api.searchPosts(query, next, SEARCH_PAGE_SIZE)
+                ApiClient.api.searchPosts(query, next, SEARCH_PAGE_SIZE, city = selectedCity)
             }
             val body = resp.body().orEmpty()
             interactions.reconcile(body, before)
@@ -2174,8 +2191,8 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
     }
 
     // 防抖：新输入会取消上一个协程，280ms 内不再发请求
-    LaunchedEffect(query, searchType, token) {
-        if (query.isBlank()) {
+    LaunchedEffect(query, searchType, selectedCity, token) {
+        if (query.isBlank() && selectedCity.isNullOrBlank()) {
             posts = emptyList()
             users = emptyList()
             total = 0
@@ -2183,7 +2200,7 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
             page = 1
             error = null
             related = emptyList()
-            // 「地点」是浏览型入口：没有关键词时直接给热门地点
+            // 「地点」是浏览型入口：没有关键词时直接给热门城市与热门地名
             if (searchType == "地点") {
                 loading = true
                 places = withContext(Dispatchers.IO) {
@@ -2196,7 +2213,7 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
             }
             return@LaunchedEffect
         }
-        delay(280)
+        if (selectedCity == null) delay(280)
         loadFirstPage()
     }
 
@@ -2222,14 +2239,27 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
             Spacer(modifier = Modifier.width(2.dp))
             TextField(
                 value = query,
-                onValueChange = { query = it },
+                onValueChange = {
+                    query = it
+                    selectedCity = null
+                },
                 modifier = Modifier.weight(1f).height(50.dp),
                 singleLine = true,
-                placeholder = { Text("搜内容、风格、地点、作者", color = AppColor.textMuted, fontSize = 14.sp) },
+                placeholder = {
+                    val hint = when (searchType) {
+                        "地点" -> "搜城市或地名，如 泰州、南京"
+                        "用户" -> "搜用户名或账号 ID"
+                        else -> "搜内容、风格、城市、地点、作者"
+                    }
+                    Text(hint, color = AppColor.textMuted, fontSize = 14.sp)
+                },
                 leadingIcon = { Icon(Icons.Rounded.Search, null, tint = AppColor.textMuted) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
-                        IconButton(onClick = { query = "" }) {
+                        IconButton(onClick = {
+                            query = ""
+                            selectedCity = null
+                        }) {
                             Icon(Icons.Rounded.Close, null, tint = AppColor.textSecondary)
                         }
                     }
@@ -2264,7 +2294,10 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
                         .background(if (selected) AppColor.accentSoft else AppColor.surface)
-                        .clickable { searchType = type }
+                        .clickable {
+                            searchType = type
+                            if (type != "综合") selectedCity = null
+                        }
                         .padding(horizontal = 18.dp, vertical = 9.dp)
                 ) {
                     Text(
@@ -2287,6 +2320,7 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
                 Text("相关搜索", color = AppColor.textMuted, fontSize = 11.sp)
                 related.forEach { item ->
                     SuggestionChip(item.text, item.count, AppColor.textSecondary) {
+                        selectedCity = null
                         query = item.text
                         rememberQuery(item.text)
                     }
@@ -2297,11 +2331,12 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
         Spacer(Modifier.height(6.dp))
 
         when {
-            // 综合/用户：空关键词回到落地页；地点则直接展示热门地点
-            query.isBlank() && searchType != "地点" -> SearchLanding(
+            // 综合/用户：空关键词回到落地页；地点则直接展示热门城市与热门地名
+            query.isBlank() && selectedCity.isNullOrBlank() && searchType != "地点" -> SearchLanding(
                 hot = hot,
                 history = history,
                 onPick = { text ->
+                    selectedCity = null
                     query = text
                     rememberQuery(text)
                 },
@@ -2329,16 +2364,38 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
 
             searchType == "综合" -> {
                 Column(Modifier.fillMaxSize()) {
-                    Text(
-                        text = if (total > 0) "找到 $total 条" else "没有找到相关内容",
-                        color = AppColor.textMuted,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(horizontal = 18.dp, vertical = 4.dp)
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        val activeCity = selectedCity
+                        Text(
+                            text = when {
+                                activeCity != null && total > 0 -> "城市「$activeCity」· 找到 $total 条"
+                                activeCity != null -> "城市「$activeCity」暂无作品"
+                                total > 0 -> "找到 $total 条"
+                                else -> "没有找到相关内容"
+                            },
+                            color = AppColor.textMuted,
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (activeCity != null) {
+                            Text(
+                                text = "搜包含该词的全部",
+                                color = AppColor.accent,
+                                fontSize = 12.sp,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { selectedCity = null }
+                                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
                     if (posts.isEmpty()) {
                         EmptyState(
-                            title = "没有找到「$query」",
-                            subtitle = "换个关键词，或者试试上面的相关搜索",
+                            title = if (selectedCity != null) "「$selectedCity」暂无作品" else "没有找到「$query」",
+                            subtitle = if (selectedCity != null) "可点右上角搜包含该词的全部作品" else "换个关键词，或者试试上面的相关搜索",
                             icon = Icons.Rounded.Search
                         )
                     } else {
@@ -2409,18 +2466,56 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
 
             else -> {
                 if (places.isEmpty()) {
-                    EmptyState(title = "没有找到相关地点", icon = Icons.Rounded.Place)
+                    EmptyState(title = "没有找到相关城市或地名", icon = Icons.Rounded.Place)
                 } else {
+                    val cityItems = places.filter { it.kind == "city" }
+                    val placeItems = places.filter { it.kind != "city" }
+                    val trimmed = query.trim()
                     LazyColumn(
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        items(places, key = { "search_place_${it.name}" }) { place ->
-                            SearchPlaceCard(place) {
-                                query = place.name
-                                searchType = "综合"
-                                rememberQuery(place.name)
+                        if (cityItems.isNotEmpty()) {
+                            item(key = "header_cities") {
+                                Text(
+                                    text = if (trimmed.isEmpty()) "热门城市" else "对应城市",
+                                    color = AppColor.textMuted,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(start = 4.dp, top = 2.dp, bottom = 2.dp)
+                                )
+                            }
+                            items(cityItems, key = { "search_city_${it.name}" }) { cityItem ->
+                                SearchCityCard(cityItem) {
+                                    selectedCity = cityItem.name
+                                    query = cityItem.name
+                                    searchType = "综合"
+                                    rememberQuery(cityItem.name)
+                                }
+                            }
+                        }
+                        if (placeItems.isNotEmpty()) {
+                            item(key = "header_places") {
+                                Text(
+                                    text = if (trimmed.isEmpty()) "热门地名" else "包含「$trimmed」的地名",
+                                    color = AppColor.textMuted,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier.padding(
+                                        start = 4.dp,
+                                        top = if (cityItems.isNotEmpty()) 8.dp else 2.dp,
+                                        bottom = 2.dp
+                                    )
+                                )
+                            }
+                            items(placeItems, key = { "search_place_${it.name}" }) { place ->
+                                SearchPlaceCard(place) {
+                                    selectedCity = null
+                                    query = place.name
+                                    searchType = "综合"
+                                    rememberQuery(place.name)
+                                }
                             }
                         }
                     }
@@ -2571,6 +2666,54 @@ private fun SearchUserCard(user: SearchUserItem, onClick: () -> Unit) {
 }
 
 @Composable
+private fun SearchCityCard(place: SearchPlaceItem, onClick: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(AppColor.surfaceRaised)
+            .clickable(onClick = onClick)
+            .padding(14.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier.size(44.dp).clip(CircleShape).background(AppColor.accentSoft),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Rounded.LocationCity, null, tint = AppColor.accent)
+        }
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    place.name,
+                    color = AppColor.textPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(AppColor.accentSoft)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text("城市", color = AppColor.accent, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+            val countText = if (place.post_count > 0) "${place.post_count} 件作品" else "暂无作品"
+            val subtitle = listOf(place.province, countText)
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+            Text(subtitle, color = AppColor.textMuted, fontSize = 11.sp)
+        }
+        Icon(Icons.Rounded.ChevronRight, null, tint = AppColor.textDisabled, modifier = Modifier.size(18.dp))
+    }
+}
+
+@Composable
 private fun SearchPlaceCard(place: SearchPlaceItem, onClick: () -> Unit) {
     Row(
         modifier = Modifier
@@ -2597,7 +2740,10 @@ private fun SearchPlaceCard(place: SearchPlaceItem, onClick: () -> Unit) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            Text("${place.post_count} 件作品", color = AppColor.textMuted, fontSize = 11.sp)
+            val subtitle = listOf(place.city, "${place.post_count} 件作品")
+                .filter { it.isNotBlank() }
+                .joinToString(" · ")
+            Text(subtitle, color = AppColor.textMuted, fontSize = 11.sp)
         }
         Icon(Icons.Rounded.ChevronRight, null, tint = AppColor.textDisabled, modifier = Modifier.size(18.dp))
     }

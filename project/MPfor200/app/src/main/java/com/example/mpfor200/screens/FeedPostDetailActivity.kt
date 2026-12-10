@@ -187,15 +187,18 @@ internal fun PostDetailHost(postId: Long, onBack: () -> Unit) {
             val current = post
             if (current != null && requireLogin("收藏")) {
                 val target = !current.favorited
-                post = current.copy(favorited = target)
+                post = current.copy(
+                    favorited = target,
+                    favorite_count = (current.favorite_count + if (target) 1 else -1).coerceAtLeast(0)
+                )
                 scope.launch {
                     try {
                         val res = withContext(Dispatchers.IO) {
                             ApiClient.api.toggleFavorite("Bearer ${UserManager.token}", postId)
                         }
-                        post = post?.copy(favorited = res.favorited)
+                        post = post?.copy(favorited = res.favorited, favorite_count = res.favorite_count)
                         com.example.mpfor200.tools.PostInteractions.favoriteChanged(
-                            postId, res.favorited
+                            postId, res.favorited, res.favorite_count
                         )
                     } catch (e: Exception) {
                         post = current

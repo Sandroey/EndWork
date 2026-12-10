@@ -313,3 +313,27 @@ fun sortComments(
 /** 把后端时区当成设备本地时区解析，避免 +8 小时错位 */
 fun commentAge(createdAt: String, now: LocalDateTime = LocalDateTime.now(ZoneId.systemDefault())): String =
     relativeTime(createdAt, now)
+
+/** 简洁相对时间（如 "3小时" / "20小时" / "2天"），贴合串文样式 */
+fun compactRelativeTime(raw: String, now: LocalDateTime = LocalDateTime.now(ZoneId.systemDefault())): String {
+    val text = raw.trim()
+    if (text.isEmpty()) return ""
+    val parsed = DATE_TIME_FORMATS.firstNotNullOfOrNull { format ->
+        runCatching { LocalDateTime.parse(text.substringBefore('.').replace('T', ' '), format) }.getOrNull()
+    } ?: return text
+
+    val seconds = ChronoUnit.SECONDS.between(parsed, now)
+    return when {
+        seconds < 0 -> LocalDate.from(parsed).format(DateTimeFormatter.ofPattern("yyyy/M/d"))
+        seconds < 60 -> "刚刚"
+        seconds < 3_600 -> "${seconds / 60}分钟"
+        seconds < 86_400 -> "${seconds / 3_600}小时"
+        seconds < 7 * 86_400 -> "${seconds / 86_400}天"
+        parsed.year == now.year -> parsed.format(DateTimeFormatter.ofPattern("M月d日"))
+        else -> parsed.format(DateTimeFormatter.ofPattern("yyyy/M/d"))
+    }
+}
+
+/** 浏览数千分位格式化（如 8014 → "8,014"） */
+fun formatExactCount(count: Int): String =
+    java.text.NumberFormat.getIntegerInstance(java.util.Locale.US).format(count.coerceAtLeast(0))

@@ -207,12 +207,16 @@ data class SearchUserItem(
 
 data class SearchPlaceItem(
     val name: String = "",
-    val post_count: Int = 0
+    val post_count: Int = 0,
+    /** "city" = 对应城市（优先展示）；"place" = 包含关键词的具体地名 */
+    val kind: String = "place",
+    val city: String = "",
+    val province: String = ""
 )
 
 data class LikeResponse(val liked: Boolean = false, val like_count: Int = 0)
 
-data class FavoriteResponse(val favorited: Boolean = false)
+data class FavoriteResponse(val favorited: Boolean = false, val favorite_count: Int = 0)
 
 data class FollowResponse(val followed: Boolean = false)
 
@@ -236,6 +240,7 @@ data class PostItem(
     val sun_y: Float = 0.3f,
     val like_count: Int = 0,
     val comment_count: Int = 0,
+    val favorite_count: Int = 0,
     val liked: Boolean = false,
     val favorited: Boolean = false,
     /** 当前登录用户是否已关注作者 —— v2 后端缺这个字段，导致按钮永远显示"关注" */
@@ -265,6 +270,7 @@ data class CommentItem(
     val id: Long = 0,
     val user_id: Long = 0,
     val username: String = "",
+    val avatar_url: String = "",
     val content: String = "",
     val created_at: String = ""
 )
@@ -447,6 +453,7 @@ interface ApiService {
         @Query("q") query: String,
         @Query("page") page: Int = 1,
         @Query("limit") limit: Int = 20,
+        @Query("city") city: String? = null,
         @Header("Authorization") token: String? = null
     ): retrofit2.Response<List<PostItem>>
 
