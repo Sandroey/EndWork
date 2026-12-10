@@ -3,16 +3,16 @@
 > 基于**数字图像智能处理**与**智能 Agent**的移动端摄影社区
 > Android (Jetpack Compose) · FastAPI · MySQL
 
-![backend tests](https://img.shields.io/badge/backend_tests-66_passed-4ADE80)
+![backend tests](https://img.shields.io/badge/backend_tests-144_passed-4ADE80)
 ![android build](https://img.shields.io/badge/assembleDebug-BUILD_SUCCESSFUL-4ADE80)
-![api](https://img.shields.io/badge/API-v3.2-00D2FC)
+![api](https://img.shields.io/badge/API-v3.7-00D2FC)
 
 | 项 | 说明 |
 |---|---|
 | 组成 | `backend/`（FastAPI）+ `database/`（MySQL DDL）+ `MPfor200/`（Android） |
-| 规模 | Kotlin 13.8k 行 / Python 2.7k 行 / SQL 200 行 |
-| 验证状态 | `pytest` 66 passed · `assembleDebug` 通过 · 真机（Android 16）跑通主流程 |
-| 文档 | 仓库顶层 `docs/`（架构、变更清单、评审、截图） |
+| 规模 | Kotlin 13.8k+ 行 / Python 3.5k+ 行 / SQL 200 行 |
+| 验证状态 | `pytest` 144 passed · `assembleDebug` 通过 · 真机（motorola edge 70 / Android 16）跑通全流程 |
+| 文档 | 仓库顶层 `docs/`（架构、各版本变更清单 `CHANGELOG-v3 ~ v3.7`、评审、截图） |
 
 ---
 
@@ -28,7 +28,7 @@
 | **智能 Agent** | 把「拍摄→修图→滤镜→超分→文案→上传→发布」做成**有状态、可中断、可回滚、可解释**的任务流水线；LLM 只负责规划，执行交给确定性工具 | `agent/AgentOrchestrator.kt`、`agent/AgentTools.kt` |
 
 实现细节见 [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md)，
-两次改造清单见 [`docs/CHANGELOG-v3.md`](../docs/CHANGELOG-v3.md)、[`docs/CHANGELOG-v3.1.md`](../docs/CHANGELOG-v3.1.md)。
+历次改造清单见 [`docs/CHANGELOG-v3.md`](../docs/CHANGELOG-v3.md)、[`docs/CHANGELOG-v3.1.md`](../docs/CHANGELOG-v3.1.md)、[`docs/CHANGELOG-v3.5.md`](../docs/CHANGELOG-v3.5.md)、[`docs/CHANGELOG-v3.7.md`](../docs/CHANGELOG-v3.7.md)。
 
 ---
 
@@ -57,10 +57,12 @@
 - 拖动滑杆实时预览（StateFlow 合并渲染，约 30ms 一帧）
 
 **社区互动**
-- 点赞 / 收藏 / 评论全部走接口并落库，服务端返回值为唯一数据源
-- 详情页操作后列表卡片实时同步（进程内广播，无需重新拉列表）
+- 点赞 / 收藏（含实时收藏数 `favorite_count`）/ 评论全部走接口并落库，服务端返回值为唯一数据源
+- 详情页操作后列表卡片实时同步（进程内广播，无需重新拉列表）；操作图标固定槽宽与 `tnum` 等宽数字防抖动
 - 首页分页加载（12 条/页，滑到底自动续拉，底部三态提示）
 - 图片缩略图优先：仅当前页拉原图，其余用 720px 缩略图
+- **串文风格帖子详情页**：多图并排露边流、查看动态与 EXIF 参数面板、评论长按菜单（复制 / 回复 / 举报）、纸飞机系统分享、底部持续上滑震动返回首页
+- **城市优先地区搜索**：搜索页支持「综合 / 用户 / 地点」与联想/相关搜索，搜地区时顶部优先对应城市、下方展示包含字段的地名，支持按城市精准筛选作品
 
 **定位与地图**
 - 发帖自动定位并写入经纬度，界面上显示地址与精度
@@ -128,11 +130,12 @@ D:\EndWork\                    工作区根（本仓库根，文档在 ../docs�
     │   │   ├── auth.py           JWT 签发校验 + bcrypt
     │   │   ├── services/
     │   │   │   ├── images.py       Pillow：EXIF 纠正、缩略图、落盘
-    │   │   │   ├── post_service.py 批量计数，消灭 N+1
+    │   │   │   ├── places.py       中国城市识别、GPS 紧半径归属与地区排序
+    │   │   │   ├── post_service.py 批量计数（点赞/评论/收藏），消灭 N+1
     │   │   │   └── llm.py          大模型接入 + 确定性本地兜底
-    │   │   └── routers/          auth · users · posts · upload · ai
+    │   │   └── routers/          auth · users · posts · search · upload · ai · agents
     │   ├── static/uploads/       上传落盘目录（运行时生成）
-    │   └── tests/                pytest（66 用例）
+    │   └── tests/                pytest（144 用例）
     │
     ├── database/
     │   ├── schema.sql            ★ 数据库结构的唯一真相
@@ -250,7 +253,7 @@ pytest -v                             # 也可 cd .. 后在 project/ 下直接 p
 ```
 
 - 自动创建 `mpfor200_pytest` 测试库，不会污染正式库
-- 66 个用例覆盖认证 / 作品 / 社交 / 上传 / 地图视口 / AI / Agent
+- 144 个用例覆盖认证 / 作品 / 社交 / 搜索与城市归属 / 上传 / 地图视口 / 审核 / AI / Agent
 - 大模型未配置时全部走本地规则，**断网也能全绿**
 
 ---
