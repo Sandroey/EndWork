@@ -78,6 +78,7 @@ import com.example.mpfor200.agent.AgentOrchestrator
 import com.example.mpfor200.agent.AgentRun
 import com.example.mpfor200.agent.AgentTimeline
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
+import com.example.mpfor200.ui.theme.rememberPalette
 import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlin.random.Random
@@ -106,12 +107,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private val Bg: Color get() = AppColor.background
-private val Surface: Color get() = AppColor.backgroundElevated
-private val Surface2: Color get() = AppColor.surfaceRaised
-private val Muted: Color get() = AppColor.textMuted
-private val Light: Color get() = AppColor.textSecondary
-private val White: Color get() = AppColor.textPrimary
+private val Bg: Color @Composable get() = AppColor.background
+private val Surface: Color @Composable get() = AppColor.backgroundElevated
+private val Surface2: Color @Composable get() = AppColor.surfaceRaised
+private val Muted: Color @Composable get() = AppColor.textMuted
+private val Light: Color @Composable get() = AppColor.textSecondary
+private val White: Color @Composable get() = AppColor.textPrimary
 
 /** 曝光补偿档位。显示、下发 Camera2、写入数据库都只用这一份。 */
 private val EV_OPTIONS = listOf(
@@ -947,7 +948,7 @@ private fun CameraContent(
                             "DIGITAL ${formatZoom(digitalZoom)}",
                             fontFamily = FontFamily.Monospace,
                             fontSize = 9.sp,
-                            color = Light.copy(0.6f)
+                            color = Color.White.copy(0.8f)
                         )
                     } else {
                         Spacer(Modifier.width(1.dp))
@@ -971,7 +972,7 @@ private fun CameraContent(
                             .padding(bottom = 16.dp),
                         fontFamily = FontFamily.Serif,
                         fontSize = 13.sp,
-                        color = White,
+                        color = Color.White,
                         letterSpacing = 2.5.sp
                     )
                     }
@@ -1011,7 +1012,7 @@ private fun CameraContent(
                                 Modifier
                                     .defaultMinSize(minWidth = 64.dp)
                                     .background(
-                                        if (selectedStyle == i) White else Surface2,
+                                        if (selectedStyle == i) AppColor.accent else Surface2,
                                         RoundedCornerShape(2.dp)
                                     )
                                     .clickable(
@@ -1031,7 +1032,7 @@ private fun CameraContent(
                                     PhotoStyle.fromIndex(i).label,
                                     fontFamily = FontFamily.SansSerif,
                                     fontSize = 10.sp,
-                                    color = if (selectedStyle == i) Bg else Light,
+                                    color = if (selectedStyle == i) AppColor.accentOn else Light,
                                     letterSpacing = 1.sp
                                 )
                             }
@@ -1067,7 +1068,7 @@ private fun CameraContent(
                                 Modifier
                                     .defaultMinSize(minWidth = 52.dp)
                                     .background(
-                                        if (selectedZoom == zoom) White else Surface2,
+                                        if (selectedZoom == zoom) AppColor.accent else Surface2,
                                         RoundedCornerShape(2.dp)
                                     )
                                     .clickable(
@@ -1092,7 +1093,7 @@ private fun CameraContent(
                                     formatZoom(zoom),
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 10.sp,
-                                    color = if (selectedZoom == zoom) Bg else Light,
+                                    color = if (selectedZoom == zoom) AppColor.accentOn else Light,
                                     letterSpacing = 0.5.sp
                                 )
                             }
@@ -1624,10 +1625,10 @@ private fun CameraControlChip(label: String, value: String, expanded: Boolean, o
     Row(
         Modifier
             .clip(RoundedCornerShape(percent = 50))
-            .background(if (expanded) Surface2 else Surface)
+            .background(if (expanded) AppColor.accentSoft else Surface)
             .border(
                 width = 0.8.dp,
-                color = if (expanded) AppColor.strokeStrong else AppColor.stroke,
+                color = if (expanded) AppColor.accent else AppColor.stroke,
                 shape = RoundedCornerShape(percent = 50)
             )
             .clickable(remember { MutableInteractionSource() }, null, onClick = onClick)
@@ -1668,12 +1669,12 @@ private fun OptionChip(text: String, selected: Boolean, onClick: () -> Unit) {
     Box(
         Modifier
             .defaultMinSize(minWidth=52.dp)
-            .background(if(selected) White else Surface2,RoundedCornerShape(2.dp))
+            .background(if (selected) AppColor.accent else Surface2,RoundedCornerShape(2.dp))
             .clickable(remember { MutableInteractionSource() },null,onClick=onClick)
             .padding(horizontal=10.dp,vertical=7.dp),
         contentAlignment=Alignment.Center
     ) {
-        Text(text,fontFamily=FontFamily.Monospace,fontSize=9.sp,color=if(selected) Bg else Light,letterSpacing=0.3.sp)
+        Text(text,fontFamily=FontFamily.Monospace,fontSize=9.sp,color=if (selected) AppColor.accentOn else Light,letterSpacing=0.3.sp)
     }
 }
 private fun formatZoom(zoom: Float): String {
@@ -2367,9 +2368,10 @@ private fun reverseGeocode(ctx: android.content.Context, lat: Double, lon: Doubl
 }
 @Composable
 private fun CompositionGuides(enabled: Boolean, mode: String) {
-    val cornerColor = Light.copy(0.35f)
+    val overlay = rememberPalette(dark = true)
+    val cornerColor = overlay.textSecondary.copy(0.35f)
     val guideColor = if (enabled) Color.White.copy(0.55f) else Color.White.copy(0.10f)
-    val accentColor = if (enabled) Color(0xFF00D2FC).copy(0.7f) else Color.White.copy(0.08f)
+    val accentColor = if (enabled) overlay.accent.copy(0.7f) else Color.White.copy(0.08f)
     // 水平仪传感器数据
     val pitchRoll = remember { mutableStateOf(Pair(0f, 0f)) }
     if (enabled && mode == "level") {
@@ -2462,7 +2464,7 @@ private fun CompositionGuides(enabled: Boolean, mode: String) {
                 val levelY = size.height / 2 + (pitch * 3f).coerceIn(-size.height * 0.3f, size.height * 0.3f)
                 val levelX = size.width / 2 + (roll * 3f).coerceIn(-size.width * 0.3f, size.width * 0.3f)
                 val isLevel = abs(pitch) < 2f && abs(roll) < 2f
-                val lineColor = if (isLevel) Color(0xFF00FF88).copy(0.8f) else accentColor
+                val lineColor = if (isLevel) overlay.success.copy(0.8f) else accentColor
                 // 倾斜的水平线（跟随设备姿态）
                 drawLine(lineColor, Offset(size.width * 0.1f, levelY - roll * 2f), Offset(size.width * 0.9f, levelY + roll * 2f), 2.5f)
                 // 刻度
@@ -2479,7 +2481,7 @@ private fun CompositionGuides(enabled: Boolean, mode: String) {
                 drawCircle(Color.White.copy(0.9f), 3f, Offset(levelX, levelY))
                 // 水平/倾斜状态提示
                 if (isLevel) {
-                    drawCircle(Color(0xFF00FF88).copy(0.15f), 40f, Offset(size.width / 2, size.height / 2))
+                    drawCircle(overlay.success.copy(0.15f), 40f, Offset(size.width / 2, size.height / 2))
                 }
             }
         }
@@ -2580,7 +2582,7 @@ private fun ZoomPill(label: String, active: Boolean, onClick: () -> Unit) {
         Modifier
             .size(width = 48.dp, height = 30.dp)
             .clip(CircleShape)
-            .background(if (active) White else Surface)
+            .background(if (active) AppColor.accent else Surface)
             .border(
                 width = 0.8.dp,
                 color = if (active) Color.Transparent else AppColor.stroke,
@@ -2595,7 +2597,7 @@ private fun ZoomPill(label: String, active: Boolean, onClick: () -> Unit) {
             fontSize = 11.sp,
             fontWeight = if (active) androidx.compose.ui.text.font.FontWeight.SemiBold
             else androidx.compose.ui.text.font.FontWeight.Normal,
-            color = if (active) Bg else Light.copy(alpha = 0.75f),
+            color = if (active) AppColor.accentOn else Light.copy(alpha = 0.75f),
             letterSpacing = 0.3.sp
         )
     }
@@ -2628,10 +2630,10 @@ private fun FuncToggle(label: String, on: Boolean, onClick: () -> Unit) {
     Box(
         Modifier
             .size(width = 52.dp, height = 30.dp)
-            .background(if (on) Color(0xFF00D2FC).copy(alpha = 0.18f) else Surface2, RoundedCornerShape(15.dp))
+            .background(if (on) AppColor.accent.copy(alpha = 0.18f) else Surface2, RoundedCornerShape(15.dp))
             .border(
                 width = 1.dp,
-                color = if (on) Color(0xFF00D2FC).copy(alpha = 0.7f) else Color.Transparent,
+                color = if (on) AppColor.accent.copy(alpha = 0.7f) else Color.Transparent,
                 shape = RoundedCornerShape(15.dp)
             )
             .clickable(remember { MutableInteractionSource() }, null) { onClick() },
@@ -2642,7 +2644,7 @@ private fun FuncToggle(label: String, on: Boolean, onClick: () -> Unit) {
             fontFamily = FontFamily.Monospace,
             fontSize = 10.sp,
             letterSpacing = 0.5.sp,
-            color = if (on) Color(0xFF00D2FC) else Light.copy(alpha = 0.45f)
+            color = if (on) AppColor.accent else Light.copy(alpha = 0.45f)
         )
     }
 }
@@ -2669,12 +2671,13 @@ private fun CoachOverlay(
 ) {
     if (report == null) return
 
-    val accent = Color(0xFF00D2FC)
-    val ok = Color(0xFF57D9A3)
+    val overlay = rememberPalette(dark = true)
+    val accent = overlay.accent
+    val ok = overlay.success
     val scoreColor = when {
         report.score >= 85 -> ok
-        report.score >= 70 -> Color(0xFFFFC857)
-        else -> Color(0xFFFF7A7A)
+        report.score >= 70 -> overlay.warning
+        else -> overlay.danger
     }
     // 跟踪是 12fps 的，直接画会有"一格一格"的跳动；
     // 用 120ms 的线性插值把两次更新之间补平，视觉上是连续移动
@@ -2814,7 +2817,7 @@ private fun CoachOverlay(
             if (kotlin.math.abs(report.tiltDegrees) > 0.3f) {
                 val slope = kotlin.math.tan(Math.toRadians(report.tiltDegrees.toDouble())).toFloat()
                 drawLine(
-                    Color(0xFFFFC857).copy(alpha = 0.8f),
+                    overlay.warning.copy(alpha = 0.8f),
                     Offset(mapX(0.02f), mapY(report.horizonY - 0.5f * slope)),
                     Offset(mapX(0.98f), mapY(report.horizonY + 0.5f * slope)),
                     strokeWidth = 2f
@@ -2837,10 +2840,10 @@ private fun CoachOverlay(
                 Text(
                     if (isCloud) "云端" else "端侧兜底",
                     fontSize = 9.sp,
-                    color = if (isCloud) Color(0xFF7FD4FF) else Color(0xFFFFC46B),
+                    color = if (isCloud) overlay.accent else overlay.warning,
                     modifier = Modifier
                         .background(
-                            if (isCloud) Color(0x3322A6FF) else Color(0x33FFA726),
+                            (if (isCloud) overlay.accent else overlay.warning).copy(alpha = 0.18f),
                             RoundedCornerShape(4.dp)
                         )
                         .padding(horizontal = 5.dp, vertical = 2.dp)
@@ -2853,7 +2856,7 @@ private fun CoachOverlay(
                     "  ·  $style",
                     fontFamily = FontFamily.SansSerif,
                     fontSize = 9.sp,
-                    color = Light.copy(0.75f),
+                    color = overlay.textSecondary.copy(0.75f),
                     maxLines = 1,
                     overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
                     modifier = Modifier.widthIn(max = 110.dp)
@@ -2870,13 +2873,13 @@ private fun CoachOverlay(
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Text("保持稳定 · 正在分析画面", fontSize = 10.5.sp, color = White.copy(0.92f))
+                Text("保持稳定 · 正在分析画面", fontSize = 10.5.sp, color = overlay.textPrimary.copy(0.92f))
                 Spacer(Modifier.height(4.dp))
                 Box(
                     Modifier
                         .width(96.dp)
                         .height(3.dp)
-                        .background(White.copy(0.22f), RoundedCornerShape(2.dp))
+                        .background(overlay.textPrimary.copy(0.22f), RoundedCornerShape(2.dp))
                 ) {
                     Box(
                         Modifier
@@ -2896,11 +2899,11 @@ private fun CoachOverlay(
                 .padding(horizontal = 9.dp, vertical = 6.dp)
         ) {
             when {
-                scanning -> Text("等画面稳定后再给建议", fontSize = 10.5.sp, color = White.copy(0.9f))
+                scanning -> Text("等画面稳定后再给建议", fontSize = 10.5.sp, color = overlay.textPrimary.copy(0.9f))
 
                 // 云端还在算：先说"正在判断"，不要提前下"构图不错"的结论
                 pending -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("云端正在判断构图…", fontSize = 10.5.sp, color = Color(0xFF7FD4FF))
+                    Text("云端正在判断构图…", fontSize = 10.5.sp, color = overlay.accent)
                 }
 
                 // 云端明确说"不用调整"：不再要求用户对齐，直接给结论
@@ -2941,7 +2944,7 @@ private fun CoachOverlay(
                 }
 
                 lost -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("这块画面纹理不足，挪一下手机或点重新构图", fontSize = 10.5.sp, color = Color(0xFFFF7A7A))
+                    Text("这块画面纹理不足，挪一下手机或点重新构图", fontSize = 10.5.sp, color = overlay.danger)
                     Spacer(Modifier.width(8.dp))
                     RecomposeChip(accent, onRecompose)
                 }
@@ -2952,7 +2955,7 @@ private fun CoachOverlay(
                             Text(
                                 "移动手机，让两个圈重合",
                                 fontSize = 10.5.sp,
-                                color = White.copy(0.95f)
+                                color = overlay.textPrimary.copy(0.95f)
                             )
                         }
                         Spacer(Modifier.height(3.dp))
@@ -2960,7 +2963,7 @@ private fun CoachOverlay(
                             Text(
                                 "对准后自动变焦到 ${formatZoom(wantedZoom)}",
                                 fontSize = 10.sp,
-                                color = Light.copy(0.85f)
+                                color = overlay.textSecondary.copy(0.85f)
                             )
                             if (wantedZoom > currentZoom + 0.2f) {
                                 Spacer(Modifier.width(8.dp))
@@ -2981,7 +2984,7 @@ private fun CoachOverlay(
                 }
             }
             tips.firstOrNull()?.takeIf { !scanning }?.let {
-                Text("· $it", fontSize = 10.sp, color = White.copy(0.85f), lineHeight = 14.sp)
+                Text("· $it", fontSize = 10.sp, color = overlay.textPrimary.copy(0.85f), lineHeight = 14.sp)
             }
         }
     }

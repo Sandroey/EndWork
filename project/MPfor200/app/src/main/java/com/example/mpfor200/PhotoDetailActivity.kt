@@ -45,14 +45,14 @@ import kotlin.random.Random
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-private val DBg: Color get() = AppColor.background
-private val DSurface: Color get() = AppColor.backgroundElevated
-private val DSurface2: Color get() = AppColor.surfaceRaised
-private val DBorder: Color get() = AppColor.stroke
-private val DMuted: Color get() = AppColor.textMuted
-private val DLight: Color get() = AppColor.textSecondary
-private val DBright: Color get() = AppColor.textPrimary
-private val DWhite: Color get() = AppColor.textPrimary
+private val DBg: Color @Composable get() = AppColor.background
+private val DSurface: Color @Composable get() = AppColor.backgroundElevated
+private val DSurface2: Color @Composable get() = AppColor.surfaceRaised
+private val DBorder: Color @Composable get() = AppColor.stroke
+private val DMuted: Color @Composable get() = AppColor.textMuted
+private val DLight: Color @Composable get() = AppColor.textSecondary
+private val DBright: Color @Composable get() = AppColor.textPrimary
+private val DWhite: Color @Composable get() = AppColor.textPrimary
 class PhotoDetailActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -163,7 +163,7 @@ private fun DetailContent(
                     // 关注
                     Box(
                         Modifier
-                            .background(if (followed.value) DSurface2 else DWhite, RoundedCornerShape(4.dp))
+                            .background(if (followed.value) DSurface2 else AppColor.accent, RoundedCornerShape(4.dp))
                             .clickable(remember { MutableInteractionSource() }, null) {
                                 coroutineScope.launch {
                                     followed.value = FollowManager.toggle(userId)
@@ -175,7 +175,7 @@ private fun DetailContent(
                         Text(
                             if (followed.value) "已关注" else "关注",
                             fontFamily = FontFamily.Serif, fontSize = 12.sp,
-                            color = if (followed.value) DMuted else DBg, letterSpacing = 2.sp
+                            color = if (followed.value) DMuted else AppColor.accentOn, letterSpacing = 2.sp
                         )
                     }
                     Spacer(Modifier.width(12.dp))
@@ -215,7 +215,7 @@ private fun DetailContent(
                         Text(
                             if (liked.value) "♥" else "♡",
                             fontSize = 20.sp,
-                            color = if (liked.value) DWhite else DMuted,
+                            color = if (liked.value) AppColor.danger else DMuted,
                             modifier = Modifier
                                 .clickable(remember { MutableInteractionSource() }, null) {
                                     coroutineScope.launch {
@@ -240,7 +240,7 @@ private fun DetailContent(
                     Text(
                         if (saved.value) "★" else "☆",
                         fontSize = 20.sp,
-                        color = if (saved.value) DWhite else DMuted,
+                        color = if (saved.value) AppColor.accent else DMuted,
                         modifier = Modifier.clickable(remember { MutableInteractionSource() }, null) {
                             coroutineScope.launch {
                                 saved.value = FavoriteManager.toggle(postId)
@@ -324,7 +324,7 @@ private fun DetailContent(
                     Spacer(Modifier.width(8.dp))
                     Box(
                         Modifier
-                            .background(if (commentText.value.isNotBlank()) DWhite else DSurface2, RoundedCornerShape(4.dp))
+                            .background(if (commentText.value.isNotBlank()) AppColor.accent else DSurface2, RoundedCornerShape(4.dp))
                             .clickable(remember { MutableInteractionSource() }, null) {
                                 if (commentText.value.isNotBlank() && UserManager.token.isNotEmpty()) {
                                     coroutineScope.launch {
@@ -344,7 +344,7 @@ private fun DetailContent(
                         contentAlignment = Alignment.Center
                     ) {
                         Text("发送", fontFamily = FontFamily.Serif, fontSize = 12.sp,
-                            color = if (commentText.value.isNotBlank()) DBg else DMuted, letterSpacing = 1.sp)
+                            color = if (commentText.value.isNotBlank()) AppColor.accentOn else DMuted, letterSpacing = 1.sp)
                     }
                 }
                 Box(Modifier.fillMaxWidth().height(0.5.dp).background(DBorder.copy(0.3f)))

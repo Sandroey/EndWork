@@ -5,13 +5,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.example.mpfor200.tools.SettingsManager
 
-/**
- * 运行期主题模式。
- *
- * 为什么需要它：主题原来由 `isSystemInDarkTheme()` 直接决定，系统进入夜间模式后
- * 整套「留白」会被切成深色，浅色的液态玻璃也就不存在了。这里把模式放进 Compose
- * 状态：设置页切一下，当前界面立即重组换肤，冷启动时再 [sync] 一次持久化值。
- */
+/** 所有 Activity 共享主题模式和色相，各窗口按自己的明暗模式生成色板。 */
 object ThemeRuntime {
 
     const val LIGHT = "light"
@@ -22,9 +16,19 @@ object ThemeRuntime {
     var mode by mutableStateOf(LIGHT)
         private set
 
+    var hue by mutableStateOf<Int?>(null)
+        private set
+
     /** 从 SharedPreferences 读一次（SettingsManager.init 之后调用）。 */
     fun sync() {
-        mode = runCatching { SettingsManager.themeMode }.getOrDefault(LIGHT)
+        mode = SettingsManager.themeMode
+        hue = SettingsManager.themeHue
+    }
+
+    fun selectNextHue() {
+        val next = AiPalettes.nextHue(hue)
+        hue = next
+        SettingsManager.themeHue = next
     }
 
     fun set(newMode: String) {
@@ -33,7 +37,7 @@ object ThemeRuntime {
             else -> LIGHT
         }
         mode = normalized
-        runCatching { SettingsManager.themeMode = normalized }
+        SettingsManager.themeMode = normalized
     }
 
     fun label(): String = when (mode) {

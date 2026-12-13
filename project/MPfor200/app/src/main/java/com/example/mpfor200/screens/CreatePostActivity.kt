@@ -518,11 +518,11 @@ fun CreatePostScreen(
                         Icon(
                             imageVector = Icons.Rounded.AddPhotoAlternate,
                             contentDescription = null,
-                            tint = AppColor.textPrimary,
+                            tint = Color.White,
                             modifier = Modifier.size(14.dp)
                         )
                         Spacer(Modifier.width(Space.xs))
-                        Text("重选", color = AppColor.textPrimary, fontSize = FontSize.caption)
+                        Text("重选", color = Color.White, fontSize = FontSize.caption)
                     }
                 }
                 if (uploading) {
@@ -853,7 +853,7 @@ fun CreatePostScreen(
                     .height(50.dp)
                     .clip(RoundedCornerShape(Radius.m))
                     .background(
-                        if (canPublish) AppColor.accent.copy(alpha = 0.9f)
+                        if (canPublish) AppColor.accent
                         else AppColor.surface
                     )
                     .clickable(enabled = canPublish) { publish() },
@@ -865,7 +865,7 @@ fun CreatePostScreen(
                         drafts.isEmpty() -> "请先选择照片"
                         else -> "发布作品"
                     },
-                    color = if (canPublish) Color.Black else AppColor.textDisabled,
+                    color = if (canPublish) AppColor.accentOn else AppColor.textDisabled,
                     fontSize = FontSize.bodyLarge,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -880,7 +880,7 @@ private fun StyleChip(label: String, selected: Boolean, onClick: () -> Unit) {
         Modifier
             .height(34.dp)
             .clip(RoundedCornerShape(Radius.pill))
-            .background(if (selected) AppColor.textPrimary else AppColor.surface)
+            .background(if (selected) AppColor.accent else AppColor.surface)
             .border(
                 0.8.dp,
                 if (selected) Color.Transparent else AppColor.stroke,
@@ -892,7 +892,7 @@ private fun StyleChip(label: String, selected: Boolean, onClick: () -> Unit) {
     ) {
         Text(
             text = label,
-            color = if (selected) Color.Black else AppColor.textSecondary,
+            color = if (selected) AppColor.accentOn else AppColor.textSecondary,
             fontSize = FontSize.body,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
         )

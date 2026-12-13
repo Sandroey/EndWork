@@ -60,7 +60,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
@@ -234,6 +233,7 @@ fun AppRoot(state: AppNavState) {
     val context = LocalContext.current
     // 转场用：等截图落地再起 Activity
     val scope = rememberCoroutineScope()
+    val dark = AppColor.isDark
     var localMode by remember { mutableStateOf(false) }
 
     // 发布入口提到根组合：底栏里的发布按钮和页面内入口共用同一套逻辑
@@ -299,7 +299,7 @@ fun AppRoot(state: AppNavState) {
                                 if (!SweepHandoff.hasFresh() && !SweepCapture.busy) {
                                     val activity = context.findActivity()
                                     if (activity != null) {
-                                        SweepCapture.capture(activity, at, shortSide / 2f, AppColor.isDark) { frame ->
+                                        SweepCapture.capture(activity, at, shortSide / 2f, dark) { frame ->
                                             if (frame != null) SweepHandoff.put(frame)
                                         }
                                     }
@@ -331,7 +331,7 @@ fun AppRoot(state: AppNavState) {
                             !SweepLaunch.isBusy() &&
                             !SweepHandoff.hasFresh()
                         ) {
-                            SweepCapture.capture(activity, at, shortSide / 2f, AppColor.isDark) { frame ->
+                            SweepCapture.capture(activity, at, shortSide / 2f, dark) { frame ->
                                 if (frame != null) SweepHandoff.put(frame)
                             }
                         }
@@ -422,7 +422,7 @@ private fun GlassRoundButton(
     LiquidGlassSurface(
         backdrop = backdrop,
         shape = CircleShape,
-        tint = glassFill(dark),
+        tint = AppColor.navigationGlass,
         pressScale = 1.04f,
         lensRefraction = 11.dp,
         lensAmount = 25.dp,
@@ -454,25 +454,12 @@ private fun GlassRoundButton(
             Icon(
                 imageVector = icon,
                 contentDescription = label,
-                tint = when {
-                    accented && !dark -> AppColor.accent
-                    else -> AppColor.textPrimary
-                },
+                tint = if (accented) AppColor.accent else AppColor.textPrimary,
                 modifier = Modifier.size(23.dp)
             )
         }
     }
 }
-
-/**
- * 三块玻璃共用一层轻染色，亮暗背景下都保留可辨认的图标。
- */
-private fun glassFill(dark: Boolean): Color =
-    if (dark) Color(0xFF16191E).copy(alpha = 0.50f) else Color(0xFFFFFCF9).copy(alpha = 0.43f)
-
-/** 选中透镜用中性色区分，仍能透过它看到背景。 */
-private fun pillFill(dark: Boolean): Color =
-    if (dark) Color.White.copy(alpha = 0.14f) else Color(0xFF777D86).copy(alpha = 0.16f)
 
 /**
  * 中间的胶囊导航，支持点击和横向拖动。
@@ -497,14 +484,14 @@ private fun GlassTabCapsule(
         tabsCount = CENTER_TABS.size,
         isDark = dark,
         accentColor = AppColor.accent,
-        containerColor = glassFill(dark),
+        containerColor = AppColor.navigationGlass,
         barHeight = NavBarHeight,
         contentPadding = 6.dp,
         edgeInset = 6.dp,
         lensDepth = 12.dp,
         lensAmount = 27.dp,
         blurRadius = 2.dp,
-        pillColor = pillFill(dark),
+        pillColor = AppColor.accentSoft,
         modifier = modifier
     ) {
         CENTER_TABS.forEachIndexed { index, tab ->
@@ -518,7 +505,7 @@ private fun GlassTabCapsule(
                     contentDescription = tab.label,
                     // 图标加大加粗：24dp 实心，未选中只降一点透明度
                     modifier = Modifier.size(24.dp),
-                    tint = if (isSelected) AppColor.textPrimary
+                    tint = if (isSelected) AppColor.accent
                     else AppColor.textPrimary.copy(alpha = 0.78f)
                 )
             }

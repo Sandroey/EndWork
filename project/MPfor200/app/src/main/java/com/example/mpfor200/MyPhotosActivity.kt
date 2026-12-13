@@ -29,12 +29,12 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.PhotoLibrary
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import com.example.mpfor200.ui.glass.LiquidSlideConfirmDialog
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -292,48 +292,34 @@ private fun MyWorksScreen(onBack: () -> Unit) {
         }
     }
 
-    // 删除确认：作品删掉不可恢复，不能点一下就没
+    // 删除确认：作品删掉不可恢复，采用液态玻璃滑动验证防误触
     pendingDelete?.let { target ->
-        AlertDialog(
-            onDismissRequest = { pendingDelete = null },
-            containerColor = AppColor.backgroundElevated,
-            title = {
-                Text("删除这条作品？", color = AppColor.textPrimary, fontSize = FontSize.bodyLarge)
-            },
-            text = {
-                Text(
-                    "删除后不可恢复，作品和它的点赞、评论会一起消失。",
-                    color = AppColor.textSecondary,
-                    fontSize = FontSize.body
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    pendingDelete = null
-                    scope.launch {
-                        deletingIds = deletingIds + target.id
-                        val result = runCatching {
-                            withContext(Dispatchers.IO) {
-                                ApiClient.api.deletePost("Bearer ${UserManager.token}", target.id)
-                            }
-                        }
-                        deletingIds = deletingIds - target.id
-                        result.onSuccess {
-                            posts = posts.filterNot { it.id == target.id }
-                            totalCount = (totalCount - 1).coerceAtLeast(0)
-                            Toast.makeText(ctx, "已删除", Toast.LENGTH_SHORT).show()
-                        }
-                        result.onFailure {
-                            Toast.makeText(ctx, "删除失败，稍后再试", Toast.LENGTH_SHORT).show()
+        LiquidSlideConfirmDialog(
+            title = "删除这条作品？",
+            message = "删除后不可恢复，作品和它的点赞、评论会一起消失。",
+            slideLabel = "滑动删除作品",
+            icon = Icons.Rounded.DeleteOutline,
+            onConfirm = {
+                pendingDelete = null
+                scope.launch {
+                    deletingIds = deletingIds + target.id
+                    val result = runCatching {
+                        withContext(Dispatchers.IO) {
+                            ApiClient.api.deletePost("Bearer ${UserManager.token}", target.id)
                         }
                     }
-                }) { Text("删除", color = AppColor.danger) }
-            },
-            dismissButton = {
-                TextButton(onClick = { pendingDelete = null }) {
-                    Text("取消", color = AppColor.textMuted)
+                    deletingIds = deletingIds - target.id
+                    result.onSuccess {
+                        posts = posts.filterNot { it.id == target.id }
+                        totalCount = (totalCount - 1).coerceAtLeast(0)
+                        Toast.makeText(ctx, "已删除", Toast.LENGTH_SHORT).show()
+                    }
+                    result.onFailure {
+                        Toast.makeText(ctx, "删除失败，稍后再试", Toast.LENGTH_SHORT).show()
+                    }
                 }
-            }
+            },
+            onDismiss = { pendingDelete = null }
         )
     }
 }

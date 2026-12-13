@@ -17,10 +17,10 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import com.example.mpfor200.imaging.EditParams
 import com.example.mpfor200.imaging.ImageIo
 import com.example.mpfor200.imaging.PhotoEditor
+import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -79,11 +79,11 @@ class PhotoEditorActivity : ComponentActivity() {
         setContent {
             NegativeSpaceTheme {
                 if (loading || error != null || full == null || preview == null) {
-                    Box(Modifier.fillMaxSize().background(Color.White), contentAlignment = Alignment.Center) {
+                    Box(Modifier.fillMaxSize().background(AppColor.background), contentAlignment = Alignment.Center) {
                         if (error != null) {
-                            Text("图片读取失败：$error", color = Color.DarkGray)
+                            Text("图片读取失败：$error", color = AppColor.textSecondary)
                         } else {
-                            CircularProgressIndicator(color = Color(0xFF111111))
+                            CircularProgressIndicator(color = AppColor.accent)
                         }
                     }
                 } else {

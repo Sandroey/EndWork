@@ -75,15 +75,15 @@ fun glassTint(
     return if (dark) {
         scheme.surfaceContainerHigh.copy(alpha = (if (strong) 0.88f else 0.44f) * emphasis)
     } else {
-        Color.White.copy(alpha = (if (strong) 0.90f else 0.46f) * emphasis)
+        scheme.surface.copy(alpha = (if (strong) 0.90f else 0.46f) * emphasis)
     }
 }
 
 /** 落在照片上的玻璃要更实，否则白字会被亮部吃掉 */
 @Composable
 fun glassOnImageTint(dark: Boolean, emphasis: Float = 1f): Color =
-    if (dark) Color(0xFF0B0C0E).copy(alpha = 0.52f * emphasis)
-    else Color.White.copy(alpha = 0.52f * emphasis)
+    (if (dark) MaterialTheme.colorScheme.background else MaterialTheme.colorScheme.surface)
+        .copy(alpha = 0.52f * emphasis)
 
 // ============================================================
 // 按钮
@@ -171,7 +171,7 @@ fun GlassButton(
     }
     val contentColor = when {
         !enabled -> scheme.onSurface.copy(alpha = 0.38f)
-        accent -> if (dark) scheme.onPrimaryContainer else scheme.onPrimaryContainer
+        accent -> scheme.onPrimaryContainer
         selected -> scheme.primary
         else -> scheme.onSurface
     }

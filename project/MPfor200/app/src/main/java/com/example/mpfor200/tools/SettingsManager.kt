@@ -136,6 +136,11 @@ object SettingsManager {
         get() = sp().getString("themeMode", "light") ?: "light"
         set(value) = sp().edit().putString("themeMode", value).apply()
 
+    /** 只保存色相，切换深浅色时从同一色相重新生成色板。 */
+    var themeHue: Int?
+        get() = sp().getInt("themeHue", -1).takeIf { it in 0..359 }
+        set(value) = sp().edit().putInt("themeHue", value ?: -1).apply()
+
     // ==================== 地图标记 ====================
 
     var showOtherMarkers: Boolean

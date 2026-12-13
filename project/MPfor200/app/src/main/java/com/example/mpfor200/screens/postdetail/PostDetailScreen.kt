@@ -54,8 +54,6 @@ import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -67,11 +65,15 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
+import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -81,12 +83,15 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -103,7 +108,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.core.view.WindowCompat
 import coil.compose.AsyncImage
 import com.example.mpfor200.screens.FeedPhotoViewerActivity
 import com.example.mpfor200.server.ApiClient
@@ -111,16 +115,23 @@ import com.example.mpfor200.server.CommentItem
 import com.example.mpfor200.server.PostItem
 import com.example.mpfor200.tools.PhotoProvenance
 import com.example.mpfor200.tools.UserManager
+import com.example.mpfor200.ui.glass.LiquidButtonVariant
+import com.example.mpfor200.ui.glass.LiquidGlassButton
+import com.example.mpfor200.ui.glass.LiquidGlassMenuPopup
+import com.example.mpfor200.ui.glass.LiquidMenuAction
+import com.example.mpfor200.ui.glass.LiquidRollingNumber
+import com.example.mpfor200.ui.glass.ProgressiveTopGlass
 import com.example.mpfor200.ui.glass.formatCount
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.Ease
 import com.example.mpfor200.ui.theme.PostTone
 import com.example.mpfor200.ui.theme.Radius
 import com.example.mpfor200.ui.theme.Space
+import com.kyant.backdrop.backdrops.LayerBackdrop
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.launch
 import java.util.Locale
-
-private val LikeRed = Color(0xFFFF3040)
 
 private data class ReplyTarget(
     val username: String,
@@ -149,31 +160,15 @@ fun PostDetailScreen(
     actions: PostDetailActions,
     modifier: Modifier = Modifier
 ) {
-    val dark = AppColor.isDark
-    val canvasColor = if (dark) AppColor.background else Color.White
-    val dividerColor = if (dark) AppColor.divider else Color(0xFFEBEBEB)
-    val pillColor = if (dark) AppColor.surfaceRaised else Color(0xFFF2F2F2)
-    val subtleSurface = if (dark) AppColor.surface else Color(0xFFF7F7F7)
+    val canvasColor = AppColor.background
+    val dividerColor = AppColor.divider
+    val pillColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    val subtleSurface = MaterialTheme.colorScheme.surfaceContainerLow
 
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
-    val view = LocalView.current
-
-    // 白底配深色状态栏图标，暗底配白色状态栏图标
-    DisposableEffect(view, dark) {
-        val window = (view.context as? android.app.Activity)?.window
-        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
-        val previous = controller?.isAppearanceLightStatusBars
-        controller?.isAppearanceLightStatusBars = !dark
-        onDispose {
-            if (controller != null && previous != null) {
-                controller.isAppearanceLightStatusBars = previous
-            }
-        }
-    }
-
     val toast: (String) -> Unit = { message ->
         scope.launch { snackbar.showSnackbar(message) }
     }
@@ -446,6 +441,58 @@ private fun ThreadPostDetailBody(
         }
     }
 
+    // 兜底：若手势被系统打断或回弹动画中途取消导致 pullPx 未归零，列表静止后自动平滑归位
+    LaunchedEffect(listState.isScrollInProgress, pullExiting) {
+        if (!listState.isScrollInProgress && !pullExiting && pullPx > 0f) {
+            animate(
+                initialValue = pullPx,
+                targetValue = 0f,
+                animationSpec = spring(dampingRatio = 0.8f, stiffness = 500f)
+            ) { value, _ -> pullPx = value }
+            pullArmed = false
+        }
+    }
+
+    val detailBackdrop = rememberLayerBackdrop()
+    val refreshState = rememberPullToRefreshState()
+    val view = LocalView.current
+    val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val topBarRowHeight = 54.dp
+    val topBarHeight = statusBarTop + topBarRowHeight
+    val topGlassHeight = topBarHeight + 36.dp
+    var contentRootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var moreTriggerBounds by remember { mutableStateOf<Rect?>(null) }
+    var moreMorphActive by remember { mutableStateOf(false) }
+
+    val moreMenuItems = remember(isOwnPost, post.id, post.location_name, post.latitude, post.longitude) {
+        buildList {
+            if (isOwnPost) {
+                add(LiquidMenuAction("编辑作品", Icons.Rounded.Edit) {
+                    showMoreMenu = false
+                    actions.onEdit()
+                })
+            }
+            add(LiquidMenuAction("查看动态与拍摄参数", Icons.Rounded.Tune) {
+                showMoreMenu = false
+                showActivitySheet = true
+            })
+            add(LiquidMenuAction("复制文案", Icons.Rounded.ContentCopy) {
+                showMoreMenu = false
+                onCopyCaption()
+            })
+            if (hasLocation(post)) {
+                add(LiquidMenuAction("查看拍摄地点", Icons.Rounded.Place) {
+                    showMoreMenu = false
+                    onOpenMap()
+                })
+            }
+            add(LiquidMenuAction("分享帖子", Icons.Rounded.Share) {
+                showMoreMenu = false
+                onShare()
+            })
+        }
+    }
+
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val imeExtra = rememberImeExtraPadding(constraints.maxHeight)
 
@@ -454,58 +501,42 @@ private fun ThreadPostDetailBody(
                 .fillMaxSize()
                 .background(canvasColor)
         ) {
-            // ---------- 顶部栏：返回 / 帖子 + 浏览数 / 收藏 + 圆圈更多 ----------
-            ThreadTopBar(
-                viewCount = post.view_count,
-                bookmarked = post.favorited,
-                showMoreMenu = showMoreMenu,
-                isOwnPost = isOwnPost,
-                hasLocation = hasLocation(post),
-                canvasColor = canvasColor,
-                dividerColor = dividerColor,
-                onBack = actions.onBack,
-                onBookmark = actions.onBookmark,
-                onToggleMore = { showMoreMenu = it },
-                onEdit = {
-                    showMoreMenu = false
-                    actions.onEdit()
-                },
-                onShowActivity = {
-                    showMoreMenu = false
-                    showActivitySheet = true
-                },
-                onCopyCaption = {
-                    showMoreMenu = false
-                    onCopyCaption()
-                },
-                onOpenMap = {
-                    showMoreMenu = false
-                    onOpenMap()
-                },
-                onShare = {
-                    showMoreMenu = false
-                    onShare()
-                }
-            )
-
-            // ---------- 主内容列表 ----------
-            PullToRefreshBox(
-                isRefreshing = state.refreshing,
-                onRefresh = actions.onRefresh,
+            // ---------- 主内容区 + 悬浮渐进式柔光玻璃顶栏 ----------
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .zIndex(0f)
+                    .clipToBounds()
+                    .onGloballyPositioned { contentRootCoords = it }
             ) {
-                Box(Modifier.fillMaxSize()) {
-                LazyColumn(
-                    state = listState,
+                PullToRefreshBox(
+                    isRefreshing = state.refreshing,
+                    onRefresh = actions.onRefresh,
+                    state = refreshState,
+                    indicator = {
+                        PullToRefreshDefaults.Indicator(
+                            state = refreshState,
+                            isRefreshing = state.refreshing,
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = topBarHeight)
+                        )
+                    },
                     modifier = Modifier
                         .fillMaxSize()
-                        .nestedScroll(pullConnection)
-                        // 跟手把内容往上带，下方露出返回箭头
-                        .graphicsLayer { translationY = -pullPx },
-                    contentPadding = PaddingValues(bottom = 24.dp)
+                        .layerBackdrop(detailBackdrop)
+                        .background(canvasColor)
                 ) {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .nestedScroll(pullConnection)
+                            // 跟手把内容往上带，下方露出返回箭头，上方滑入柔光玻璃顶栏下
+                            .graphicsLayer { translationY = -pullPx },
+                        contentPadding = PaddingValues(top = topBarHeight + 8.dp, bottom = 24.dp)
+                    ) {
                     // 审核状态横幅（仅作者看自己未过审/审核中帖子）
                     item(key = "review") {
                         ReviewBanner(post)
@@ -617,14 +648,60 @@ private fun ThreadPostDetailBody(
                     }
                 }
 
-                PullBackIndicator(
-                    pullPx = pullPx,
-                    triggerPx = pullTriggerPx,
-                    armed = pullArmed,
-                    canvasColor = canvasColor,
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                )
+                    PullBackIndicator(
+                        pullPx = pullPx,
+                        triggerPx = pullTriggerPx,
+                        armed = pullArmed,
+                        canvasColor = canvasColor,
+                        modifier = Modifier.align(Alignment.BottomCenter)
+                    )
                 }
+
+                // ---------- 顶部悬浮栏：与首页一致的渐进式柔光玻璃 ----------
+                ThreadTopBar(
+                    backdrop = detailBackdrop,
+                    topBarHeight = topBarHeight,
+                    glassHeight = topGlassHeight,
+                    viewCount = post.view_count,
+                    bookmarked = post.favorited,
+                    moreMorphActive = moreMorphActive,
+                    canvasColor = canvasColor,
+                    onBack = actions.onBack,
+                    onBookmark = actions.onBookmark,
+                    onToggleMore = {
+                        view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                        showMoreMenu = !showMoreMenu
+                    },
+                    onMorePositioned = { coords ->
+                        val root = contentRootCoords
+                        if (root != null && root.isAttached && coords.isAttached) {
+                            moreTriggerBounds = root.localBoundingBoxOf(coords, clipBounds = false)
+                        }
+                    },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .zIndex(2f)
+                )
+
+                // ---------- 右上角「更多」液态玻璃水滴分离下拉菜单 ----------
+                LiquidGlassMenuPopup(
+                    expanded = showMoreMenu,
+                    anchorBounds = moreTriggerBounds,
+                    backdrop = detailBackdrop,
+                    items = moreMenuItems,
+                    triggerIcon = Icons.Rounded.MoreHoriz,
+                    triggerIconSize = 18.dp,
+                    triggerIconTint = AppColor.textPrimary,
+                    onToggleTrigger = {
+                        view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                        showMoreMenu = !showMoreMenu
+                    },
+                    onDismiss = { showMoreMenu = false },
+                    onMorphActiveChange = { moreMorphActive = it },
+                    pageBg = canvasColor,
+                    menuWidth = 212.dp,
+                    modifier = Modifier.zIndex(4f)
+                )
             }
 
             // ---------- 底部固定回复栏（空闲态如参考图1，聚焦/回复态如参考图2） ----------
@@ -752,34 +829,43 @@ private fun ThreadPostDetailBody(
 
 @Composable
 private fun ThreadTopBar(
+    backdrop: LayerBackdrop,
+    topBarHeight: Dp,
+    glassHeight: Dp,
     viewCount: Int,
     bookmarked: Boolean,
-    showMoreMenu: Boolean,
-    isOwnPost: Boolean,
-    hasLocation: Boolean,
+    moreMorphActive: Boolean,
     canvasColor: Color,
-    dividerColor: Color,
     onBack: () -> Unit,
     onBookmark: () -> Unit,
-    onToggleMore: (Boolean) -> Unit,
-    onEdit: () -> Unit,
-    onShowActivity: () -> Unit,
-    onCopyCaption: () -> Unit,
-    onOpenMap: () -> Unit,
-    onShare: () -> Unit
+    onToggleMore: () -> Unit,
+    onMorePositioned: (LayoutCoordinates) -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    Column(
-        Modifier
+    Box(
+        modifier = modifier
             .fillMaxWidth()
-            .background(canvasColor)
-            .statusBarsPadding()
+            .height(glassHeight)
     ) {
-        Box(
+        ProgressiveTopGlass(
+            backdrop = backdrop,
+            glassHeight = glassHeight,
+            baseColor = canvasColor,
+            modifier = Modifier.matchParentSize()
+        )
+
+        Column(
             Modifier
                 .fillMaxWidth()
-                .height(54.dp)
-                .padding(horizontal = 6.dp)
+                .height(topBarHeight)
+                .statusBarsPadding()
         ) {
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(54.dp)
+                    .padding(horizontal = 6.dp)
+            ) {
             // 左：返回箭头
             IconButton(
                 onClick = onBack,
@@ -805,12 +891,12 @@ private fun ThreadTopBar(
                     fontWeight = FontWeight.Bold,
                     maxLines = 1
                 )
-                Text(
-                    text = "${formatExactCount(viewCount)}次浏览",
+                LiquidRollingNumber(
+                    count = viewCount,
+                    formatter = { formatExactCount(it) },
+                    suffix = "次浏览",
                     color = AppColor.textMuted,
-                    fontSize = 11.5.sp,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
-                    maxLines = 1
+                    fontSize = 11.5.sp
                 )
             }
 
@@ -828,8 +914,14 @@ private fun ThreadTopBar(
                     )
                 }
 
-                Box {
-                    IconButton(onClick = { onToggleMore(true) }) {
+                IconButton(onClick = onToggleMore) {
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .onGloballyPositioned(onMorePositioned)
+                            .graphicsLayer { alpha = if (moreMorphActive) 0f else 1f },
+                        contentAlignment = Alignment.Center
+                    ) {
                         Box(
                             modifier = Modifier
                                 .size(23.dp)
@@ -844,57 +936,11 @@ private fun ThreadTopBar(
                             )
                         }
                     }
-
-                    DropdownMenu(
-                        expanded = showMoreMenu,
-                        onDismissRequest = { onToggleMore(false) },
-                        containerColor = canvasColor
-                    ) {
-                        if (isOwnPost) {
-                            DropdownMenuItem(
-                                text = { Text("编辑作品", color = AppColor.textPrimary) },
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.Edit, null, tint = AppColor.textPrimary, modifier = Modifier.size(18.dp))
-                                },
-                                onClick = onEdit
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text("查看动态与拍摄参数", color = AppColor.textPrimary) },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.Tune, null, tint = AppColor.textPrimary, modifier = Modifier.size(18.dp))
-                            },
-                            onClick = onShowActivity
-                        )
-                        DropdownMenuItem(
-                            text = { Text("复制文案", color = AppColor.textPrimary) },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.ContentCopy, null, tint = AppColor.textPrimary, modifier = Modifier.size(18.dp))
-                            },
-                            onClick = onCopyCaption
-                        )
-                        if (hasLocation) {
-                            DropdownMenuItem(
-                                text = { Text("查看拍摄地点", color = AppColor.textPrimary) },
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.Place, null, tint = AppColor.textPrimary, modifier = Modifier.size(18.dp))
-                                },
-                                onClick = onOpenMap
-                            )
-                        }
-                        DropdownMenuItem(
-                            text = { Text("分享帖子", color = AppColor.textPrimary) },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.Share, null, tint = AppColor.textPrimary, modifier = Modifier.size(18.dp))
-                            },
-                            onClick = onShare
-                        )
-                    }
                 }
             }
         }
-        HorizontalDivider(thickness = 0.5.dp, color = dividerColor)
     }
+}
 }
 
 // ============================================================
@@ -974,48 +1020,28 @@ private fun ThreadAuthorRow(
         }
         Spacer(Modifier.width(8.dp))
         if (isOwnPost) {
-            Surface(
+            LiquidGlassButton(
+                text = "编辑",
+                variant = LiquidButtonVariant.Clear,
                 onClick = onEdit,
-                shape = RoundedCornerShape(10.dp),
-                color = Color.Transparent,
-                border = BorderStroke(1.dp, AppColor.divider),
+                height = 32.dp,
+                fontSize = 12.5.sp,
+                cornerRadius = 12.dp,
+                contentPadding = PaddingValues(horizontal = 14.dp),
                 modifier = Modifier.widthIn(min = 66.dp)
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                ) {
-                    Text(
-                        text = "编辑",
-                        color = AppColor.textPrimary,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1
-                    )
-                }
-            }
+            )
         } else {
             val followed = post.followed
-            Surface(
+            LiquidGlassButton(
+                text = if (followed) "已关注" else "关注",
+                variant = if (followed) LiquidButtonVariant.Clear else LiquidButtonVariant.Accent,
                 onClick = onFollow,
-                shape = RoundedCornerShape(10.dp),
-                color = if (followed) Color.Transparent else AppColor.textPrimary,
-                border = if (followed) BorderStroke(1.dp, AppColor.divider) else null,
+                height = 32.dp,
+                fontSize = 12.5.sp,
+                cornerRadius = 12.dp,
+                contentPadding = PaddingValues(horizontal = 14.dp),
                 modifier = Modifier.widthIn(min = 66.dp)
-            ) {
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                ) {
-                    Text(
-                        text = if (followed) "已关注" else "关注",
-                        color = if (followed) AppColor.textSecondary else AppColor.background,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1
-                    )
-                }
-            }
+            )
         }
     }
 }
@@ -1228,8 +1254,8 @@ private fun ThreadActionBar(
     ) {
         ThreadActionItem(
             icon = if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-            tint = if (liked) LikeRed else AppColor.textPrimary,
-            textColor = if (liked) LikeRed else AppColor.textPrimary,
+            tint = if (liked) AppColor.danger else AppColor.textPrimary,
+            textColor = if (liked) AppColor.danger else AppColor.textPrimary,
             count = likeCount,
             contentDescription = if (liked) "取消点赞" else "点赞",
             slotMinWidth = 56.dp,
@@ -1308,14 +1334,14 @@ private fun ThreadActionItem(
         }
         if (count != null) {
             Spacer(Modifier.width(5.dp))
-            Text(
-                text = if (count > 0) formatCount(count) else "",
-                color = textColor,
-                fontSize = 13.5.sp,
-                style = TextStyle(fontFeatureSettings = "tnum"),
-                maxLines = 1,
-                softWrap = false
-            )
+            if (count > 0) {
+                LiquidRollingNumber(
+                    count = count,
+                    formatter = { formatCount(it) },
+                    color = textColor,
+                    fontSize = 13.5.sp
+                )
+            }
         }
     }
 }
@@ -1484,8 +1510,8 @@ private fun ThreadCommentItem(
             ) {
                 ThreadActionItem(
                     icon = if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-                    tint = if (liked) LikeRed else AppColor.textSecondary,
-                    textColor = if (liked) LikeRed else AppColor.textSecondary,
+                    tint = if (liked) AppColor.danger else AppColor.textSecondary,
+                    textColor = if (liked) AppColor.danger else AppColor.textSecondary,
                     count = if (liked) 1 else 0,
                     contentDescription = if (liked) "取消点赞" else "点赞回复",
                     iconSize = 17.5.dp,
@@ -1549,6 +1575,7 @@ private fun ThreadReplyBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .zIndex(2f)
             .background(canvasColor)
             .padding(bottom = imeExtra + navGap)
     ) {
@@ -1650,7 +1677,7 @@ private fun ThreadReplyBar(
                         fontSize = 14.5.sp,
                         lineHeight = 20.sp
                     ),
-                    cursorBrush = SolidColor(AppColor.textPrimary),
+                    cursorBrush = SolidColor(AppColor.accent),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
                     modifier = Modifier
@@ -1681,14 +1708,14 @@ private fun ThreadReplyBar(
                         Box(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(16.dp))
-                                .background(AppColor.textPrimary)
+                                .background(AppColor.accent)
                                 .clickable(onClick = onSend)
                                 .padding(horizontal = 12.dp, vertical = 5.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = "发布",
-                                color = canvasColor,
+                                color = AppColor.accentOn,
                                 fontSize = 12.5.sp,
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1
@@ -1954,7 +1981,7 @@ private fun CommentActionSheetContent(
         CommentSheetOption(
             icon = Icons.Rounded.Flag,
             label = if (alreadyReported) "已举报" else "举报",
-            tint = if (alreadyReported) AppColor.textMuted else LikeRed,
+            tint = if (alreadyReported) AppColor.textMuted else AppColor.danger,
             onClick = onReport
         )
     }
@@ -2077,7 +2104,7 @@ private fun UserAvatar(
     onClick: (() -> Unit)? = null
 ) {
     val scheme = MaterialTheme.colorScheme
-    val fallbackBg = remember(name, scheme.background) { avatarColorOf(name, scheme) }
+    val fallbackBg = remember(name, scheme) { avatarColorOf(name, scheme) }
     Box(
         modifier = Modifier
             .size(size)
@@ -2158,11 +2185,11 @@ private fun DetailError(
             Surface(
                 onClick = onRetry,
                 shape = RoundedCornerShape(20.dp),
-                color = AppColor.textPrimary
+                color = AppColor.accent
             ) {
                 Text(
                     "重试",
-                    color = AppColor.background,
+                    color = AppColor.accentOn,
                     fontSize = 14.sp,
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier.padding(horizontal = 20.dp, vertical = 9.dp)

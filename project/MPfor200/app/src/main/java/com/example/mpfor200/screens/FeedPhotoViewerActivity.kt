@@ -63,14 +63,12 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.OpenInFull
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -88,6 +86,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -96,6 +95,9 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
@@ -122,7 +124,18 @@ import com.example.mpfor200.tools.PhotoProvenanceStore
 import com.example.mpfor200.tools.PostInteractions
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.components.formatCount
+import com.example.mpfor200.ui.glass.LiquidButtonVariant
+import com.example.mpfor200.ui.glass.LiquidGlassButton
+import com.example.mpfor200.ui.glass.LiquidGlassMenuPopup
+import com.example.mpfor200.ui.glass.LiquidMenuAction
+import com.example.mpfor200.ui.glass.LiquidRollingNumber
+import com.example.mpfor200.screens.postdetail.avatarColorOf
+import com.example.mpfor200.ui.theme.AppColor
+import com.example.mpfor200.ui.theme.AppTheme
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
+import com.example.mpfor200.ui.theme.PostTone
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -267,7 +280,7 @@ class FeedPhotoViewerActivity : ComponentActivity() {
         }
 
         setContent {
-            NegativeSpaceTheme {
+            NegativeSpaceTheme(theme = AppTheme.BLACK) {
                 FeedPhotoViewer(
                     urls = urls,
                     initialIndex = index,
@@ -282,10 +295,8 @@ class FeedPhotoViewerActivity : ComponentActivity() {
     }
 }
 
-private val ViewerControlBg = Color(0xFF1D242E).copy(alpha = 0.88f)
+private val ViewerControlBg: Color @Composable get() = AppColor.backgroundElevated.copy(alpha = 0.88f)
 private val ViewerControlBorder = Color.White.copy(alpha = 0.08f)
-private val ViewerLikeRed = Color(0xFFFF3040)
-private val ViewerBookmarkGold = Color(0xFFF5B742)
 
 @Composable
 private fun FeedPhotoViewer(
@@ -301,16 +312,6 @@ private fun FeedPhotoViewer(
     val view = LocalView.current
     val scope = rememberCoroutineScope()
 
-    // NegativeSpaceTheme 浅色模式下会把状态栏设成黑字，这里在主题内部覆写回白字配纯黑画布
-    SideEffect {
-        val window = (view.context as? android.app.Activity)?.window
-        if (window != null) {
-            WindowCompat.getInsetsController(window, view).apply {
-                isAppearanceLightStatusBars = false
-                isAppearanceLightNavigationBars = false
-            }
-        }
-    }
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -605,16 +606,52 @@ private fun FeedPhotoViewer(
         }
     }
 
-    BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
+    val viewerBackdrop = rememberLayerBackdrop()
+    var viewerRootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var moreTriggerBounds by remember { mutableStateOf<Rect?>(null) }
+    var moreMorphActive by remember { mutableStateOf(false) }
+
+    val viewerMenuItems = remember(postMeta?.postId) {
+        buildList {
+            add(LiquidMenuAction("保存原图", Icons.Rounded.Download, Color.White) {
+                showMoreMenu = false
+                downloadCurrent()
+            })
+            if (postMeta != null) {
+                add(LiquidMenuAction("查看帖子详情", Icons.Rounded.OpenInFull, Color.White) {
+                    showMoreMenu = false
+                    openDetail()
+                })
+            }
+            add(LiquidMenuAction("分享作品", Icons.Rounded.Share, Color.White) {
+                showMoreMenu = false
+                shareCurrent()
+            })
+        }
+    }
+
+    LaunchedEffect(uiVisible) {
+        if (!uiVisible && showMoreMenu) showMoreMenu = false
+    }
+
+    BoxWithConstraints(
+        Modifier
+            .fillMaxSize()
+            .background(Color.Black)
+            .onGloballyPositioned { viewerRootCoords = it }
+    ) {
         val imeExtra = viewerImeExtraPadding(constraints.maxHeight)
         val navGap = viewerNavBarGap()
         val overlayAlpha = (1f - dismissRatio * 2.2f).coerceIn(0f, 1f)
 
-        // ---------- 底层：全屏可缩放翻页看图 ----------
+        // ---------- 底层：全屏可缩放翻页看图（录进 viewerBackdrop 供右上角液态玻璃菜单实时折射照片） ----------
         HorizontalPager(
             state = pagerState,
             userScrollEnabled = currentScale <= 1.02f,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .layerBackdrop(viewerBackdrop)
+                .background(Color.Black)
         ) { page ->
             ZoomablePhoto(
                 model = urls[page],
@@ -672,54 +709,52 @@ private fun FeedPhotoViewer(
 
                 Spacer(Modifier.weight(1f))
 
-                Box {
+                Box(
+                    modifier = Modifier
+                        .onGloballyPositioned { coords ->
+                            val root = viewerRootCoords
+                            if (root != null && root.isAttached && coords.isAttached) {
+                                moreTriggerBounds = root.localBoundingBoxOf(coords, clipBounds = false)
+                            }
+                        }
+                        .graphicsLayer { alpha = if (moreMorphActive) 0f else 1f }
+                ) {
                     ViewerCircleIconButton(
                         icon = Icons.Rounded.MoreVert,
                         description = "更多操作",
                         busy = saving,
-                        onClick = { showMoreMenu = true }
-                    )
-                    DropdownMenu(
-                        expanded = showMoreMenu,
-                        onDismissRequest = { showMoreMenu = false },
-                        containerColor = Color(0xFF1A1F28)
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("保存原图", color = Color.White) },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.Download, null, tint = Color.White, modifier = Modifier.size(18.dp))
-                            },
-                            onClick = {
-                                showMoreMenu = false
-                                downloadCurrent()
-                            }
-                        )
-                        if (postMeta != null) {
-                            DropdownMenuItem(
-                                text = { Text("查看帖子详情", color = Color.White) },
-                                leadingIcon = {
-                                    Icon(Icons.Rounded.OpenInFull, null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                },
-                                onClick = {
-                                    showMoreMenu = false
-                                    openDetail()
-                                }
-                            )
+                        onClick = {
+                            view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                            showMoreMenu = !showMoreMenu
                         }
-                        DropdownMenuItem(
-                            text = { Text("分享作品", color = Color.White) },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.Share, null, tint = Color.White, modifier = Modifier.size(18.dp))
-                            },
-                            onClick = {
-                                showMoreMenu = false
-                                shareCurrent()
-                            }
-                        )
-                    }
+                    )
                 }
             }
         }
+
+        // ---------- 右上角「更多」液态玻璃水滴分离菜单（直接折射全屏照片） ----------
+        LiquidGlassMenuPopup(
+            expanded = showMoreMenu,
+            anchorBounds = moreTriggerBounds,
+            backdrop = viewerBackdrop,
+            items = viewerMenuItems,
+            triggerIcon = Icons.Rounded.MoreVert,
+            triggerIconSize = 20.dp,
+            triggerIconTint = Color.White,
+            onToggleTrigger = {
+                view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                showMoreMenu = !showMoreMenu
+            },
+            onDismiss = { showMoreMenu = false },
+            onMorphActiveChange = { moreMorphActive = it },
+            dark = true,
+            pageBg = Color.Black,
+            surfaceBase = Color(0xFF1A222D),
+            textColor = Color.White,
+            onPhotoBackdrop = true,
+            menuWidth = 188.dp,
+            modifier = Modifier.zIndex(4f)
+        )
 
         // ---------- 底部浮层：缩略图条 + 作者/关注 + 配文 + 暗色交互栏 + 回复输入框 ----------
         AnimatedVisibility(
@@ -773,6 +808,7 @@ private fun FeedPhotoViewer(
                                     animationSpec = tween(160),
                                     label = "thumb_alpha"
                                 )
+                                val thumbBorder = if (selected) AppColor.accent else AppColor.strokeStrong
                                 val thumbModel = thumbUrls.getOrNull(idx).takeIf { !it.isNullOrBlank() } ?: url
                                 Box(
                                     modifier = Modifier
@@ -783,7 +819,7 @@ private fun FeedPhotoViewer(
                                             alpha = thumbAlpha
                                         }
                                         .clip(thumbShape)
-                                        .background(Color(0xFF1A1E24))
+                                        .background(AppColor.placeholder)
                                         .clickable {
                                             thumbDrivingPager = false
                                             scope.launch {
@@ -802,7 +838,7 @@ private fun FeedPhotoViewer(
                                         val half = strokePx / 2f
                                         val corner = (10.dp.toPx() - half).coerceAtLeast(0f)
                                         drawRoundRect(
-                                            color = if (selected) Color.White else Color.White.copy(alpha = 0.28f),
+                                            color = thumbBorder,
                                             topLeft = Offset(half, half),
                                             size = Size(size.width - strokePx, size.height - strokePx),
                                             cornerRadius = CornerRadius(corner, corner),
@@ -828,7 +864,6 @@ private fun FeedPhotoViewer(
                             name = postMeta.username.ifBlank { "用户" },
                             avatarUrl = postMeta.avatarUrl,
                             size = 40.dp,
-                            bgColor = Color(0xFF3A4454),
                             onClick = { openAuthor() }
                         )
                         Spacer(Modifier.width(10.dp))
@@ -867,29 +902,19 @@ private fun FeedPhotoViewer(
                         }
                         if (postMeta.userId > 0L && postMeta.userId != UserManager.userId) {
                             Spacer(Modifier.width(10.dp))
-                            Surface(
-                                onClick = { toggleFollow() },
+                            LiquidGlassButton(
+                                text = if (followed) "已关注" else "关注",
+                                variant = if (followed) LiquidButtonVariant.Clear else LiquidButtonVariant.Accent,
+                                backdrop = viewerBackdrop,
                                 enabled = !followBusy,
-                                shape = RoundedCornerShape(50),
-                                color = if (followed) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.88f),
-                                border = if (followed) BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)) else null,
-                                modifier = Modifier
-                                    .widthIn(min = 72.dp)
-                                    .height(34.dp)
-                            ) {
-                                Box(
-                                    contentAlignment = Alignment.Center,
-                                    modifier = Modifier.padding(horizontal = 14.dp)
-                                ) {
-                                    Text(
-                                        text = if (followed) "已关注" else "关注",
-                                        color = if (followed) Color.White else Color(0xFF101318),
-                                        fontSize = 13.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1
-                                    )
-                                }
-                            }
+                                loading = followBusy,
+                                dark = true,
+                                height = 34.dp,
+                                fontSize = 13.sp,
+                                contentPadding = PaddingValues(horizontal = 14.dp),
+                                onClick = { toggleFollow() },
+                                modifier = Modifier.widthIn(min = 72.dp)
+                            )
                         }
                     }
 
@@ -937,7 +962,7 @@ private fun FeedPhotoViewer(
                         ViewerActionPill(
                             icon = if (favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                             count = favoriteCount,
-                            tint = if (favorited) ViewerBookmarkGold else Color.White,
+                            tint = if (favorited) AppColor.accent else Color.White,
                             description = if (favorited) "取消收藏" else "收藏",
                             modifier = Modifier.weight(1f),
                             onClick = { toggleFavorite() }
@@ -945,7 +970,7 @@ private fun FeedPhotoViewer(
                         ViewerActionPill(
                             icon = if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
                             count = likeCount,
-                            tint = if (liked) ViewerLikeRed else Color.White,
+                            tint = if (liked) AppColor.danger else Color.White,
                             description = if (liked) "取消点赞" else "点赞",
                             modifier = Modifier.weight(1f),
                             onClick = { toggleLike() }
@@ -975,7 +1000,7 @@ private fun FeedPhotoViewer(
                             .fillMaxWidth()
                             .padding(horizontal = 14.dp, vertical = 6.dp)
                             .clip(RoundedCornerShape(26.dp))
-                            .background(Color(0xFF0E1218).copy(alpha = 0.96f))
+                            .background(AppColor.backgroundElevated.copy(alpha = 0.96f))
                             .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(26.dp))
                             .padding(horizontal = 10.dp, vertical = 7.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -983,8 +1008,7 @@ private fun FeedPhotoViewer(
                         ViewerAvatar(
                             name = UserManager.username.ifBlank { "我" },
                             avatarUrl = UserManager.avatarUrl,
-                            size = 30.dp,
-                            bgColor = Color(0xFF8E24AA)
+                            size = 30.dp
                         )
                         Spacer(Modifier.width(10.dp))
                         Box(
@@ -1010,7 +1034,7 @@ private fun FeedPhotoViewer(
                                     fontSize = 14.5.sp,
                                     lineHeight = 20.sp
                                 ),
-                                cursorBrush = SolidColor(Color.White),
+                                cursorBrush = SolidColor(AppColor.accent),
                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                 keyboardActions = KeyboardActions(onSend = { if (canSend) sendReply() }),
                                 modifier = Modifier
@@ -1038,14 +1062,14 @@ private fun FeedPhotoViewer(
                                     Box(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(14.dp))
-                                            .background(Color.White)
+                                            .background(AppColor.accent)
                                             .clickable(onClick = { sendReply() })
                                             .padding(horizontal = 12.dp, vertical = 4.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
                                             text = "发送",
-                                            color = Color(0xFF101318),
+                                            color = AppColor.accentOn,
                                             fontSize = 12.5.sp,
                                             fontWeight = FontWeight.SemiBold,
                                             maxLines = 1
@@ -1141,14 +1165,12 @@ private fun ViewerActionPill(
         }
         if (count > 0) {
             Spacer(Modifier.width(6.dp))
-            Text(
-                text = formatCount(count),
+            LiquidRollingNumber(
+                count = count,
+                formatter = { formatCount(it) },
                 color = tint,
                 fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                style = TextStyle(fontFeatureSettings = "tnum"),
-                maxLines = 1,
-                softWrap = false
+                fontWeight = FontWeight.Medium
             )
         }
     }
@@ -1159,9 +1181,10 @@ private fun ViewerAvatar(
     name: String,
     avatarUrl: String,
     size: Dp,
-    bgColor: Color,
     onClick: (() -> Unit)? = null
 ) {
+    val scheme = MaterialTheme.colorScheme
+    val bgColor = remember(name, scheme) { avatarColorOf(name, scheme) }
     val initial = name.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "?"
     Box(
         modifier = Modifier
@@ -1173,7 +1196,7 @@ private fun ViewerAvatar(
     ) {
         Text(
             text = initial,
-            color = Color.White,
+            color = PostTone.readableOn(bgColor),
             fontSize = (size.value * 0.42f).sp,
             fontWeight = FontWeight.SemiBold
         )

@@ -239,7 +239,7 @@ fun AiAssistantPanel(
                                 .width(38.dp)
                                 .height(3.5.dp)
                                 .clip(CircleShape)
-                                .background(Color.White.copy(alpha = 0.42f))
+                                .background(AppColor.strokeStrong)
                         )
                     }
 
@@ -425,7 +425,7 @@ fun AiAssistantPanel(
                             Icon(
                                 imageVector = Icons.Rounded.Send,
                                 contentDescription = "发送",
-                                tint = if (sending || input.isBlank()) AppColor.textDisabled else Color.Black,
+                                tint = if (sending || input.isBlank()) AppColor.textDisabled else AppColor.accentOn,
                                 modifier = Modifier.size(18.dp)
                             )
                         }

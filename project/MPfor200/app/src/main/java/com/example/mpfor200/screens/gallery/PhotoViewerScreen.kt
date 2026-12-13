@@ -69,6 +69,9 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import com.example.mpfor200.ui.theme.AppColor
+import com.example.mpfor200.ui.theme.AppTheme
+import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -102,6 +105,20 @@ fun PhotoViewerScreen(
     onEdit: (GalleryPhoto) -> Unit = {},
     onGrade: (GalleryPhoto) -> Unit = {},
     onAiEnhance: (GalleryPhoto) -> Unit = {}
+) {
+    NegativeSpaceTheme(theme = AppTheme.BLACK) {
+        PhotoViewerContent(photos, initialIndex, onClose, onEdit, onGrade, onAiEnhance)
+    }
+}
+
+@Composable
+private fun PhotoViewerContent(
+    photos: List<GalleryPhoto>,
+    initialIndex: Int,
+    onClose: () -> Unit,
+    onEdit: (GalleryPhoto) -> Unit,
+    onGrade: (GalleryPhoto) -> Unit,
+    onAiEnhance: (GalleryPhoto) -> Unit
 ) {
     if (photos.isEmpty()) {
         Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
@@ -364,6 +381,7 @@ fun PhotoViewerScreen(
                     ActionButton(
                         icon = Icons.Rounded.AutoAwesome,
                         label = "AI 一键美化",
+                        tint = AppColor.accent,
                         onClick = { onAiEnhance(currentPhoto) }
                     )
                 }
@@ -435,6 +453,7 @@ private fun ThumbStripItem(
     onClick: () -> Unit
 ) {
     val thumbShape = RoundedCornerShape(10.dp)
+    val thumbBorder = if (selected) AppColor.accent else AppColor.strokeStrong
     val scale by animateFloatAsState(
         targetValue = if (selected) 1.08f else 0.94f,
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
@@ -454,7 +473,7 @@ private fun ThumbStripItem(
                 alpha = thumbAlpha
             }
             .clip(thumbShape)
-            .background(Color(0xFF1A1E24))
+            .background(AppColor.placeholder)
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -472,7 +491,7 @@ private fun ThumbStripItem(
             val half = strokePx / 2f
             val corner = (10.dp.toPx() - half).coerceAtLeast(0f)
             drawRoundRect(
-                color = if (selected) Color.White else Color.White.copy(alpha = 0.28f),
+                color = thumbBorder,
                 topLeft = Offset(half, half),
                 size = Size(size.width - strokePx, size.height - strokePx),
                 cornerRadius = CornerRadius(corner, corner),
@@ -486,6 +505,7 @@ private fun ThumbStripItem(
 private fun ActionButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     label: String,
+    tint: Color = AppColor.textPrimary,
     onClick: () -> Unit
 ) {
     Column(
@@ -499,9 +519,9 @@ private fun ActionButton(
             .padding(horizontal = 16.dp, vertical = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Icon(icon, contentDescription = label, tint = Color.White, modifier = Modifier.size(23.dp))
+        Icon(icon, contentDescription = label, tint = tint, modifier = Modifier.size(23.dp))
         Spacer(Modifier.height(5.dp))
-        Text(label, color = Color.White.copy(alpha = 0.88f), fontSize = 11.sp, maxLines = 1)
+        Text(label, color = tint, fontSize = 11.sp, maxLines = 1)
     }
 }
 
@@ -515,7 +535,7 @@ private fun PhotoInfoSheet(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp))
-            .background(Color(0xFF17181C))
+            .background(AppColor.backgroundElevated)
             .navigationBarsPadding()
             .padding(horizontal = 20.dp, vertical = 16.dp)
     ) {

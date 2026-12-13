@@ -7,6 +7,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.Glass
 import com.example.mpfor200.ui.theme.GlassRole
 
@@ -30,12 +31,13 @@ fun LiquidGlassBox(
         androidx.compose.runtime.remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
     content: @Composable BoxScope.() -> Unit
 ) {
-    val params = Glass.of(role)
+    val params = Glass.of(role, AppColor)
     val radius = cornerRadius ?: params.cornerRadius.dp
     LiquidGlassSurface(
         backdrop = null,
         shape = RoundedCornerShape(radius),
         tint = params.tint.copy(alpha = params.tintAlpha),
+        isDark = AppColor.isDark,
         contentPadding = contentPadding,
         onClick = onClick,
         onClickLabel = onClickLabel,

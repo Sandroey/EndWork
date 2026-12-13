@@ -226,13 +226,12 @@ fun seedOf(post: PostItem): Color {
     return PostTone.tone(68f, 0.075f, hue)
 }
 
-/** 评论/作者头像的底色：用名字算，保证同一个人每页同色 */
+/** 默认头像用主题色，名字只区分深浅。 */
 fun avatarColorOf(name: String, scheme: ColorScheme): Color {
     if (name.isBlank()) return scheme.secondaryContainer
     val hash = name.fold(3) { acc, c -> (acc * 37 + c.code) and 0x7fffffff }
-    val dark = scheme.background.luminanceIsDarkCompat()
-    val tone = if (dark) 38f + (hash % 18) else 82f - (hash % 12)
-    return PostTone.tone(tone, 0.055f, (hash % 360).toFloat())
+    val strength = 0.24f + (hash % 20) / 100f
+    return PostTone.mix(scheme.background, scheme.primary, strength)
 }
 
 /** 头像首字：中文取第一个字，英文取首字母 */
@@ -241,9 +240,6 @@ fun avatarInitialOf(name: String): String {
     if (trimmed.isEmpty()) return "?"
     return trimmed.substring(0, 1).uppercase()
 }
-
-private fun Color.luminanceIsDarkCompat(): Boolean =
-    0.2126f * red + 0.7152f * green + 0.0722f * blue < 0.5f
 
 // ============================================================
 // 页面状态与动作

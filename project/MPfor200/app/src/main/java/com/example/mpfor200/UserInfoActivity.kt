@@ -15,27 +15,33 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.Logout
+import com.example.mpfor200.ui.glass.LiquidButtonVariant
+import com.example.mpfor200.ui.glass.LiquidGlassButton
+import com.example.mpfor200.ui.glass.LiquidSlideConfirmDialog
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.mpfor200.tools.UserManager
+import com.example.mpfor200.ui.theme.AppColor
+import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class UserInfoActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { UserInfoContent(onBack = { finish() }) }
+        setContent {
+            NegativeSpaceTheme { UserInfoContent(onBack = { finish() }) }
+        }
     }
 }
 
@@ -56,7 +62,7 @@ private fun UserInfoContent(onBack: () -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF000000))
+            .background(AppColor.background)
     ) {
         AnimatedVisibility(visible = loaded, enter = fadeIn(), exit = fadeOut()) {
             Column(
@@ -77,7 +83,7 @@ private fun UserInfoContent(onBack: () -> Unit) {
                     Icon(
                         imageVector = Icons.Default.ArrowBack,
                         contentDescription = "返回",
-                        tint = Color.White,
+                        tint = AppColor.textPrimary,
                         modifier = Modifier
                             .size(24.dp)
                             .clickable(
@@ -88,7 +94,7 @@ private fun UserInfoContent(onBack: () -> Unit) {
                     Spacer(modifier = Modifier.width(16.dp))
                     Text(
                         text = "个人资料",
-                        color = Color.White,
+                        color = AppColor.textPrimary,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Medium,
                         letterSpacing = 2.sp
@@ -108,21 +114,21 @@ private fun UserInfoContent(onBack: () -> Unit) {
                             .clip(CircleShape)
                             .background(
                                 Brush.radialGradient(
-                                    listOf(Color(0xFFB9D3E5), Color(0xFF40556E), Color(0xFF1A2838))
+                                    listOf(AppColor.accentSoft, AppColor.accent, AppColor.textPrimary)
                                 )
                             )
                     )
                     Spacer(modifier = Modifier.height(16.dp))
                     Text(
                         text = UserManager.username.ifEmpty { "未登录" },
-                        color = Color.White,
+                        color = AppColor.textPrimary,
                         fontSize = 22.sp,
                         fontWeight = FontWeight.Medium
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
                         text = UserManager.accountId.ifEmpty { "—" },
-                        color = Color.White.copy(alpha = 0.5f),
+                        color = AppColor.textMuted,
                         fontSize = 13.sp,
                         letterSpacing = 1.sp
                     )
@@ -149,35 +155,17 @@ private fun UserInfoContent(onBack: () -> Unit) {
 
                 Spacer(modifier = Modifier.height(40.dp))
 
-                // 退出登录按钮
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(52.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xFF2A1515))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) { showLogoutDialog = true },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            imageVector = Icons.Default.Logout,
-                            contentDescription = null,
-                            tint = Color(0xFFFF6B6B),
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Spacer(modifier = Modifier.width(10.dp))
-                        Text(
-                            text = "退出登录",
-                            color = Color(0xFFFF6B6B),
-                            fontSize = 16.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                    }
-                }
+                // 退出登录按钮（液态玻璃危险按钮）
+                LiquidGlassButton(
+                    text = "退出登录",
+                    variant = LiquidButtonVariant.Danger,
+                    leadingIcon = Icons.AutoMirrored.Rounded.Logout,
+                    onClick = { showLogoutDialog = true },
+                    height = 50.dp,
+                    fontSize = 15.5.sp,
+                    cornerRadius = 18.dp,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         }
 
@@ -185,11 +173,11 @@ private fun UserInfoContent(onBack: () -> Unit) {
         if (editingField.isNotEmpty()) {
             AlertDialog(
                 onDismissRequest = { editingField = "" },
-                containerColor = Color(0xFF1A1A1A),
+                containerColor = AppColor.backgroundElevated,
                 title = {
                     Text(
                         text = "编辑${fieldLabel(editingField)}",
-                        color = Color.White,
+                        color = AppColor.textPrimary,
                         fontSize = 17.sp
                     )
                 },
@@ -198,11 +186,11 @@ private fun UserInfoContent(onBack: () -> Unit) {
                         value = editValue,
                         onValueChange = { editValue = it },
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Color.White,
-                            unfocusedTextColor = Color.White,
-                            focusedBorderColor = Color(0xFF00D2FC),
-                            unfocusedBorderColor = Color.White.copy(alpha = 0.2f),
-                            cursorColor = Color(0xFF00D2FC)
+                            focusedTextColor = AppColor.textPrimary,
+                            unfocusedTextColor = AppColor.textPrimary,
+                            focusedBorderColor = AppColor.accent,
+                            unfocusedBorderColor = AppColor.strokeStrong,
+                            cursorColor = AppColor.accent
                         ),
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = editingField != "bio"
@@ -220,31 +208,27 @@ private fun UserInfoContent(onBack: () -> Unit) {
                             }
                             editingField = ""
                         }
-                    }) { Text("保存", color = Color(0xFF00D2FC)) }
+                    }) { Text("保存", color = AppColor.accent) }
                 },
                 dismissButton = {
-                    TextButton(onClick = { editingField = "" }) { Text("取消", color = Color.White.copy(alpha = 0.6f)) }
+                    TextButton(onClick = { editingField = "" }) { Text("取消", color = AppColor.textSecondary) }
                 }
             )
         }
 
-        // 退出确认弹窗
+        // 退出确认弹窗（液态玻璃滑动验证）
         if (showLogoutDialog) {
-            AlertDialog(
-                onDismissRequest = { showLogoutDialog = false },
-                containerColor = Color(0xFF1A1A1A),
-                title = { Text("退出登录", color = Color.White, fontSize = 17.sp) },
-                text = { Text("确定要退出当前账号吗？", color = Color.White.copy(alpha = 0.7f), fontSize = 14.sp) },
-                confirmButton = {
-                    TextButton(onClick = {
-                        UserManager.logout(ctx)
-                        showLogoutDialog = false
-                        onBack()
-                    }) { Text("退出", color = Color(0xFFFF6B6B)) }
+            LiquidSlideConfirmDialog(
+                title = "退出登录",
+                message = "确定要退出当前账号吗？退出后将清除本机登录态。",
+                slideLabel = "滑动退出登录",
+                icon = Icons.AutoMirrored.Rounded.Logout,
+                onConfirm = {
+                    UserManager.logout(ctx)
+                    showLogoutDialog = false
+                    onBack()
                 },
-                dismissButton = {
-                    TextButton(onClick = { showLogoutDialog = false }) { Text("取消", color = Color.White.copy(alpha = 0.6f)) }
-                }
+                onDismiss = { showLogoutDialog = false }
             )
         }
     }
@@ -266,7 +250,7 @@ private fun InfoCard(label: String, value: String, onEdit: () -> Unit) {
             .fillMaxWidth()
             .padding(vertical = 5.dp)
             .clip(RoundedCornerShape(18.dp))
-            .background(Color.White.copy(alpha = 0.07f))
+            .background(AppColor.surfaceRaised)
     ) {
         Row(
             modifier = Modifier
@@ -279,21 +263,21 @@ private fun InfoCard(label: String, value: String, onEdit: () -> Unit) {
             Column {
                 Text(
                     text = label,
-                    color = Color.White.copy(alpha = 0.45f),
+                    color = AppColor.textMuted,
                     fontSize = 11.sp,
                     letterSpacing = 1.sp
                 )
                 Spacer(modifier = Modifier.height(3.dp))
                 Text(
                     text = value,
-                    color = Color.White.copy(alpha = 0.92f),
+                    color = AppColor.textPrimary,
                     fontSize = 15.sp
                 )
             }
             Icon(
                 imageVector = Icons.Default.Edit,
                 contentDescription = "编辑",
-                tint = Color.White.copy(alpha = 0.35f),
+                tint = AppColor.textDisabled,
                 modifier = Modifier
                     .size(18.dp)
                     .clickable(

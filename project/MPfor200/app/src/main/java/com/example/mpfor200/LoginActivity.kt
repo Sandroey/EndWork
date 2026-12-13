@@ -42,12 +42,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
 
-private val LBg: Color get() = AppColor.background
-private val LSurface: Color get() = AppColor.backgroundElevated
-private val LBorder: Color get() = AppColor.stroke
-private val LMuted: Color get() = AppColor.textMuted
-private val LLight: Color get() = AppColor.textSecondary
-private val LWhite: Color get() = AppColor.textPrimary
+private val LBg: Color @Composable get() = AppColor.background
+private val LSurface: Color @Composable get() = AppColor.backgroundElevated
+private val LBorder: Color @Composable get() = AppColor.stroke
+private val LMuted: Color @Composable get() = AppColor.textMuted
+private val LLight: Color @Composable get() = AppColor.textSecondary
+private val LWhite: Color @Composable get() = AppColor.textPrimary
 class LoginActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -96,12 +96,12 @@ private fun LoginContent(onFinish: () -> Unit) {
             // Tab
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
                 Text("登录", fontFamily = FontFamily.Serif, fontSize = 15.sp,
-                    color = if (isLogin) LWhite else LMuted, letterSpacing = 3.sp,
+                    color = if (isLogin) AppColor.accent else LMuted, letterSpacing = 3.sp,
                     modifier = Modifier.clickable(remember { MutableInteractionSource() }, null) {
                         isLogin = true; err = ""
                     }.padding(horizontal = 20.dp, vertical = 8.dp))
                 Text("注册", fontFamily = FontFamily.Serif, fontSize = 15.sp,
-                    color = if (!isLogin) LWhite else LMuted, letterSpacing = 3.sp,
+                    color = if (!isLogin) AppColor.accent else LMuted, letterSpacing = 3.sp,
                     modifier = Modifier.clickable(remember { MutableInteractionSource() }, null) {
                         isLogin = false; err = ""
                     }.padding(horizontal = 20.dp, vertical = 8.dp))
@@ -127,7 +127,7 @@ private fun LoginContent(onFinish: () -> Unit) {
             // 错误信息
             if (err.isNotEmpty()) {
                 Spacer(Modifier.height(12.dp))
-                Text(err, fontFamily = FontFamily.SansSerif, fontSize = 11.sp, color = Color(0xFFCC4444))
+                Text(err, fontFamily = FontFamily.SansSerif, fontSize = 11.sp, color = AppColor.danger)
             }
 
             Spacer(Modifier.height(36.dp))
@@ -135,7 +135,7 @@ private fun LoginContent(onFinish: () -> Unit) {
             // 登录/注册按钮
             Box(
                 Modifier.fillMaxWidth()
-                    .background(LWhite, RoundedCornerShape(4.dp))
+                    .background(AppColor.accent, RoundedCornerShape(4.dp))
                     .clickable(remember { MutableInteractionSource() }, null) {
                         if (isLogin) {
                             if (email.isEmpty() || password.isEmpty()) {
@@ -185,7 +185,7 @@ private fun LoginContent(onFinish: () -> Unit) {
             ) {
                 Text(if (isLogin) "登 录" else "注 册",
                     fontFamily = FontFamily.Serif, fontSize = 14.sp,
-                    color = LBg, fontWeight = FontWeight.Medium, letterSpacing = 4.sp)
+                    color = AppColor.accentOn, fontWeight = FontWeight.Medium, letterSpacing = 4.sp)
             }
 
             Spacer(Modifier.height(24.dp))
@@ -215,7 +215,7 @@ private fun LoginField(
             unfocusedContainerColor = LSurface,
             focusedIndicatorColor = Color.Transparent,
             unfocusedIndicatorColor = Color.Transparent,
-            cursorColor = LLight,
+            cursorColor = AppColor.accent,
             focusedTextColor = LWhite,
             unfocusedTextColor = LLight
         ),

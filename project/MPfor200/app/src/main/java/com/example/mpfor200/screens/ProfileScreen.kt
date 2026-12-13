@@ -24,7 +24,12 @@ import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material3.AlertDialog
+import com.example.mpfor200.ui.glass.LiquidButtonVariant
+import com.example.mpfor200.ui.glass.LiquidGlassButton
+import com.example.mpfor200.ui.glass.LiquidRollingNumber
+import com.example.mpfor200.ui.glass.LiquidSlideConfirmDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -36,7 +41,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -208,7 +212,6 @@ fun ProfileScreen(
     }
 }
 
-private val ProfileBackground: Color get() = AppColor.background
 @Composable
 private fun ProfileHeader(onAvatarClick: () -> Unit = {}) {
     Row(
@@ -227,7 +230,7 @@ private fun ProfileHeader(onAvatarClick: () -> Unit = {}) {
                 .clip(CircleShape)
                 .background(
                     Brush.linearGradient(
-                        listOf(AppColor.background, AppColor.background)
+                        listOf(AppColor.accentSoft, AppColor.backgroundElevated)
                     )
                 )
         ) {
@@ -237,8 +240,8 @@ private fun ProfileHeader(onAvatarClick: () -> Unit = {}) {
                     .background(
                         Brush.radialGradient(
                             colors = listOf(
-                                AppColor.textPrimary,
-                                AppColor.stroke,
+                                AppColor.accent,
+                                AppColor.accentGlow,
                                 AppColor.surfaceRaised
                             )
                         )
@@ -305,21 +308,14 @@ private fun LoginPromptCard(onLogin: () -> Unit) {
                 fontSize = 13.sp
             )
             Spacer(modifier = Modifier.height(20.dp))
-            Box(
-                modifier = Modifier
-                    .width(160.dp)
-                    .height(42.dp)
-                    .clip(RoundedCornerShape(21.dp))
-                    .background(AppColor.accent.copy(alpha = 0.88f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "立即登录 / 注册",
-                    color = AppColor.accentOn,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
+            LiquidGlassButton(
+                text = "立即登录 / 注册",
+                variant = LiquidButtonVariant.Accent,
+                onClick = onLogin,
+                height = 42.dp,
+                fontSize = 14.sp,
+                modifier = Modifier.width(168.dp)
+            )
         }
     }
 }
@@ -344,17 +340,20 @@ private fun ProfileStatistics(
         ) {
             ProfileNumber(
                 title = "作品",
-                value = if (loading) "..." else stats.posts.toString()
+                count = stats.posts,
+                loading = loading
             )
             StatisticDivider()
             ProfileNumber(
                 title = "点赞",
-                value = if (loading) "..." else stats.totalLikes.toString()
+                count = stats.totalLikes,
+                loading = loading
             )
             StatisticDivider()
             ProfileNumber(
                 title = "收藏",
-                value = if (loading) "..." else stats.favorites.toString()
+                count = stats.favorites,
+                loading = loading
             )
         }
     }
@@ -373,15 +372,25 @@ private fun StatisticDivider() {
 @Composable
 private fun ProfileNumber(
     title: String,
-    value: String
+    count: Int,
+    loading: Boolean
 ) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(
-            text = value,
-            color = AppColor.textPrimary,
-            fontSize = 20.sp,
-            fontWeight = FontWeight.Medium
-        )
+        if (loading) {
+            Text(
+                text = "…",
+                color = AppColor.textMuted,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Medium
+            )
+        } else {
+            LiquidRollingNumber(
+                count = count,
+                color = AppColor.textPrimary,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        }
         Spacer(modifier = Modifier.height(5.dp))
         Text(
             text = title,
@@ -423,7 +432,7 @@ private fun ProfileItem(
                     contentAlignment = Alignment.Center
                 ) {
                     CompositionLocalProvider(
-                        androidx.compose.material3.LocalContentColor provides AppColor.textPrimary
+                        androidx.compose.material3.LocalContentColor provides AppColor.accent
                     ) {
                         icon()
                     }
@@ -694,29 +703,27 @@ private fun MyPostRow(post: PostItem, onClick: () -> Unit) {
         )
     }
 
-    // 删除确认弹窗
+    // 删除确认弹窗（液态玻璃滑动验证）
     if (showDeleteDialog) {
-        AlertDialog(
-            onDismissRequest = { showDeleteDialog = false },
-            containerColor = AppColor.backgroundElevated,
-            title = { Text("删除作品", color = AppColor.textPrimary, fontSize = 16.sp) },
-            text = { Text("确定要删除这条作品吗？删除后不可恢复。", color = AppColor.textSecondary, fontSize = 14.sp) },
-            confirmButton = {
-                TextButton(onClick = {
-                    scope.launch {
-                        try {
-                            withContext(Dispatchers.IO) {
-                                ApiClient.api.deletePost("Bearer ${UserManager.token}", post.id)
-                            }
-                            Toast.makeText(ctx, "已删除", Toast.LENGTH_SHORT).show()
-                        } catch (e: Exception) {
-                            Toast.makeText(ctx, "删除失败", Toast.LENGTH_SHORT).show()
+        LiquidSlideConfirmDialog(
+            title = "删除作品",
+            message = "确定要删除这条作品吗？删除后不可恢复。",
+            slideLabel = "滑动删除作品",
+            icon = Icons.Rounded.DeleteOutline,
+            onConfirm = {
+                scope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            ApiClient.api.deletePost("Bearer ${UserManager.token}", post.id)
                         }
+                        Toast.makeText(ctx, "已删除", Toast.LENGTH_SHORT).show()
+                    } catch (e: Exception) {
+                        Toast.makeText(ctx, "删除失败", Toast.LENGTH_SHORT).show()
                     }
-                    showDeleteDialog = false
-                }) { Text("删除", color = AppColor.danger) }
+                }
+                showDeleteDialog = false
             },
-            dismissButton = { TextButton(onClick = { showDeleteDialog = false }) { Text("取消", color = AppColor.textMuted) } }
+            onDismiss = { showDeleteDialog = false }
         )
     }
 }

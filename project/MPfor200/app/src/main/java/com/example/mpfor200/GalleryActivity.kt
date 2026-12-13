@@ -50,7 +50,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -63,6 +62,8 @@ import com.example.mpfor200.screens.editor.PhotoEditorActivity
 import com.example.mpfor200.screens.gallery.PhotoViewerScreen
 import com.example.mpfor200.tools.GalleryPhoto
 import com.example.mpfor200.tools.PhotoLibrary
+import com.example.mpfor200.ui.theme.AppColor
+import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -76,13 +77,15 @@ import java.io.File
  * 大图浏览界面，而不是另做一套。两者的底部动作（编辑 / 调色盘 / AI 一键美化）
  * 原本在 picker 里是三个空实现，这里一并接上真实功能。
  *
- * 相册本身的视觉保持原样（黑色底 + 3 列网格），只把数据源换成 [PhotoLibrary]，
+ * 相册网格从 [PhotoLibrary] 读取照片，
  * 这样能拿到 [GalleryPhoto]（含宽高、尺寸等），喂给同一个大图浏览页。
  */
 class GalleryActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { GalleryContent(onBack = { finish() }) }
+        setContent {
+            NegativeSpaceTheme { GalleryContent(onBack = { finish() }) }
+        }
     }
 }
 
@@ -156,7 +159,7 @@ private fun GalleryContent(onBack: () -> Unit) {
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color(0xFF000000))
+            .background(AppColor.background)
     ) {
         AnimatedVisibility(visible = loaded, enter = fadeIn(), exit = fadeOut()) {
             Column(
@@ -174,7 +177,7 @@ private fun GalleryContent(onBack: () -> Unit) {
                     Icon(
                         imageVector = Icons.Default.ArrowBack,
                         contentDescription = "返回",
-                        tint = Color.White,
+                        tint = AppColor.textPrimary,
                         modifier = Modifier
                             .size(24.dp)
                             .clickable(
@@ -185,7 +188,7 @@ private fun GalleryContent(onBack: () -> Unit) {
                     Spacer(modifier = Modifier.width(16.dp))
                     Text(
                         text = "相册",
-                        color = Color.White,
+                        color = AppColor.textPrimary,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Medium,
                         letterSpacing = 2.sp
@@ -193,7 +196,7 @@ private fun GalleryContent(onBack: () -> Unit) {
                     Spacer(modifier = Modifier.weight(1f))
                     Text(
                         text = "${photos.size} 张",
-                        color = Color.White.copy(alpha = 0.45f),
+                        color = AppColor.textMuted,
                         fontSize = 13.sp
                     )
                 }
@@ -207,19 +210,19 @@ private fun GalleryContent(onBack: () -> Unit) {
                         Icon(
                             imageVector = Icons.Default.PhotoLibrary,
                             contentDescription = null,
-                            tint = Color.White.copy(alpha = 0.2f),
+                            tint = AppColor.accent,
                             modifier = Modifier.size(64.dp)
                         )
                         Spacer(modifier = Modifier.height(16.dp))
                         Text(
                             text = "还没有照片",
-                            color = Color.White.copy(alpha = 0.4f),
+                            color = AppColor.textSecondary,
                             fontSize = 15.sp
                         )
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(
                             text = "用相机拍摄后，照片会出现在这里",
-                            color = Color.White.copy(alpha = 0.25f),
+                            color = AppColor.textMuted,
                             fontSize = 12.sp
                         )
                     }
@@ -237,7 +240,7 @@ private fun GalleryContent(onBack: () -> Unit) {
                                 modifier = Modifier
                                     .aspectRatio(1f)
                                     .clip(RoundedCornerShape(8.dp))
-                                    .background(Color(0xFF111111))
+                                    .background(AppColor.placeholder)
                                     .clickable(
                                         interactionSource = remember { MutableInteractionSource() },
                                         indication = null

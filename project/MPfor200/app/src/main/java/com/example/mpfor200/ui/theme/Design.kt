@@ -6,8 +6,12 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Shapes
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -164,7 +168,12 @@ data class AppPalette(
     val warning: Color,
     val placeholder: Color,
     val placeholderShine: Color
-)
+) {
+    /** 玻璃保留原有透光率，底色只混入少量当前主色。 */
+    val navigationGlass: Color
+        get() = accent.copy(alpha = 0.045f).compositeOver(backgroundElevated)
+            .copy(alpha = if (isDark) 0.50f else 0.43f)
+}
 
 /** 品牌青：整套配色的种子色 */
 val BrandCyan = Color(0xFF00D2FC)
@@ -195,7 +204,9 @@ val DarkPalette = AppPalette(
     placeholderShine = Color(0xFF26282C)
 )
 
-/** 浅色板 */
+/** 浅色底上用更深的品牌青，确保白色按钮文字和浅色标签都清晰。 */
+private val LightAccent = Color(0xFF006D84)
+
 val LightPalette = AppPalette(
     isDark = false,
     background = Color(0xFFF6F7F9),
@@ -210,10 +221,10 @@ val LightPalette = AppPalette(
     textSecondary = Color.Black.copy(alpha = 0.74f),
     textMuted = Color.Black.copy(alpha = 0.55f),
     textDisabled = Color.Black.copy(alpha = 0.38f),
-    accent = Color(0xFF0091B0),
+    accent = LightAccent,
     accentOn = Color(0xFFFFFFFF),
-    accentSoft = Color(0xFF0091B0).copy(alpha = 0.12f),
-    accentGlow = Color(0xFF0091B0).copy(alpha = 0.28f),
+    accentSoft = LightAccent.copy(alpha = 0.12f),
+    accentGlow = LightAccent.copy(alpha = 0.28f),
     success = Color(0xFF16A34A),
     danger = Color(0xFFDC2626),
     warning = Color(0xFFD97706),
@@ -221,46 +232,11 @@ val LightPalette = AppPalette(
     placeholderShine = Color(0xFFF2F4F7)
 )
 
-/**
- * 语义色的统一入口。
- *
- * 由 [NegativeSpaceTheme] 在进入 content 之前写入 [palette]，
- * 因此业务代码在任意 Composable 内读到的都是当前主题的颜色。
- * 主题切换发生在根节点、且会触发整棵树重组，所以无需额外的 CompositionLocal。
- */
-object AppColor {
-    @Volatile
-    var palette: AppPalette = DarkPalette
+internal val LocalAppPalette = compositionLocalOf { LightPalette }
 
-    val isDark: Boolean get() = palette.isDark
-
-    val background: Color get() = palette.background
-    val backgroundElevated: Color get() = palette.backgroundElevated
-    val surface: Color get() = palette.surface
-    val surfaceRaised: Color get() = palette.surfaceRaised
-    val surfaceSunken: Color get() = palette.surfaceSunken
-
-    val stroke: Color get() = palette.stroke
-    val strokeStrong: Color get() = palette.strokeStrong
-    val divider: Color get() = palette.divider
-
-    val textPrimary: Color get() = palette.textPrimary
-    val textSecondary: Color get() = palette.textSecondary
-    val textMuted: Color get() = palette.textMuted
-    val textDisabled: Color get() = palette.textDisabled
-
-    val accent: Color get() = palette.accent
-    val accentOn: Color get() = palette.accentOn
-    val accentSoft: Color get() = palette.accentSoft
-    val accentGlow: Color get() = palette.accentGlow
-
-    val success: Color get() = palette.success
-    val danger: Color get() = palette.danger
-    val warning: Color get() = palette.warning
-
-    val placeholder: Color get() = palette.placeholder
-    val placeholderShine: Color get() = palette.placeholderShine
-}
+/** 每个窗口从所在的主题读取色板，换色时只更新订阅颜色的组件。 */
+val AppColor: AppPalette
+    @Composable @ReadOnlyComposable get() = LocalAppPalette.current
 
 // ============================================================
 // 3. 液态玻璃令牌
@@ -312,9 +288,10 @@ data class GlassParams(
 
 object Glass {
 
-    fun of(role: GlassRole, dark: Boolean = AppColor.isDark): GlassParams {
+    fun of(role: GlassRole, colors: AppPalette): GlassParams {
+        val dark = colors.isDark
         // 浅色染白、深色染黑：同一套折射参数靠 tint 适配两套主题
-        val tintColor = if (dark) Color(0xFF101216) else Color.White
+        val tintColor = colors.backgroundElevated
         return when (role) {
             GlassRole.Navigation -> GlassParams(
                 cornerRadius = 32f,

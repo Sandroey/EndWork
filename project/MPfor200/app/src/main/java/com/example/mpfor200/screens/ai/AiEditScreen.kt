@@ -359,6 +359,7 @@ fun AiEditScreen(
     // 顶栏和输入坞要"真的"磨砂掉下面的内容：把列表录进 LayerBackdrop，两条玻璃直接采样它。
     // 这是 Gemini 那种质感的来源 —— 不是加一层半透明白，而是真的把后面的东西糊掉。
     val aiBackdrop = rememberLayerBackdrop()
+    val colors = AppColor
 
     Box(
         Modifier
@@ -389,7 +390,7 @@ fun AiEditScreen(
                         Brush.verticalGradient(
                             0f to AppColor.background,
                             0.45f to AppColor.background,
-                            1f to AppColor.accent.copy(alpha = if (AppColor.isDark) 0.38f else 0.26f)
+                            1f to colors.accent.copy(alpha = if (colors.isDark) 0.38f else 0.26f)
                         )
                     )
                     .drawBehind {
@@ -402,7 +403,7 @@ fun AiEditScreen(
                         drawRect(
                             Brush.radialGradient(
                                 colors = listOf(
-                                    AppColor.accent.copy(alpha = if (AppColor.isDark) 0.30f else 0.18f),
+                                    colors.accent.copy(alpha = if (colors.isDark) 0.30f else 0.18f),
                                     Color.Transparent
                                 ),
                                 center = c1,
@@ -416,7 +417,7 @@ fun AiEditScreen(
                         drawRect(
                             Brush.radialGradient(
                                 colors = listOf(
-                                    AppColor.accentGlow.copy(alpha = if (AppColor.isDark) 0.22f else 0.14f),
+                                    colors.accentGlow.copy(alpha = if (colors.isDark) 0.22f else 0.14f),
                                     Color.Transparent
                                 ),
                                 center = c2,
@@ -524,7 +525,7 @@ private fun AiTopBar(
             Modifier
                 .size(42.dp)
                 .clip(CircleShape)
-                .background(if (AppColor.isDark) Color.White.copy(alpha = 0.10f) else Color.White.copy(alpha = 0.92f))
+                .background(AppColor.surfaceRaised)
                 .border(0.7.dp, AppColor.stroke.copy(alpha = 0.6f), CircleShape)
                 .clickable(onClick = onBack),
             contentAlignment = Alignment.Center
@@ -716,16 +717,13 @@ private fun AiSourceCard(
 
 @Composable
 private fun TurnUserBubble(text: String) {
-    // Gemini：右侧对齐的浅灰气泡，全圆角，文字右对齐，最大宽度约 3/4
+    // 用户气泡使用同色相的浅染色。
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Box(
             Modifier
                 .widthIn(max = 300.dp)
                 .clip(RoundedCornerShape(26.dp))
-                .background(
-                    if (AppColor.isDark) Color.White.copy(alpha = 0.10f)
-                    else Color(0xFFF0F1F3)
-                )
+                .background(AppColor.accentSoft)
                 .padding(horizontal = 18.dp, vertical = 13.dp)
         ) {
             Text(
@@ -933,13 +931,8 @@ private fun ModeSwitch(
         backdrop = backdrop,
         tabsCount = 2,
         isDark = AppColor.isDark,
-        // 按下时药丸内的内容会被这个颜色着色；用文字色，字就还是字
-        accentColor = AppColor.textPrimary,
-        containerColor = if (AppColor.isDark) {
-            Color(0xFF16191E).copy(alpha = 0.50f)
-        } else {
-            Color(0xFFFFFCF9).copy(alpha = 0.43f)
-        },
+        accentColor = AppColor.accent,
+        containerColor = AppColor.navigationGlass,
         barHeight = 44.dp,
         contentPadding = 5.dp,
         edgeInset = 4.dp,
@@ -947,11 +940,7 @@ private fun ModeSwitch(
         lensDepth = 4.dp,
         lensAmount = 6.dp,
         blurRadius = 3.dp,
-        pillColor = if (AppColor.isDark) {
-            Color.White.copy(alpha = 0.16f)
-        } else {
-            Color.White.copy(alpha = 0.22f)
-        },
+        pillColor = AppColor.accentSoft,
         modifier = Modifier.width(180.dp)
     ) {
         ModeTab("聊天", mode == AiMode.Chat) { onChange(AiMode.Chat) }
@@ -971,7 +960,7 @@ private fun RowScope.ModeTab(
     ) {
         Text(
             text = label,
-            color = if (selected) AppColor.textPrimary else AppColor.textSecondary,
+            color = if (selected) AppColor.accent else AppColor.textSecondary,
             fontSize = 15.sp,
             fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal
         )
@@ -1043,7 +1032,7 @@ private fun AiInputDock(
             LiquidGlassSurface(
                 backdrop = backdrop,
                 shape = RoundedCornerShape(percent = 50),
-                tint = Color.White.copy(alpha = if (AppColor.isDark) 0.12f else 0.22f),
+                tint = AppColor.surfaceRaised.copy(alpha = if (AppColor.isDark) 0.12f else 0.22f),
                 pressScale = 1f,
                 lensRefraction = 6.dp,
                 lensAmount = 12.dp,

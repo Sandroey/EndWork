@@ -11,10 +11,8 @@ import com.example.mpfor200.navigation.AppRoot
 import com.example.mpfor200.screens.FeedPostDetailActivity
 import com.example.mpfor200.tools.FavoriteManager
 import com.example.mpfor200.tools.FollowManager
-import com.example.mpfor200.tools.SettingsManager
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
-import com.example.mpfor200.ui.theme.ThemeRuntime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 
@@ -48,8 +46,6 @@ class MainActivity : ComponentActivity() {
         UserManager.init(this)
         // 临时诊断：把相机真实能力打到 logcat（adb logcat -s CamCap）
         com.example.mpfor200.tools.CameraHardware.logAll(this)
-        SettingsManager.init(this)
-        ThemeRuntime.sync()
 
         if (UserManager.isLoggedIn) {
             lifecycleScope.launch(Dispatchers.IO) {

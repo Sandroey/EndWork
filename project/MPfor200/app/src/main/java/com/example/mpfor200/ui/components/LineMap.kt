@@ -31,16 +31,16 @@ fun LineMapMark(
         val h = size.height
         val stroke = (h * 0.05f).coerceIn(0.8f, 2.2f)
 
-        drawGrid(w, h, stroke)
-        drawRoads(w, h, stroke)
+        drawGrid(w, h, stroke, lineColor)
+        drawRoads(w, h, stroke, lineColor)
         drawRoute(w, h, stroke, accentColor)
         drawPin(w, h, accentColor, lineColor)
     }
 }
 
 /** 底纹网格：横三条竖四条，弱到只作为质感 */
-private fun DrawScope.drawGrid(w: Float, h: Float, stroke: Float) {
-    val gridColor = AppColor.textSecondary.copy(alpha = 0.13f)
+private fun DrawScope.drawGrid(w: Float, h: Float, stroke: Float, lineColor: Color) {
+    val gridColor = lineColor.copy(alpha = 0.13f)
     for (i in 1..2) {
         val y = h * i / 3f
         drawLine(gridColor, Offset(0f, y), Offset(w, y), strokeWidth = stroke * 0.6f)
@@ -52,8 +52,8 @@ private fun DrawScope.drawGrid(w: Float, h: Float, stroke: Float) {
 }
 
 /** 两条主干道：用二次贝塞尔做出城市里的斜向道路 */
-private fun DrawScope.drawRoads(w: Float, h: Float, stroke: Float) {
-    val road = AppColor.textSecondary.copy(alpha = 0.34f)
+private fun DrawScope.drawRoads(w: Float, h: Float, stroke: Float, lineColor: Color) {
+    val road = lineColor.copy(alpha = 0.34f)
 
     val a = Path().apply {
         moveTo(-w * 0.05f, h * 0.78f)

@@ -1,36 +1,46 @@
 package com.example.mpfor200.ui.theme
 
 import androidx.compose.ui.graphics.Color
-import kotlin.random.Random
+import androidx.compose.ui.graphics.compositeOver
 
-/**
- * AI 页每次进入随机取一套配色。
- *
- * 规则不是"随便挑几个颜色"，而是**单种子色调阶**——Material 的做法：
- *  · 一个主色相当种子，辅助色只取相邻色相（+24°~+48°），保证不撞色；
- *  · 明度按固定几档排开（背景 97、文字 12、主色 42…），保证对比度；
- *  · 深色模式不是"反过来"，而是把同一色相压到低明度、把主色提到高明度。
- *
- * 波浪的颜色也从这套里取（见 `SweepPalette`），所以页面和余晖永远同源。
- */
+/** AI 页、转场和其他页面按同一个色相生成深浅两套配色。 */
 object AiPalettes {
 
     /** 候选色相。挑的都是手机上不容易脏的颜色，Google 那套蓝/绿/黄/红都在里面 */
     private val HUES = intArrayOf(212, 4, 28, 45, 90, 145, 172, 190, 232, 262, 292, 330)
 
-    fun random(dark: Boolean, seed: Int = Random.nextInt()): AppPalette {
-        val hue = HUES[Random(seed).nextInt(HUES.size)]
-        return if (dark) dark(hue) else light(hue)
+    fun nextHue(previous: Int?): Int = HUES.filterNot { it == previous }.random()
+
+    fun palette(hue: Int?, isDark: Boolean): AppPalette = when {
+        hue == null -> if (isDark) DarkPalette else LightPalette
+        isDark -> dark(hue)
+        else -> light(hue)
+    }
+
+    // 同一 HSL 明度的黄色和蓝色亮度差异很大。主色既作按钮底色，也用作浅染色标签上的文字。
+    private fun readableAccent(hue: Int, dark: Boolean, background: Color, onAccent: Color): Color {
+        val saturation = if (dark) 0.78f else 0.64f
+        val levels = if (dark) 68..100 else 42 downTo 0
+        for (level in levels) {
+            val accent = hsl(hue, saturation, level / 100f)
+            val chip = accent.copy(alpha = if (dark) 0.18f else 0.14f).compositeOver(background)
+            if (PostTone.isReadableOn(accent, chip) && PostTone.isReadableOn(onAccent, accent)) {
+                return accent
+            }
+        }
+        return if (dark) Color.White else Color.Black
     }
 
     private fun light(h: Int): AppPalette {
-        val accent = hsl(h, 0.64f, 0.42f)
+        val background = hsl(h, 0.30f, 0.975f)
+        val elevated = hsl(h, 0.24f, 0.99f)
+        val accent = readableAccent(h, false, background, elevated)
         return AppPalette(
             isDark = false,
-            background = hsl(h, 0.30f, 0.975f),
-            backgroundElevated = hsl(h, 0.24f, 0.995f),
-            surface = Color.White.copy(alpha = 0.72f),
-            surfaceRaised = Color.White.copy(alpha = 0.92f),
+            background = background,
+            backgroundElevated = elevated,
+            surface = elevated.copy(alpha = 0.72f),
+            surfaceRaised = elevated.copy(alpha = 0.92f),
             surfaceSunken = hsl(h, 0.30f, 0.90f).copy(alpha = 0.55f),
             stroke = hsl(h, 0.45f, 0.30f).copy(alpha = 0.14f),
             strokeStrong = hsl(h, 0.45f, 0.24f).copy(alpha = 0.22f),
@@ -40,7 +50,7 @@ object AiPalettes {
             textMuted = hsl(h, 0.14f, 0.46f),
             textDisabled = hsl(h, 0.10f, 0.64f),
             accent = accent,
-            accentOn = hsl(h, 0.30f, 0.99f),
+            accentOn = elevated,
             accentSoft = accent.copy(alpha = 0.14f),
             accentGlow = accent.copy(alpha = 0.30f),
             success = Color(0xFF2E7D32),
@@ -52,23 +62,26 @@ object AiPalettes {
     }
 
     private fun dark(h: Int): AppPalette {
-        val accent = hsl(h, 0.78f, 0.68f)
+        val background = hsl(h, 0.30f, 0.05f)
+        val onAccent = hsl(h, 0.40f, 0.10f)
+        val accent = readableAccent(h, true, background, onAccent)
+        val foreground = hsl(h, 0.20f, 0.96f)
         return AppPalette(
             isDark = true,
-            background = hsl(h, 0.30f, 0.05f),
+            background = background,
             backgroundElevated = hsl(h, 0.26f, 0.09f),
-            surface = Color.White.copy(alpha = 0.06f),
-            surfaceRaised = Color.White.copy(alpha = 0.10f),
+            surface = foreground.copy(alpha = 0.06f),
+            surfaceRaised = foreground.copy(alpha = 0.10f),
             surfaceSunken = Color.Black.copy(alpha = 0.35f),
             stroke = Color.White.copy(alpha = 0.16f),
             strokeStrong = Color.White.copy(alpha = 0.28f),
             divider = Color.White.copy(alpha = 0.12f),
-            textPrimary = hsl(h, 0.20f, 0.96f),
+            textPrimary = foreground,
             textSecondary = hsl(h, 0.14f, 0.78f),
             textMuted = hsl(h, 0.10f, 0.60f),
             textDisabled = hsl(h, 0.08f, 0.42f),
             accent = accent,
-            accentOn = hsl(h, 0.40f, 0.10f),
+            accentOn = onAccent,
             accentSoft = accent.copy(alpha = 0.18f),
             accentGlow = accent.copy(alpha = 0.38f),
             success = Color(0xFF7ADB8E),

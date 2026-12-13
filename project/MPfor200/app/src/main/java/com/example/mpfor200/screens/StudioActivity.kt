@@ -27,8 +27,6 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -55,10 +53,14 @@ import com.example.mpfor200.imaging.GradeParams
 import com.example.mpfor200.imaging.ImageIo
 import com.example.mpfor200.imaging.PaletteSwatch
 import com.example.mpfor200.ui.glass.GlassButton
+import com.example.mpfor200.ui.glass.LiquidGlassSegmentedTabs
+import com.example.mpfor200.ui.glass.LiquidGlassSlider
+import com.example.mpfor200.ui.glass.LiquidRollingNumber
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import com.example.mpfor200.ui.theme.Radius
 import com.example.mpfor200.ui.theme.Space
+import com.example.mpfor200.ui.theme.rememberPalette
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -115,11 +117,11 @@ class StudioActivity : ComponentActivity() {
 
                 val bitmap = source
                 when {
-                    error != null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    error != null -> Box(Modifier.fillMaxSize().background(AppColor.background), contentAlignment = Alignment.Center) {
                         Text(error!!, color = AppColor.textSecondary)
                     }
 
-                    bitmap == null -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    bitmap == null -> Box(Modifier.fillMaxSize().background(AppColor.background), contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(color = AppColor.accent)
                     }
 
@@ -438,11 +440,13 @@ private fun GradePanel(
             Spacer(Modifier.height(Space.m))
         }
 
-        // 阴影 / 高光 目标
-        Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
-            StudioTab("染阴影", target == 0, Modifier.weight(1f)) { onTargetChange(0) }
-            StudioTab("染高光", target == 1, Modifier.weight(1f)) { onTargetChange(1) }
-        }
+        // 阴影 / 高光 目标（液态玻璃分段标签）
+        LiquidGlassSegmentedTabs(
+            tabs = listOf("染阴影", "染高光"),
+            selectedIndex = target,
+            onSelect = onTargetChange,
+            modifier = Modifier.fillMaxWidth()
+        )
         Spacer(Modifier.height(Space.s))
 
         // 色环
@@ -530,6 +534,7 @@ private fun ParamSlider(
     onChange: (Float) -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
+    val displayInt = kotlin.math.round(value * 100f).toInt()
     Column {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -538,23 +543,26 @@ private fun ParamSlider(
                 color = scheme.onSurfaceVariant,
                 modifier = Modifier.width(72.dp)
             )
-            Slider(
+            LiquidGlassSlider(
                 value = value.coerceIn(range.start, range.endInclusive),
                 onValueChange = onChange,
                 valueRange = range,
-                modifier = Modifier.weight(1f),
-                colors = SliderDefaults.colors(
-                    thumbColor = scheme.primary,
-                    activeTrackColor = scheme.primary,
-                    inactiveTrackColor = scheme.outlineVariant
+                activeColor = scheme.primary,
+                surfaceColor = AppColor.backgroundElevated,
+                lensScale = 0.92f,
+                height = 40.dp,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(6.dp))
+            Box(Modifier.width(38.dp), contentAlignment = Alignment.CenterEnd) {
+                LiquidRollingNumber(
+                    count = displayInt,
+                    formatter = { if (range.start < 0f && it > 0) "+$it" else it.toString() },
+                    color = scheme.onSurfaceVariant,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium
                 )
-            )
-            Text(
-                text = if (range.start < 0f) (value * 100).toInt().toString() else (value * 100).toInt().toString(),
-                style = MaterialTheme.typography.labelSmall,
-                color = scheme.onSurfaceVariant,
-                modifier = Modifier.width(34.dp)
-            )
+            }
         }
     }
 }
@@ -826,6 +834,7 @@ private fun CompositionOverlay(
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
+    val overlay = rememberPalette(dark = true)
     Canvas(modifier) {
         val w = size.width
         val h = size.height
@@ -870,7 +879,7 @@ private fun CompositionOverlay(
             val dx = drawW / 2f
             val dy = sin(rad).toFloat() * dx
             drawLine(
-                Color(0xFFFFC857).copy(alpha = 0.9f),
+                overlay.warning.copy(alpha = 0.9f),
                 Offset(cx - dx, cy - dy),
                 Offset(cx + dx, cy + dy),
                 stroke * 1.6f
@@ -881,7 +890,7 @@ private fun CompositionOverlay(
         if (corrected) return@Canvas
         val sx = left + drawW * report.subjectX.coerceIn(0f, 1f)
         val sy = top + drawH * report.subjectY.coerceIn(0f, 1f)
-        drawCircle(Color(0xFF00D2FC), radius = with(density) { 6.dp.toPx() }, center = Offset(sx, sy))
+        drawCircle(overlay.accent, radius = with(density) { 6.dp.toPx() }, center = Offset(sx, sy))
         drawCircle(
             Color.White.copy(alpha = 0.8f),
             radius = with(density) { 9.dp.toPx() },
@@ -892,7 +901,7 @@ private fun CompositionOverlay(
         // 建议裁剪框（校正过之后框已经落地，不再重复画）
         if (!corrected) report.suggestedCrop?.let { rect ->
             drawRect(
-                color = Color(0xFF00D2FC).copy(alpha = 0.55f),
+                color = overlay.accent.copy(alpha = 0.55f),
                 topLeft = Offset(left + drawW * rect.left, top + drawH * rect.top),
                 size = androidx.compose.ui.geometry.Size(drawW * rect.width, drawH * rect.height),
                 style = Stroke(stroke * 2f)

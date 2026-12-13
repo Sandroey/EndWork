@@ -62,6 +62,10 @@ import com.example.mpfor200.imaging.HslParams
 import com.example.mpfor200.imaging.PhotoEditor
 import com.example.mpfor200.imaging.PhotoStyle
 import com.example.mpfor200.imaging.FilterProcessor
+import com.example.mpfor200.ui.glass.LiquidGlassSlider
+import com.example.mpfor200.ui.glass.LiquidRollingNumber
+import com.example.mpfor200.ui.glass.LiquidSlideConfirmDialog
+import com.example.mpfor200.ui.theme.AppColor
 import android.graphics.Bitmap
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -83,12 +87,13 @@ import kotlinx.coroutines.withContext
  */
 /** 一次预览渲染请求：参数 + 当前页签（裁剪页要特殊处理）。 */
 private data class RenderRequest(val params: EditParams, val tab: EditorTab)
-private val Ink = Color(0xFF111111)
-private val InkSoft = Color(0xFF8A8A8E)
-private val Paper = Color(0xFFFFFFFF)
-private val Hair = Color(0xFFE5E5EA)
-private val Accent = Color(0xFFF2C200)      // iOS 的完成按钮黄
-private val TrackBg = Color(0xFFF2F2F7)
+
+private val Ink: Color @Composable get() = AppColor.textPrimary
+private val InkSoft: Color @Composable get() = AppColor.textMuted
+private val Paper: Color @Composable get() = AppColor.background
+private val Hair: Color @Composable get() = AppColor.divider
+private val Accent: Color @Composable get() = AppColor.accent
+private val TrackBg: Color @Composable get() = AppColor.surfaceSunken
 
 enum class EditorTab(val label: String) {
     ADJUST("调整"), FILTER("滤镜"), CROP("裁剪"), PRESET("预设")
@@ -242,7 +247,7 @@ fun PhotoEditorScreen(
                     .clickable { onDone(params) }
                     .padding(horizontal = 16.dp, vertical = 6.dp)
             ) {
-                Text("完成", color = Ink, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                Text("完成", color = AppColor.accentOn, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
             }
         }
 
@@ -501,11 +506,11 @@ private fun HslPanel(
                             .background(hsvColor(hue.toFloat()))
                             .border(
                                 width = if (selected) 2.dp else 0.dp,
-                                color = if (selected) Ink else Color.Transparent,
+                                color = if (selected) Accent else Color.Transparent,
                                 shape = CircleShape
                             )
                     )
-                    Text(name, fontSize = 10.sp, color = if (selected) Ink else InkSoft)
+                    Text(name, fontSize = 10.sp, color = if (selected) Accent else InkSoft)
                 }
             }
         }
@@ -835,6 +840,7 @@ private fun PresetPanel(
 ) {
     var naming by remember { mutableStateOf(false) }
     var draftName by remember { mutableStateOf("") }
+    var pendingDeleteName by remember { mutableStateOf<String?>(null) }
 
     Column(Modifier.padding(horizontal = 16.dp)) {
         LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -855,13 +861,25 @@ private fun PresetPanel(
                     if (p.name in userNames) {
                         Text(
                             "删除", fontSize = 10.sp, color = InkSoft,
-                            modifier = Modifier.clickable { onDelete(p.name) }.padding(top = 2.dp)
+                            modifier = Modifier.clickable { pendingDeleteName = p.name }.padding(top = 2.dp)
                         )
                     } else {
                         Spacer(Modifier.height(12.dp))
                     }
                 }
             }
+        }
+        pendingDeleteName?.let { targetName ->
+            LiquidSlideConfirmDialog(
+                title = "删除预设「$targetName」？",
+                message = "删除后无法恢复该自定义调色方案。",
+                slideLabel = "滑动删除预设",
+                onConfirm = {
+                    pendingDeleteName = null
+                    onDelete(targetName)
+                },
+                onDismiss = { pendingDeleteName = null }
+            )
         }
         Spacer(Modifier.height(10.dp))
         if (naming) {
@@ -897,84 +915,34 @@ private fun PresetPanel(
 
 @Composable
 private fun RulerSlider(value: Float, onChange: (Float) -> Unit) {
-    val stepPx = 6f
-    val range = 100f  // -100..100
-    // pointerInput(Unit) 的闭包只在首次组合时创建，捕获到的是首帧的 value 和 onChange。
-    //
-    // 两个后果，都是真机上暴露过的：
-    //   · value 旧 → 一拖就跳回原点
-    //   · onChange 旧 → 换了参数再拖，改的还是【第一个】参数，
-    //     当前参数的数值纹丝不动，看起来就是「拖了没反应」
-    // 所以两者都必须走 rememberUpdatedState。
-    val latest by rememberUpdatedState(value)
-    val latestOnChange by rememberUpdatedState(onChange)
-
-    Box(
-        Modifier
+    val rounded = kotlin.math.round(value).toInt()
+    Row(
+        modifier = Modifier
             .fillMaxWidth()
-            .height(52.dp)
-            .padding(horizontal = 16.dp)
-            .pointerInput(Unit) {
-                detectDragGestures { change, drag ->
-                    change.consume()
-                    val delta = drag.x / (size.width / (range * 2f))
-                    latestOnChange((latest + delta).coerceIn(-range, range))
-                }
-            }
-            .pointerInput(Unit) {
-                detectTapGestures(onDoubleTap = { latestOnChange(0f) })
-            }
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Canvas(Modifier.fillMaxSize()) {
-            val cx = size.width / 2f
-            val baseY = size.height / 2f
-            val totalTicks = (size.width / stepPx).toInt()
-            val pxPerUnit = size.width / (range * 2f)
-
-            // 背景条
-            drawRoundRect(
-                color = TrackBg,
-                topLeft = Offset(0f, baseY - 1.5f),
-                size = androidx.compose.ui.geometry.Size(size.width, 3f),
-                cornerRadius = androidx.compose.ui.geometry.CornerRadius(2f)
-            )
-
-            // 刻度
-            for (i in 0..totalTicks) {
-                val x = i * stepPx
-                val distFromCenter = kotlin.math.abs(x - cx)
-                val tall = ((distFromCenter / pxPerUnit).toInt() % 10 == 0)
-                val h = if (tall) 12f else 6f
-                drawLine(
-                    color = if (tall) InkSoft.copy(alpha = 0.55f) else InkSoft.copy(alpha = 0.25f),
-                    start = Offset(x, baseY - h),
-                    end = Offset(x, baseY + h),
-                    strokeWidth = 1f
-                )
-            }
-
-            // 当前值指针
-            val vx = cx + value * pxPerUnit
-            drawLine(
-                color = Accent,
-                start = Offset(vx, baseY - 20f),
-                end = Offset(vx, baseY + 20f),
-                strokeWidth = 2.5f
-            )
-            // 零点标记
-            drawLine(
-                color = Ink.copy(alpha = 0.35f),
-                start = Offset(cx, baseY - 24f),
-                end = Offset(cx, baseY + 24f),
-                strokeWidth = 1.2f
+        LiquidGlassSlider(
+            value = value.coerceIn(-100f, 100f),
+            onValueChange = onChange,
+            valueRange = -100f..100f,
+            resetValue = 0f,
+            activeColor = AppColor.accent,
+            surfaceColor = AppColor.backgroundElevated,
+            showTicks = true,
+            height = 48.dp,
+            modifier = Modifier.weight(1f)
+        )
+        Spacer(Modifier.width(8.dp))
+        Box(Modifier.width(38.dp), contentAlignment = Alignment.CenterEnd) {
+            LiquidRollingNumber(
+                count = rounded,
+                formatter = { if (it > 0) "+$it" else it.toString() },
+                color = InkSoft,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium
             )
         }
-        Text(
-            kotlin.math.round(value).toInt().toString(),
-            fontSize = 11.sp,
-            color = InkSoft,
-            modifier = Modifier.align(Alignment.TopStart)
-        )
     }
 }
 
@@ -994,13 +962,13 @@ private fun ParamIcon(
             Modifier
                 .size(38.dp)
                 .clip(CircleShape)
-                .background(if (selected) Ink else if (touched) Accent.copy(alpha = 0.18f) else TrackBg),
+                .background(if (selected) Accent else if (touched) Accent.copy(alpha = 0.18f) else TrackBg),
             contentAlignment = Alignment.Center
         ) {
             Text(
                 glyph,
                 fontSize = 14.sp,
-                color = if (selected) Paper else Ink,
+                color = if (selected) AppColor.accentOn else Ink,
                 fontWeight = FontWeight.Medium
             )
         }
@@ -1008,7 +976,7 @@ private fun ParamIcon(
         Text(
             label,
             fontSize = 9.sp,
-            color = if (selected) Ink else InkSoft,
+            color = if (selected) Accent else InkSoft,
             maxLines = 1
         )
     }
@@ -1030,7 +998,7 @@ private fun FilterThumb(
                 .background(TrackBg)
                 .border(
                     width = if (selected) 2.dp else 0.dp,
-                    color = if (selected) Ink else Color.Transparent,
+                    color = if (selected) Accent else Color.Transparent,
                     shape = RoundedCornerShape(8.dp)
                 ),
             contentAlignment = Alignment.Center
@@ -1047,7 +1015,7 @@ private fun FilterThumb(
             }
         }
         Spacer(Modifier.height(4.dp))
-        Text(label, fontSize = 10.sp, color = if (selected) Ink else InkSoft, maxLines = 1)
+        Text(label, fontSize = 10.sp, color = if (selected) Accent else InkSoft, maxLines = 1)
     }
 }
 
@@ -1075,11 +1043,11 @@ private fun SubChip(label: String, selected: Boolean, onClick: () -> Unit) {
     Box(
         Modifier
             .clip(RoundedCornerShape(50))
-            .background(if (selected) Ink else TrackBg)
+            .background(if (selected) Accent else TrackBg)
             .clickable { onClick() }
             .padding(horizontal = 14.dp, vertical = 7.dp)
     ) {
-        Text(label, fontSize = 12.sp, color = if (selected) Paper else Ink)
+        Text(label, fontSize = 12.sp, color = if (selected) AppColor.accentOn else Ink)
     }
 }
 
@@ -1124,7 +1092,7 @@ private fun BottomTab(label: String, selected: Boolean, onClick: () -> Unit) {
         Text(
             label,
             fontSize = 13.sp,
-            color = if (selected) Ink else InkSoft,
+            color = if (selected) Accent else InkSoft,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
         )
         Spacer(Modifier.height(3.dp))
@@ -1132,7 +1100,7 @@ private fun BottomTab(label: String, selected: Boolean, onClick: () -> Unit) {
             Modifier
                 .size(width = if (selected) 18.dp else 0.dp, height = 2.dp)
                 .clip(RoundedCornerShape(1.dp))
-                .background(if (selected) Ink else Color.Transparent)
+                .background(if (selected) Accent else Color.Transparent)
         )
     }
 }

@@ -2,6 +2,10 @@ package com.example.mpfor200.screens
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Paint
+import android.graphics.Path
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.ViewGroup
@@ -87,13 +91,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -126,15 +136,18 @@ import com.amap.api.maps.CameraUpdateFactory
 import com.amap.api.maps.MapView
 import com.amap.api.maps.TextureMapView
 import com.amap.api.maps.model.LatLng
-import com.amap.api.maps.model.Marker
+import com.amap.api.maps.model.BitmapDescriptorFactory
 import com.amap.api.maps.model.MarkerOptions
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import android.widget.Toast
 import androidx.compose.material3.CircularProgressIndicator
 import com.example.mpfor200.pages.AiAssistantPanel
 import com.example.mpfor200.ui.glass.LiquidGlassBox
 import com.example.mpfor200.ui.glass.LiquidGlassSurface
+import com.example.mpfor200.ui.glass.ProgressiveTopGlass
 import com.example.mpfor200.ui.theme.GlassRole
 import com.example.mpfor200.server.AiChatRequest
 import com.example.mpfor200.server.ApiClient
@@ -158,6 +171,7 @@ import com.example.mpfor200.tools.FollowManager
 import com.example.mpfor200.tools.FavoriteManager
 import com.example.mpfor200.LoginActivity
 import com.example.mpfor200.ui.theme.AppColor
+import com.example.mpfor200.ui.theme.AppPalette
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.Motion
 import com.example.mpfor200.ui.theme.Radius
@@ -167,6 +181,9 @@ import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.catalog.components.LiquidBottomTab
 import com.kyant.backdrop.catalog.components.LiquidBottomTabs
+import com.kyant.backdrop.drawPlainBackdrop
+import com.kyant.backdrop.effects.blur
+import com.kyant.backdrop.effects.colorControls
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -335,6 +352,7 @@ fun FeedScreen(
     val bottomInset = innerPadding.calculateBottomPadding()
     // 本地页地图单独一层：地图上的玻璃按钮/卡片都从这层采样，才有地图折射
     val localBackdrop = rememberLayerBackdrop()
+    val feedBackdrop = rememberLayerBackdrop()
     val refreshToken = externalRefreshToken
 
     // 顶栏高度：状态栏留白 + 图标行（关注/发现/本地 胶囊已去掉）
@@ -381,6 +399,8 @@ fun FeedScreen(
                 label = "feed_section_transition",
                 modifier = Modifier
                     .fillMaxSize()
+                    .layerBackdrop(feedBackdrop)
+                    .background(AppColor.background)
                     // 顶部留白只由列表的 contentPadding 负责（gridTopPadding），
                     // 这里再加一次 topInset 会让第一张卡片离顶栏多空出 47dp
                     .padding(bottom = 18.dp)
@@ -423,6 +443,7 @@ fun FeedScreen(
                     .zIndex(6f)
             ) {
                 CompactFeedTopBar(
+                    backdrop = if (selectedSection == FeedSection.LOCAL) localBackdrop else feedBackdrop,
                     hidden = navCompact,
                     statusInset = topInset,
                     // 左侧「导航」图标：暂无抽屉，沿用原来的悬浮 AI 面板入口，避免变成死按钮
@@ -464,13 +485,11 @@ private val TopBarRowHeight = 58.dp
 private val SectionCapsuleHeight = 38.dp
 
 /**
- * 顶栏：纯色实心条 + 底部投影。左菜单 / 中线地图 / 右搜索。
- *
- * 上滑（内容往上滚、正在往下看）整条向上收起，下滑时重新落下。
- * 中线地图是静态绘制，点击切到「本地」地图页。
+ * 顶栏使用带柔和过渡的磨砂玻璃，采样滚动内容或地图图层。
  */
 @Composable
 private fun CompactFeedTopBar(
+    backdrop: LayerBackdrop,
     hidden: Boolean,
     statusInset: Dp,
     onMenuClick: () -> Unit,
@@ -484,8 +503,10 @@ private fun CompactFeedTopBar(
 
     // 关注/发现/本地 那一条已经去掉，顶栏只剩一行图标
     val totalHeight = TopBarRowHeight + Space.xs + statusInset
+    // 柔光玻璃向下自然延伸 54dp，给多阶渐进模糊留出充足的羽化过渡距离，消除硬边界。
+    val glassHeight = totalHeight + 54.dp
     // 位移用软弹簧（滑下来的过程有惯性），透明度用更长的缓动（逐渐显现，不是"啪"地出现）
-    val shift by animateDpAsState(if (hidden) -totalHeight else 0.dp, spec, label = "top_shift")
+    val shift by animateDpAsState(if (hidden) -glassHeight else 0.dp, spec, label = "top_shift")
     val reveal by animateFloatAsState(
         if (hidden) 0f else 1f,
         tween(durationMillis = 420, easing = FastOutSlowInEasing),
@@ -495,40 +516,15 @@ private fun CompactFeedTopBar(
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(totalHeight)
+            .height(glassHeight)
             .graphicsLayer {
                 translationY = shift.toPx()
                 alpha = reveal
             }
     ) {
-        // 不透明实色：滚动的内容从条下面穿过去被整块挡住
-        val barColor = if (dark) Color(0xFF121216) else Color.White
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(barColor)
-        )
+        FeedTopBarGlass(backdrop = backdrop, glassHeight = glassHeight, modifier = Modifier.matchParentSize())
 
-        // 底部投影：紧贴条的下边缘向下渐隐。
-        // 不用 Modifier.shadow —— 直角边缘上 Compose 的 elevation 阴影只有 4 级灰差，
-        // 实机上几乎看不出来；渐变带能精确控制浓度和长度。
-        val shadowHeight = 12.dp
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .height(shadowHeight)
-                .offset(y = shadowHeight)
-                .background(
-                    Brush.verticalGradient(
-                        0f to Color.Black.copy(alpha = if (dark) 0.60f else 0.16f),
-                        0.5f to Color.Black.copy(alpha = if (dark) 0.20f else 0.05f),
-                        1f to Color.Transparent
-                    )
-                )
-        )
-
-        Column(Modifier.fillMaxSize().statusBarsPadding()) {
+        Column(Modifier.fillMaxWidth().height(totalHeight).statusBarsPadding()) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -548,14 +544,10 @@ private fun CompactFeedTopBar(
                         .align(Alignment.Center)
                         .size(width = 118.dp, height = 34.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(
-                            if (dark) Color.White.copy(alpha = 0.06f)
-                            else Color.Black.copy(alpha = 0.04f)
-                        )
+                        .background(AppColor.accent.copy(alpha = if (dark) 0.10f else 0.055f))
                         .border(
                             width = 0.8.dp,
-                            color = if (dark) Color.White.copy(alpha = 0.16f)
-                            else Color.Black.copy(alpha = 0.08f),
+                            color = AppColor.stroke,
                             shape = RoundedCornerShape(12.dp)
                         )
                         .clickable(onClick = onMapClick)
@@ -604,6 +596,15 @@ private fun CompactFeedTopBar(
     }
 }
 
+@Composable
+private fun FeedTopBarGlass(backdrop: LayerBackdrop, glassHeight: Dp, modifier: Modifier) {
+    ProgressiveTopGlass(
+        backdrop = backdrop,
+        glassHeight = glassHeight,
+        modifier = modifier
+    )
+}
+
 /** 顶栏两侧的图标按钮：视觉 40dp，触控区补到 48dp；底已经是玻璃，不再叠一层 */
 @Composable
 private fun BarIcon(
@@ -641,7 +642,8 @@ private fun GlassIconButton(
     LiquidGlassSurface(
         backdrop = backdrop,
         shape = CircleShape,
-        tint = if (AppColor.isDark) Color(0xFF121214).copy(alpha = 0.52f) else Color.White.copy(alpha = 0.34f),
+        tint = AppColor.backgroundElevated.copy(alpha = if (AppColor.isDark) 0.52f else 0.34f),
+        isDark = AppColor.isDark,
         pressScale = 1.10f,
         lensRefraction = 6.dp,
         lensAmount = 12.dp,
@@ -1026,7 +1028,7 @@ private fun FeedPostCard(
                     Icon(
                         imageVector = Icons.Rounded.Add,
                         contentDescription = "关注 ${post.username}",
-                        tint = Color.White,
+                        tint = AppColor.accentOn,
                         modifier = Modifier.size(12.dp)
                     )
                 }
@@ -1229,7 +1231,7 @@ private fun LocalFeed(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(Color.Black)
+            .background(AppColor.background)
     ) {
         // 地图区域：完全无外层手势，原生交互
         Box(
@@ -1254,7 +1256,7 @@ private fun LocalFeed(
                 }
             )
         }
-        val glassTint = if (dark) Color(0xFF121214).copy(alpha = 0.56f) else Color.White.copy(alpha = 0.62f)
+        val glassTint = AppColor.backgroundElevated.copy(alpha = if (dark) 0.56f else 0.62f)
         val glassText = AppColor.textPrimary
         val controlsLift by animateDpAsState(
             targetValue = if (selectedPost != null) sheetHeight else 0.dp,
@@ -1395,7 +1397,7 @@ private fun LocalFeed(
         if (loading) {
             CircularProgressIndicator(
                 modifier = Modifier.align(Alignment.Center),
-                color = Color.White.copy(alpha = 0.6f)
+                color = AppColor.accent
             )
         }
         // 底部文章Sheet
@@ -1441,6 +1443,26 @@ private fun PointStepButton(
     }
 }
 
+// 高德预设图钉只支持少数几种颜色。每套主题共用一张同色的图钉。
+private fun mapPin(colors: AppPalette, width: Int): Bitmap {
+    val bitmap = Bitmap.createBitmap(width, width * 4 / 3, Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(bitmap)
+    canvas.scale(width / 24f, width / 24f)
+    val pin = Path().apply {
+        moveTo(12f, 32f)
+        cubicTo(10f, 28f, 0f, 20f, 0f, 12f)
+        arcTo(0f, 0f, 24f, 24f, 180f, 180f, false)
+        cubicTo(24f, 20f, 14f, 28f, 12f, 32f)
+        close()
+    }
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    paint.color = colors.accent.toArgb()
+    canvas.drawPath(pin, paint)
+    paint.color = colors.accentOn.toArgb()
+    canvas.drawCircle(12f, 12f, 5f, paint)
+    return bitmap
+}
+
 @Composable
 private fun LocalMap(
     modifier: Modifier = Modifier,
@@ -1456,6 +1478,10 @@ private fun LocalMap(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val colors = AppColor
+    val mapType = if (colors.isDark) AMap.MAP_TYPE_NIGHT else AMap.MAP_TYPE_NORMAL
+    val pinWidth = with(LocalDensity.current) { 24.dp.roundToPx() }
+    val markerBitmap = remember(colors, pinWidth) { mapPin(colors, pinWidth) }
     var mapInitialized by remember { mutableStateOf(false) }
     var aMap by remember { mutableStateOf<AMap?>(null) }
 
@@ -1538,27 +1564,23 @@ private fun LocalMap(
     // 注意：只在首次加载时自动把镜头缩放到全部点位；之后是按视口拉取，
     // 如果每次数据变化都 animateCamera，会和用户拖动互相打断，甚至形成请求死循环。
     var didInitialFit by remember { mutableStateOf(false) }
-    LaunchedEffect(posts, aMap, mapInitialized, selectedPost) {
+    LaunchedEffect(posts, aMap, mapInitialized, selectedPost, markerBitmap) {
         val map = aMap ?: return@LaunchedEffect
         if (posts.isEmpty()) return@LaunchedEffect
         try {
+            val pin = BitmapDescriptorFactory.fromBitmap(markerBitmap)
             map.clear()
             var count = 0
             val bounds = com.amap.api.maps.model.LatLngBounds.Builder()
             posts.forEach { post ->
                 if (post.latitude != 0.0 && post.longitude != 0.0 && post.latitude in -90.0..90.0 && post.longitude in -180.0..180.0) {
                     val (mLat, mLng) = com.example.mpfor200.tools.CoordConv
-                    .wgs84ToGcj02(post.latitude, post.longitude)
-                val pos = LatLng(mLat, mLng)
-                    // TODO(缩略图 Marker): 目前用统一色标，后续可换成点位缩略图
-                    //   BitmapDescriptorFactory.fromBitmap(圆形裁切的 48dp 缩略图)
+                        .wgs84ToGcj02(post.latitude, post.longitude)
+                    val pos = LatLng(mLat, mLng)
                     val marker = map.addMarker(
                         MarkerOptions()
                             .position(pos)
-                            .icon(
-                                com.amap.api.maps.model.BitmapDescriptorFactory
-                                    .defaultMarker(com.amap.api.maps.model.BitmapDescriptorFactory.HUE_AZURE)
-                            )
+                            .icon(pin)
                             .title(post.location_name.ifBlank { post.description })
                     )
                     marker?.`object` = post
@@ -1598,7 +1620,6 @@ private fun LocalMap(
             }
             mapContainer.addView(mapView)
             val map = mapView.map
-            map.mapType = AMap.MAP_TYPE_NORMAL
 
             // ===== 关键：拖动/缩放地图结束后，按新的可视范围拉取点位 =====
             // 旧实现只在地图初始化时拉一次全表，拖动地图什么都不会发生。
@@ -1628,6 +1649,7 @@ private fun LocalMap(
         },
         update = {
             val map = aMap ?: return@AndroidView
+            if (map.mapType != mapType) map.mapType = mapType
             if (!mapInitialized) {
                 map.uiSettings.apply {
                     isZoomControlsEnabled = false
@@ -1656,11 +1678,10 @@ private fun LocalPostSheet(
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    // 帖子卡固定浅色 UI，不跟随深色主题变暗
-    val glassTint = Color.White.copy(alpha = 0.84f)
-    val titleColor = Color(0xFF141418)
-    val secondary = Color(0xFF4A4A52)
-    val muted = Color(0xFF8A8A92)
+    val glassTint = AppColor.backgroundElevated.copy(alpha = 0.84f)
+    val titleColor = AppColor.textPrimary
+    val secondary = AppColor.textSecondary
+    val muted = AppColor.textMuted
 
     // 多图：详情里的 images 优先，老数据退回单张
     val images = remember(detail?.id, detail?.images, detail?.image_url, post.thumbnail_url) {
@@ -1750,7 +1771,7 @@ private fun LocalPostSheet(
         lensAmount = 48.dp,
         chromaticAberration = true,
         shadowElevation = 18.dp,
-        isDark = false
+        isDark = AppColor.isDark
     ) {
         // 更厚的玻璃边：32dp 透镜 + 22dp 内缘高光带
         Box(
@@ -1812,7 +1833,7 @@ private fun LocalPostSheet(
                             Modifier
                                 .size(32.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFFE6E6EA))
+                                .background(AppColor.placeholder)
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
@@ -1907,7 +1928,7 @@ private fun LocalPostSheet(
                                 .width(dotWidth)
                                 .clip(CircleShape)
                                 .background(
-                                    if (active) titleColor else titleColor.copy(alpha = 0.22f)
+                                    if (active) AppColor.accent else titleColor.copy(alpha = 0.22f)
                                 )
                         )
                     }
@@ -1958,7 +1979,7 @@ private fun LocalPostSheet(
                         icon = if (liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
                         text = if (likeCount > 0) formatCount(likeCount) else "点赞",
                         active = liked,
-                        activeColor = Color(0xFFE0364F),
+                        activeColor = AppColor.danger,
                         enabled = !likeBusy,
                         onClick = { toggleLike() }
                     )
@@ -1966,7 +1987,7 @@ private fun LocalPostSheet(
                         icon = if (favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                         text = if (favoriteCount > 0) formatCount(favoriteCount) else "收藏",
                         active = favorited,
-                        activeColor = Color(0xFFB07A18),
+                        activeColor = AppColor.accent,
                         enabled = !favBusy,
                         onClick = { toggleFavorite() }
                     )
@@ -1975,7 +1996,7 @@ private fun LocalPostSheet(
                     Row(
                         modifier = Modifier
                             .clip(RoundedCornerShape(percent = 50))
-                            .background(titleColor)
+                            .background(AppColor.accent)
                             .clickable(enabled = !styleBusy) {
                                 if (storedStyleIndex >= 0) {
                                     // 发布时记了滤镜，直接用
@@ -2000,21 +2021,21 @@ private fun LocalPostSheet(
                         if (styleBusy) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(14.dp),
-                                color = Color.White,
+                                color = AppColor.accentOn,
                                 strokeWidth = 2.dp
                             )
                         } else {
                             Icon(
                                 imageVector = Icons.Rounded.CameraAlt,
                                 contentDescription = null,
-                                tint = Color.White,
+                                tint = AppColor.accentOn,
                                 modifier = Modifier.size(16.dp)
                             )
                         }
                         Spacer(Modifier.width(6.dp))
                         Text(
                             text = if (styleBusy) "识别中…" else "拍同款",
-                            color = Color.White,
+                            color = AppColor.accentOn,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium
                         )
@@ -2035,13 +2056,13 @@ private fun SheetPillAction(
     enabled: Boolean,
     onClick: () -> Unit
 ) {
-    val idleColor = Color(0xFF4A4A52)
+    val idleColor = AppColor.textSecondary
     Row(
         modifier = Modifier
             .widthIn(min = 84.dp)
             .height(34.dp)
             .clip(RoundedCornerShape(percent = 50))
-            .background(if (active) activeColor.copy(alpha = 0.12f) else Color(0xFFF1F1F4))
+            .background(if (active) activeColor.copy(alpha = 0.12f) else AppColor.surfaceSunken)
             .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,

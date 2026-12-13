@@ -48,15 +48,15 @@ import java.io.File
  * 配色沿用 App 的黑色极简体系。
  */
 
-private val AgentBg: Color get() = AppColor.backgroundElevated
-private val AgentCard: Color get() = AppColor.surfaceRaised
-private val AgentStroke: Color get() = AppColor.stroke
-private val AgentText: Color get() = AppColor.textPrimary
-private val AgentSub: Color get() = AppColor.textSecondary
-private val AgentMuted: Color get() = AppColor.textMuted
-private val AgentAccent: Color get() = AppColor.accent
-private val AgentOk: Color get() = AppColor.success
-private val AgentFail: Color get() = AppColor.danger
+private val AgentBg: Color @Composable get() = AppColor.backgroundElevated
+private val AgentCard: Color @Composable get() = AppColor.surfaceRaised
+private val AgentStroke: Color @Composable get() = AppColor.stroke
+private val AgentText: Color @Composable get() = AppColor.textPrimary
+private val AgentSub: Color @Composable get() = AppColor.textSecondary
+private val AgentMuted: Color @Composable get() = AppColor.textMuted
+private val AgentAccent: Color @Composable get() = AppColor.accent
+private val AgentOk: Color @Composable get() = AppColor.success
+private val AgentFail: Color @Composable get() = AppColor.danger
 @Composable
 fun AgentTimeline(
     run: AgentRun,
@@ -107,7 +107,7 @@ fun AgentTimeline(
                         .fillMaxWidth()
                         .height(2.dp)
                         .clip(CircleShape)
-                        .background(Color(0x14FFFFFF))
+                        .background(AppColor.surfaceSunken)
                 ) {
                     Box(
                         Modifier
@@ -243,7 +243,7 @@ private fun AgentHeader(run: AgentRun, onCancel: () -> Unit) {
                 fontSize = 11.sp,
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0x14FFFFFF))
+                    .background(AppColor.surfaceSunken)
                     .clickable { onCancel() }
                     .padding(horizontal = 10.dp, vertical = 5.dp)
             )
@@ -258,7 +258,7 @@ private fun AgentStepRow(step: AgentStepResult, isLast: Boolean) {
         StepStatus.RUNNING -> AgentAccent
         StepStatus.FAILED -> AgentFail
         StepStatus.SKIPPED -> AgentMuted
-        StepStatus.PENDING -> Color(0x33FFFFFF)
+        StepStatus.PENDING -> AppColor.textDisabled
     }
 
     Row(modifier = Modifier.fillMaxWidth()) {
@@ -279,7 +279,7 @@ private fun AgentStepRow(step: AgentStepResult, isLast: Boolean) {
                     Modifier
                         .width(1.dp)
                         .height(if (step.detail.isBlank()) 18.dp else 34.dp)
-                        .background(Color(0x18FFFFFF))
+                        .background(AgentStroke)
                 )
             }
         }
@@ -353,7 +353,7 @@ private fun CompareTile(
                 .fillMaxWidth()
                 .height(96.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(Color(0xFF1A1A1A))
+                .background(AppColor.placeholder)
                 .border(
                     width = if (highlight) 1.dp else 0.5.dp,
                     color = if (highlight) AgentAccent.copy(alpha = 0.5f) else AgentStroke,
@@ -590,9 +590,9 @@ private fun ActionButton(
             .clip(RoundedCornerShape(12.dp))
             .background(
                 when {
-                    !enabled -> Color(0x0DFFFFFF)
+                    !enabled -> AppColor.surface
                     primary -> AgentAccent.copy(alpha = 0.16f)
-                    else -> Color(0x0FFFFFFF)
+                    else -> AppColor.surfaceRaised
                 }
             )
             .border(

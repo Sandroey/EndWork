@@ -1,53 +1,94 @@
 package com.example.mpfor200
 
-import com.example.mpfor200.ui.theme.AppColor
-
+import android.content.Context
 import android.os.Bundle
+import android.view.HapticFeedbackConstants
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.BrightnessAuto
+import androidx.compose.material.icons.rounded.CameraAlt
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.LightMode
+import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.mpfor200.tools.SettingsManager
+import com.example.mpfor200.ui.glass.LiquidGlassSelectPopup
+import com.example.mpfor200.ui.glass.LiquidGlassSelectTrigger
+import com.example.mpfor200.ui.glass.LiquidGlassSwitch
+import com.example.mpfor200.ui.glass.LiquidSelectOption
+import com.example.mpfor200.ui.glass.LiquidSlideConfirmDialog
+import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import com.example.mpfor200.ui.theme.ThemeRuntime
+import com.kyant.backdrop.backdrops.layerBackdrop
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import android.widget.Toast
-import kotlin.random.Random
+import java.util.Locale
 
-// 配色
-private val SBg: Color get() = AppColor.background
-private val SSurface: Color get() = AppColor.backgroundElevated
-private val SBorder: Color get() = AppColor.stroke
-private val SMuted: Color get() = AppColor.textMuted
-private val SLight: Color get() = AppColor.textSecondary
-private val SWhite: Color get() = AppColor.textPrimary
-private val SAccent: Color get() = AppColor.accent
+private val SBg: Color @Composable get() = AppColor.background
+private val SSurface: Color @Composable get() = AppColor.backgroundElevated
+private val SBorder: Color @Composable get() = AppColor.stroke
+private val SMuted: Color @Composable get() = AppColor.textMuted
+private val SLight: Color @Composable get() = AppColor.textSecondary
+private val SWhite: Color @Composable get() = AppColor.textPrimary
+private val SAccent: Color @Composable get() = AppColor.accent
+
 class SettingsActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,7 +96,7 @@ class SettingsActivity : ComponentActivity() {
         enableEdgeToEdge()
         setContent {
             NegativeSpaceTheme {
-                SettingsContent { finish() }
+                SettingsContent(onBack = { finish() })
             }
         }
     }
@@ -65,42 +106,39 @@ class SettingsActivity : ComponentActivity() {
 private fun SettingsContent(onBack: () -> Unit) {
     var loaded by remember { mutableStateOf(false) }
 
-    // 智能图像处理
-    var autoEnhance by remember { mutableStateOf(SettingsManager.autoEnhance) }
-    var clarityOptimize by remember { mutableStateOf(SettingsManager.clarityOptimize) }
-    var resolutionUpscale by remember { mutableStateOf(SettingsManager.resolutionUpscale) }
-    var defaultFilter by remember { mutableStateOf(SettingsManager.defaultFilter) }
-    var processingMode by remember { mutableStateOf(SettingsManager.processingMode) }
-
-    // AI 智能助手
-    var jimengConnected by remember { mutableStateOf(SettingsManager.jimengApiKey.isNotEmpty()) }
-    var autoCaption by remember { mutableStateOf(SettingsManager.autoCaption) }
-    var autoBeautify by remember { mutableStateOf(SettingsManager.autoBeautify) }
-    var autoPublish by remember { mutableStateOf(SettingsManager.autoPublish) }
+    // 拍摄与出片核心偏好
     var watermarkEnabled by remember { mutableStateOf(SettingsManager.watermarkEnabled) }
-    var aiCoach by remember { mutableStateOf(SettingsManager.aiCoachEnabled) }
-    var aiCoachVoice by remember { mutableStateOf(SettingsManager.aiCoachVoice) }
-
-    // 构图辅助
-    var compositionEnabled by remember { mutableStateOf(SettingsManager.compositionEnabled) }
-    var compositionMode by remember { mutableStateOf(SettingsManager.compositionMode) }
-    var showCompositionPicker by remember { mutableStateOf(false) }
-
-    // 地图标记
-    var showOtherMarkers by remember { mutableStateOf(SettingsManager.showOtherMarkers) }
     var autoTagLocation by remember { mutableStateOf(SettingsManager.autoTagLocation) }
+    var autoPublish by remember { mutableStateOf(SettingsManager.autoPublish) }
 
-    // 选择弹窗
-    var showFilterPicker by remember { mutableStateOf(false) }
-    var showModePicker by remember { mutableStateOf(false) }
-    var showJimengDialog by remember { mutableStateOf(false) }
-    var showAboutDialog by remember { mutableStateOf(false) }
+    // 弹窗状态
     var showThemePicker by remember { mutableStateOf(false) }
+    var showClearCacheConfirm by remember { mutableStateOf(false) }
+    var showAboutDialog by remember { mutableStateOf(false) }
+    var rootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var themeTriggerBounds by remember { mutableStateOf<Rect?>(null) }
+    var themeSnapJolt by remember { mutableFloatStateOf(0f) }
+    var themeMorphActive by remember { mutableStateOf(false) }
+    val settingsBackdrop = rememberLayerBackdrop()
+
+    val themeOptions = remember {
+        listOf(
+            LiquidSelectOption(ThemeRuntime.LIGHT, "浅色", Icons.Rounded.LightMode),
+            LiquidSelectOption(ThemeRuntime.DARK, "深色", Icons.Rounded.DarkMode),
+            LiquidSelectOption(ThemeRuntime.SYSTEM, "跟随系统", Icons.Rounded.BrightnessAuto)
+        )
+    }
+    val currentThemeIcon = when (ThemeRuntime.mode) {
+        ThemeRuntime.DARK -> Icons.Rounded.DarkMode
+        ThemeRuntime.SYSTEM -> Icons.Rounded.BrightnessAuto
+        else -> Icons.Rounded.LightMode
+    }
 
     val ctx = LocalContext.current
-    // 真实缓存体积（之前这里写死成"约 128 MB"，纯装饰）
-    var cacheBytes by remember { mutableStateOf(0L) }
+    val view = LocalView.current
+    var cacheBytes by remember { mutableLongStateOf(0L) }
     var cacheClearing by remember { mutableStateOf(false) }
+    val versionName = BuildConfig.VERSION_NAME
 
     LaunchedEffect(Unit) {
         loaded = true
@@ -120,192 +158,186 @@ private fun SettingsContent(onBack: () -> Unit) {
         }
     }
 
-    Box(Modifier.fillMaxSize().background(SBg)) {
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(SBg)
+            .onGloballyPositioned { rootCoords = it }
+    ) {
         AnimatedVisibility(visible = loaded, enter = fadeIn(), exit = fadeOut()) {
             Column(
                 Modifier
                     .fillMaxSize()
+                    .layerBackdrop(settingsBackdrop)
+                    .background(SBg)
                     .statusBarsPadding()
+                    .navigationBarsPadding()
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 20.dp)
-                    .padding(bottom = 40.dp)
+                    .padding(bottom = 32.dp)
             ) {
-                // 顶部
-                Spacer(Modifier.height(16.dp))
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        Icons.Default.ArrowBack, "返回",
-                        tint = SLight,
-                        modifier = Modifier
-                            .size(22.dp)
-                            .clickable(remember { MutableInteractionSource() }, null) { onBack() }
+                // 顶部栏
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.size(40.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "返回",
+                            tint = SWhite,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = "设置",
+                        fontSize = 20.sp,
+                        color = SWhite,
+                        fontWeight = FontWeight.SemiBold
                     )
-                    Spacer(Modifier.width(16.dp))
-                    Text("设 置", fontSize = 20.sp, color = SWhite, fontWeight = FontWeight.Medium, letterSpacing = 5.sp)
                 }
-                Spacer(Modifier.height(24.dp))
+                Spacer(Modifier.height(16.dp))
 
                 // ===================== 外观 =====================
-                SectionTitle("外观", Icons.Default.Palette)
+                SectionTitle("外观", Icons.Rounded.Palette)
                 SectionCard {
-                    SelectRow("主题", ThemeRuntime.label()) { showThemePicker = true }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(remember { MutableInteractionSource() }, null) {
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                showThemePicker = !showThemePicker
+                            }
+                            .padding(horizontal = 18.dp, vertical = 13.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("主题", fontSize = 15.sp, color = SWhite, fontWeight = FontWeight.Medium)
+                            Spacer(Modifier.height(2.dp))
+                            Text("切换界面浅色、深色或跟随系统", fontSize = 12.sp, color = SMuted)
+                        }
+                        LiquidGlassSelectTrigger(
+                            label = ThemeRuntime.label(),
+                            leadingIcon = currentThemeIcon,
+                            expanded = showThemePicker,
+                            snapJolt = themeSnapJolt,
+                            morphActive = themeMorphActive,
+                            onClick = {
+                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                showThemePicker = !showThemePicker
+                            },
+                            onPositioned = { coords ->
+                                val root = rootCoords
+                                if (root != null && root.isAttached && coords.isAttached) {
+                                    themeTriggerBounds = root.localBoundingBoxOf(coords, clipBounds = false)
+                                }
+                            }
+                        )
+                    }
                 }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
 
-                // ===================== 智能图像处理 =====================
-                SectionTitle("智能图像处理", Icons.Default.AutoFixHigh)
+                // ===================== 拍摄与出片 =====================
+                SectionTitle("拍摄与出片", Icons.Rounded.CameraAlt)
                 SectionCard {
-                    ToggleRow("自动增强", "拍摄后自动优化亮度、对比度、色彩", autoEnhance) { autoEnhance = it; SettingsManager.autoEnhance = it }
-                    Divider()
-                    ToggleRow("清晰度优化", "智能锐化，提升图像边缘细节", clarityOptimize) { clarityOptimize = it; SettingsManager.clarityOptimize = it }
-                    Divider()
-                    ToggleRow("分辨率增强", "AI 超分辨率，提升图片清晰度", resolutionUpscale) { resolutionUpscale = it; SettingsManager.resolutionUpscale = it }
-                    Divider()
-                    SelectRow("默认滤镜风格", defaultFilter) { showFilterPicker = true }
-                    Divider()
-                    SelectRow("处理模式", processingMode) { showModePicker = true }
-                }
-                Spacer(Modifier.height(8.dp))
-
-                // ===================== AI 智能助手 =====================
-                SectionTitle("AI 智能助手", Icons.Default.SmartToy)
-                SectionCard {
-                    StatusRow(
-                        "即梦 API",
-                        if (jimengConnected) "已连接" else "未配置",
-                        if (jimengConnected) Color(0xFF4CAF50) else Color(0xFFFF9800)
-                    ) { showJimengDialog = true }
-                    Divider()
-                    ToggleRow("自动文案生成", "根据图像内容智能匹配拍摄文案", autoCaption) { autoCaption = it; SettingsManager.autoCaption = it }
-                    Divider()
-                    ToggleRow("拍摄后自动美化", "自动应用智能滤镜和色彩优化", autoBeautify) { autoBeautify = it; SettingsManager.autoBeautify = it }
-                    Divider()
-                    ToggleRow("自动发布作品", "美化完成后直接发布到我的作品", autoPublish) { autoPublish = it; SettingsManager.autoPublish = it }
-                    Divider()
                     ToggleRow(
-                        "署名水印",
-                        "出片时在右下角压上「留白」与账号名，随图幅等比",
-                        watermarkEnabled
-                    ) { watermarkEnabled = it; SettingsManager.watermarkEnabled = it }
-                }
-                Spacer(Modifier.height(8.dp))
-
-                // ===================== 构图辅助 =====================
-                SectionTitle("构图辅助", Icons.Default.GridOn)
-                SectionCard {
-                    ToggleRow("启用构图辅助", "相机预览框显示构图引导线", compositionEnabled) {
-                        compositionEnabled = it; SettingsManager.compositionEnabled = it
+                        title = "署名水印",
+                        subtitle = "出片时在右下角压上「留白」与账号名，随图幅等比",
+                        checked = watermarkEnabled
+                    ) {
+                        watermarkEnabled = it
+                        SettingsManager.watermarkEnabled = it
                     }
                     Divider()
-                    SelectRow("构图模式", compositionModeLabel(compositionMode)) { showCompositionPicker = true }
+                    ToggleRow(
+                        title = "自动记录拍摄地点",
+                        subtitle = "拍照时自动写入 GPS 位置信息，用于本地地图标记",
+                        checked = autoTagLocation
+                    ) {
+                        autoTagLocation = it
+                        SettingsManager.autoTagLocation = it
+                    }
                     Divider()
                     ToggleRow(
-                        "AI 构图教练", "实时给构图分与“往右半步”这类建议（需登录）", aiCoach
-                    ) { aiCoach = it; SettingsManager.aiCoachEnabled = it }
-                    Divider()
-                    ToggleRow(
-                        "语音播报", "把建议读出来；公共场合建议关闭", aiCoachVoice
-                    ) { aiCoachVoice = it; SettingsManager.aiCoachVoice = it }
-                    Divider()
+                        title = "自动发布作品",
+                        subtitle = "AI 拍摄处理完成后自动发布到社区",
+                        checked = autoPublish
+                    ) {
+                        autoPublish = it
+                        SettingsManager.autoPublish = it
+                    }
                 }
-                Spacer(Modifier.height(8.dp))
-
-                // ===================== 地图标记 =====================
-                SectionTitle("地图标记", Icons.Default.Map)
-                SectionCard {
-                    ToggleRow("显示其他用户标记", "在地图上查看他人拍摄地点和文案", showOtherMarkers) { showOtherMarkers = it; SettingsManager.showOtherMarkers = it }
-                    Divider()
-                    ToggleRow("自动标记拍摄地点", "拍照时自动记录 GPS 位置信息", autoTagLocation) { autoTagLocation = it; SettingsManager.autoTagLocation = it }
-                }
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(10.dp))
 
                 // ===================== 通用 =====================
-                SectionTitle("通用", Icons.Default.Settings)
+                SectionTitle("通用", Icons.Rounded.Settings)
                 SectionCard {
                     ActionRow(
-                        "清除图片缓存",
-                        if (cacheClearing) "正在清理…" else "当前占用 ${formatBytes(cacheBytes)}"
+                        title = "清除图片缓存",
+                        subtitle = if (cacheClearing) "正在清理…" else "当前占用 ${formatBytes(cacheBytes)}"
                     ) {
-                        if (!cacheClearing) cacheClearing = true
+                        if (!cacheClearing) {
+                            if (cacheBytes <= 0L) {
+                                Toast.makeText(ctx, "当前没有可清理的缓存", Toast.LENGTH_SHORT).show()
+                            } else {
+                                showClearCacheConfirm = true
+                            }
+                        }
                     }
                     Divider()
-                    ActionRow("关于", "版本 1.0.0 · 毕业设计") {
+                    ActionRow(
+                        title = "关于",
+                        subtitle = "版本 $versionName · 毕业设计"
+                    ) {
                         showAboutDialog = true
                     }
                 }
-
-                Spacer(Modifier.height(20.dp))
             }
         }
 
-        // ========== 选择弹窗 ==========
-        if (showThemePicker) {
-            PickerDialog(
-                title = "主题",
-                options = listOf("浅色", "深色", "跟随系统"),
-                selected = ThemeRuntime.label(),
-                onSelect = { label ->
-                    ThemeRuntime.set(
-                        when (label) {
-                            "深色" -> ThemeRuntime.DARK
-                            "跟随系统" -> ThemeRuntime.SYSTEM
-                            else -> ThemeRuntime.LIGHT
-                        }
-                    )
-                    showThemePicker = false
+        LiquidGlassSelectPopup(
+            expanded = showThemePicker,
+            anchorBounds = themeTriggerBounds,
+            backdrop = settingsBackdrop,
+            options = themeOptions,
+            selectedValue = ThemeRuntime.mode,
+            selectedLabel = ThemeRuntime.label(),
+            selectedIcon = currentThemeIcon,
+            onSelect = { mode ->
+                ThemeRuntime.set(mode)
+                showThemePicker = false
+            },
+            onToggleTrigger = {
+                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                showThemePicker = !showThemePicker
+            },
+            onDismiss = { showThemePicker = false },
+            onMorphActiveChange = { themeMorphActive = it },
+            onSnapJoltChange = { themeSnapJolt = it }
+        )
+
+        if (showClearCacheConfirm) {
+            LiquidSlideConfirmDialog(
+                title = "清除图片缓存",
+                message = "将清理本机约 ${formatBytes(cacheBytes)} 的图片与临时缓存，不会影响已发布作品。",
+                slideLabel = "滑动清理缓存",
+                icon = Icons.Rounded.CleaningServices,
+                accentColor = AppColor.accent,
+                onConfirm = {
+                    showClearCacheConfirm = false
+                    if (!cacheClearing) cacheClearing = true
                 },
-                onDismiss = { showThemePicker = false }
+                onDismiss = { showClearCacheConfirm = false }
             )
         }
-        if (showFilterPicker) {
-            PickerDialog(
-                title = "默认滤镜风格",
-                options = listOf("通透自然", "冷调胶片", "暖调复古", "清新绿调", "黑白极简"),
-                selected = defaultFilter,
-                onSelect = { defaultFilter = it; SettingsManager.defaultFilter = it; showFilterPicker = false },
-                onDismiss = { showFilterPicker = false }
-            )
-        }
-        if (showModePicker) {
-            PickerDialog(
-                title = "处理模式",
-                options = listOf("本地算法", "云端 API", "混合模式"),
-                selected = processingMode,
-                onSelect = { processingMode = it; SettingsManager.processingMode = it; showModePicker = false },
-                onDismiss = { showModePicker = false }
-            )
-        }
-        if (showCompositionPicker) {
-            PickerDialog(
-                title = "构图模式",
-                options = listOf("三分法网格", "黄金比例", "对角线", "中心对称", "水平仪"),
-                selected = compositionModeLabel(compositionMode),
-                onSelect = { label ->
-                    compositionMode = compositionModeFromLabel(label)
-                    SettingsManager.compositionMode = compositionMode
-                    showCompositionPicker = false
-                },
-                onDismiss = { showCompositionPicker = false }
-            )
-        }
-        if (showJimengDialog) {
-            JimengApiDialog(
-                connected = jimengConnected,
-                onConnect = { key ->
-                    SettingsManager.jimengApiKey = key
-                    jimengConnected = true
-                    showJimengDialog = false
-                },
-                onDisconnect = {
-                    SettingsManager.jimengApiKey = ""
-                    jimengConnected = false
-                    showJimengDialog = false
-                },
-                onDismiss = { showJimengDialog = false }
-            )
-        }
+
         if (showAboutDialog) {
-            AboutDialog(onDismiss = { showAboutDialog = false })
+            AboutDialog(versionName = versionName, onDismiss = { showAboutDialog = false })
         }
     }
 }
@@ -316,16 +348,16 @@ private fun SettingsContent(onBack: () -> Unit) {
 private fun SectionTitle(title: String, icon: ImageVector) {
     Row(
         verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier.padding(vertical = 12.dp)
+        modifier = Modifier.padding(vertical = 10.dp, horizontal = 4.dp)
     ) {
-        Icon(icon, null, tint = SAccent.copy(alpha = 0.7f), modifier = Modifier.size(18.dp))
-        Spacer(Modifier.width(10.dp))
+        Icon(icon, null, tint = SAccent.copy(alpha = 0.8f), modifier = Modifier.size(17.dp))
+        Spacer(Modifier.width(8.dp))
         Text(
-            title,
+            text = title,
             fontSize = 13.sp,
             color = SLight,
             fontWeight = FontWeight.Medium,
-            letterSpacing = 2.sp
+            letterSpacing = 1.sp
         )
     }
 }
@@ -356,60 +388,16 @@ private fun ToggleRow(
             .padding(horizontal = 18.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 15.sp, color = SWhite)
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, fontSize = 15.sp, color = SWhite, fontWeight = FontWeight.Medium)
             Spacer(Modifier.height(3.dp))
-            Text(subtitle, fontSize = 11.sp, color = SMuted)
+            Text(subtitle, fontSize = 12.sp, color = SMuted, lineHeight = 16.sp)
         }
-        Switch(
+        LiquidGlassSwitch(
             checked = checked,
             onCheckedChange = onChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = SAccent,
-                checkedTrackColor = SAccent.copy(alpha = 0.3f),
-                uncheckedThumbColor = Color(0xFF666666),
-                uncheckedTrackColor = Color(0xFF222222)
-            )
+            surfaceColor = SSurface
         )
-    }
-}
-
-@Composable
-private fun SelectRow(title: String, value: String, onClick: () -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clickable(remember { MutableInteractionSource() }, null) { onClick() }
-            .padding(horizontal = 18.dp, vertical = 16.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(title, fontSize = 15.sp, color = SWhite, modifier = Modifier.weight(1f))
-        Text(value, fontSize = 13.sp, color = SAccent.copy(alpha = 0.8f))
-        Spacer(Modifier.width(6.dp))
-        Icon(Icons.Default.ChevronRight, null, tint = SMuted, modifier = Modifier.size(18.dp))
-    }
-}
-
-@Composable
-private fun StatusRow(title: String, status: String, statusColor: Color, onClick: () -> Unit) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clickable(remember { MutableInteractionSource() }, null) { onClick() }
-            .padding(horizontal = 18.dp, vertical = 16.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(title, fontSize = 15.sp, color = SWhite, modifier = Modifier.weight(1f))
-        Box(
-            Modifier
-                .size(8.dp)
-                .clip(RoundedCornerShape(4.dp))
-                .background(statusColor)
-        )
-        Spacer(Modifier.width(8.dp))
-        Text(status, fontSize = 13.sp, color = statusColor)
-        Spacer(Modifier.width(6.dp))
-        Icon(Icons.Default.ChevronRight, null, tint = SMuted, modifier = Modifier.size(18.dp))
     }
 }
 
@@ -419,15 +407,15 @@ private fun ActionRow(title: String, subtitle: String, onClick: () -> Unit) {
         Modifier
             .fillMaxWidth()
             .clickable(remember { MutableInteractionSource() }, null) { onClick() }
-            .padding(horizontal = 18.dp, vertical = 16.dp),
+            .padding(horizontal = 18.dp, vertical = 15.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, fontSize = 15.sp, color = SWhite)
+            Text(title, fontSize = 15.sp, color = SWhite, fontWeight = FontWeight.Medium)
             Spacer(Modifier.height(3.dp))
-            Text(subtitle, fontSize = 11.sp, color = SMuted)
+            Text(subtitle, fontSize = 12.sp, color = SMuted)
         }
-        Icon(Icons.Default.ChevronRight, null, tint = SMuted, modifier = Modifier.size(18.dp))
+        Icon(Icons.Rounded.ChevronRight, null, tint = SMuted, modifier = Modifier.size(18.dp))
     }
 }
 
@@ -443,121 +431,21 @@ private fun Divider() {
 }
 
 @Composable
-private fun PickerDialog(
-    title: String,
-    options: List<String>,
-    selected: String,
-    onSelect: (String) -> Unit,
-    onDismiss: () -> Unit
-) {
+private fun AboutDialog(versionName: String, onDismiss: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        containerColor = Color(0xFF1A1A1A),
-        title = { Text(title, color = SWhite, fontSize = 17.sp) },
-        text = {
-            Column {
-                options.forEach { option ->
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .clickable(remember { MutableInteractionSource() }, null) { onSelect(option) }
-                            .padding(vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            option,
-                            fontSize = 15.sp,
-                            color = if (option == selected) SAccent else SLight,
-                            modifier = Modifier.weight(1f)
-                        )
-                        if (option == selected) {
-                            Icon(Icons.Default.Check, null, tint = SAccent, modifier = Modifier.size(18.dp))
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("取消", color = SMuted) }
-        }
-    )
-}
-
-@Composable
-private fun JimengApiDialog(
-    connected: Boolean,
-    onConnect: (String) -> Unit,
-    onDisconnect: () -> Unit,
-    onDismiss: () -> Unit
-) {
-    var apiKey by remember { mutableStateOf(SettingsManager.jimengApiKey) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Color(0xFF1A1A1A),
-        title = { Text("即梦 API 配置", color = SWhite, fontSize = 17.sp) },
-        text = {
-            Column {
-                Text(
-                    "配置即梦 API 后，可使用云端智能图像处理能力：超分辨率、风格迁移、智能抠图等。",
-                    fontSize = 13.sp,
-                    color = SLight.copy(alpha = 0.7f),
-                    lineHeight = 20.sp
-                )
-                Spacer(Modifier.height(16.dp))
-                if (connected) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(Modifier.size(8.dp).clip(RoundedCornerShape(4.dp)).background(Color(0xFF4CAF50)))
-                        Spacer(Modifier.width(8.dp))
-                        Text("API 已连接", fontSize = 14.sp, color = Color(0xFF4CAF50))
-                    }
-                } else {
-                    OutlinedTextField(
-                        value = apiKey,
-                        onValueChange = { apiKey = it },
-                        placeholder = { Text("输入 API Key", color = SMuted, fontSize = 13.sp) },
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = SWhite,
-                            unfocusedTextColor = SWhite,
-                            focusedBorderColor = SAccent,
-                            unfocusedBorderColor = SBorder,
-                            cursorColor = SAccent
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            if (connected) {
-                TextButton(onClick = onDisconnect) { Text("断开连接", color = Color(0xFFFF6B6B)) }
-            } else {
-                TextButton(onClick = { onConnect(apiKey) }) { Text("连接", color = SAccent) }
-            }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消", color = SMuted) }
-        }
-    )
-}
-
-@Composable
-private fun AboutDialog(onDismiss: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Color(0xFF1A1A1A),
+        containerColor = AppColor.backgroundElevated,
         title = { Text("关于", color = SWhite, fontSize = 17.sp) },
         text = {
             Column {
                 Text("留白 NEGATIVE SPACE", fontSize = 20.sp, color = SWhite, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(6.dp))
-                Text("版本 1.0.0", fontSize = 13.sp, color = SMuted)
+                Text("版本 $versionName", fontSize = 13.sp, color = SMuted)
                 Spacer(Modifier.height(16.dp))
                 Text(
                     "基于数字图像智能处理与智能Agent的移动端应用设计与实现",
                     fontSize = 13.sp,
-                    color = SLight.copy(alpha = 0.7f),
+                    color = SLight.copy(alpha = 0.78f),
                     lineHeight = 20.sp
                 )
                 Spacer(Modifier.height(12.dp))
@@ -575,46 +463,26 @@ private fun AboutDialog(onDismiss: () -> Unit) {
     )
 }
 
-private fun compositionModeLabel(mode: String): String = when (mode) {
-    "thirds" -> "三分法网格"
-    "golden" -> "黄金比例"
-    "diagonal" -> "对角线"
-    "center" -> "中心对称"
-    "level" -> "水平仪"
-    else -> "三分法网格"
-}
-
-private fun compositionModeFromLabel(label: String): String = when (label) {
-    "三分法网格" -> "thirds"
-    "黄金比例" -> "golden"
-    "对角线" -> "diagonal"
-    "中心对称" -> "center"
-    "水平仪" -> "level"
-    else -> "thirds"
-}
-
 // ==================== 缓存统计与清理 ====================
 
-/** 统计 cacheDir 的真实占用 —— 之前这里写死 "约 128 MB"，是个假数字 */
-private fun computeCacheSize(ctx: android.content.Context): Long {
+private fun computeCacheSize(ctx: Context): Long {
     return try {
         ctx.cacheDir.walkTopDown()
             .filter { it.isFile }
             .sumOf { it.length() }
-    } catch (e: Exception) {
+    } catch (_: Exception) {
         0L
     }
 }
 
-/** 清空 cacheDir（Coil 的磁盘缓存、Agent 中间产物都在这里） */
-private fun clearAppCache(ctx: android.content.Context): Long {
+private fun clearAppCache(ctx: Context): Long {
     val before = computeCacheSize(ctx)
     return try {
         ctx.cacheDir.listFiles()?.forEach { file ->
             runCatching { file.deleteRecursively() }
         }
         before
-    } catch (e: Exception) {
+    } catch (_: Exception) {
         0L
     }
 }
@@ -623,6 +491,6 @@ private fun formatBytes(bytes: Long): String = when {
     bytes <= 0 -> "0 B"
     bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> "${bytes / 1024} KB"
-    bytes < 1024L * 1024 * 1024 -> String.format(java.util.Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
-    else -> String.format(java.util.Locale.US, "%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)
+    bytes < 1024L * 1024 * 1024 -> String.format(Locale.US, "%.1f MB", bytes / 1024.0 / 1024.0)
+    else -> String.format(Locale.US, "%.2f GB", bytes / 1024.0 / 1024.0 / 1024.0)
 }

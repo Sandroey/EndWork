@@ -40,8 +40,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -52,6 +54,7 @@ import com.example.mpfor200.screens.FeedPhotoViewerActivity
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.PostItem
 import com.example.mpfor200.tools.PhotoProvenance
+import com.example.mpfor200.ui.glass.LiquidRollingNumber
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.Radius
@@ -132,19 +135,38 @@ fun PostCard(
 
             Spacer(Modifier.width(Space.s))
 
-            Column(Modifier.weight(1f)) {
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
                 Text(
                     text = post.username.ifBlank { "匿名用户" },
                     color = AppColor.textPrimary,
-                    fontSize = FontSize.label,
-                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.5.sp,
+                    lineHeight = 19.sp,
+                    fontWeight = FontWeight.Bold,
+                    style = TextStyle(
+                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        lineHeightStyle = LineHeightStyle(
+                            alignment = LineHeightStyle.Alignment.Center,
+                            trim = LineHeightStyle.Trim.Both
+                        )
+                    ),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
                     text = rememberRelativeTime(post.created_at),
                     color = AppColor.textMuted,
-                    fontSize = FontSize.caption,
+                    fontSize = 11.5.sp,
+                    lineHeight = 14.sp,
+                    style = TextStyle(
+                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        lineHeightStyle = LineHeightStyle(
+                            alignment = LineHeightStyle.Alignment.Center,
+                            trim = LineHeightStyle.Trim.Both
+                        )
+                    ),
                     maxLines = 1
                 )
             }
@@ -335,14 +357,14 @@ fun PostActionIcon(
         }
         if (count != null) {
             Spacer(Modifier.width(5.dp))
-            Text(
-                text = if (count > 0) formatCount(count) else "",
-                color = AppColor.textMuted,
-                fontSize = FontSize.label,
-                style = TextStyle(fontFeatureSettings = "tnum"),
-                maxLines = 1,
-                softWrap = false
-            )
+            if (count > 0) {
+                LiquidRollingNumber(
+                    count = count,
+                    formatter = { formatCount(it) },
+                    color = AppColor.textMuted,
+                    fontSize = FontSize.label
+                )
+            }
         }
     }
 }

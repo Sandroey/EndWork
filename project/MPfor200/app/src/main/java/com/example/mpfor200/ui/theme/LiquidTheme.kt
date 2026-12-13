@@ -1,13 +1,18 @@
 package com.example.mpfor200.ui.theme
 
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.material3.ColorScheme
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -126,61 +131,61 @@ private val NegativeSpaceTypography = Typography(
 )
 
 /** 由语义色板推导 Material 3 ColorScheme —— 保证 MD3 组件与自定义玻璃表面同源。 */
-internal fun AppPalette.toColorScheme(dark: Boolean) = if (dark) {
-    darkColorScheme(
+internal fun AppPalette.toColorScheme(light: AppPalette): ColorScheme {
+    val base = if (isDark) darkColorScheme() else lightColorScheme()
+    // Material 的菜单、底部面板和输入框需要不透明表面，避免透出底层内容。
+    fun surfaceAt(alpha: Float) = textPrimary.copy(alpha = alpha).compositeOver(background)
+    val primarySurface = accentSoft.compositeOver(background)
+    val secondarySurface = surfaceAt(0.08f)
+    val secondaryText = textSecondary.compositeOver(background)
+    // Material 的固定色角色在切换明暗模式时沿用同一组浅色阶。
+    val fixed = light.accentSoft.compositeOver(light.background)
+    val fixedDim = light.accentGlow.compositeOver(light.background)
+    return base.copy(
         primary = accent,
         onPrimary = accentOn,
-        primaryContainer = accent.copy(alpha = 0.20f),
-        onPrimaryContainer = accent,
-        inversePrimary = accent,
-        secondary = Color(0xFF9BA3AE),
-        onSecondary = Color(0xFF101216),
-        secondaryContainer = Color.White.copy(alpha = 0.10f),
+        primaryContainer = primarySurface,
+        onPrimaryContainer = textPrimary,
+        inversePrimary = accentOn,
+        primaryFixed = fixed,
+        primaryFixedDim = fixedDim,
+        onPrimaryFixed = light.textPrimary,
+        onPrimaryFixedVariant = light.textSecondary,
+        secondary = secondaryText,
+        onSecondary = background,
+        secondaryContainer = secondarySurface,
         onSecondaryContainer = textPrimary,
-        tertiary = success,
-        onTertiary = Color(0xFF06210F),
+        secondaryFixed = light.surfaceSunken.compositeOver(light.background),
+        secondaryFixedDim = light.placeholder,
+        onSecondaryFixed = light.textPrimary,
+        onSecondaryFixedVariant = light.textSecondary,
+        tertiary = accent,
+        onTertiary = accentOn,
+        tertiaryContainer = primarySurface,
+        onTertiaryContainer = textPrimary,
+        tertiaryFixed = fixed,
+        tertiaryFixedDim = fixedDim,
+        onTertiaryFixed = light.textPrimary,
+        onTertiaryFixedVariant = light.textSecondary,
         background = background,
         onBackground = textPrimary,
         surface = backgroundElevated,
         onSurface = textPrimary,
-        surfaceVariant = Color.White.copy(alpha = 0.08f),
-        onSurfaceVariant = textSecondary,
+        surfaceVariant = secondarySurface,
+        onSurfaceVariant = secondaryText,
         surfaceTint = accent,
-        inverseSurface = Color(0xFFEDEEF1),
-        inverseOnSurface = Color(0xFF15171A),
+        surfaceBright = if (isDark) surfaceAt(0.20f) else backgroundElevated,
+        surfaceDim = if (isDark) background else surfaceAt(0.12f),
+        surfaceContainerLowest = if (isDark) background else backgroundElevated,
+        surfaceContainerLow = surfaceAt(0.025f),
+        surfaceContainer = surfaceAt(0.05f),
+        surfaceContainerHigh = surfaceAt(0.075f),
+        surfaceContainerHighest = surfaceAt(0.11f),
+        inverseSurface = textPrimary,
+        inverseOnSurface = background,
         error = danger,
-        onError = Color(0xFF2A0A0A),
-        errorContainer = danger.copy(alpha = 0.18f),
-        onErrorContainer = danger,
-        outline = stroke,
-        outlineVariant = divider,
-        scrim = Color.Black
-    )
-} else {
-    lightColorScheme(
-        primary = accent,
-        onPrimary = accentOn,
-        primaryContainer = accentSoft,
-        onPrimaryContainer = Color(0xFF00303C),
-        inversePrimary = accent,
-        secondary = Color(0xFF5B6572),
-        onSecondary = Color.White,
-        secondaryContainer = Color.Black.copy(alpha = 0.06f),
-        onSecondaryContainer = textPrimary,
-        tertiary = success,
-        onTertiary = Color.White,
-        background = background,
-        onBackground = textPrimary,
-        surface = backgroundElevated,
-        onSurface = textPrimary,
-        surfaceVariant = Color.Black.copy(alpha = 0.04f),
-        onSurfaceVariant = textSecondary,
-        surfaceTint = accent,
-        inverseSurface = Color(0xFF15171A),
-        inverseOnSurface = Color(0xFFF4F5F7),
-        error = danger,
-        onError = Color.White,
-        errorContainer = danger.copy(alpha = 0.12f),
+        onError = if (isDark) Color.Black else Color.White,
+        errorContainer = danger.copy(alpha = if (isDark) 0.18f else 0.12f).compositeOver(background),
         onErrorContainer = danger,
         outline = strokeStrong,
         outlineVariant = divider,
@@ -188,19 +193,21 @@ internal fun AppPalette.toColorScheme(dark: Boolean) = if (dark) {
     )
 }
 
+/** 明暗模式和色相同时参与缓存，照片上的控件可单独取深色版。 */
+@Composable
+internal fun rememberPalette(dark: Boolean): AppPalette {
+    val hue = ThemeRuntime.hue
+    return remember(hue, dark) { AiPalettes.palette(hue, dark) }
+}
+
 @Composable
 fun NegativeSpaceTheme(
     /** 显式指定时优先；传 null 则走 [ThemeRuntime]（默认浅色，可切深色/跟随系统）。 */
     theme: AppTheme? = null,
-    /**
-     * 整套配色覆盖。AI 页每次进来会生成一套随机配色传进来，
-     * 页面、波浪、余晖都从这一套取 —— 所以它们永远同源。
-     */
-    palette: AppPalette? = null,
     content: @Composable () -> Unit
 ) {
     val mode = ThemeRuntime.mode
-    val autoDark = when (theme) {
+    val dark = when (theme) {
         AppTheme.BLACK -> true
         AppTheme.WHITE -> false
         null -> when (mode) {
@@ -209,30 +216,39 @@ fun NegativeSpaceTheme(
             else -> isSystemInDarkTheme()
         }
     }
-    val resolved = palette ?: if (autoDark) DarkPalette else LightPalette
-    val dark = resolved.isDark
-
-    // 令牌层在进入 content 前写入语义色板。
-    // 直接赋值（而非 SideEffect）：SideEffect 在组合结束后才执行，
-    // 会导致首帧仍读到上一套色板。该赋值幂等且无副作用，可在组合期安全执行。
-    AppColor.palette = resolved
+    val light = rememberPalette(dark = false)
+    val resolved = if (dark) rememberPalette(dark = true) else light
+    val scheme = remember(resolved, light) { resolved.toColorScheme(light) }
 
     // 状态栏图标跟随主题明暗，避免深色背景上出现白字看不见
     val view = LocalView.current
     if (!view.isInEditMode) {
-        SideEffect {
-            val window = (view.context as? android.app.Activity)?.window ?: return@SideEffect
-            WindowCompat.getInsetsController(window, view).apply {
-                isAppearanceLightStatusBars = !dark
-                isAppearanceLightNavigationBars = !dark
+        val window = (view.context as? android.app.Activity)?.window
+        if (window != null) {
+            DisposableEffect(view, dark) {
+                val controller = WindowCompat.getInsetsController(window, view)
+                val previousStatus = controller.isAppearanceLightStatusBars
+                val previousNavigation = controller.isAppearanceLightNavigationBars
+                controller.isAppearanceLightStatusBars = !dark
+                controller.isAppearanceLightNavigationBars = !dark
+                onDispose {
+                    // 关闭相册全屏看图时，恢复下层页面的系统栏图标。
+                    controller.isAppearanceLightStatusBars = previousStatus
+                    controller.isAppearanceLightNavigationBars = previousNavigation
+                }
             }
         }
     }
 
-    MaterialTheme(
-        colorScheme = resolved.toColorScheme(dark),
-        typography = NegativeSpaceTypography,
-        shapes = AppShapes,
-        content = content
-    )
+    CompositionLocalProvider(
+        LocalAppPalette provides resolved,
+        LocalContentColor provides resolved.textPrimary
+    ) {
+        MaterialTheme(
+            colorScheme = scheme,
+            typography = NegativeSpaceTypography,
+            shapes = AppShapes,
+            content = content
+        )
+    }
 }
