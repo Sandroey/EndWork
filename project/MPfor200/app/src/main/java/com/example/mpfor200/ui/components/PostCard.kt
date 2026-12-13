@@ -241,7 +241,8 @@ fun PostCard(
                                     page,
                                     // 下载用原图地址；看点用的可能是 4096 的看图版本
                                     originalUrls = images.map { ApiClient.resolveImageUrl(it) },
-                                    provenance = PhotoProvenance.fromPost(post, page).toJson()
+                                    provenance = PhotoProvenance.fromPost(post, page).toJson(),
+                                    post = post
                                 )
                             )
                         }

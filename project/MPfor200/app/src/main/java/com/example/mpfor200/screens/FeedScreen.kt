@@ -998,7 +998,7 @@ private fun FeedPostCard(
     }
 
     PostCard(
-        post = post,
+        post = displayed,
         onClick = onClick,
         onOpenMap = onOpenMap,
         flat = flat,
@@ -1851,7 +1851,8 @@ private fun LocalPostSheet(
                                         originalUrls = images.map { ApiClient.resolveImageUrl(it) },
                                         provenance = detail?.let {
                                             PhotoProvenance.fromPost(it, pagerState.currentPage).toJson()
-                                        }
+                                        },
+                                        post = detail
                                     )
                                 )
                             }

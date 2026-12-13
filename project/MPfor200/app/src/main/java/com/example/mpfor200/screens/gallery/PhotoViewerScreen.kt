@@ -8,12 +8,15 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -44,27 +47,36 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.mpfor200.tools.GalleryPhoto
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -100,8 +112,18 @@ fun PhotoViewerScreen(
 
     val safeIndex = initialIndex.coerceIn(0, photos.lastIndex)
     val pagerState = rememberPagerState(initialPage = safeIndex, pageCount = { photos.size })
-    val thumbState = rememberLazyListState()
+    val thumbState = rememberLazyListState(initialFirstVisibleItemIndex = safeIndex)
+    val thumbSnapFling = rememberSnapFlingBehavior(lazyListState = thumbState)
+    val thumbDragged by thumbState.interactionSource.collectIsDraggedAsState()
+    var thumbDrivingPager by remember { mutableStateOf(false) }
+    var lastHapticPage by remember { mutableIntStateOf(safeIndex) }
     val scope = rememberCoroutineScope()
+    val view = LocalView.current
+    val density = LocalDensity.current
+
+    val thumbSize = 46.dp
+    val thumbSpacing = 8.dp
+    val thumbPitchPx = with(density) { (thumbSize + thumbSpacing).toPx() }
 
     var uiVisible by remember { mutableStateOf(true) }
     var currentScale by remember { mutableFloatStateOf(1f) }
@@ -113,12 +135,68 @@ fun PhotoViewerScreen(
     val threshold = 360f
     val currentPhoto = photos.getOrNull(pagerState.currentPage) ?: photos[safeIndex]
 
-    // 切页时：缩放归位、详情收起
+    // 切页时：缩放归位、详情收起，并触发轻快震动反馈（大图横滑、小图滑动、点按小图均生效）
     LaunchedEffect(pagerState.currentPage) {
         currentScale = 1f
         dismissOffset = 0f
         sheetProgress = 0f
-        thumbState.animateScrollToItem(pagerState.currentPage.coerceAtLeast(0))
+        if (pagerState.currentPage != lastHapticPage) {
+            lastHapticPage = pagerState.currentPage
+            view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+        }
+    }
+
+    // 追踪当前处于小图条正中间的索引
+    val centeredThumbIndex by remember {
+        derivedStateOf {
+            val info = thumbState.layoutInfo
+            val items = info.visibleItemsInfo
+            if (items.isEmpty()) {
+                pagerState.currentPage
+            } else {
+                val viewportCenter = (info.viewportStartOffset + info.viewportEndOffset) / 2
+                items.minByOrNull { item ->
+                    abs((item.offset + item.size / 2) - viewportCenter)
+                }?.index ?: pagerState.currentPage
+            }
+        }
+    }
+
+    // 1) 用户主动拖动/惯性滑动下方小图条 → 实时驱动上方大图切换
+    LaunchedEffect(thumbDragged) {
+        if (thumbDragged) thumbDrivingPager = true
+    }
+    LaunchedEffect(thumbState.isScrollInProgress) {
+        if (!thumbState.isScrollInProgress && thumbDrivingPager) {
+            thumbDrivingPager = false
+            if (centeredThumbIndex != pagerState.currentPage) {
+                pagerState.scrollToPage(centeredThumbIndex)
+            }
+        }
+    }
+    LaunchedEffect(photos.size) {
+        if (photos.size <= 1) return@LaunchedEffect
+        snapshotFlow { centeredThumbIndex }
+            .distinctUntilChanged()
+            .collect { target ->
+                if (thumbDrivingPager && target != pagerState.currentPage) {
+                    pagerState.scrollToPage(target)
+                }
+            }
+    }
+
+    // 2) 用户滑动上方大图（或点按小图）→ 下方小图条连续跟手，选中项始终居中
+    LaunchedEffect(photos.size, thumbPitchPx) {
+        if (photos.size <= 1) return@LaunchedEffect
+        snapshotFlow { pagerState.currentPage to pagerState.currentPageOffsetFraction }
+            .collect { (page, fraction) ->
+                if (!thumbDrivingPager && !thumbState.isScrollInProgress) {
+                    val exactPos = (page + fraction).coerceIn(0f, (photos.size - 1).toFloat())
+                    val baseIndex = exactPos.toInt()
+                    val baseOffsetPx = ((exactPos - baseIndex) * thumbPitchPx).roundToInt()
+                    thumbState.scrollToItem(baseIndex, baseOffsetPx)
+                }
+            }
     }
 
     val dismissRatio = (dismissOffset / threshold).coerceIn(0f, 1f)
@@ -234,20 +312,34 @@ fun PhotoViewerScreen(
                     .navigationBarsPadding()
                     .padding(bottom = 10.dp)
             ) {
-                // 缩略图条
-                LazyRow(
-                    state = thumbState,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                // 缩略图条：左右留白精确等于 (屏幕宽 - 缩略图宽)/2，确保任意选中项始终居中并支持滑动吸附切图
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 6.dp)
+                        .height(thumbSize + 14.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    items(photos.size) { index ->
-                        ThumbStripItem(
-                            photo = photos[index],
-                            selected = index == pagerState.currentPage,
-                            onClick = {
-                                scope.launch { pagerState.animateScrollToPage(index) }
-                            }
-                        )
+                    val sidePad = ((maxWidth - thumbSize) / 2).coerceAtLeast(16.dp)
+                    LazyRow(
+                        state = thumbState,
+                        flingBehavior = thumbSnapFling,
+                        contentPadding = PaddingValues(horizontal = sidePad),
+                        horizontalArrangement = Arrangement.spacedBy(thumbSpacing),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(photos.size, key = { photos[it].id }) { index ->
+                            ThumbStripItem(
+                                photo = photos[index],
+                                thumbSize = thumbSize,
+                                selected = index == pagerState.currentPage,
+                                onClick = {
+                                    thumbDrivingPager = false
+                                    scope.launch { pagerState.animateScrollToPage(index) }
+                                }
+                            )
+                        }
                     }
                 }
 
@@ -338,24 +430,31 @@ private fun RoundIconButton(
 @Composable
 private fun ThumbStripItem(
     photo: GalleryPhoto,
+    thumbSize: Dp,
     selected: Boolean,
     onClick: () -> Unit
 ) {
-    val border by animateFloatAsState(if (selected) 1f else 0f, tween(140), label = "thumb_border")
+    val thumbShape = RoundedCornerShape(10.dp)
+    val scale by animateFloatAsState(
+        targetValue = if (selected) 1.08f else 0.94f,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
+        label = "gallery_thumb_scale"
+    )
+    val thumbAlpha by animateFloatAsState(
+        targetValue = if (selected) 1f else 0.52f,
+        animationSpec = tween(160),
+        label = "gallery_thumb_alpha"
+    )
     Box(
         Modifier
-            .size(if (selected) 52.dp else 44.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(Color.White.copy(alpha = 0.08f))
-            .then(
-                if (border > 0.01f) {
-                    Modifier.border(
-                        width = (2f * border).dp,
-                        color = Color.White.copy(alpha = 0.92f * border),
-                        shape = RoundedCornerShape(8.dp)
-                    )
-                } else Modifier
-            )
+            .size(thumbSize)
+            .graphicsLayer {
+                scaleX = scale
+                scaleY = scale
+                alpha = thumbAlpha
+            }
+            .clip(thumbShape)
+            .background(Color(0xFF1A1E24))
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
@@ -366,8 +465,20 @@ private fun ThumbStripItem(
             model = photo.uri,
             contentDescription = photo.name,
             contentScale = ContentScale.Crop,
-            modifier = Modifier.fillMaxSize().clip(RoundedCornerShape(8.dp))
+            modifier = Modifier.fillMaxSize()
         )
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val strokePx = (if (selected) 2.2.dp else 0.8.dp).toPx()
+            val half = strokePx / 2f
+            val corner = (10.dp.toPx() - half).coerceAtLeast(0f)
+            drawRoundRect(
+                color = if (selected) Color.White else Color.White.copy(alpha = 0.28f),
+                topLeft = Offset(half, half),
+                size = Size(size.width - strokePx, size.height - strokePx),
+                cornerRadius = CornerRadius(corner, corner),
+                style = Stroke(width = strokePx)
+            )
+        }
     }
 }
 

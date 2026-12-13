@@ -1,9 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  「留白」自适应图标 · 单色层（Android 13+ 主题图标）
+  「留白」自适应图标 · 单色层（Android 13+ 主题图标 / Material You）
   ===========================================================================
-  系统会把这一层按 alpha 重新着色，所以这里只留剪影：取景框 + 太阳。
-  不使用渐变、不使用半透明，避免在主题取色时变脏。
+  与彩色前景层保持一致的 108dp 画布与 50dp 安全区比例：
+  右上角留缺口的圆角取景框 + 四芒 AI 星光，仅保留纯白剪影供系统按主题着色。
 -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="108dp"
@@ -11,15 +11,17 @@
     android:viewportWidth="108"
     android:viewportHeight="108">
 
+    <!-- 缺角圆角取景框（落在 29..79，与 46.5% 前景安全区一致） -->
     <path
-        android:pathData="M57,30 L41,30 A11,11 0 0,0 30,41 L30,67 A11,11 0 0,0 41,78 L67,78 A11,11 0 0,0 78,67 L78,51"
-        android:strokeWidth="5.6"
+        android:pathData="M62,30 L42,30 A12,12 0 0,0 30,42 L30,66 A12,12 0 0,0 42,78 L66,78 A12,12 0 0,0 78,66 L78,48"
+        android:strokeWidth="5.4"
         android:strokeColor="#FFFFFFFF"
         android:strokeLineCap="round"
         android:strokeLineJoin="round" />
 
+    <!-- 右上角四芒 AI 星光 -->
     <path
         android:fillColor="#FFFFFFFF"
-        android:pathData="M61,37a9,9 0 1,0 18,0a9,9 0 1,0 -18,0z" />
+        android:pathData="M73.5,27.5 Q73.5,35 81,35 Q73.5,35 73.5,42.5 Q73.5,35 66,35 Q73.5,35 73.5,27.5 Z" />
 
 </vector>

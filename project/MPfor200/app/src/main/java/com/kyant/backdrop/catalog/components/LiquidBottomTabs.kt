@@ -3,6 +3,7 @@ package com.kyant.backdrop.catalog.components
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.EaseOut
 import androidx.compose.animation.core.spring
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -69,6 +70,7 @@ import com.kyant.backdrop.effects.vibrancy
 import com.kyant.backdrop.highlight.Highlight
 import com.kyant.backdrop.shadow.InnerShadow
 import com.kyant.backdrop.shadow.Shadow
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -193,16 +195,25 @@ fun LiquidBottomTabs(
         }
 
         // 药丸的常态尺寸；按下时高度 = 常态 + 2 × pressOverhang（上下各鼓出一截）
-        val basePillW = with(density) { tabWidth - edgeInset.toPx() }
+        val edgePx = with(density) { edgeInset.toPx() }
+        val basePillW = tabWidth - edgePx
         val basePillH = with(density) { (barHeight - contentPadding * 2).toPx() }
         val overhangPx = with(density) { pressOverhang.toPx() }
+        var isDraggingHorizontally by remember { mutableStateOf(false) }
+
+        fun tabIndexAt(x: Float): Int {
+            val raw = ((x - edgePx) / tabWidth).toInt().fastCoerceIn(0, tabsCount - 1)
+            return if (isLtr) raw else (tabsCount - 1 - raw)
+        }
 
         LaunchedEffect(selected) {
-            // 比较实际 value 而不是 targetValue：
-            // 首次组合时 value 可能停在最后一个 Tab，而 targetValue 已经等于 selected，
-            // 用 targetValue 判断会把这一帧跳过，于是初始状态下药丸停错位置。
-            if (dampedDragAnimation.value != selected.toFloat()) {
-                dampedDragAnimation.animateToValue(selected.toFloat())
+            // 外部代码切换 Tab（如拍同款 / 发布完成回首页）时让药丸滑过去；
+            // 若用户按住/松手时药丸本身已在飞向目标格或已到位，不重复触发 animateToValue 以免二次鼓起。
+            val target = selected.toFloat()
+            if (dampedDragAnimation.targetValue != target) {
+                dampedDragAnimation.animateToValue(target)
+            } else if (!dampedDragAnimation.isAnimating && abs(dampedDragAnimation.value - target) > 0.005f) {
+                dampedDragAnimation.animateToValue(target)
             }
         }
 
@@ -210,24 +221,55 @@ fun LiquidBottomTabs(
             Modifier
                 .fillMaxWidth()
                 .height(barHeight)
-                .pointerInput(Unit) {
-                    // 只观察、不消费：按下起压，抬起回落；拖动中不 release，所以不会缩小
-                    var pressStartValue = 0f
+                .pointerInput(tabWidth, tabsCount, isLtr) {
+                    // 按下即让药丸鼓起并滑向手指所在的 Tab，但不切页；
+                    // 松手时（且未滑出导航条取消、未转入横向拖拽）再真正触发页面跳转。
                     awaitPointerEventScope {
                         while (true) {
-                            val event = awaitPointerEvent(PointerEventPass.Initial)
-                            when (event.type) {
-                                PointerEventType.Press -> {
-                                    pressStartValue = dampedDragAnimation.value
-                                    dampedDragAnimation.press()
-                                }
+                            val down = awaitFirstDown(
+                                requireUnconsumed = false,
+                                pass = PointerEventPass.Initial
+                            )
+                            val pointerId = down.id
+                            var activeIndex = tabIndexAt(down.position.x)
+                            var lastPos = down.position
+                            var cancelled = false
 
-                                PointerEventType.Release -> {
-                                    val dragged = abs(dampedDragAnimation.value - pressStartValue) > 0.01f
-                                    if (!dragged) dampedDragAnimation.release()
-                                }
+                            dampedDragAnimation.press()
+                            dampedDragAnimation.updateValue(activeIndex.toFloat())
 
-                                else -> Unit
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                    lastPos = change.position
+                                    if (change.isConsumed && !isDraggingHorizontally) {
+                                        cancelled = true
+                                    }
+                                    if (!change.pressed) {
+                                        if (!isDraggingHorizontally) {
+                                            // 消费抬手事件，避免子项 clickable 重复回调
+                                            change.consume()
+                                            val slop = viewConfiguration.touchSlop * 2f
+                                            val inBounds = !cancelled &&
+                                                lastPos.x in -slop..(size.width + slop) &&
+                                                lastPos.y in -slop..(size.height + slop)
+                                            if (inBounds) {
+                                                val target = tabIndexAt(lastPos.x)
+                                                dampedDragAnimation.settleAndRelease(target.toFloat())
+                                                if (target != currentSelected) {
+                                                    currentOnTabSelected(target)
+                                                }
+                                            } else {
+                                                dampedDragAnimation.settleAndRelease(currentSelected.toFloat())
+                                            }
+                                        }
+                                        break
+                                    }
+                                }
+                            } catch (e: CancellationException) {
+                                dampedDragAnimation.settleAndRelease(currentSelected.toFloat())
+                                throw e
                             }
                         }
                     }
@@ -328,12 +370,16 @@ fun LiquidBottomTabs(
                         }
                     }
                     .padding(contentPadding)
-                    .pointerInput(tabWidth, tabsCount) {
+                    .pointerInput(tabWidth, tabsCount, isLtr) {
+                        val dir = if (isLtr) 1f else -1f
                         detectHorizontalDragGestures(
-                            onDragStart = { dampedDragAnimation.press() },
+                            onDragStart = {
+                                isDraggingHorizontally = true
+                                dampedDragAnimation.press()
+                            },
                             onHorizontalDrag = { _, amount ->
                                 dampedDragAnimation.updateValue(
-                                    (dampedDragAnimation.targetValue + amount / tabWidth)
+                                    (dampedDragAnimation.targetValue + amount / tabWidth * dir)
                                         .fastCoerceIn(0f, (tabsCount - 1).toFloat())
                                 )
                                 animationScope.launch {
@@ -341,17 +387,19 @@ fun LiquidBottomTabs(
                                 }
                             },
                             onDragEnd = {
+                                isDraggingHorizontally = false
                                 val target = dampedDragAnimation.targetValue
                                     .fastRoundToInt()
                                     .fastCoerceIn(0, tabsCount - 1)
-                                dampedDragAnimation.animateToValue(target.toFloat())
+                                dampedDragAnimation.settleAndRelease(target.toFloat())
                                 animationScope.launch {
                                     offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
                                 }
                                 if (target != currentSelected) currentOnTabSelected(target)
                             },
                             onDragCancel = {
-                                dampedDragAnimation.animateToValue(currentSelected.toFloat())
+                                isDraggingHorizontally = false
+                                dampedDragAnimation.settleAndRelease(currentSelected.toFloat())
                                 animationScope.launch {
                                     offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
                                 }

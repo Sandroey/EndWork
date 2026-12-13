@@ -266,7 +266,8 @@ fun PostDetailScreen(
                             urls = urls,
                             index = pageIndex,
                             originalUrls = originals,
-                            provenance = PhotoProvenance.fromPost(post, pageIndex).toJson()
+                            provenance = PhotoProvenance.fromPost(post, pageIndex).toJson(),
+                            post = post
                         )
                     )
                 }

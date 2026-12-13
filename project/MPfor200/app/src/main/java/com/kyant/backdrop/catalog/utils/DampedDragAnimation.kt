@@ -10,6 +10,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.unit.IntSize
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.android.awaitFrame
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
@@ -52,10 +53,12 @@ class DampedDragAnimation(
         Animatable(initialScale, 0.001f)
 
     private val mutatorMutex = MutatorMutex()
+    private var releaseJob: Job? = null
 
     private val velocityTracker = VelocityTracker()
 
     val value: Float get() = valueAnimation.value
+    val isAnimating: Boolean get() = valueAnimation.isRunning
     val progress: Float get() = (value - valueRange.start) / (valueRange.endInclusive - valueRange.start)
     val targetValue: Float get() = valueAnimation.targetValue
     val pressProgress: Float get() = pressProgressAnimation.value
@@ -83,6 +86,8 @@ class DampedDragAnimation(
     }
 
     fun press() {
+        releaseJob?.cancel()
+        releaseJob = null
         velocityTracker.resetTracking()
         animationScope.launch {
             launch { pressProgressAnimation.animateTo(1f, pressProgressAnimationSpec) }
@@ -92,7 +97,8 @@ class DampedDragAnimation(
     }
 
     fun release() {
-        animationScope.launch {
+        releaseJob?.cancel()
+        releaseJob = animationScope.launch {
             awaitFrame()
             if (value != targetValue) {
                 val threshold = (valueRange.endInclusive - valueRange.start) * 0.025f
@@ -100,10 +106,26 @@ class DampedDragAnimation(
                     .filter { abs(it - valueAnimation.targetValue) < threshold }
                     .first()
             }
+            if (velocity != 0f) {
+                launch { velocityAnimation.animateTo(0f, velocityAnimationSpec) }
+            }
             launch { pressProgressAnimation.animateTo(0f, pressProgressAnimationSpec) }
             launch { scaleXAnimation.animateTo(initialScale, scaleXAnimationSpec) }
             launch { scaleYAnimation.animateTo(initialScale, scaleYAnimationSpec) }
         }
+    }
+
+    /** 松手落位：不再二次触发 press()，仅平滑收敛到目标格并在到位后收起鼓包 */
+    fun settleAndRelease(value: Float) {
+        val clamped = value.coerceIn(valueRange)
+        animationScope.launch {
+            if (valueAnimation.targetValue != clamped ||
+                (!valueAnimation.isRunning && abs(valueAnimation.value - clamped) > visibilityThreshold)
+            ) {
+                launch { valueAnimation.animateTo(clamped, valueAnimationSpec) { updateVelocity() } }
+            }
+        }
+        release()
     }
 
     fun updateValue(value: Float) {
