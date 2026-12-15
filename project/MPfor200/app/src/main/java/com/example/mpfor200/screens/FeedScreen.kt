@@ -117,6 +117,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
@@ -145,9 +146,12 @@ import kotlin.math.roundToInt
 import android.widget.Toast
 import androidx.compose.material3.CircularProgressIndicator
 import com.example.mpfor200.pages.AiAssistantPanel
+import com.example.mpfor200.ui.glass.AmbientStyle
+import com.example.mpfor200.ui.glass.DynamicAmbientBackground
 import com.example.mpfor200.ui.glass.LiquidGlassBox
 import com.example.mpfor200.ui.glass.LiquidGlassSurface
 import com.example.mpfor200.ui.glass.ProgressiveTopGlass
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.GlassRole
 import com.example.mpfor200.server.AiChatRequest
 import com.example.mpfor200.server.ApiClient
@@ -390,47 +394,55 @@ fun FeedScreen(
                     onOpenCameraWithStyle = onOpenCameraWithStyle
                 )
             } else {
-            AnimatedContent(
-                targetState = selectedSection,
-                transitionSpec = {
-                    (fadeIn() + slideInHorizontally { it / 8 }) togetherWith
-                            (fadeOut() + slideOutHorizontally { -it / 8 })
-                },
-                label = "feed_section_transition",
+            Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .layerBackdrop(feedBackdrop)
-                    .background(AppColor.background)
-                    // 顶部留白只由列表的 contentPadding 负责（gridTopPadding），
-                    // 这里再加一次 topInset 会让第一张卡片离顶栏多空出 47dp
-                    .padding(bottom = 18.dp)
-            ) { section ->
-                saveableStateHolder.SaveableStateProvider(key = "feed_${section.name}") {
-                    when (section) {
-                        FeedSection.FOLLOWING -> FollowingFeed(
-                            modifier = Modifier.fillMaxSize(),
-                            refreshToken = refreshToken,
-                            contentTopPadding = gridTopPadding,
-                            contentBottomPadding = gridBottomPadding,
-                            onPostClick = { post -> onOpenPost(post.id.toInt()) },
-                            onOpenMap = { post ->
-                                mapFocusPostId = post.id
-                                selectedSection = FeedSection.LOCAL
-                            }
-                        )
-                        FeedSection.DISCOVER -> DiscoverFeed(
-                            modifier = Modifier.fillMaxSize(),
-                            refreshToken = refreshToken,
-                            contentTopPadding = gridTopPadding,
-                            contentBottomPadding = gridBottomPadding,
-                            onPostClick = { post -> onOpenPost(post.id.toInt()) },
-                            onOpenMap = { post ->
-                                mapFocusPostId = post.id
-                                selectedSection = FeedSection.LOCAL
-                            },
-                            onCreatePost = onCreatePost
-                        )
-                        FeedSection.LOCAL -> Unit
+            ) {
+                DynamicAmbientBackground(
+                    style = AmbientStyle.Page,
+                    modifier = Modifier.fillMaxSize()
+                )
+                AnimatedContent(
+                    targetState = selectedSection,
+                    transitionSpec = {
+                        (fadeIn() + slideInHorizontally { it / 8 }) togetherWith
+                                (fadeOut() + slideOutHorizontally { -it / 8 })
+                    },
+                    label = "feed_section_transition",
+                    modifier = Modifier
+                        .fillMaxSize()
+                        // 顶部留白只由列表的 contentPadding 负责（gridTopPadding），
+                        // 这里再加一次 topInset 会让第一张卡片离顶栏多空出 47dp
+                        .padding(bottom = 18.dp)
+                ) { section ->
+                    saveableStateHolder.SaveableStateProvider(key = "feed_${section.name}") {
+                        when (section) {
+                            FeedSection.FOLLOWING -> FollowingFeed(
+                                modifier = Modifier.fillMaxSize(),
+                                refreshToken = refreshToken,
+                                contentTopPadding = gridTopPadding,
+                                contentBottomPadding = gridBottomPadding,
+                                onPostClick = { post -> onOpenPost(post.id.toInt()) },
+                                onOpenMap = { post ->
+                                    mapFocusPostId = post.id
+                                    selectedSection = FeedSection.LOCAL
+                                }
+                            )
+                            FeedSection.DISCOVER -> DiscoverFeed(
+                                modifier = Modifier.fillMaxSize(),
+                                refreshToken = refreshToken,
+                                contentTopPadding = gridTopPadding,
+                                contentBottomPadding = gridBottomPadding,
+                                onPostClick = { post -> onOpenPost(post.id.toInt()) },
+                                onOpenMap = { post ->
+                                    mapFocusPostId = post.id
+                                    selectedSection = FeedSection.LOCAL
+                                },
+                                onCreatePost = onCreatePost
+                            )
+                            FeedSection.LOCAL -> Unit
+                        }
                     }
                 }
             }
@@ -613,12 +625,16 @@ private fun BarIcon(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val view = LocalView.current
     Box(
         modifier = modifier
             .minimumInteractiveComponentSize()
             .size(40.dp)
             .clip(CircleShape)
-            .clickable(onClick = onClick),
+            .clickable {
+                AppHaptics.lightTap(view)
+                onClick()
+            },
         contentAlignment = Alignment.Center
     ) {
         Icon(
@@ -991,6 +1007,7 @@ private fun FeedPostCard(
     var followBusy by remember(post.id) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val view = LocalView.current
 
     /** 没登录时统一走登录页：点赞/收藏/关注都依赖 token，静默失败最难排查 */
     fun requireLogin(): Boolean {
@@ -1017,6 +1034,7 @@ private fun FeedPostCard(
                         .border(1.5.dp, AppColor.surface, CircleShape)
                         .clickable(enabled = !followBusy) {
                             if (!requireLogin()) return@clickable
+                            AppHaptics.tap(view)
                             followBusy = true
                             scope.launch {
                                 followed = FollowManager.toggle(post.user_id)
@@ -1041,7 +1059,11 @@ private fun FeedPostCard(
                 count = displayed.like_count,
                 description = if (displayed.liked) "取消点赞" else "点赞",
                 enabled = !interactions.isPending(post.id, FeedInteraction.LIKE),
-                onClick = { interactions.toggle(post.id, FeedInteraction.LIKE) }
+                haptic = false,
+                onClick = {
+                    AppHaptics.like(view, liked = !displayed.liked)
+                    interactions.toggle(post.id, FeedInteraction.LIKE)
+                }
             )
             // 评论没有单独的浮层，进详情页看列表并发言
             PostActionIcon(
@@ -1057,7 +1079,11 @@ private fun FeedPostCard(
                 count = displayed.favorite_count,
                 description = if (displayed.favorited) "取消收藏" else "收藏",
                 enabled = !interactions.isPending(post.id, FeedInteraction.FAVORITE),
-                onClick = { interactions.toggle(post.id, FeedInteraction.FAVORITE) }
+                haptic = false,
+                onClick = {
+                    AppHaptics.tap(view)
+                    interactions.toggle(post.id, FeedInteraction.FAVORITE)
+                }
             )
         }
     )
@@ -2250,7 +2276,12 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
             .collect { nearEnd -> if (nearEnd) loadNextPage() }
     }
 
-    Column(Modifier.fillMaxSize().background(AppColor.background).statusBarsPadding()) {
+    Box(Modifier.fillMaxSize()) {
+        DynamicAmbientBackground(
+            style = AmbientStyle.Page,
+            modifier = Modifier.fillMaxSize()
+        )
+        Column(Modifier.fillMaxSize().statusBarsPadding()) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
@@ -2543,6 +2574,7 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
                     }
                 }
             }
+        }
         }
     }
 }

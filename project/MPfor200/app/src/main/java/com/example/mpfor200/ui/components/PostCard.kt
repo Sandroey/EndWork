@@ -30,8 +30,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -40,6 +43,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -55,6 +59,7 @@ import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.PostItem
 import com.example.mpfor200.tools.PhotoProvenance
 import com.example.mpfor200.ui.glass.LiquidRollingNumber
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.Radius
@@ -86,6 +91,7 @@ fun PostCard(
     actions: @Composable RowScope.() -> Unit
 ) {
     val context = LocalContext.current
+    val view = LocalView.current
     // 信息流样式下所有元素共用一个左边界（16dp），头像也略放大一点
     val side = if (flat) Space.l else Space.m
     val avatarSize = if (flat) 46.dp else 42.dp
@@ -98,6 +104,13 @@ fun PostCard(
             .ifEmpty { listOf(post.image_url.ifBlank { post.thumbnail_url }) }
     }
     val pagerState = rememberPagerState(pageCount = { images.size })
+    var lastHapticPage by remember(post.id) { mutableIntStateOf(0) }
+    LaunchedEffect(pagerState.currentPage) {
+        if (pagerState.currentPage != lastHapticPage) {
+            lastHapticPage = pagerState.currentPage
+            AppHaptics.microTick(view, intensity = 0.28f)
+        }
+    }
     // 只有一张图就铺满；多图才留出右侧的露边，否则单图右边会空一条
     val peekPadding = if (images.size > 1) 48.dp else 0.dp
 
@@ -111,7 +124,10 @@ fun PostCard(
                     .background(AppColor.surface)
             )
             // 点卡片空白处进详情；图片、头像徽标、交互图标各自消费自己的点击
-            .clickable(onClick = onClick)
+            .clickable {
+                AppHaptics.lightTap(view)
+                onClick()
+            }
     ) {
         // ---------- 头部 ----------
         Row(
@@ -256,6 +272,7 @@ fun PostCard(
                         .fillMaxSize()
                         .clip(RoundedCornerShape(Radius.m))
                         .clickable {
+                            AppHaptics.lightTap(view)
                             context.startActivity(
                                 FeedPhotoViewerActivity.intent(
                                     context,
@@ -330,15 +347,20 @@ fun PostActionIcon(
     count: Int?,
     description: String,
     enabled: Boolean = true,
+    haptic: Boolean = true,
     onClick: (() -> Unit)? = null
 ) {
+    val view = LocalView.current
     Row(
         modifier = Modifier
             .widthIn(min = if (count != null) 52.dp else 40.dp)
             .height(26.dp)
             .clip(RoundedCornerShape(10.dp))
             .then(
-                if (onClick != null) Modifier.clickable(enabled = enabled, onClick = onClick)
+                if (onClick != null) Modifier.clickable(enabled = enabled) {
+                    if (haptic) AppHaptics.lightTap(view)
+                    onClick()
+                }
                 else Modifier
             )
             .padding(horizontal = 2.dp),

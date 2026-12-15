@@ -115,6 +115,8 @@ import com.example.mpfor200.server.CommentItem
 import com.example.mpfor200.server.PostItem
 import com.example.mpfor200.tools.PhotoProvenance
 import com.example.mpfor200.tools.UserManager
+import com.example.mpfor200.ui.glass.AmbientStyle
+import com.example.mpfor200.ui.glass.DynamicAmbientBackground
 import com.example.mpfor200.ui.glass.LiquidButtonVariant
 import com.example.mpfor200.ui.glass.LiquidGlassButton
 import com.example.mpfor200.ui.glass.LiquidGlassMenuPopup
@@ -122,6 +124,7 @@ import com.example.mpfor200.ui.glass.LiquidMenuAction
 import com.example.mpfor200.ui.glass.LiquidRollingNumber
 import com.example.mpfor200.ui.glass.ProgressiveTopGlass
 import com.example.mpfor200.ui.glass.formatCount
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.Ease
 import com.example.mpfor200.ui.theme.PostTone
@@ -382,19 +385,34 @@ private fun ThreadPostDetailBody(
     // 列表滚到底后，手指继续上推的距离（已乘阻尼）。超过阈值时震动一次，松手即返回。
     // 只认手指拖动（UserInput），惯性滑到底不会误触发。
     val density = LocalDensity.current
+    val view = LocalView.current
     val pullTriggerPx = with(density) { 84.dp.toPx() }
     val pullMaxPx = with(density) { 150.dp.toPx() }
+    val pullStepPx = with(density) { 10.dp.toPx() }.coerceAtLeast(1f)
     var pullPx by remember(post.id) { mutableFloatStateOf(0f) }
     var pullArmed by remember(post.id) { mutableStateOf(false) }
     var pullExiting by remember(post.id) { mutableStateOf(false) }
     val latestOnBack by rememberUpdatedState(actions.onBack)
-    val pullConnection = remember(post.id, pullTriggerPx, pullMaxPx) {
+    val pullConnection = remember(post.id, pullTriggerPx, pullMaxPx, pullStepPx) {
         val resistance = 0.5f
+        var lastPullStep = 0
         fun setPull(value: Float) {
             pullPx = value.coerceIn(0f, pullMaxPx)
             val nowArmed = pullPx >= pullTriggerPx
+            val step = (pullPx / pullStepPx).toInt()
             if (nowArmed && !pullArmed) {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                lastPullStep = step
+                AppHaptics.confirm(view)
+            } else if (!nowArmed && step != lastPullStep && pullPx > 0f) {
+                lastPullStep = step
+                val ratio = (pullPx / pullTriggerPx).coerceIn(0f, 1f)
+                AppHaptics.microTick(
+                    view = view,
+                    intensity = 0.18f + ratio * 0.36f,
+                    minIntervalMs = 22L
+                )
+            } else if (pullPx <= 0f) {
+                lastPullStep = 0
             }
             pullArmed = nowArmed
         }
@@ -455,7 +473,6 @@ private fun ThreadPostDetailBody(
 
     val detailBackdrop = rememberLayerBackdrop()
     val refreshState = rememberPullToRefreshState()
-    val view = LocalView.current
     val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
     val topBarRowHeight = 54.dp
     val topBarHeight = statusBarTop + topBarRowHeight
@@ -526,8 +543,12 @@ private fun ThreadPostDetailBody(
                     modifier = Modifier
                         .fillMaxSize()
                         .layerBackdrop(detailBackdrop)
-                        .background(canvasColor)
                 ) {
+                    DynamicAmbientBackground(
+                        style = AmbientStyle.Page,
+                        baseColor = canvasColor,
+                        modifier = Modifier.fillMaxSize()
+                    )
                     LazyColumn(
                         state = listState,
                         modifier = Modifier
@@ -637,7 +658,7 @@ private fun ThreadPostDetailBody(
                                 },
                                 onShare = { onShareComment(comment) },
                                 onLongPress = {
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    AppHaptics.longPress(view)
                                     menuComment = comment
                                 }
                             )
@@ -666,10 +687,16 @@ private fun ThreadPostDetailBody(
                     bookmarked = post.favorited,
                     moreMorphActive = moreMorphActive,
                     canvasColor = canvasColor,
-                    onBack = actions.onBack,
-                    onBookmark = actions.onBookmark,
+                    onBack = {
+                        AppHaptics.lightTap(view)
+                        actions.onBack()
+                    },
+                    onBookmark = {
+                        AppHaptics.tap(view)
+                        actions.onBookmark()
+                    },
                     onToggleMore = {
-                        view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                        AppHaptics.lightTap(view)
                         showMoreMenu = !showMoreMenu
                     },
                     onMorePositioned = { coords ->
@@ -693,7 +720,7 @@ private fun ThreadPostDetailBody(
                     triggerIconSize = 18.dp,
                     triggerIconTint = AppColor.textPrimary,
                     onToggleTrigger = {
-                        view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                        AppHaptics.lightTap(view)
                         showMoreMenu = !showMoreMenu
                     },
                     onDismiss = { showMoreMenu = false },

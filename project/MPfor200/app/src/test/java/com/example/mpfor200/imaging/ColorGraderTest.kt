@@ -93,4 +93,42 @@ class ColorGraderTest {
             assertTrue(preset.params.summary().isNotBlank())
         }
     }
+
+    @Test
+    fun recommendSchemesReturnsThreeDeterministicSchemes() {
+        val warmPalette = listOf(
+            PaletteSwatch(0xFFE07A2F.toInt(), 0.55f),
+            PaletteSwatch(0xFF2C4257.toInt(), 0.25f)
+        )
+        val first = ColorGrader.recommendSchemes(warmPalette)
+        val second = ColorGrader.recommendSchemes(warmPalette)
+        assertEquals(3, first.size)
+        assertEquals(first, second)
+        first.forEach { scheme ->
+            assertTrue("方案名称不能为空", scheme.name.isNotBlank())
+            assertTrue("推荐理由不能为空", scheme.reason.isNotBlank())
+            assertNotEquals("推荐方案不应为原片无操作", true, scheme.params.isIdentity())
+        }
+        // 暖主色互补方案：高光偏暖(R>B)、阴影偏冷(B>R)
+        val cinema = first.first()
+        assertTrue(r(cinema.params.highlightTint) > b(cinema.params.highlightTint))
+        assertTrue(b(cinema.params.shadowTint) > r(cinema.params.shadowTint))
+    }
+
+    @Test
+    fun recommendSchemesHandlesEmptyAndAchromaticPalettes() {
+        val empty = ColorGrader.recommendSchemes(emptyList())
+        assertEquals(3, empty.size)
+        val gray = ColorGrader.recommendSchemes(listOf(PaletteSwatch(0xFF888888.toInt(), 1.0f)))
+        assertEquals(3, gray.size)
+        assertTrue(gray.all { it.reason.isNotBlank() && !it.params.isIdentity() })
+    }
+
+    @Test
+    fun hsvRoundtripPreservesPrimaryColors() {
+        val sample = 0xFF2B8AD6.toInt()
+        val (h, s, v) = ColorGrader.rgbToHsv(sample)
+        val back = ColorGrader.hsvToArgb(h, s, v)
+        assertTrue(ColorGrader.near(sample, back, 2))
+    }
 }

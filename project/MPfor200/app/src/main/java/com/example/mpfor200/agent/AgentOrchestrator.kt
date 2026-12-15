@@ -8,8 +8,10 @@ import com.example.mpfor200.imaging.ImageQuality
 import com.example.mpfor200.imaging.ImageStats
 import com.example.mpfor200.imaging.PhotoStyle
 import com.example.mpfor200.imaging.Watermark
+import com.example.mpfor200.server.AiAgentRunReportRequest
 import com.example.mpfor200.server.AiPlanRequest
 import com.example.mpfor200.server.ApiClient
+import com.example.mpfor200.tools.UserManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -52,6 +54,8 @@ class AgentOrchestrator {
     private var currentPlan: List<AgentPlanStep> = emptyList()
     private var currentTail: List<AgentPlanStep> = emptyList()
     private var workDirRef: File? = null
+    private var runStartedAtMs: Long = 0L
+    private var reflectedInRun: Boolean = false
 
     /** run.steps 下标 → 该步处理后的中间图路径 */
     private val stepImages = mutableMapOf<Int, String>()
@@ -87,11 +91,21 @@ class AgentOrchestrator {
         currentLng = longitude
         currentOptions = options
         currentStyle = options.style
+        runStartedAtMs = System.currentTimeMillis()
+        reflectedInRun = false
 
         val workDir = File(cacheDir, "agent/${run.id}").apply { mkdirs() }
         workDirRef = workDir
 
         try {
+            // ---------- 0. 入口防 OOM 安全降采样 ----------
+            // 32MP 原图直接进流水线会导致 original + current + 像素数组峰值超 250MB；
+            // 先按 options.maxEdge 安全缩放，保证单步峰值内存可控。
+            val safeMaxEdge = options.maxEdge.coerceIn(1024, 3072)
+            val workingSource = withContext(Dispatchers.Default) {
+                downscaleIfNeeded(source, safeMaxEdge)
+            }
+
             // ---------- 1. 分析 ----------
             onProgress("分析画面")
             run.updateSteps(
@@ -105,7 +119,7 @@ class AgentOrchestrator {
                 )
             )
             val startedAt = System.currentTimeMillis()
-            val stats = withContext(Dispatchers.Default) { ImageAnalyzer.analyze(source) }
+            val stats = withContext(Dispatchers.Default) { ImageAnalyzer.analyze(workingSource) }
             run.statsBefore = stats
             run.markStep(0) {
                 it.copy(
@@ -146,24 +160,24 @@ class AgentOrchestrator {
             // ---------- 3. 执行 ----------
             val ctx = ToolContext(
                 workDir = workDir,
-                original = source,
-                current = source.copy(Bitmap.Config.ARGB_8888, true),
+                original = workingSource,
+                current = workingSource.copy(Bitmap.Config.ARGB_8888, true),
                 preferredStyle = options.style,
                 locationName = locationName,
                 exifNote = exif,
-                maxEdge = options.maxEdge
+                maxEdge = safeMaxEdge
             )
             ctx.stats = stats
             currentCtx = ctx
 
             // 原图落盘：断点续跑要靠它重建上下文
-            withContext(Dispatchers.Default) { ctx.saveIntermediate(source, SOURCE_NAME) }
+            withContext(Dispatchers.Default) { ctx.saveIntermediate(workingSource, SOURCE_NAME) }
 
             val failure = executeBlocks(ctx, run, imagePlan, tail, options.watermark, workDir, onProgress)
             if (failure != null) {
                 return failAndRollback(run, ctx, failure, workDir, locationName, latitude, longitude)
             }
-            return finishRun(ctx, run, source, options, cacheDir)
+            return finishRun(ctx, run, workingSource, options, cacheDir)
         } catch (ce: CancellationException) {
             // 用户主动取消：保留已完成的中间图与断点，方便"从断点继续"
             run.status = AgentStatus.CANCELLED
@@ -276,6 +290,12 @@ class AgentOrchestrator {
     // ==================== 回滚 ====================
 
     /**
+     * 后台线程安全回滚（避免在主线程解码大图与重编码 JPEG 导致界面掉帧）。
+     */
+    suspend fun rollbackToAsync(run: AgentRun, index: Int): Boolean =
+        withContext(Dispatchers.Default) { rollbackTo(run, index) }
+
+    /**
      * 回滚到某一步之后的状态（index = run.steps 下标，-1 = 回到原图）。
      * 用于"这一步不满意，退回去重来"。
      */
@@ -373,6 +393,7 @@ class AgentOrchestrator {
                 run.status = AgentStatus.DONE
                 run.checkpointPath?.let { runCatching { File(it).delete() } }
                 run.checkpointPath = null
+                reportRunAuditAsync(run, status = "success", postId = run.postId)
                 run
             }
 
@@ -532,27 +553,74 @@ class AgentOrchestrator {
                 val cost = System.currentTimeMillis() - stepStart
                 when (result) {
                     is ToolOutcome.Success -> {
+                        var finalResult = result
+                        var reflectionTag = ""
                         val newImage = result.newImage
                         if (newImage != null && newImage !== ctx.current) {
-                            val old = ctx.current
-                            if (old !== ctx.original) old.recycle()
-                            ctx.current = newImage
-                            ctx.stats = ImageAnalyzer.analyze(newImage)
-                            snapshot(ctx, run, index)
+                            val prevStats = ctx.stats
+                            val newStats = withContext(Dispatchers.Default) { ImageAnalyzer.analyze(newImage) }
+                            val degraded = prevStats != null &&
+                                spec.tool in REFLECTABLE_TOOLS &&
+                                (
+                                    newStats.qualityScore < prevStats.qualityScore - 4 ||
+                                        (spec.tool != "denoise" && newStats.noise > prevStats.noise + 0.015f)
+                                    )
+                            if (degraded && prevStats != null) {
+                                reflectedInRun = true
+                                // 触发最小反思自修正闭环：保留原 ctx.current，按降幅参数重跑一次
+                                val dampened = dampenArgs(spec.tool, spec.args, prevStats)
+                                val retryOutcome = runCatching {
+                                    withContext(Dispatchers.Default) { tool.run(ctx, dampened) }
+                                }.getOrNull() as? ToolOutcome.Success
+                                val retryBmp = retryOutcome?.newImage
+                                if (retryBmp != null && retryBmp !== ctx.current) {
+                                    val retryStats = withContext(Dispatchers.Default) { ImageAnalyzer.analyze(retryBmp) }
+                                    if (retryStats.qualityScore >= prevStats.qualityScore - 2 ||
+                                        retryStats.qualityScore > newStats.qualityScore
+                                    ) {
+                                        newImage.recycle()
+                                        val old = ctx.current
+                                        if (old !== ctx.original) old.recycle()
+                                        ctx.current = retryBmp
+                                        ctx.stats = retryStats
+                                        snapshot(ctx, run, index)
+                                        finalResult = retryOutcome
+                                        reflectionTag = "触发反思自修正：降幅重跑（质量 ${prevStats.qualityScore}→${retryStats.qualityScore}）"
+                                    } else {
+                                        // 降幅后仍劣化：自动撤销该步，回退至本步前画面
+                                        newImage.recycle()
+                                        retryBmp.recycle()
+                                        reflectionTag = "触发反思自修正：检测到画质回退，已自动撤销该步"
+                                    }
+                                } else {
+                                    newImage.recycle()
+                                    reflectionTag = "触发反思自修正：检测到画质回退，已自动撤销该步"
+                                }
+                            } else {
+                                val old = ctx.current
+                                if (old !== ctx.original) old.recycle()
+                                ctx.current = newImage
+                                ctx.stats = newStats
+                                snapshot(ctx, run, index)
+                            }
                         }
-                        applyToolData(result, run)
+                        applyToolData(finalResult, run)
                         val detail = buildString {
-                            append(result.note)
-                            if (result.metrics.isNotBlank()) {
+                            append(finalResult.note)
+                            if (finalResult.metrics.isNotBlank()) {
                                 if (isNotEmpty()) append("  ·  ")
-                                append(result.metrics)
+                                append(finalResult.metrics)
+                            }
+                            if (reflectionTag.isNotBlank()) {
+                                if (isNotEmpty()) append("\n")
+                                append(reflectionTag)
                             }
                         }
                         run.markStep(index) {
                             it.copy(
                                 status = StepStatus.OK,
                                 detail = detail,
-                                metrics = result.metrics,
+                                metrics = finalResult.metrics,
                                 durationMs = cost
                             )
                         }
@@ -714,11 +782,98 @@ class AgentOrchestrator {
             markPlanNote(run, "✓ ${verdict.title}：${verdict.detail}")
         }
 
+        val elapsed = (System.currentTimeMillis() - runStartedAtMs).coerceAtLeast(0L)
+        com.example.mpfor200.tools.PerfTelemetry.recordAgentRun(
+            com.example.mpfor200.tools.PerfTelemetry.AgentTraceSnapshot(
+                runId = run.id,
+                plannerSource = run.plannerSource.ifBlank { "rule" },
+                totalMs = elapsed,
+                qualityBefore = run.statsBefore?.qualityScore ?: 0,
+                qualityAfter = run.statsAfter?.qualityScore ?: 0,
+                reflected = reflectedInRun,
+                steps = run.steps.map { s ->
+                    com.example.mpfor200.tools.PerfTelemetry.AgentStepTrace(
+                        title = s.title,
+                        durationMs = s.durationMs,
+                        status = s.status.name.lowercase()
+                    )
+                }
+            )
+        )
         run.status = AgentStatus.AWAITING_CONFIRM
         if (options.autoPublish && uploads.hasImage) {
             return publish(run, options)
         }
+        reportRunAuditAsync(run, status = "success", postId = run.postId)
         return run
+    }
+
+    private val REFLECTABLE_TOOLS = setOf("auto_exposure", "clahe", "sharpen", "denoise")
+
+    private fun downscaleIfNeeded(src: Bitmap, maxEdge: Int): Bitmap {
+        val longEdge = maxOf(src.width, src.height)
+        if (longEdge <= maxEdge) return src
+        val scale = maxEdge.toFloat() / longEdge.toFloat()
+        val w = (src.width * scale).toInt().coerceAtLeast(1)
+        val h = (src.height * scale).toInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(src, w, h, true)
+    }
+
+    private fun dampenArgs(toolId: String, args: Map<String, Any>, prev: ImageStats): Map<String, Any> {
+        val next = args.toMutableMap()
+        when (toolId) {
+            "auto_exposure" -> {
+                val orig = (args["target_luma"] as? Number)?.toFloat() ?: 0.45f
+                next["target_luma"] = (prev.meanLuma + (orig - prev.meanLuma) * 0.5f).coerceIn(0.32f, 0.58f)
+            }
+            "clahe" -> {
+                val orig = (args["strength"] as? Number)?.toFloat() ?: 0.35f
+                next["strength"] = (orig * 0.5f).coerceAtLeast(0.12f)
+            }
+            "sharpen" -> {
+                val orig = (args["amount"] as? Number)?.toFloat() ?: 0.6f
+                next["amount"] = (orig * 0.5f).coerceAtLeast(0.25f)
+            }
+            "denoise" -> {
+                val orig = (args["level"] as? Number)?.toInt() ?: 2
+                next["level"] = (orig - 1).coerceAtLeast(1)
+            }
+        }
+        return next
+    }
+
+    private suspend fun reportRunAuditAsync(run: AgentRun, status: String, postId: Long? = null) {
+        if (!UserManager.isLoggedIn) return
+        val elapsed = (System.currentTimeMillis() - runStartedAtMs).coerceAtLeast(0L).toInt()
+        val stepMaps = run.steps.map { s ->
+            mapOf<String, Any>(
+                "tool" to s.tool,
+                "title" to s.title,
+                "status" to s.status.name.lowercase(),
+                "duration_ms" to s.durationMs,
+                "detail" to s.detail.take(120)
+            )
+        }
+        runCatching {
+            withContext(Dispatchers.IO) {
+                ApiClient.api.reportAgentRun(
+                    body = AiAgentRunReportRequest(
+                        run_id = run.id,
+                        planner_source = run.plannerSource.ifBlank { "rule" },
+                        input_url = run.uploadedUrl,
+                        output_url = run.uploadedUrl,
+                        post_id = postId,
+                        status = status,
+                        error_msg = run.error.orEmpty().take(500),
+                        duration_ms = elapsed,
+                        quality_before = run.statsBefore?.qualityScore ?: 0,
+                        quality_after = run.statsAfter?.qualityScore ?: 0,
+                        reflected = reflectedInRun,
+                        steps = stepMaps
+                    )
+                )
+            }
+        }.onFailure { Log.d(TAG, "Agent 审计回传跳过: ${it.message}") }
     }
 
     private fun markPlanNote(run: AgentRun, note: String) {

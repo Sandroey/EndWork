@@ -66,6 +66,8 @@ import com.example.mpfor200.ui.components.EmptyState
 import com.example.mpfor200.ui.components.ErrorState
 import com.example.mpfor200.ui.components.PostActionIcon
 import com.example.mpfor200.ui.components.PostCard
+import com.example.mpfor200.ui.glass.AmbientStyle
+import com.example.mpfor200.ui.glass.DynamicAmbientBackground
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
@@ -208,7 +210,12 @@ private fun MyWorksScreen(onBack: () -> Unit) {
         if (shouldLoadMore) loadMore()
     }
 
-    Column(Modifier.fillMaxSize().background(AppColor.background)) {
+    Box(Modifier.fillMaxSize()) {
+        DynamicAmbientBackground(
+            style = AmbientStyle.Page,
+            modifier = Modifier.fillMaxSize()
+        )
+        Column(Modifier.fillMaxSize()) {
         AppTopBar(
             title = "我的作品",
             subtitle = when {
@@ -289,6 +296,7 @@ private fun MyWorksScreen(onBack: () -> Unit) {
                     }
                 }
             }
+        }
         }
     }
 

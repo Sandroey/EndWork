@@ -62,6 +62,7 @@ import com.example.mpfor200.screens.editor.PhotoEditorActivity
 import com.example.mpfor200.screens.gallery.PhotoViewerScreen
 import com.example.mpfor200.tools.GalleryPhoto
 import com.example.mpfor200.tools.PhotoLibrary
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import kotlinx.coroutines.Dispatchers
@@ -174,6 +175,7 @@ private fun GalleryContent(onBack: () -> Unit) {
                         .padding(horizontal = 20.dp, vertical = 16.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val galleryView = androidx.compose.ui.platform.LocalView.current
                     Icon(
                         imageVector = Icons.Default.ArrowBack,
                         contentDescription = "返回",
@@ -183,7 +185,10 @@ private fun GalleryContent(onBack: () -> Unit) {
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
-                            ) { onBack() }
+                            ) {
+                                AppHaptics.lightTap(galleryView)
+                                onBack()
+                            }
                     )
                     Spacer(modifier = Modifier.width(16.dp))
                     Text(
@@ -236,6 +241,7 @@ private fun GalleryContent(onBack: () -> Unit) {
                     ) {
                         items(photos) { photo ->
                             val index = photos.indexOf(photo)
+                            val cellView = androidx.compose.ui.platform.LocalView.current
                             Box(
                                 modifier = Modifier
                                     .aspectRatio(1f)
@@ -244,7 +250,10 @@ private fun GalleryContent(onBack: () -> Unit) {
                                     .clickable(
                                         interactionSource = remember { MutableInteractionSource() },
                                         indication = null
-                                    ) { viewerIndex = index }
+                                    ) {
+                                        AppHaptics.lightTap(cellView)
+                                        viewerIndex = index
+                                    }
                             ) {
                                 AsyncImage(
                                     model = photo.uri,

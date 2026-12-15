@@ -19,8 +19,10 @@ object ToneOps {
     // ==================== 曝光 / 色阶 ====================
 
     /**
-     * 自动色阶：把 [p2, p98] 拉伸到 [0, 1]。
-     * 这是"自适应"的最小单元 —— 夜景、雪景、逆光会自动得到不同的拉伸区间。
+     * 自动色阶：把 [p2, p98] 拉伸到 [0, 1]，并叠加确定性三角概率分布（TPDF）微抖动。
+     *
+     * 为什么加三角抖动：8-bit 图像做较大幅度色阶拉伸时，平滑天空/渐变区容易出现
+     * 肉眼可见的色阶断层（banding）；±0.5 LSB 确定性三角抖动可平滑量化阶梯，且可完全复现。
      */
     fun autoLevels(pixels: IntArray, p2: Float, p98: Float, strength: Float = 1f) {
         val lo = (p2 * 255f).coerceIn(0f, 254f)
@@ -28,12 +30,12 @@ object ToneOps {
         val range = hi - lo
         if (range < 8f || strength <= 0f) return
         val s = strength.coerceIn(0f, 1f)
-        val lut = IntArray(256)
+        val lut = FloatArray(256)
         for (v in 0 until 256) {
             val stretched = ((v - lo) / range * 255f).coerceIn(0f, 255f)
-            lut[v] = (v + (stretched - v) * s).toInt().coerceIn(0, 255)
+            lut[v] = (v + (stretched - v) * s).coerceIn(0f, 255f)
         }
-        applyLut(pixels, lut)
+        applyLutDithered(pixels, lut)
     }
 
     /** 灰度世界白平衡：按通道均值把偏色的图拉回来 */
@@ -246,30 +248,76 @@ object ToneOps {
     }
 
     /**
-     * 导向滤波近似的保边降噪（单遍），比双边滤波快，效果对夜景足够。
-     * level: 1 轻 / 2 中 / 3 强
+     * 真·自导向滤波（Guided Image Filter, He et al., ECCV 2010 / TPAMI 2013）。
+     *
+     * 对输入归一化平面 I ∈ [0, 1]，在半径 r 的局部窗口内拟合线性模型 q = a·I + b：
+     *   a = var(I) / (var(I) + eps)
+     *   b = (1 - a) · mean(I)
+     *   q = mean(a) · I + mean(b)
+     *
+     * 平坦噪点区 var(I) ≪ eps → a ≈ 0，输出平滑均值；强边缘区 var(I) ≫ eps → a ≈ 1，边缘无光晕保持。
+     * 借助可分离滑动窗口均值，时间复杂度 O(w·h) 与滤波半径无关。
+     */
+    fun guidedFilter(
+        src: FloatArray,
+        width: Int,
+        height: Int,
+        radius: Int,
+        eps: Float
+    ): FloatArray {
+        if (src.isEmpty() || width < 3 || height < 3 || radius <= 0) return src.copyOf()
+        val n = src.size
+        val meanI = boxBlur(src, width, height, radius)
+        val ii = FloatArray(n) { i -> src[i] * src[i] }
+        val meanII = boxBlur(ii, width, height, radius)
+
+        val a = FloatArray(n)
+        val b = FloatArray(n)
+        val safeEps = eps.coerceAtLeast(1e-6f)
+        for (i in 0 until n) {
+            val varI = (meanII[i] - meanI[i] * meanI[i]).coerceAtLeast(0f)
+            val ai = varI / (varI + safeEps)
+            a[i] = ai
+            b[i] = meanI[i] - ai * meanI[i]
+        }
+
+        val meanA = boxBlur(a, width, height, radius)
+        val meanB = boxBlur(b, width, height, radius)
+        return FloatArray(n) { i -> (meanA[i] * src[i] + meanB[i]).coerceIn(0f, 1f) }
+    }
+
+    /**
+     * 基于 O(N) 自导向滤波的保边降噪（作用在亮度平面并等比回写 RGB）。
+     * level: 1 轻（r=2, ε=0.0025）/ 2 中（r=3, ε=0.0075）/ 3 强（r=4, ε=0.018）
      */
     fun denoise(pixels: IntArray, width: Int, height: Int, level: Int) {
-        val radius = when (level.coerceIn(0, 3)) {
+        val (radius, eps) = when (level.coerceIn(0, 3)) {
             0 -> return
-            1 -> 1
-            2 -> 2
-            else -> 3
+            1 -> 2 to 0.0025f
+            2 -> 3 to 0.0075f
+            else -> 4 to 0.0180f
         }
-        val luma = FloatArray(pixels.size)
-        for (i in pixels.indices) luma[i] = lumaOf(pixels[i])
-        val smooth = boxBlur(luma, width, height, radius)
+        val lumaNorm = FloatArray(pixels.size) { i -> (lumaOf(pixels[i]) / 255f).coerceIn(0f, 1f) }
+        val filtered = guidedFilter(lumaNorm, width, height, radius, eps)
 
-        // 只在梯度小的区域（真正的"平坦区"）做平滑，边缘保持原样
-        val edgeThreshold = 6f + radius * 4f
         for (i in pixels.indices) {
-            val diff = abs(luma[i] - smooth[i])
-            if (diff > edgeThreshold) continue
-            val base = luma[i]
-            if (base < 1f) continue
-            val w = 1f - (diff / edgeThreshold).coerceIn(0f, 1f)
-            val target = base + (smooth[i] - base) * w
-            pixels[i] = scaleRgb(pixels[i], target / base)
+            val base = lumaNorm[i]
+            val target = filtered[i]
+            if (base < 0.004f) {
+                // 极暗区直接按亮度增量微调，避免除零放大底噪
+                val delta = ((target - base) * 255f).toInt()
+                if (delta != 0) {
+                    val p = pixels[i]
+                    val a = p ushr 24
+                    val r = (((p shr 16) and 0xFF) + delta).coerceIn(0, 255)
+                    val g = (((p shr 8) and 0xFF) + delta).coerceIn(0, 255)
+                    val b = ((p and 0xFF) + delta).coerceIn(0, 255)
+                    pixels[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            } else {
+                val ratio = (target / base).coerceIn(0.4f, 1.8f)
+                pixels[i] = scaleRgb(pixels[i], ratio)
+            }
         }
     }
 
@@ -346,6 +394,23 @@ object ToneOps {
             val r = lut[(p shr 16) and 0xFF]
             val g = lut[(p shr 8) and 0xFF]
             val b = lut[p and 0xFF]
+            pixels[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
+        }
+    }
+
+    /** 确定性三角分布抖动 LUT 映射（±0.5 LSB），消除大拉伸下的 8-bit 渐变色带。 */
+    private fun applyLutDithered(pixels: IntArray, lut: FloatArray) {
+        for (i in pixels.indices) {
+            val p = pixels[i]
+            val a = p ushr 24
+            var h = (i + 1) * 0x9E3779B9.toInt()
+            h = (h xor (h ushr 16)) * 0x85EBCA6B.toInt()
+            val u1 = ((h and 0xFF) / 255f)
+            val u2 = (((h ushr 8) and 0xFF) / 255f)
+            val dither = (u1 - u2) * 0.5f // TPDF ∈ [-0.5, +0.5]
+            val r = (lut[(p shr 16) and 0xFF] + dither + 0.5f).toInt().coerceIn(0, 255)
+            val g = (lut[(p shr 8) and 0xFF] + dither + 0.5f).toInt().coerceIn(0, 255)
+            val b = (lut[p and 0xFF] + dither + 0.5f).toInt().coerceIn(0, 255)
             pixels[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
         }
     }

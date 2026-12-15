@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -51,27 +52,32 @@ class Stopwatch:
 # 我们的约定：取景框是"归一化正方形"（w == h），因为预览与照片同比例，
 # 归一化坐标里同比例裁剪必然得到正方形。zoom = 1 / w。
 MIN_SIDE = 0.34      # 太小等于数码变焦，画质会垮
-MAX_SIDE = 0.98
+MAX_SIDE = 1.0
 
 
-def normalize_crop(raw: Any) -> tuple[float, float, float, float] | None:
+def normalize_crop(raw: Any) -> tuple[float, float, float] | None:
     """把模型给的 crop 变成可用的 (left, top, side)，不合法就返回 None。"""
     if not isinstance(raw, (list, tuple)) or len(raw) != 4:
         return None
+    if any(isinstance(v, bool) for v in raw):
+        return None
     try:
         left, top, w, h = (float(v) for v in raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-
-    side = (abs(w) + abs(h)) / 2.0
-    if side <= 0:
+    if not all(math.isfinite(v) for v in (left, top, w, h)) or min(w, h) <= 0:
         return None
-    # 有的模型会给像素坐标而不是归一化：超过 1.5 就当成 0~100 的比例
-    if side > 1.5:
-        left, top, side = left / 100.0, top / 100.0, side / 100.0
-    side = max(MIN_SIDE, min(MAX_SIDE, side))
-    left = max(0.0, min(1.0 - side, left))
-    top = max(0.0, min(1.0 - side, top))
+    # 兼容百分比，同时拒绝把像素、混合单位或非有限值变成可执行的取景框。
+    if max(w, h) > 1.0:
+        if min(w, h) < 2 or max(w, h) > 100:
+            return None
+        left, top, w, h = left / 100, top / 100, w / 100, h / 100
+    if not (0 <= left < 1 and 0 <= top < 1):
+        return None
+    # 与提示词一致：保持原框中心，以较长边等比例扩展，避免裁掉原框上下或左右。
+    side = max(MIN_SIDE, min(MAX_SIDE, max(w, h)))
+    left = max(0.0, min(1.0 - side, left + (w - side) / 2))
+    top = max(0.0, min(1.0 - side, top + (h - side) / 2))
     return left, top, side
 
 

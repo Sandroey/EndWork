@@ -71,6 +71,7 @@ class PostCreateRequest(BaseModel):
     ev_value: str = ""
     gps_altitude: float = 0.0
     gps_accuracy: float = 0.0
+    ai_process_ids: list[int] = Field(default_factory=list)
 
 
 class PostUpdateRequest(BaseModel):
@@ -109,6 +110,8 @@ class AiCaptionRequest(BaseModel):
     image_url: str
     location_name: str = ""
     style: str = ""
+    tone: str = ""  # minimal / poetic / documentary / technical
+    seed: int = 0
     count: int = Field(3, ge=1, le=5)
 
 
@@ -120,6 +123,23 @@ class AiPlanRequest(BaseModel):
     stats: dict | None = None
     scene: str = ""
     allowed_tools: list[str] | None = None
+
+
+class AiAgentRunReportRequest(BaseModel):
+    """端侧 Agent 流水线执行轨迹回传（写入 ai_process_records 审计表）。"""
+
+    run_id: str = ""
+    planner_source: str = "rule"
+    input_url: str = ""
+    output_url: str = ""
+    post_id: int | None = None
+    status: str = "success"  # success / failed / rolled_back
+    error_msg: str = ""
+    duration_ms: int = 0
+    quality_before: int = 0
+    quality_after: int = 0
+    reflected: bool = False
+    steps: list[dict] = Field(default_factory=list)
 
 
 # ==================== 响应体 ====================
@@ -184,6 +204,7 @@ class PostItem(BaseModel):
     ev_value: str = ""
     gps_altitude: float = 0.0
     gps_accuracy: float = 0.0
+    ai_process_ids: list[int] = Field(default_factory=list)
     # 审核状态：pending / approved / rejected；review_note 是结论说明（作者可见）
     status: str = "approved"
     review_note: str = ""
@@ -432,6 +453,18 @@ class AiSuperResResult(BaseModel):
     base_height: int = 0
     elapsed_ms: int = 0
     process_id: int = 0
+
+
+class AiSuperResJobStatus(BaseModel):
+    """50MP/200MP 异步超分任务状态（支持阶段进度轮询与背压排队）。"""
+
+    job_id: str
+    status: str = "queued"   # queued / running / done / failed
+    stage: str = "queued"    # queued / loading / fusing / upscaling / saving / done / failed
+    progress: int = 0        # 0..100
+    message: str = ""
+    result: AiSuperResResult | None = None
+    error: str = ""
 
 
 # ==================== 搜索 ====================

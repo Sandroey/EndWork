@@ -6,6 +6,7 @@ import com.example.mpfor200.imaging.FilterProcessor
 import com.example.mpfor200.imaging.HistogramMatcher
 import com.example.mpfor200.imaging.ImageAnalyzer
 import com.example.mpfor200.imaging.ImageIo
+import com.example.mpfor200.imaging.ImagePipeline
 import com.example.mpfor200.imaging.ImageQuality
 import com.example.mpfor200.imaging.ImageStats
 import com.example.mpfor200.imaging.PhotoStyle
@@ -419,10 +420,31 @@ object AgentTools {
         }
     }
 
+    /** 一键自适应增强（统一接通 ImagePipeline 门面，消除孤立代码） */
+    object OneTapEnhance : AgentTool {
+        override val id = "one_tap_enhance"
+        override val title = "一键自适应增强"
+        override val description = "通过 ImagePipeline 门面完成分析→决策→增强→评估闭环"
+
+        override suspend fun run(ctx: ToolContext, args: Map<String, Any>): ToolOutcome {
+            val result = ImagePipeline.autoEnhance(
+                source = ctx.current,
+                preferredStyle = ctx.preferredStyle,
+                maxEdge = ctx.maxEdge
+            )
+            ctx.stats = result.statsAfter
+            return ToolOutcome.Success(
+                newImage = result.output,
+                note = result.steps.lastOrNull() ?: "自适应增强完成",
+                metrics = "质量 ${result.statsBefore.qualityScore} → ${result.statsAfter.qualityScore} · ${result.elapsedMs}ms"
+            )
+        }
+    }
+
     // ==================== 注册表 ====================
 
     val ALL: List<AgentTool> = listOf(
-        Analyze, AutoExposure, AutoWhiteBalance, Denoise, LocalContrast,
+        Analyze, OneTapEnhance, AutoExposure, AutoWhiteBalance, Denoise, LocalContrast,
         Sharpen, ApplyFilter, MatchStyle, Vignette, Upscale,
         Caption, Upload, Publish, Chat
     )

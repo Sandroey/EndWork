@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
@@ -167,11 +168,10 @@ fun LiquidGlassSlideToConfirm(
                         }
                         down.consume()
                         dragAnim.press()
-                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        AppHaptics.lightTap(view)
 
                         val startX = down.position.x
-                        var passed35 = false
-                        var passed65 = false
+                        var lastStep = 0
                         var passedThreshold = false
                         var autoCommitted = false
                         var lastTimeMs = System.currentTimeMillis()
@@ -196,24 +196,26 @@ fun LiquidGlassSlideToConfirm(
                                 val next = ((change.position.x - startX) / travelPx).coerceIn(0f, 1f)
                                 dragAnim.updateValue(next)
 
-                                if (!passed35 && next >= 0.35f) {
-                                    passed35 = true
-                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                }
-                                if (!passed65 && next >= 0.65f) {
-                                    passed65 = true
-                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                // 持续密集且随进度渐强的棘轮微震，营造机械滑动解锁/确认张力
+                                val step = (next / 0.055f).toInt()
+                                if (step != lastStep) {
+                                    lastStep = step
+                                    AppHaptics.microTick(
+                                        view = view,
+                                        intensity = 0.18f + next * 0.44f,
+                                        minIntervalMs = 20L
+                                    )
                                 }
                                 if (!passedThreshold && next >= threshold) {
                                     passedThreshold = true
-                                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                    AppHaptics.detent(view)
                                 }
                                 // 拖到尽头立刻确认，无需等待抬手
                                 if (next >= 0.96f) {
                                     autoCommitted = true
                                     confirmed = true
                                     dragAnim.settleAndRelease(1f)
-                                    view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                                    AppHaptics.confirm(view)
                                     latestOnConfirm()
                                     break
                                 }
@@ -226,7 +228,7 @@ fun LiquidGlassSlideToConfirm(
                             if (current >= threshold || fastFlick) {
                                 confirmed = true
                                 dragAnim.settleAndRelease(1f)
-                                view.performHapticFeedback(HapticFeedbackConstants.CONFIRM)
+                                AppHaptics.confirm(view)
                                 latestOnConfirm()
                             } else {
                                 dragAnim.settleAndRelease(0f)

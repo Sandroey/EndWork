@@ -194,7 +194,13 @@ fun PhotoEditorScreen(
             previewBmp = if (rp.isNeutral()) {
                 previewSource
             } else {
-                withContext(Dispatchers.Default) { PhotoEditor.renderPreview(previewSource, rp) }
+                withContext(Dispatchers.Default) {
+                    val t0 = android.os.SystemClock.elapsedRealtimeNanos()
+                    val rendered = PhotoEditor.renderPreview(previewSource, rp)
+                    val ms = (android.os.SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
+                    com.example.mpfor200.tools.PerfTelemetry.recordEditorFrame(ms)
+                    rendered
+                }
             }
         }
     }

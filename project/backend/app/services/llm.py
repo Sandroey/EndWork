@@ -165,6 +165,67 @@ _TEMPLATE_POOL = [
     "这一帧{scene}，{style}，刚好够用。",
 ]
 
+_TONE_ALIASES = {
+    "minimal": "minimal",
+    "极简留白": "minimal",
+    "留白极简": "minimal",
+    "poetic": "poetic",
+    "胶片诗意": "poetic",
+    "诗意胶片": "poetic",
+    "documentary": "documentary",
+    "城市纪实": "documentary",
+    "纪实": "documentary",
+    "technical": "technical",
+    "专业参数": "technical",
+    "摄影解说": "technical",
+}
+
+_TONE_POOLS = {
+    "minimal": [
+        "{place}，留白。",
+        "一束光，{place}的{scene}。",
+        "少即是多，{scene}刚好。",
+        "{place}此刻，只有光影和呼吸。",
+        "安静的{scene}，不必多言。",
+        "删繁就简，留下{style}。",
+    ],
+    "poetic": [
+        "风经过{place}时，把{scene}染成{style}。",
+        "时间在{place}慢了半拍，光影替记忆落款。",
+        "一卷未完的胶片，收下{place}温柔的{scene}。",
+        "把{scene}折进光里，{style}像一封旧信。",
+        "黄昏与微风路过{place}，留下{style}的注脚。",
+        "光在{scene}上短暂停泊，世界安静得像首诗。",
+    ],
+    "documentary": [
+        "{place}现场记录：{scene}与流动的日常。",
+        "街角的一瞬，{place}以{style}呈现真实。",
+        "不摆拍，只记录{place}此刻正在发生的{scene}。",
+        "穿过人群按下快门，{place}的{scene}自有温度。",
+        "纪实切片：{place}，光影与生活秩序交错。",
+        "把镜头对准日常，{scene}里藏着城市的呼吸。",
+    ],
+    "technical": [
+        "控制高光过渡，以{style}凸显{place}{scene}的层次。",
+        "明暗反差克制，保留暗部细节与{scene}的空气透视。",
+        "冷暖分离色调勾勒纵深，{place}的{scene}立体通透。",
+        "依托三分构图收束视线，{style}强化主体质感。",
+        "中灰阶过渡细腻，{scene}的光比与色彩张力均衡。",
+        "低噪点纯净影调，忠实还原{place}现场的光线方向。",
+    ],
+}
+
+_TONE_PROMPTS = {
+    "minimal": "文风要求：极简留白，短句克制，留有呼吸感，每条 8~16 字。",
+    "poetic": "文风要求：胶片诗意，温柔含蓄，注重光影与时间意象，每条 14~24 字。",
+    "documentary": "文风要求：城市纪实，冷静真实、有现场观察感，不煽情，每条 14~24 字。",
+    "technical": "文风要求：专业摄影解说，结合光影层次、影调、构图或色彩关系简评，每条 16~26 字。",
+}
+
+
+def _normalize_tone(tone: str) -> str:
+    return _TONE_ALIASES.get((tone or "").strip().lower(), _TONE_ALIASES.get((tone or "").strip(), ""))
+
 
 def _stable_seed(text: str) -> int:
     """确定性哈希 —— 与进程无关，同一输入永远同一结果。"""
@@ -178,20 +239,27 @@ def local_captions(
     style: str = "",
     scene: str = "unknown",
     count: int = 3,
+    tone: str = "",
+    seed: int = 0,
 ) -> list[str]:
     """无 LLM 时的确定性文案生成器。
 
-    同一 (图片, 地点, 风格) 组合永远返回同一组文案，方便做 A/B 对比实验。
+    同一 (图片, 地点, 风格, 语气, 批次) 组合永远返回同一组文案，方便做 A/B 对比实验。
     """
     place = location or "这里"
     scene_word = _SCENE_WORDS.get(scene, _SCENE_WORDS["unknown"])
     style_word = _STYLE_WORDS.get(style, "刚刚好的光")
+    norm_tone = _normalize_tone(tone)
+    pool = _TONE_POOLS.get(norm_tone, _TEMPLATE_POOL)
 
-    seed = _stable_seed(f"{image_url}|{place}|{style}|{scene}")
-    start = seed % len(_TEMPLATE_POOL)
+    base_key = f"{image_url}|{place}|{style}|{scene}"
+    if norm_tone:
+        base_key += f"|{norm_tone}"
+    base_seed = _stable_seed(base_key)
+    start = (base_seed + max(0, int(seed)) * count) % len(pool)
     picks = [
-        _TEMPLATE_POOL[(start + i) % len(_TEMPLATE_POOL)]
-        for i in range(min(count, len(_TEMPLATE_POOL)))
+        pool[(start + i) % len(pool)]
+        for i in range(min(count, len(pool)))
     ]
     return [
         t.format(place=place, scene=scene_word, style=style_word) for t in picks
@@ -204,20 +272,27 @@ def caption(
     style: str = "",
     scene: str = "unknown",
     count: int = 3,
+    tone: str = "",
+    seed: int = 0,
 ) -> tuple[list[str], str]:
     """返回 (候选文案列表, provider)。"""
-    fallback = local_captions(image_url, location, style, scene, count)
+    fallback = local_captions(image_url, location, style, scene, count, tone=tone, seed=seed)
     if not LLM_ENABLED:
         return fallback, "local"
+
+    norm_tone = _normalize_tone(tone)
+    tone_hint = _TONE_PROMPTS.get(norm_tone, "风格克制、不浮夸，每条不超过 24 字。")
+    retry_hint = f"\n这是第 {seed + 1} 批生成，请换一个全新观察角度，避免与常见套话重复。" if seed > 0 else ""
 
     parts: list[dict] = [
         {
             "type": "text",
             "text": (
-                "你是摄影社区的文案助手。请为这张照片写 "
-                f"{count} 条中文短文案，每条不超过 24 字，风格克制、不浮夸、"
-                "不使用 emoji，不要编号，每行一条。\n"
+                "你是摄影社区「留白」的文案助手。请为这张照片写 "
+                f"{count} 条中文短文案，不使用 emoji，不要编号，每行一条。\n"
+                f"{tone_hint}\n"
                 f"已知信息：地点={location or '未知'}；滤镜风格={style or '未指定'}；场景={scene}。"
+                f"{retry_hint}"
             ),
         }
     ]

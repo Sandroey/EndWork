@@ -18,9 +18,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.filled.ArrowBack
 import androidx.compose.material.icons.filled.Edit
+import com.example.mpfor200.ui.glass.AmbientStyle
+import com.example.mpfor200.ui.glass.DynamicAmbientBackground
 import com.example.mpfor200.ui.glass.LiquidButtonVariant
 import com.example.mpfor200.ui.glass.LiquidGlassButton
 import com.example.mpfor200.ui.glass.LiquidSlideConfirmDialog
+import com.example.mpfor200.ui.haptics.AppHaptics
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -48,6 +51,7 @@ class UserInfoActivity : ComponentActivity() {
 @Composable
 private fun UserInfoContent(onBack: () -> Unit) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
+    val view = androidx.compose.ui.platform.LocalView.current
     val scope = rememberCoroutineScope()
     var loaded by remember { mutableStateOf(false) }
     var showLogoutDialog by remember { mutableStateOf(false) }
@@ -60,10 +64,12 @@ private fun UserInfoContent(onBack: () -> Unit) {
     }
 
     Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(AppColor.background)
+        modifier = Modifier.fillMaxSize()
     ) {
+        DynamicAmbientBackground(
+            style = AmbientStyle.Page,
+            modifier = Modifier.fillMaxSize()
+        )
         AnimatedVisibility(visible = loaded, enter = fadeIn(), exit = fadeOut()) {
             Column(
                 modifier = Modifier
@@ -89,7 +95,10 @@ private fun UserInfoContent(onBack: () -> Unit) {
                             .clickable(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
-                            ) { onBack() }
+                            ) {
+                                AppHaptics.lightTap(view)
+                                onBack()
+                            }
                     )
                     Spacer(modifier = Modifier.width(16.dp))
                     Text(
@@ -245,12 +254,20 @@ private fun fieldLabel(field: String): String = when (field) {
 
 @Composable
 private fun InfoCard(label: String, value: String, onEdit: () -> Unit) {
+    val view = androidx.compose.ui.platform.LocalView.current
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 5.dp)
             .clip(RoundedCornerShape(18.dp))
             .background(AppColor.surfaceRaised)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {
+                AppHaptics.lightTap(view)
+                onEdit()
+            }
     ) {
         Row(
             modifier = Modifier

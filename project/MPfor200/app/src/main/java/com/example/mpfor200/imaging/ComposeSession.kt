@@ -23,30 +23,41 @@ class ComposeSession(
     var locked: Boolean = false
         private set
 
-    private var streak = 0
+    private val recent = ArrayDeque<CompositionReport>()
 
-    /**
-     * 消费一帧报告。
-     * @return true 表示"这一帧完成了锁定"，调用方应当据此提示用户
-     */
+    /** 先确认画面和主体都稳定，再用窗口内实际出现过的候选做多数表决。 */
     fun onReport(report: CompositionReport): Boolean {
         if (locked) return false
-        if (report.stability < stableThreshold) {
-            streak = 0
+        if (!report.hasDetail || !report.stability.isFinite() || report.stability < stableThreshold) {
+            recent.clear()
             return false
         }
-        streak++
-        if (streak < framesToLock) return false
+        val first = recent.firstOrNull()
+        val people = first?.portrait
+        if (people != null && (report.portrait == null || !people.consistentWith(report.portrait, 0.045f))) {
+            recent.clear()
+        }
+        if (first != null && (first.width != report.width || first.height != report.height ||
+            kotlin.math.hypot(first.subjectX - report.subjectX, first.subjectY - report.subjectY) > 0.055f)) {
+            recent.clear()
+        }
+        recent.addLast(report)
+        if (recent.size < framesToLock) return false
 
-        framing = report.framing
+        val choices = recent.mapNotNull { it.framing }
+        fun votes(f: FramingSuggestion) = choices.count {
+            kotlin.math.hypot(it.centerX - f.centerX, it.centerY - f.centerY) < 0.045f &&
+                kotlin.math.abs(it.width - f.width) < 0.075f
+        }
+        framing = choices.maxByOrNull(::votes)?.takeIf { votes(it) > recent.size / 2 }
         locked = true
-        streak = 0
+        recent.clear()
         return true
     }
 
     fun reset() {
         framing = null
         locked = false
-        streak = 0
+        recent.clear()
     }
 }

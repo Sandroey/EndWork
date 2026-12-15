@@ -79,6 +79,19 @@ data class PaletteSwatch(
     val hex: String get() = String.format("#%06X", argb and 0xFFFFFF)
 }
 
+/**
+ * 基于画面主体色板推导出的智能配色建议。
+ *
+ * 与固定滤镜预设不同，每一套方案的阴影/高光分离色调均按当前照片的主导色相
+ * 动态计算（互补对比 / 邻近胶片 / 均衡通透），并附带可解释的中文推荐理由。
+ */
+data class RecommendedScheme(
+    val name: String,
+    val tag: String,
+    val reason: String,
+    val params: GradeParams
+)
+
 object ColorGrader {
 
     // ==================== 预设 ====================
@@ -333,6 +346,182 @@ object ColorGrader {
         val k = if (l <= 0.001f) 1f else target / l
         fun c(v: Float) = (v * k).coerceIn(0f, 1f).let { (it * 255).roundToInt() }
         return (0xFF shl 24) or (c(r) shl 16) or (c(g) shl 8) or c(b)
+    }
+
+    /**
+     * 智能配色推荐：根据画面主体色板计算 3 套和谐的分离色调方案。
+     *
+     * 全部使用纯 Kotlin HSV 几何运算（零 Android SDK 依赖，可直接在 JVM 单测中验证）：
+     *  1. 电影互补：在主色相 ±180° 上构建冷暖对撞，暖主色推高光、冷主色压阴影；
+     *  2. 胶片邻近：围绕主色相取 ±28° 邻近色过渡，微抬黑位并叠加细腻颗粒；
+     *  3. 留白通透：温和平衡画面主导色偏，提自然饱和度并保留低饱和纯净呼吸感。
+     */
+    fun recommendSchemes(palette: List<PaletteSwatch>): List<RecommendedScheme> {
+        if (palette.isEmpty()) {
+            return listOf(
+                RecommendedScheme(
+                    name = "电影青橙",
+                    tag = "互补对比",
+                    reason = "画面中性均衡，采用经典青影暖光拉开明暗立体层次",
+                    params = PRESETS[1].params
+                ),
+                RecommendedScheme(
+                    name = "胶片温润",
+                    tag = "邻近和谐",
+                    reason = "微抬黑位并叠轻颗粒，赋予中性画面柔和的胶片质感",
+                    params = PRESETS[3].params
+                ),
+                RecommendedScheme(
+                    name = "留白通透",
+                    tag = "纯净均衡",
+                    reason = "提自然饱和与轻冷阴影，保持留白画廊的通透观感",
+                    params = PRESETS[0].params
+                )
+            )
+        }
+
+        // 优先选择兼顾面积与鲜艳度的彩色主导色块，避免灰白背景主导色相推导
+        val dominant = palette
+            .maxByOrNull { sw ->
+                val (_, s, v) = rgbToHsv(sw.argb)
+                val chromaWeight = if (s >= 0.14f && v in 0.12f..0.95f) 0.45f + s * 1.4f else 0.15f
+                sw.ratio * chromaWeight
+            }
+            ?: palette.first()
+
+        val (rawHue, domSat, _) = rgbToHsv(dominant.argb)
+        val isAchromatic = domSat < 0.14f
+        val baseHue = if (isAchromatic) 202f else rawHue
+        val compHue = (baseHue + 180f) % 360f
+        val isWarm = baseHue < 70f || baseHue >= 310f
+        val domLabel = if (isAchromatic) "低饱和中性调" else hueName(baseHue)
+
+        // 方案 1：电影互补（暖色归高光、冷色归阴影）
+        val compShadowHue = if (isWarm) compHue else baseHue
+        val compHighHue = if (isWarm) baseHue else compHue
+        val compShadowArgb = hsvToArgb(compShadowHue, 0.52f, 0.54f)
+        val compHighArgb = hsvToArgb(compHighHue, 0.56f, 0.88f)
+        val cinemaScheme = RecommendedScheme(
+            name = "电影互补",
+            tag = "互补对比",
+            reason = "识别主色$domLabel(${dominant.hex})，暗部压${hueName(compShadowHue)}、高光提${hueName(compHighHue)}拉开电影冷暖层次",
+            params = GradeParams(
+                contrast = 0.14f,
+                vibrance = 0.12f,
+                saturation = -0.05f,
+                shadowTint = compShadowArgb,
+                shadowStrength = 0.28f,
+                highlightTint = compHighArgb,
+                highlightStrength = 0.22f
+            )
+        )
+
+        // 方案 2：胶片邻近（±28° 邻近色柔和过渡 + 轻褪色颗粒）
+        val anaShadowHue = (baseHue - 28f + 360f) % 360f
+        val anaHighHue = (baseHue + 26f) % 360f
+        val anaShadowArgb = hsvToArgb(anaShadowHue, 0.36f, 0.48f)
+        val anaHighArgb = hsvToArgb(anaHighHue, 0.34f, 0.90f)
+        val filmScheme = RecommendedScheme(
+            name = "胶片邻近",
+            tag = "邻近和谐",
+            reason = "围绕$domLabel 取 ±28° 邻近色过渡，微抬黑位并叠加细腻胶片颗粒",
+            params = GradeParams(
+                contrast = -0.04f,
+                temperature = if (isWarm) 0.08f else -0.06f,
+                vibrance = 0.10f,
+                saturation = -0.12f,
+                fade = 0.20f,
+                shadowTint = anaShadowArgb,
+                shadowStrength = 0.20f,
+                highlightTint = anaHighArgb,
+                highlightStrength = 0.16f,
+                grain = 10
+            )
+        )
+
+        // 方案 3：留白通透（适度中和主色偏 + 提升自然饱和与明暗通透度）
+        val cleanShadowHue = if (isAchromatic) 192f else (baseHue + if (isWarm) 165f else -15f + 360f) % 360f
+        val cleanHighHue = if (isAchromatic) 38f else (baseHue + if (isWarm) 12f else 150f) % 360f
+        val cleanScheme = RecommendedScheme(
+            name = "留白通透",
+            tag = "纯净均衡",
+            reason = if (isAchromatic) {
+                "画面偏灰调极简，轻提对比与自然饱和并注入品牌微青阴影"
+            } else {
+                "温和平衡$domLabel 色偏，提升自然饱和与明暗通透度，保留留白呼吸感"
+            },
+            params = GradeParams(
+                exposure = 0.06f,
+                contrast = if (isAchromatic) 0.16f else 0.10f,
+                temperature = when {
+                    isAchromatic -> -0.06f
+                    isWarm -> -0.06f
+                    else -> 0.06f
+                },
+                vibrance = 0.20f,
+                fade = 0.06f,
+                shadowTint = hsvToArgb(cleanShadowHue, 0.34f, 0.56f),
+                shadowStrength = 0.14f,
+                highlightTint = hsvToArgb(cleanHighHue, 0.22f, 0.94f),
+                highlightStrength = 0.10f
+            )
+        )
+
+        return listOf(cinemaScheme, filmScheme, cleanScheme)
+    }
+
+    /** 纯 Kotlin RGB → HSV（H∈[0,360), S∈[0,1], V∈[0,1]） */
+    fun rgbToHsv(argb: Int): Triple<Float, Float, Float> {
+        val r = ((argb shr 16) and 0xFF) / 255f
+        val g = ((argb shr 8) and 0xFF) / 255f
+        val b = (argb and 0xFF) / 255f
+        val mx = max(r, max(g, b))
+        val mn = min(r, min(g, b))
+        val d = mx - mn
+        val h = when {
+            d <= 1e-5f -> 0f
+            mx == r -> ((g - b) / d % 6f + 6f) % 6f * 60f
+            mx == g -> ((b - r) / d + 2f) * 60f
+            else -> ((r - g) / d + 4f) * 60f
+        }
+        val s = if (mx <= 1e-5f) 0f else d / mx
+        return Triple(h, s, mx)
+    }
+
+    /** 纯 Kotlin HSV → ARGB */
+    fun hsvToArgb(h: Float, s: Float, v: Float): Int {
+        val hh = ((h % 360f) + 360f) % 360f
+        val ss = s.coerceIn(0f, 1f)
+        val vv = v.coerceIn(0f, 1f)
+        val c = vv * ss
+        val x = c * (1f - abs((hh / 60f) % 2f - 1f))
+        val m = vv - c
+        val (r1, g1, b1) = when {
+            hh < 60f -> Triple(c, x, 0f)
+            hh < 120f -> Triple(x, c, 0f)
+            hh < 180f -> Triple(0f, c, x)
+            hh < 240f -> Triple(0f, x, c)
+            hh < 300f -> Triple(x, 0f, c)
+            else -> Triple(c, 0f, x)
+        }
+        return (0xFF shl 24) or
+            (to255(r1 + m) shl 16) or
+            (to255(g1 + m) shl 8) or
+            to255(b1 + m)
+    }
+
+    private fun hueName(hue: Float): String {
+        val h = ((hue % 360f) + 360f) % 360f
+        return when {
+            h < 18f || h >= 342f -> "暖红"
+            h < 45f -> "暖橙"
+            h < 72f -> "明黄"
+            h < 152f -> "翠绿"
+            h < 196f -> "青碧"
+            h < 252f -> "蔚蓝"
+            h < 296f -> "靛紫"
+            else -> "绯红"
+        }
     }
 
     private fun to255(v: Float): Int = (v.coerceIn(0f, 1f) * 255f).roundToInt()

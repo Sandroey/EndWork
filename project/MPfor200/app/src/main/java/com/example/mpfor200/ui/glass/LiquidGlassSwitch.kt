@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
@@ -141,12 +142,14 @@ fun LiquidGlassSwitch(
 
                     isPointerDown = true
                     dragAnim.press()
+                    AppHaptics.lightTap(view)
                     down.consume()
 
                     val startX = down.position.x
                     val startValue = if (latestChecked) 1f else 0f
                     var dragging = false
                     var lastHalfSide = startValue >= 0.5f
+                    var lastDragStep = (startValue * 6f).toInt()
                     var lastDeltaX = 0f
                     var cancelled = false
 
@@ -173,9 +176,14 @@ fun LiquidGlassSwitch(
                             val nextVal = (startValue + totalDx / travelPx).coerceIn(0f, 1f)
                             dragAnim.updateValue(nextVal)
                             val nowHalfSide = nextVal >= 0.5f
+                            val dragStep = (nextVal * 6f).toInt()
                             if (nowHalfSide != lastHalfSide) {
                                 lastHalfSide = nowHalfSide
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                lastDragStep = dragStep
+                                AppHaptics.detent(view)
+                            } else if (dragStep != lastDragStep) {
+                                lastDragStep = dragStep
+                                AppHaptics.microTick(view, intensity = 0.22f, minIntervalMs = 24L)
                             }
                         }
                     }
@@ -192,11 +200,12 @@ fun LiquidGlassSwitch(
                         }
                         dragAnim.settleAndRelease(if (resolved) 1f else 0f)
                         if (resolved != latestChecked) {
+                            AppHaptics.toggle(view, resolved)
                             latestOnChange(resolved)
                         }
                     } else {
                         val next = !latestChecked
-                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                        AppHaptics.toggle(view, next)
                         dragAnim.settleAndRelease(if (next) 1f else 0f)
                         latestOnChange(next)
                     }

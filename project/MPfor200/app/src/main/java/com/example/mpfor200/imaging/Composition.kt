@@ -90,7 +90,10 @@ data class CompositionReport(
     /** 取景稳定度 0..1（1 = 手很稳）。不稳的时候不该给框，给了也是在抖 */
     val stability: Float = 1f,
     /** 主体外接框（归一化）：比"质心"更稳，裁切时要保证它在框内 */
-    val subjectBox: CropRect? = null
+    val subjectBox: CropRect? = null,
+    /** 纯色、遮挡或暗噪声不能作为可拍或自动变焦的依据。 */
+    val hasDetail: Boolean = true,
+    val portrait: PortraitTarget? = null
 ) {
     val needsStraighten: Boolean get() = abs(tiltDegrees) >= 0.8f
     val isGood: Boolean get() = score >= 78
@@ -102,26 +105,39 @@ object CompositionAnalyzer {
     private const val GRID_LONG_EDGE = 192
 
     fun analyze(pixels: IntArray, width: Int, height: Int): CompositionReport {
-        if (width <= 0 || height <= 0 || pixels.size < width * height) {
+        if (width < 8 || height < 8 || width.toLong() * height > pixels.size) {
             return emptyReport(width, height)
         }
-        val step = max(1, max(width, height) / GRID_LONG_EDGE)
-        val gw = max(2, width / step)
-        val gh = max(2, height / step)
+        val step = max(1, (max(width, height) + GRID_LONG_EDGE / 2) / GRID_LONG_EDGE)
+        val gw = width / step
+        val gh = height / step
+        if (gw < 4 || gh < 4) return emptyReport(width, height)
 
         val luma = FloatArray(gw * gh)
         val sat = FloatArray(gw * gh)
         for (y in 0 until gh) {
             for (x in 0 until gw) {
-                val p = pixels[min(pixels.size - 1, (y * step) * width + x * step)]
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
+                // 低通后再降采样，避免一像素的位移改变条纹、文字边缘的采样相位。
+                val index = y * step * width + x * step
+                val p = pixels[index]
+                var r = (p shr 16) and 255
+                var g = (p shr 8) and 255
+                var b = p and 255
+                if (step > 1) {
+                    val otherX = index + step - 1
+                    val nextRow = (step - 1) * width
+                    val p1 = pixels[otherX]
+                    val p2 = pixels[index + nextRow]
+                    val p3 = pixels[otherX + nextRow]
+                    r = (r + ((p1 shr 16) and 255) + ((p2 shr 16) and 255) + ((p3 shr 16) and 255)) / 4
+                    g = (g + ((p1 shr 8) and 255) + ((p2 shr 8) and 255) + ((p3 shr 8) and 255)) / 4
+                    b = (b + (p1 and 255) + (p2 and 255) + (p3 and 255)) / 4
+                }
                 val i = y * gw + x
                 luma[i] = (0.299f * r + 0.587f * g + 0.114f * b) / 255f
                 val mx = max(r, max(g, b))
                 val mn = min(r, min(g, b))
-                sat[i] = if (mx == 0) 0f else (mx - mn).toFloat() / mx
+                sat[i] = (mx - mn) / 255f
             }
         }
 
@@ -149,52 +165,53 @@ object CompositionAnalyzer {
 
         // ---------- 梯度 ----------
         val gmag = FloatArray(gw * gh)
+        val horizontal = FloatArray(gw * gh)
         for (y in 1 until gh - 1) {
             for (x in 1 until gw - 1) {
                 fun l(dx: Int, dy: Int) = smooth[(y + dy) * gw + (x + dx)]
                 val gx = (l(1, -1) + 2 * l(1, 0) + l(1, 1)) - (l(-1, -1) + 2 * l(-1, 0) + l(-1, 1))
                 val gy = (l(-1, 1) + 2 * l(0, 1) + l(1, 1)) - (l(-1, -1) + 2 * l(0, -1) + l(1, -1))
                 gmag[y * gw + x] = hypot(gx, gy)
+                if (abs(gy) > 1.8f * abs(gx)) horizontal[y * gw + x] = abs(gy)
             }
         }
 
-        val tiltResult = detectTilt(gmag, gw, gh)
+        // 暗部的色噪和整片高饱和背景不能当作主体。先检查绝对对比度，
+        // 再按画面内的色差、梯度做显著性加权，压低贯穿全幅的水平边。
+        val meanMag = gmag.average().toFloat()
+        val meanSat = sat.average().toFloat()
+        val hasDetail = gmag.count { it > 0.11f } >= max(12, gmag.size / 800)
+        if (!hasDetail) return emptyReport(width, height).copy(diagnosis = "画面细节不足，试试补光或换个角度")
+        val tiltResult = detectTilt(horizontal, gw, gh)
         val tilt = tiltResult.first
-
-        // ---------- 显著性 ----------
-        var sumMag = 0f
-        for (i in gmag.indices) sumMag += gmag[i]
-        val meanMag = sumMag / max(1, gmag.size)
+        val slope = kotlin.math.tan(Math.toRadians(tilt.toDouble())).toFloat()
         val sal = FloatArray(gw * gh)
-        var salSum = 0f
-        for (i in sal.indices) {
-            val g = if (meanMag <= 1e-5f) 0f else (gmag[i] / meanMag).coerceIn(0f, 3f) / 3f
-            val v = 0.72f * g + 0.28f * sat[i]
-            sal[i] = v
-            salSum += v
-        }
-
-        var salMeanAcc = 0f
         var salMax = 0f
-        for (v in sal) {
-            salMeanAcc += v
-            if (v > salMax) salMax = v
+        var salSum = 0f
+        for (y in 0 until gh) {
+            for (x in 0 until gw) {
+                val i = y * gw + x
+                val onLine = tiltResult.third &&
+                    abs(y - tiltResult.second * gh - (x - gw / 2f) * slope) <= 2.6f
+                val edge = ((gmag[i] - 0.045f) / max(0.28f, 3f * meanMag)).coerceIn(0f, 1f)
+                val color = ((sat[i] - meanSat - 0.025f) * 3f).coerceIn(0f, 1f)
+                val v = (if (onLine) 0.06f else 0.72f) * edge + 0.28f * color
+                sal[i] = v
+                salMax = max(salMax, v)
+                salSum += v
+            }
         }
-        val salMean = salMeanAcc / max(1, sal.size)
+        val salMean = salSum / sal.size
 
         var cx = 0f
         var cy = 0f
         var wsum = 0f
         var edgeMass = 0f
         var strongMass = 0f
-        // 主体外接框：只在"强显著"像素上统计，避免地平线把框拉成整幅
-        var boxMinX = gw.toFloat()
-        var boxMinY = gh.toFloat()
-        var boxMaxX = 0f
-        var boxMaxY = 0f
-        // 只把"明显高于平均"的像素当主体：地平线那种细长边虽然梯度强，
-        // 但每行只占一两个像素，质量会被摊薄，落在强主体阈值以下。
-        val strongThreshold = salMean + 0.6f * (salMax - salMean)
+        // 用强显著像素的边缘分布排除孤立噪点，避免一粒噪点把外接框撑到画面边缘。
+        val massX = FloatArray(gw)
+        val massY = FloatArray(gh)
+        val strongThreshold = max(0.22f, salMean + 0.6f * (salMax - salMean))
         val edgeBandX = max(1, (gw * 0.08f).toInt())
         val edgeBandY = max(1, (gh * 0.08f).toInt())
         for (y in 0 until gh) {
@@ -206,18 +223,16 @@ object CompositionAnalyzer {
                 wsum += v
                 if (v >= strongThreshold && strongThreshold > 0f) {
                     strongMass += v
-                    if (x < boxMinX) boxMinX = x.toFloat()
-                    if (y < boxMinY) boxMinY = y.toFloat()
-                    if (x > boxMaxX) boxMaxX = x.toFloat()
-                    if (y > boxMaxY) boxMaxY = y.toFloat()
+                    massX[x] += v
+                    massY[y] += v
                     if (x < edgeBandX || x >= gw - edgeBandX || y < edgeBandY || y >= gh - edgeBandY) {
                         edgeMass += v
                     }
                 }
             }
         }
-        val subjectX = if (wsum > 1e-5f) cx / wsum else 0.5f
-        val subjectY = if (wsum > 1e-5f) cy / wsum else 0.5f
+        val centerX = if (wsum > 1e-5f) cx / wsum else 0.5f
+        val centerY = if (wsum > 1e-5f) cy / wsum else 0.5f
         val edgeCut = if (strongMass > 1e-4f) (edgeMass / strongMass).coerceIn(0f, 1f) else 0f
         val coverage = (wsum / max(1, gw * gh)).coerceIn(0f, 1f)
 
@@ -233,17 +248,30 @@ object CompositionAnalyzer {
         val balance = if (leftMass + rightMass <= 1e-5f) 0f
         else ((rightMass - leftMass) / (rightMass + leftMass)).coerceIn(-1f, 1f)
 
-        val subjectBox: CropRect? = if (strongMass > 1e-4f && boxMaxX > boxMinX && boxMaxY > boxMinY) {
-            val pad = 1.5f / gw
-            CropRect(
-                left = (boxMinX / gw - pad).coerceIn(0f, 1f),
-                top = (boxMinY / gh - pad).coerceIn(0f, 1f),
-                right = (boxMaxX / gw + pad).coerceIn(0f, 1f),
-                bottom = (boxMaxY / gh + pad).coerceIn(0f, 1f)
-            )
+        fun extent(mass: FloatArray, fromStart: Boolean): Float {
+            var tail = 0f
+            for (i in if (fromStart) mass.indices else mass.indices.reversed()) {
+                tail += mass[i]
+                if (tail > strongMass * 0.015f) {
+                    return ((i + (if (fromStart) -1.5f else 2.5f)) / mass.size).coerceIn(0f, 1f)
+                }
+            }
+            return if (fromStart) 0f else 1f
+        }
+        val bounds = if (strongMass >= max(8f, gw * gh * 0.0006f)) {
+            CropRect(extent(massX, true), extent(massY, true), extent(massX, false), extent(massY, false))
         } else null
 
-        // ---------- 四条规则打分 ----------
+        // 杂乱背景的高频点往往覆盖整张照片。仅在有一个明显占优的连通区域时局部化。
+        val focus = if (bounds != null && max(bounds.width, bounds.height) > 0.78f) {
+            dominantRegion(sal, gw, gh)
+        } else null
+        val subjectBox = focus ?: bounds
+        // 连通区域决定候选裁切，整体显著性质心用于跨帧稳定性判断。
+        val subjectX = centerX
+        val subjectY = centerY
+
+        // ---------- 规则打分 ----------
         val thirdScore = thirdsScore(subjectX, subjectY)
         val levelScore = levelScore(tilt)
         val balanceScore = (100 - abs(balance) * 120f).coerceIn(0f, 100f).roundToInt()
@@ -266,6 +294,9 @@ object CompositionAnalyzer {
                 0.12f * subjectScore
             ).roundToInt().coerceIn(0, 100)
 
+        val framing = subjectBox?.let {
+            suggestFraming(sal, gw, gh, subjectX, subjectY, it, strongThreshold, strongMass, focus != null)
+        }
         return CompositionReport(
             score = total,
             tiltDegrees = tilt,
@@ -276,195 +307,155 @@ object CompositionAnalyzer {
             balanceDelta = balance,
             rules = rules,
             diagnosis = diagnose(rules, tilt, subjectX, subjectY, total),
-            suggestedCrop = suggestCrop(subjectX, subjectY, width, height),
+            suggestedCrop = framing?.let { CropRect(it.left, it.top, it.right, it.bottom) },
             width = width,
             height = height,
             horizonY = tiltResult.second,
-            framing = suggestFraming(sal, gw, gh, subjectX, subjectY, tilt, width, height, subjectBox),
+            framing = framing,
             subjectBox = subjectBox
         )
+    }
+
+    /** 在粗网格上找显著性密集的连通块，拒绝重复纹理、多个同样突出的目标和细长边。 */
+    private fun dominantRegion(sal: FloatArray, w: Int, h: Int): CropRect? {
+        val cols = (w / 8).coerceIn(6, 24)
+        val rows = (h / 8).coerceIn(6, 24)
+        val cells = FloatArray(cols * rows)
+        val count = IntArray(cells.size)
+        for (y in 0 until h) for (x in 0 until w) {
+            val index = y * rows / h * cols + x * cols / w
+            val v = sal[y * w + x]
+            cells[index] += v * v
+            count[index]++
+        }
+        for (i in cells.indices) cells[i] /= count[i].coerceAtLeast(1)
+        val mean = cells.average().toFloat()
+        val peak = cells.maxOrNull() ?: return null
+        if (peak < max(0.028f, mean * 1.85f)) return null
+        // 对边缘高频背景减权。未经加权的数据仍用于末尾的全局保留率校验。
+        for (i in cells.indices) {
+            val dx = (i % cols + 0.5f) / cols - 0.5f
+            val dy = (i / cols + 0.5f) / rows - 0.5f
+            cells[i] *= max(0.22f, 1f - 2.8f * (dx * dx + dy * dy))
+        }
+        val threshold = mean + 0.36f * ((cells.maxOrNull() ?: return null) - mean).coerceAtLeast(0.015f)
+        val queue = IntArray(cells.size)
+        var best: CropRect? = null
+        var largest = 0f
+        var total = 0f
+        for (i in cells.indices) {
+            if (cells[i] < threshold) continue
+            var head = 0
+            var tail = 1
+            queue[0] = i
+            var mass = cells[i] - mean
+            cells[i] = 0f
+            var x0 = cols
+            var x1 = 0
+            var y0 = rows
+            var y1 = 0
+            while (head < tail) {
+                val p = queue[head++]
+                val x = p % cols
+                val y = p / cols
+                x0 = min(x0, x)
+                x1 = max(x1, x)
+                y0 = min(y0, y)
+                y1 = max(y1, y)
+                for (yy in max(0, y - 1)..min(rows - 1, y + 1)) {
+                    for (xx in max(0, x - 1)..min(cols - 1, x + 1)) {
+                        val next = yy * cols + xx
+                        if (cells[next] < threshold) continue
+                        queue[tail++] = next
+                        mass += cells[next] - mean
+                        cells[next] = 0f
+                    }
+                }
+            }
+            total += mass
+            if (mass > largest && tail >= 3 && x1 > x0 && y1 > y0) {
+                largest = mass
+                best = CropRect(
+                    max(0f, (x0 - 0.45f) / cols), max(0f, (y0 - 0.45f) / rows),
+                    min(1f, (x1 + 1.45f) / cols), min(1f, (y1 + 1.45f) / rows)
+                )
+            }
+        }
+        return best?.takeIf { largest > total * 0.55f }
     }
 
     // ==================== 打分细则 ====================
 
     /**
-     * 搜索"最好的取景框"。
-     *
-     * 做法是穷举 + 打分，而不是让模型直接给框：
-     *   · 候选：5 档大小（100%…60%）× 9 个锚点（中心 + 三分点 + 主体附近）
-     *   · 打分：框内显著性质量（主体有没有进来）、主体在框内的三分贴合度、
-     *          框是否越界、框边缘是否切到强主体
-     *   · 只在比"整幅全收"高至少 4 分时才建议裁剪，否则别折腾用户
-     *
-     * 为什么不用模型给框：端上要 10fps 出结果，云端 2 秒才回一次；
-     * 模型更适合做"这画面该往哪个方向裁"的复核（见 coach 接口），
-     * 具体像素框交给这里的确定性搜索，两者互补。
+     * 积分图让每个候选的主体保留率只需要四次查表。直接搜索相机能使用的倍率，
+     * 对最终矩形检查留白和主体完整性，避免先打分后取整又把主体裁掉。
      */
     private fun suggestFraming(
-        sal: FloatArray,
-        gw: Int,
-        gh: Int,
-        subjectX: Float,
-        subjectY: Float,
-        tilt: Float,
-        width: Int,
-        height: Int,
-        subjectBox: CropRect? = null
+        sal: FloatArray, gw: Int, gh: Int, subjectX: Float, subjectY: Float,
+        box: CropRect, strongThreshold: Float, strongMass: Float, localized: Boolean
     ): FramingSuggestion? {
-        if (gw < 8 || gh < 8) return null
-        val frameAspect = width.toFloat() / height.coerceAtLeast(1)
+        // 整幅纹理、细长的单条边、贴着画面边缘的主体均不自动收紧。
+        if (max(box.width, box.height) > 0.78f || min(box.width, box.height) < 0.045f ||
+            minOf(box.left, box.top, 1f - box.right, 1f - box.bottom) < 0.018f) return null
 
-        // 强主体阈值 + 强主体总量：没有明确主体就不该给"裁哪儿"的建议
-        var salMeanAcc = 0f
-        var salMax = 0f
-        for (v in sal) {
-            salMeanAcc += v
-            if (v > salMax) salMax = v
-        }
-        val salMean = salMeanAcc / max(1, sal.size)
-        val strongThreshold = salMean + 0.6f * (salMax - salMean)
-        if (salMax <= salMean * 1.2f) return null
-
-        var bestScore = -1f
-        var best: FloatArray? = null
-        var bestZoom = 1f
-
-        val scales = floatArrayOf(1f, 0.9f, 0.8f, 0.7f, 0.6f)
-        val anchorsX = floatArrayOf(0.5f, 1f / 3f, 2f / 3f)
-        val anchorsY = floatArrayOf(0.5f, 1f / 3f, 2f / 3f)
-
-        for (scale in scales) {
-            val w = scale
-            // 归一化坐标里"同比例"就等于 w == h（帧和照片是同一比例）
-            val h = scale
-            val candidates = ArrayList<FloatArray>(12)
-            // 锚点：让主体落在框内的三分点/中心
-            for (ax in anchorsX) {
-                for (ay in anchorsY) {
-                    candidates += floatArrayOf(ax, ay)
-                }
-            }
-            // 主体附近
-            candidates += floatArrayOf(subjectX, subjectY)
-            candidates += floatArrayOf((subjectX + 0.5f) / 2f, (subjectY + 0.5f) / 2f)
-
-            for (c in candidates) {
-                var left = c[0] - w / 2f
-                var top = c[1] - h / 2f
-                left = left.coerceIn(0f, 1f - w)
-                top = top.coerceIn(0f, 1f - h)
-                val score = scoreFraming(
-                    sal, gw, gh, left, top, w, h, subjectX, subjectY, tilt, strongThreshold
-                ) + subjectBoxBonus(subjectBox, left, top, w)
-                if (score > bestScore) {
-                    bestScore = score
-                    best = floatArrayOf(left, top, w, h)
-                    bestZoom = (1f / w).coerceIn(1f, 3.2f)
-                }
-            }
-        }
-
-        val rect = best ?: return null
-        // 整幅全收的基线分：不裁剪就没必要建议
-        val baseline = scoreFraming(
-            sal, gw, gh, 0f, 0f, 1f, 1f, subjectX, subjectY, tilt, strongThreshold
-        ) + subjectBoxBonus(subjectBox, 0f, 0f, 1f)
-        val gain = (bestScore - baseline).toInt()
-        if (gain < 4 || rect[2] > 0.985f) return null
-
-        val reason = when {
-            bestZoom >= 2.2f -> "主体偏小，走近或放大到 ${"%.1f".format(bestZoom)}× 更有冲击力"
-            bestZoom >= 1.4f -> "收一点更干净，放大到 ${"%.1f".format(bestZoom)}×"
-            else -> "轻微裁切即可，主体位置更稳"
-        }
-        // 倍率取到 0.1，并且框宽跟着倍率走：
-        // 否则会出现"建议 1.4285715×"这种数字，框和实际画面也对不上
-        val snappedZoom = (kotlin.math.round(bestZoom * 10f) / 10f).coerceIn(1f, 3.2f)
-        val snappedSide = (1f / snappedZoom)
-        val cx = (rect[0] + rect[2] / 2f).coerceIn(snappedSide / 2f, 1f - snappedSide / 2f)
-        val cy = (rect[1] + rect[3] / 2f).coerceIn(snappedSide / 2f, 1f - snappedSide / 2f)
-        val left2 = cx - snappedSide / 2f
-        val top2 = cy - snappedSide / 2f
-
-        return FramingSuggestion(
-            left = left2,
-            top = top2,
-            right = left2 + snappedSide,
-            bottom = top2 + snappedSide,
-            zoom = snappedZoom,
-            gain = gain,
-            reason = reason
-        )
-    }
-
-    /**
-     * 主体完整性加分/扣分。
-     *
-     * 端上原来的打分只看"主体质心"，所以会出现"框把主体切了一半但分数还很高"。
-     * 现在用强显著像素的外接框来判断：
-     *   · 主体框完整落在候选框内 → +12（该框值得推荐）
-     *   · 主体框被切掉一部分 → -18（宁可别裁）
-     */
-    private fun subjectBoxBonus(box: CropRect?, left: Float, top: Float, side: Float): Float {
-        if (box == null) return 0f
-        val right = left + side
-        val bottom = top + side
-        val inside = box.left >= left - 0.005f && box.top >= top - 0.005f &&
-            box.right <= right + 0.005f && box.bottom <= bottom + 0.005f
-        if (inside) return 12f
-        // 交叠比例：切得越多扣得越狠
-        val interW = (minOf(right, box.right) - maxOf(left, box.left)).coerceAtLeast(0f)
-        val interH = (minOf(bottom, box.bottom) - maxOf(top, box.top)).coerceAtLeast(0f)
-        val inter = interW * interH
-        val boxArea = (box.right - box.left) * (box.bottom - box.top)
-        if (boxArea <= 1e-5f) return 0f
-        val kept = (inter / boxArea).coerceIn(0f, 1f)
-        return if (kept >= 0.98f) 12f else -18f * (1f - kept)
-    }
-
-    /** 给一个候选框打分：0..100，越高越"值得框" */
-    private fun scoreFraming(
-        sal: FloatArray,
-        gw: Int,
-        gh: Int,
-        left: Float,
-        top: Float,
-        w: Float,
-        h: Float,
-        subjectX: Float,
-        subjectY: Float,
-        tilt: Float,
-        strongThreshold: Float
-    ): Float {
-        var inside = 0f
-        var total = 0f
+        val stride = gw + 1
+        val integral = FloatArray(stride * (gh + 1))
         for (y in 0 until gh) {
-            val ny = (y + 0.5f) / gh
+            var row = 0f
             for (x in 0 until gw) {
-                val v = sal[y * gw + x]
-                // 只算强主体：地平线那种细长边裁掉不可惜，不该阻止建议
-                if (v < strongThreshold) continue
-                total += v
-                val nx = (x + 0.5f) / gw
-                if (nx in left..(left + w) && ny in top..(top + h)) inside += v
+                val mass = sal[y * gw + x]
+                if (mass >= strongThreshold) row += mass
+                integral[(y + 1) * stride + x + 1] = integral[y * stride + x + 1] + row
             }
         }
-        if (total <= 0f) return 0f
-        val keep = inside / total                     // 主体有没有被框进来
-        // 关键项：主体在框内的"浓度"。全幅全收浓度恒为 1，
-        // 收紧取景会把浓度顶到 2 以上，这样"裁得准"才真的能赢过"什么都不裁"。
-        val density = (keep / (w * h)).coerceIn(0f, 2f)
-        // 主体在框内的相对位置：越接近三分点越好
-        val relX = (subjectX - left) / w
-        val relY = (subjectY - top) / h
-        val thirdsX = minOf(abs(relX - 1f / 3f), abs(relX - 2f / 3f))
-        val thirdsY = minOf(abs(relY - 1f / 3f), abs(relY - 2f / 3f))
-        val thirds = (1f - (thirdsX + thirdsY) / 0.6f).coerceIn(0f, 1f)
-
-        val horizonInside = if (tilt == 0f) 0.5f else 1f
-        val sizeBonus = if (w in 0.62f..0.94f) 1f else 0.7f
-
-        return (density * 45f + thirds * 25f + horizonInside * 10f + sizeBonus * 10f + keep * 10f)
+        fun retained(l: Float, t: Float, side: Float): Float {
+            val x0 = (l * gw).roundToInt()
+            val x1 = ((l + side) * gw).roundToInt()
+            val y0 = (t * gh).roundToInt() * stride
+            val y1 = ((t + side) * gh).roundToInt() * stride
+            return (integral[y1 + x1] - integral[y1 + x0] - integral[y0 + x1] + integral[y0 + x0]) / strongMass
+        }
+        val sx = (box.left + box.right) * 0.4f + subjectX * 0.2f
+        val sy = (box.top + box.bottom) * 0.4f + subjectY * 0.2f
+        val size = max(box.width, box.height)
+        fun score(l: Float, t: Float, side: Float, kept: Float): Float {
+            val x = (sx - l) / side
+            val y = (sy - t) / side
+            val thirds = hypot(min(abs(x - 1f / 3), abs(x - 2f / 3)), min(abs(y - 1f / 3), abs(y - 2f / 3)))
+            val composition = min(thirds, hypot(x - 0.5f, y - 0.5f))
+            val move = hypot(l + side / 2 - 0.5f, t + side / 2 - 0.5f)
+            val densityGain = if (localized) 26f * (kept - side * side) else 0f
+            return 100f + densityGain - 85f * composition - 42f * abs(size / side - 0.58f) -
+                18f * move - 10f * (1f - side) + 28f * (1f - side) * (1f - size / 0.5f).coerceIn(0f, 1f)
+        }
+        val baseline = score(0f, 0f, 1f, 1f)
+        var best = baseline + 4f
+        var result: FramingSuggestion? = null
+        for (zoom in floatArrayOf(1.1f, 1.2f, 1.3f, 1.4f, 1.5f, 1.6f, 1.7f)) {
+            // 复杂背景下只建议轻度收紧，同时保留大部分全局显著性。
+            if (localized && zoom > 1.3f) break
+            val side = 1f / zoom
+            val requiredMass = if (localized) max(0.68f, side * side + 0.035f) else 0.965f
+            val pad = side * 0.045f
+            val xs = floatArrayOf((1f - side) / 2, sx - side / 2, sx - side / 3, sx - side * 2 / 3)
+            val ys = floatArrayOf((1f - side) / 2, sy - side / 2, sy - side / 3, sy - side * 2 / 3)
+            for (x in xs) for (y in ys) {
+                val l = x.coerceIn(0f, 1f - side)
+                val t = y.coerceIn(0f, 1f - side)
+                if (box.left < l + pad || box.top < t + pad ||
+                    box.right > l + side - pad || box.bottom > t + side - pad) continue
+                val kept = retained(l, t, side)
+                if (kept < requiredMass) continue
+                val value = score(l, t, side, kept)
+                if (value <= best) continue
+                best = value
+                result = FramingSuggestion(
+                    l, t, l + side, t + side, zoom, (value - baseline).roundToInt(),
+                    if (size < 0.25f) "主体偏小，适当拉近" else "收紧画面，保留主体周围的空间"
+                )
+            }
+        }
+        return result
     }
 
     /** 主体离最近的"三分交叉点"有多近；同时给"居中对称"留了活路 */
@@ -560,40 +551,6 @@ object CompositionAnalyzer {
     }
 
     /**
-     * 建议裁剪：保持原图比例，把主体推到最近的三分点上。
-     * 只有在"移动幅度小于画面 18%"时才给建议，否则宁可不裁。
-     */
-    private fun suggestCrop(x: Float, y: Float, width: Int, height: Int): CropRect? {
-        val aspect = width.toFloat() / height.toFloat()
-        val cropW = 1f
-        val cropH = 1f
-        val targetX = if (x < 0.5f) 1f / 3f else 2f / 3f
-        val targetY = if (y < 0.5f) 1f / 3f else 2f / 3f
-        val dx = (x - targetX).coerceIn(-0.18f, 0.18f)
-        val dy = (y - targetY).coerceIn(-0.18f, 0.18f)
-        if (abs(dx) < 0.03f && abs(dy) < 0.03f) return null
-        var left = (dx * cropW).coerceIn(0f, 1f - cropW)
-        var top = (dy * cropH).coerceIn(0f, 1f - cropH)
-        left = left.coerceIn(0f, 1f - cropW)
-        top = top.coerceIn(0f, 1f - cropH)
-        val rect = CropRect(left, top, left + cropW, top + cropH)
-        // 比例不变时裁剪并不能移动主体，这里改成"收窄另一侧"：
-        // 保持原比例，裁掉主体对侧的一条，让主体更靠近三分线
-        if (aspect > 0) {
-            val shrink = min(abs(dx), 0.16f) * 2f
-            if (shrink > 0.02f) {
-                val r = if (dx > 0) {
-                    CropRect(0f, 0f, 1f - shrink, 1f)
-                } else {
-                    CropRect(shrink, 0f, 1f, 1f)
-                }
-                return r
-            }
-        }
-        return rect.takeIf { it.isValid }
-    }
-
-    /**
      * 倾角检测：直线累加（Radon 思路）。
      *
      * 为什么不用"逐像素梯度方向直方图"：
@@ -607,7 +564,7 @@ object CompositionAnalyzer {
      *
      * 返回单位：度。正值表示"右边偏低"（顺着 x 增大 y 也增大）。
      */
-    private fun detectTilt(gmag: FloatArray, gw: Int, gh: Int): Pair<Float, Float> {
+    private fun detectTilt(gmag: FloatArray, gw: Int, gh: Int): Triple<Float, Float, Boolean> {
         // 只拿强边参与累加：数量可控，且不容易被纹理带偏
         var mean = 0f
         for (v in gmag) mean += v
@@ -618,22 +575,24 @@ object CompositionAnalyzer {
             variance += d * d
         }
         val std = sqrt(variance / max(1, gmag.size))
-        val threshold = max(0.06f, mean + std * 0.9f)
+        val threshold = max(0.11f, mean + std * 1.2f)
 
-        val xs = ArrayList<Int>(4096)
-        val ys = ArrayList<Int>(4096)
-        val ms = ArrayList<Float>(4096)
+        val xs = IntArray(gmag.size)
+        val ys = IntArray(gmag.size)
+        val ms = FloatArray(gmag.size)
+        var count = 0
         for (y in 1 until gh - 1) {
             for (x in 1 until gw - 1) {
                 val m = gmag[y * gw + x]
                 if (m >= threshold) {
-                    xs += x
-                    ys += y
-                    ms += m
+                    xs[count] = x
+                    ys[count] = y
+                    ms[count++] = m
                 }
             }
         }
-        if (xs.size < 24) return 0f to 0.5f
+        val absent = Triple(0f, 0.5f, false)
+        if (count < 24) return absent
 
         val maxAngle = 12f
         val binWidth = 0.5f
@@ -651,8 +610,8 @@ object CompositionAnalyzer {
             val angle = -maxAngle + step * binWidth
             val slope = kotlin.math.tan(Math.toRadians(angle.toDouble())).toFloat()
             val buckets = FloatArray(bucketCount)
-            for (i in xs.indices) {
-                val idx = (ys[i] - xs[i] * slope + offset).roundToInt()
+            for (i in 0 until count) {
+                val idx = (ys[i] - (xs[i] - gw / 2f) * slope + offset).roundToInt()
                 if (idx in 0 until bucketCount) buckets[idx] += ms[i]
             }
             // 峰值 + 均值：峰值体现"直线有多直"，均值体现"整体是否都倾向这个角度"
@@ -677,10 +636,12 @@ object CompositionAnalyzer {
         }
 
         // 峰值不突出说明画面里没有可信的直线（纯纹理、星空、水面）
-        if (bestPeak <= 0f || bestPeak < secondPeakAvg * 2.2f) return 0f to 0.5f
+        if (bestPeak <= 0f || bestPeak < secondPeakAvg * 2.2f || abs(bestAngle) >= maxAngle) return absent
 
         // 抛物线插值到 0.1°
         val index = ((bestAngle + maxAngle) / binWidth).roundToInt().coerceIn(1, steps - 2)
+        // 两个相隔较远的角度几乎同样可信时，不显示容易来回跳的地平线。
+        if (peaks.indices.any { abs(it - index) >= 5 && peaks[it] >= bestPeak * 0.9f }) return absent
         val left = peaks[index - 1]
         val mid = peaks[index]
         val right = peaks[index + 1]
@@ -688,11 +649,15 @@ object CompositionAnalyzer {
         val delta = if (abs(denom) < 1e-6f) 0f else 0.5f * (left - right) / denom
         val refined = bestAngle + delta.coerceIn(-0.5f, 0.5f) * binWidth
 
-        // 地平线中心处的 y：线方程 y = offset + x·slope，在 x = 中心 处取值
+        // 局部轮廓也会产生尖峰，只有横跨至少半幅画面的线才显示水平提示。
         val slope = kotlin.math.tan(Math.toRadians(refined.toDouble())).toFloat()
-        val yAtCenter = bestOffset + (gw / 2f) * slope
-        val horizonY = (yAtCenter / gh).coerceIn(0.02f, 0.98f)
-        return (if (abs(refined) < 0.2f) 0f else refined) to horizonY
+        val supported = BooleanArray(gw)
+        for (i in 0 until count) {
+            if (abs(ys[i] - bestOffset - (xs[i] - gw / 2f) * slope) <= 1.5f) supported[xs[i]] = true
+        }
+        if (supported.count { it } < gw * 0.55f) return absent
+        val horizonY = (bestOffset / gh).coerceIn(0.02f, 0.98f)
+        return Triple(if (abs(refined) < 0.2f) 0f else refined, horizonY, true)
     }
 
     private fun emptyReport(width: Int, height: Int) = CompositionReport(
@@ -707,7 +672,8 @@ object CompositionAnalyzer {
         diagnosis = "无法分析这张图",
         suggestedCrop = null,
         width = width,
-        height = height
+        height = height,
+        hasDetail = false
     )
 }
 

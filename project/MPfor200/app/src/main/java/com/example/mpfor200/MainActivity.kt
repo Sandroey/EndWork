@@ -44,6 +44,9 @@ class MainActivity : ComponentActivity() {
         }
 
         UserManager.init(this)
+        com.example.mpfor200.server.ApiClient.offlineCheck = {
+            com.example.mpfor200.tools.PerfTelemetry.simulateOffline
+        }
         // 临时诊断：把相机真实能力打到 logcat（adb logcat -s CamCap）
         com.example.mpfor200.tools.CameraHardware.logAll(this)
 

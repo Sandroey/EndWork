@@ -53,6 +53,8 @@ import com.example.mpfor200.ui.components.EmptyState
 import com.example.mpfor200.ui.components.ErrorState
 import com.example.mpfor200.ui.components.FeedSkeleton
 import com.example.mpfor200.ui.components.TopBarTextButton
+import com.example.mpfor200.ui.glass.AmbientStyle
+import com.example.mpfor200.ui.glass.DynamicAmbientBackground
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.LineHeight
@@ -148,11 +150,12 @@ fun UserProfileScreen(
 
     LaunchedEffect(userId) { load() }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(AppColor.background)
-    ) {
+    Box(Modifier.fillMaxSize()) {
+        DynamicAmbientBackground(
+            style = AmbientStyle.Page,
+            modifier = Modifier.fillMaxSize()
+        )
+        Column(Modifier.fillMaxSize()) {
         AppTopBar(
             title = overview?.user?.username ?: initialName.ifBlank { "主页" },
             subtitle = overview?.user?.account_id.orEmpty(),
@@ -246,6 +249,7 @@ fun UserProfileScreen(
                     }
                 }
             }
+        }
         }
     }
 }

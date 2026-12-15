@@ -14,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
@@ -50,6 +51,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -67,11 +69,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.mpfor200.tools.SettingsManager
+import com.example.mpfor200.ui.glass.AmbientStyle
+import com.example.mpfor200.ui.glass.DynamicAmbientBackground
 import com.example.mpfor200.ui.glass.LiquidGlassSelectPopup
 import com.example.mpfor200.ui.glass.LiquidGlassSelectTrigger
 import com.example.mpfor200.ui.glass.LiquidGlassSwitch
 import com.example.mpfor200.ui.glass.LiquidSelectOption
 import com.example.mpfor200.ui.glass.LiquidSlideConfirmDialog
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import com.example.mpfor200.ui.theme.ThemeRuntime
@@ -161,21 +166,27 @@ private fun SettingsContent(onBack: () -> Unit) {
     Box(
         Modifier
             .fillMaxSize()
-            .background(SBg)
             .onGloballyPositioned { rootCoords = it }
     ) {
-        AnimatedVisibility(visible = loaded, enter = fadeIn(), exit = fadeOut()) {
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .layerBackdrop(settingsBackdrop)
-                    .background(SBg)
-                    .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 32.dp)
-            ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .layerBackdrop(settingsBackdrop)
+        ) {
+            DynamicAmbientBackground(
+                style = AmbientStyle.Page,
+                modifier = Modifier.fillMaxSize()
+            )
+            AnimatedVisibility(visible = loaded, enter = fadeIn(), exit = fadeOut()) {
+                Column(
+                    Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp)
+                        .padding(bottom = 32.dp)
+                ) {
                 // 顶部栏
                 Spacer(Modifier.height(8.dp))
                 Row(
@@ -183,7 +194,10 @@ private fun SettingsContent(onBack: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     IconButton(
-                        onClick = onBack,
+                        onClick = {
+                            AppHaptics.lightTap(view)
+                            onBack()
+                        },
                         modifier = Modifier.size(40.dp)
                     ) {
                         Icon(
@@ -228,7 +242,7 @@ private fun SettingsContent(onBack: () -> Unit) {
                             snapJolt = themeSnapJolt,
                             morphActive = themeMorphActive,
                             onClick = {
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                AppHaptics.lightTap(view)
                                 showThemePicker = !showThemePicker
                             },
                             onPositioned = { coords ->
@@ -292,11 +306,16 @@ private fun SettingsContent(onBack: () -> Unit) {
                     Divider()
                     ActionRow(
                         title = "关于",
-                        subtitle = "版本 $versionName · 毕业设计"
+                        subtitle = if (com.example.mpfor200.tools.PerfTelemetry.simulateOffline) {
+                            "版本 $versionName · 离线降级模拟已开启"
+                        } else {
+                            "版本 $versionName · 毕业设计"
+                        }
                     ) {
                         showAboutDialog = true
                     }
                 }
+            }
             }
         }
 
@@ -336,8 +355,21 @@ private fun SettingsContent(onBack: () -> Unit) {
             )
         }
 
+        var showDiagnosticsDialog by remember { mutableStateOf(false) }
+
         if (showAboutDialog) {
-            AboutDialog(versionName = versionName, onDismiss = { showAboutDialog = false })
+            AboutDialog(
+                versionName = versionName,
+                onDismiss = { showAboutDialog = false },
+                onOpenDiagnostics = {
+                    showAboutDialog = false
+                    showDiagnosticsDialog = true
+                }
+            )
+        }
+
+        if (showDiagnosticsDialog) {
+            DiagnosticsDialog(onDismiss = { showDiagnosticsDialog = false })
         }
     }
 }
@@ -364,12 +396,13 @@ private fun SectionTitle(title: String, icon: ImageVector) {
 
 @Composable
 private fun SectionCard(content: @Composable ColumnScope.() -> Unit) {
+    val cardBg = SSurface.copy(alpha = if (AppColor.isDark) 0.70f else 0.76f)
     Column(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(16.dp))
-            .background(SSurface)
-            .border(0.5.dp, SBorder, RoundedCornerShape(16.dp))
+            .background(cardBg)
+            .border(0.6.dp, SBorder, RoundedCornerShape(16.dp))
     ) {
         content()
     }
@@ -403,10 +436,14 @@ private fun ToggleRow(
 
 @Composable
 private fun ActionRow(title: String, subtitle: String, onClick: () -> Unit) {
+    val view = LocalView.current
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(remember { MutableInteractionSource() }, null) { onClick() }
+            .clickable(remember { MutableInteractionSource() }, null) {
+                AppHaptics.tap(view)
+                onClick()
+            }
             .padding(horizontal = 18.dp, vertical = 15.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -431,16 +468,46 @@ private fun Divider() {
 }
 
 @Composable
-private fun AboutDialog(versionName: String, onDismiss: () -> Unit) {
+private fun AboutDialog(
+    versionName: String,
+    onDismiss: () -> Unit,
+    onOpenDiagnostics: () -> Unit
+) {
+    val ctx = LocalContext.current
+    val view = LocalView.current
+    var tapCount by remember { mutableIntStateOf(0) }
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = AppColor.backgroundElevated,
         title = { Text("关于", color = SWhite, fontSize = 17.sp) },
         text = {
             Column {
-                Text("留白 NEGATIVE SPACE", fontSize = 20.sp, color = SWhite, fontWeight = FontWeight.Medium)
-                Spacer(Modifier.height(6.dp))
-                Text("版本 $versionName", fontSize = 13.sp, color = SMuted)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) {
+                            tapCount++
+                            if (tapCount >= 5) {
+                                tapCount = 0
+                                AppHaptics.confirm(view)
+                                onOpenDiagnostics()
+                            } else if (tapCount >= 3) {
+                                AppHaptics.lightTap(view)
+                                Toast.makeText(
+                                    ctx,
+                                    "再点击 ${5 - tapCount} 次打开实验评测诊断面板",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                ) {
+                    Text("留白 NEGATIVE SPACE", fontSize = 20.sp, color = SWhite, fontWeight = FontWeight.Medium)
+                    Spacer(Modifier.height(6.dp))
+                    Text("版本 $versionName", fontSize = 13.sp, color = SMuted)
+                }
                 Spacer(Modifier.height(16.dp))
                 Text(
                     "基于数字图像智能处理与智能Agent的移动端应用设计与实现",
@@ -459,6 +526,151 @@ private fun AboutDialog(versionName: String, onDismiss: () -> Unit) {
         },
         confirmButton = {
             TextButton(onClick = onDismiss) { Text("确定", color = SAccent) }
+        }
+    )
+}
+
+@Composable
+private fun DiagnosticsDialog(onDismiss: () -> Unit) {
+    val view = LocalView.current
+    var refreshTick by remember { mutableIntStateOf(0) }
+    val editorStats = remember(refreshTick) { com.example.mpfor200.tools.PerfTelemetry.editorStats() }
+    val agentTrace = remember(refreshTick) { com.example.mpfor200.tools.PerfTelemetry.lastAgentRun() }
+    val offline = com.example.mpfor200.tools.PerfTelemetry.simulateOffline
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = AppColor.backgroundElevated,
+        title = {
+            Text(
+                "实验评测与离线降级诊断",
+                color = SWhite,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // 1. 离线降级模拟开关
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("模拟断网 / 离线降级", color = SWhite, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        Text(
+                            if (offline) "已拦截所有云端请求，当前走端侧规则兜底" else "关闭状态，正常请求云端模型与后端",
+                            color = if (offline) SAccent else SMuted,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    LiquidGlassSwitch(
+                        checked = offline,
+                        onCheckedChange = { enabled ->
+                            com.example.mpfor200.tools.PerfTelemetry.simulateOffline = enabled
+                            AppHaptics.detent(view)
+                        }
+                    )
+                }
+
+                Divider()
+
+                // 2. 编辑器实时渲染耗时
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        "编辑器预览耗时（近 ${editorStats.count} 帧）",
+                        color = SWhite,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (editorStats.count > 0) {
+                        Text(
+                            "清空",
+                            color = SAccent,
+                            fontSize = 12.sp,
+                            modifier = Modifier.clickable {
+                                com.example.mpfor200.tools.PerfTelemetry.clearEditorStats()
+                                refreshTick++
+                            }
+                        )
+                    }
+                }
+                if (editorStats.count == 0) {
+                    Text(
+                        "暂无采样：在「专业精修」中拖动任意参数滑杆即可记录实测帧延迟。",
+                        color = SMuted,
+                        fontSize = 12.sp
+                    )
+                } else {
+                    Text(
+                        text = String.format(
+                            Locale.US,
+                            "最近 %.1f ms · 均值 %.1f ms\np50 %.1f ms · p95 %.1f ms · p99 %.1f ms",
+                            editorStats.lastMs,
+                            editorStats.avgMs,
+                            editorStats.p50Ms,
+                            editorStats.p95Ms,
+                            editorStats.p99Ms
+                        ),
+                        color = SLight,
+                        fontSize = 12.5.sp,
+                        lineHeight = 19.sp
+                    )
+                }
+
+                Divider()
+
+                // 3. 最近一次 Agent 轨迹
+                Text(
+                    "最近一次 Agent 流水线轨迹",
+                    color = SWhite,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                if (agentTrace == null) {
+                    Text(
+                        "本次启动尚未运行端侧 Agent 流水线（可在相机开启「AI」拍照触发）。",
+                        color = SMuted,
+                        fontSize = 12.sp
+                    )
+                } else {
+                    Text(
+                        text = "规划器：${agentTrace.plannerSource} · 总耗时 ${agentTrace.totalMs} ms · " +
+                            "质量分 ${agentTrace.qualityBefore} → ${agentTrace.qualityAfter}" +
+                            if (agentTrace.reflected) " · 已触发反思自修正" else "",
+                        color = SAccent,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp
+                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        agentTrace.steps.forEach { step ->
+                            Row(Modifier.fillMaxWidth()) {
+                                Text(
+                                    text = "${step.title} (${step.status})",
+                                    color = SLight,
+                                    fontSize = 11.5.sp,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Text(
+                                    text = "${step.durationMs} ms",
+                                    color = SMuted,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) { Text("关闭", color = SAccent) }
         }
     )
 }

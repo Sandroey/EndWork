@@ -225,6 +225,54 @@ object ImageIo {
         return file
     }
 
+    /**
+     * 将原图完整摄影 EXIF 元数据（机身/镜头/光圈/快门/ISO/焦距/EV/GPS/拍摄时间）
+     * 无损回写到导出后的 JPEG 文件，同时将 Orientation 置为 NORMAL（像素已旋正）。
+     */
+    fun copyExifMetadata(ctx: Context, sourceUri: Uri, destFile: File) {
+        runCatching {
+            val srcValues = ctx.contentResolver.openInputStream(sourceUri)?.use { stream ->
+                val src = ExifInterface(stream)
+                EXIF_PRESERVE_TAGS.mapNotNull { tag ->
+                    src.getAttribute(tag)?.takeIf { it.isNotBlank() }?.let { tag to it }
+                }
+            } ?: return
+            if (srcValues.isEmpty()) return
+            val dst = ExifInterface(destFile.absolutePath)
+            srcValues.forEach { (tag, value) -> dst.setAttribute(tag, value) }
+            dst.setAttribute(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL.toString()
+            )
+            dst.saveAttributes()
+        }.onFailure { e ->
+            Log.w(TAG, "回写 EXIF 跳过: ${e.message}")
+        }
+    }
+
+    private val EXIF_PRESERVE_TAGS = listOf(
+        ExifInterface.TAG_MAKE,
+        ExifInterface.TAG_MODEL,
+        "LensModel",
+        ExifInterface.TAG_F_NUMBER,
+        ExifInterface.TAG_EXPOSURE_TIME,
+        "PhotographicSensitivity",
+        "ISOSpeed",
+        ExifInterface.TAG_FOCAL_LENGTH,
+        "FocalLengthIn35mmFilm",
+        ExifInterface.TAG_EXPOSURE_BIAS_VALUE,
+        ExifInterface.TAG_DATETIME_ORIGINAL,
+        ExifInterface.TAG_DATETIME,
+        ExifInterface.TAG_WHITE_BALANCE,
+        ExifInterface.TAG_FLASH,
+        ExifInterface.TAG_GPS_LATITUDE,
+        ExifInterface.TAG_GPS_LATITUDE_REF,
+        ExifInterface.TAG_GPS_LONGITUDE,
+        ExifInterface.TAG_GPS_LONGITUDE_REF,
+        ExifInterface.TAG_GPS_ALTITUDE,
+        ExifInterface.TAG_GPS_ALTITUDE_REF
+    )
+
     /** 从 URI 读取字节（上传用） */
     fun readBytes(ctx: Context, uri: Uri, limitBytes: Int = 25 * 1024 * 1024): ByteArray? {
         return try {

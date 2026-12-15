@@ -119,6 +119,8 @@ class PhotoEditorActivity : ComponentActivity() {
                                                 scaled.compress(Bitmap.CompressFormat.JPEG, 92, os)
                                             }
                                             scaled.recycle()
+                                            // 回写原图 EXIF（镜头/EV/光圈/快门/ISO/GPS），避免二次编辑丢失拍摄参数
+                                            ImageIo.copyExifMetadata(this@PhotoEditorActivity, uri, file)
                                             file
                                         }
                                     }

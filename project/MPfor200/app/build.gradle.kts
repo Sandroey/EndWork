@@ -18,8 +18,8 @@ android {
         applicationId = (project.findProperty("appId") as String?) ?: "com.example.mpfor200"
         minSdk = 28
         targetSdk = 36
-        versionCode = 8
-        versionName = "1.7.0"
+        versionCode = 9
+        versionName = "1.8.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // 后端地址不再硬编码在 ApiService.kt 里。
@@ -103,9 +103,7 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation(project(":core"))
 
-    // ========== 高德 V10 三合一（地图 + 定位 + 搜索）==========
-    // TODO(锁版本): 目前用 latest.integration，每次构建可能拉到不同版本，
-    //               换机器/换网络可能编译失败。答辩前请确认一个固定版本号后替换，
-    //               例如 10.0.7（以 https://lbs.amap.com/ 上实际可用版本为准）。
-    implementation("com.amap.api:3dmap-location-search:latest.integration")
+    // ========== 高德 V10/V11 三合一（地图 + 定位 + 搜索）==========
+    // 已锁定精确版本号，确保跨环境构建可复现且不触发 Gradle 配置缓存过期。
+    implementation("com.amap.api:3dmap-location-search:11.3.100_loc11.3.101_sea9.8.1")
 }

@@ -127,6 +127,7 @@ import com.example.mpfor200.ui.components.formatCount
 import com.example.mpfor200.ui.glass.LiquidButtonVariant
 import com.example.mpfor200.ui.glass.LiquidGlassButton
 import com.example.mpfor200.ui.glass.LiquidGlassMenuPopup
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.glass.LiquidMenuAction
 import com.example.mpfor200.ui.glass.LiquidRollingNumber
 import com.example.mpfor200.screens.postdetail.avatarColorOf
@@ -379,7 +380,7 @@ private fun FeedPhotoViewer(
         dragOffset = 0f
         if (pagerState.currentPage != lastHapticPage) {
             lastHapticPage = pagerState.currentPage
-            view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+            AppHaptics.microTick(view, intensity = 0.30f)
         }
     }
 
@@ -724,7 +725,7 @@ private fun FeedPhotoViewer(
                         description = "更多操作",
                         busy = saving,
                         onClick = {
-                            view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                            AppHaptics.lightTap(view)
                             showMoreMenu = !showMoreMenu
                         }
                     )
@@ -742,7 +743,7 @@ private fun FeedPhotoViewer(
             triggerIconSize = 20.dp,
             triggerIconTint = Color.White,
             onToggleTrigger = {
-                view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+                AppHaptics.lightTap(view)
                 showMoreMenu = !showMoreMenu
             },
             onDismiss = { showMoreMenu = false },

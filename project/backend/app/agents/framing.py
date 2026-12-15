@@ -1,7 +1,6 @@
 """取景 agent：看图给出"更好的取景框"。
 
-这是整条链路里唯一需要**像素**的 agent。输入是客户端压好的 480px 预览图
-（约 30–45KB），输出归一化方形框 + 倍率 + 一句理由。
+这是整条链路里唯一需要**像素**的 agent。输入是客户端压好的锁定帧预览图，输出归一化方形框 + 倍率 + 一句理由。
 
 为什么不让它直接给"像素坐标"：模型对绝对像素不敏感，
 归一化 + 方形约束能把输出空间压到 3 个数，校验也简单（见 base.normalize_crop）。
@@ -32,12 +31,14 @@ SYSTEM_CLOUD = (
     "5) score 是你对当前画面构图的评分（0~100）。"
 )
 
-# 端上主导（旧模式）：允许带上端上估计，云端只做复核
+# 端上主导：优先保护主体完整，允许模型建议保持原视野。
 SYSTEM_BALANCED = (
     "你是手机摄影取景指导。会给你一张预览图和端上粗测的构图特征，"
-    "请复核并给出一个更好的取景框。只输出 JSON："
+    "请复核取景，保留完整主体和必要留白。只输出 JSON："
     '{"crop":[left,top,width,height],"zoom":数字,"score":0-100,"reason":"不超过20字"}'
-    "约束：crop 用归一化坐标（0~1），按中心与较长边等比例裁切，zoom = 1/较长边（1.0~2.5）。"
+    "crop 是画面内的归一化坐标（0~1），按中心与较长边等比例裁切，zoom = 1/较长边（1.0~2.5）。"
+    "没有明显改进、主体不明确或裁切会切到重要内容时，返回 [0,0,1,1]。"
+    "reason 只解释画面，不给出移动方向或具体倍率，由相机根据实时位置引导。"
 )
 
 
@@ -48,7 +49,7 @@ def _strip(text: str) -> str:
 def run(
     image_b64: str,
     features: dict[str, Any] | None = None,
-    timeout: float = 8.0,
+    timeout: float = 2.8,
     use_hints: bool = True,
     subject_hint: list[float] | None = None,
 ) -> AgentOutcome:
@@ -66,17 +67,19 @@ def run(
                 "score": features.get("score"),
             }
             system = SYSTEM_BALANCED
+            if features.get("scene") == "人像":
+                system += "人像构图需保留所有人的头部与头顶留白，合照保持原取景。不要推测关节角度。"
             text = "端上粗测：" + json.dumps(hint, ensure_ascii=False) + "\n请复核并给出取景框。"
         else:
             system = SYSTEM_CLOUD
             text = "请判断这张画面的最佳取景，并给出保留区域、放大倍率与理由。"
 
-        # 用户点选了主体：这是"用户意图"，优先级高于模型的审美判断
+        # 主体参考点可能来自手选或本地人脸检测，不根据显著性推测肢体动作。
         if subject_hint and len(subject_hint) >= 2:
             try:
                 sx, sy = float(subject_hint[0]), float(subject_hint[1])
                 text += (
-                    f"\n注意：用户在画面上点选了主体，归一化坐标约 ({sx:.2f}, {sy:.2f})。"
+                    f"\n注意：主体参考点的归一化坐标约 ({sx:.2f}, {sy:.2f})。"
                     "请把这个主体作为构图核心：它必须完整保留，并放在三分点或中心附近。"
                 )
             except (TypeError, ValueError):
@@ -93,12 +96,14 @@ def run(
             },
         ]
         try:
-            raw = llm.chat_json(messages, max_tokens=260, temperature=0.1, timeout=timeout)
+            raw = llm.chat_json(
+                messages, model=llm.LLM_VISION_MODEL, max_tokens=260, temperature=0.0, timeout=timeout
+            )
             obj = json.loads(_strip(raw))
         except Exception as exc:  # noqa: BLE001 —— 模型问题一律降级
             return AgentOutcome("framing", False, provider="remote", note=f"调用失败: {exc}", latency_ms=sw.elapsed_ms)
 
-        crop = normalize_crop(obj.get("crop"))
+        crop = normalize_crop(obj.get("crop")) if isinstance(obj, dict) else None
         if crop is None:
             return AgentOutcome("framing", False, provider="remote", note="crop 不合法", latency_ms=sw.elapsed_ms)
 
@@ -106,7 +111,7 @@ def run(
         zoom = round(1.0 / side, 1)
         try:
             score = int(round(float(obj.get("score", 0))))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             score = 0
         reason = str(obj.get("reason") or "").strip()[:40]
 

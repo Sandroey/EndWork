@@ -53,6 +53,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
@@ -60,6 +61,9 @@ import androidx.compose.ui.unit.sp
 import com.example.mpfor200.server.AiChatRequest
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.tools.UserManager
+import com.example.mpfor200.ui.glass.AmbientStyle
+import com.example.mpfor200.ui.glass.DynamicAmbientBackground
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.Radius
@@ -103,6 +107,7 @@ fun AiAssistantPanel(
 
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
+    val view = LocalView.current
     val listState = rememberLazyListState()
 
     var input by remember { mutableStateOf("") }
@@ -186,23 +191,12 @@ fun AiAssistantPanel(
                 ) + fadeOut(animationSpec = tween(160)),
                 modifier = Modifier.align(Alignment.TopCenter)
             ) {
-                Column(
+                Box(
                     Modifier
                         .fillMaxWidth()
-                        // 占屏 88%：键盘弹出时消息区自己收缩，不会顶出屏幕
+                        // 占屏 94%：键盘弹出时消息区自己收缩，不会顶出屏幕
                         .fillMaxHeight(0.94f)
                         .clip(RoundedCornerShape(bottomStart = Radius.hero, bottomEnd = Radius.hero))
-                        .background(
-                            Brush.verticalGradient(
-                                listOf(
-                                    AppColor.backgroundElevated.copy(alpha = 0.97f),
-                                    AppColor.background.copy(alpha = 0.99f)
-                                )
-                            )
-                        )
-                        // 先吃掉状态栏，再让键盘顶起输入区
-                        .statusBarsPadding()
-                        .imePadding()
                         // 让面板整体参与命中测试，挡住下面的遮罩（点空白面板不该关闭）。
                         // 注意不能用 clickable —— 它会消费掉点击，导致面板里的按钮全失效。
                         .pointerInput(Unit) {
@@ -212,9 +206,22 @@ fun AiAssistantPanel(
                                 }
                             }
                         }
-                        .padding(horizontal = Space.l)
-                        .padding(top = Space.s, bottom = Space.m)
                 ) {
+                    DynamicAmbientBackground(
+                        style = AmbientStyle.AiHero,
+                        energetic = sending,
+                        baseColor = AppColor.backgroundElevated,
+                        modifier = Modifier.matchParentSize()
+                    )
+                    Column(
+                        Modifier
+                            .fillMaxSize()
+                            // 先吃掉状态栏，再让键盘顶起输入区
+                            .statusBarsPadding()
+                            .imePadding()
+                            .padding(horizontal = Space.l)
+                            .padding(top = Space.s, bottom = Space.m)
+                    ) {
                     // 拖拽把手：下滑收起
                     var dragAccum by remember { mutableStateOf(0f) }
                     Box(
@@ -419,7 +426,10 @@ fun AiAssistantPanel(
                                     if (sending || input.isBlank()) AppColor.surface
                                     else AppColor.accent
                                 )
-                                .clickable(enabled = !sending && input.isNotBlank()) { send(input) },
+                                .clickable(enabled = !sending && input.isNotBlank()) {
+                                    AppHaptics.aiRipple(view)
+                                    send(input)
+                                },
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -449,7 +459,10 @@ fun AiAssistantPanel(
                             Modifier
                                 .clip(RoundedCornerShape(Radius.pill))
                                 .background(AppColor.accentSoft)
-                                .clickable { goFullAiPage() }
+                                .clickable {
+                                    AppHaptics.aiRipple(view)
+                                    goFullAiPage()
+                                }
                                 .padding(horizontal = Space.m, vertical = Space.xs + 2.dp),
                             contentAlignment = Alignment.Center
                         ) {
@@ -460,6 +473,7 @@ fun AiAssistantPanel(
                                 fontWeight = FontWeight.Medium
                             )
                         }
+                    }
                     }
                 }
             }

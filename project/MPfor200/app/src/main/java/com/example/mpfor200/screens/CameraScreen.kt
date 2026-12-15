@@ -32,34 +32,37 @@ import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.foundation.border
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -67,8 +70,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import com.example.mpfor200.imaging.FilterProcessor
 import com.example.mpfor200.GalleryActivity
-import com.example.mpfor200.imaging.CoachDispatcher
-import com.example.mpfor200.imaging.CompositionReport
+import com.example.mpfor200.imaging.pose.PoseLibrary
+import com.example.mpfor200.imaging.pose.PoseView
+import com.example.mpfor200.imaging.GuideState
+import com.example.mpfor200.imaging.GuideStage
+import com.example.mpfor200.imaging.requestBody
+import com.example.mpfor200.imaging.burstFrameBytes
 import com.example.mpfor200.imaging.CompositionFrameAnalyzer
 import com.example.mpfor200.imaging.PhotoStyle
 import com.example.mpfor200.imaging.VoiceCoach
@@ -77,11 +84,11 @@ import com.example.mpfor200.agent.AgentOptions
 import com.example.mpfor200.agent.AgentOrchestrator
 import com.example.mpfor200.agent.AgentRun
 import com.example.mpfor200.agent.AgentTimeline
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import com.example.mpfor200.ui.theme.rememberPalette
 import kotlin.math.abs
 import kotlin.math.roundToInt
-import kotlin.random.Random
 import kotlin.time.Duration.Companion.milliseconds
 
 import androidx.annotation.OptIn
@@ -109,8 +116,6 @@ import kotlinx.coroutines.withContext
 
 private val Bg: Color @Composable get() = AppColor.background
 private val Surface: Color @Composable get() = AppColor.backgroundElevated
-private val Surface2: Color @Composable get() = AppColor.surfaceRaised
-private val Muted: Color @Composable get() = AppColor.textMuted
 private val Light: Color @Composable get() = AppColor.textSecondary
 private val White: Color @Composable get() = AppColor.textPrimary
 
@@ -149,7 +154,9 @@ fun CameraScreen(
     val launcher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        hasPermission = results[Manifest.permission.CAMERA] == true
+        // 只补申请定位时回调中没有 CAMERA。拒绝定位也应能继续拍摄。
+        hasPermission = results[Manifest.permission.CAMERA]
+            ?: (ContextCompat.checkSelfPermission(ctx, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
         if (!hasPermission) Toast.makeText(ctx, "需要相机权限", Toast.LENGTH_SHORT).show()
     }
     LaunchedEffect(Unit) {
@@ -216,6 +223,7 @@ private fun CameraContent(
             .build()
     }
     var previewView by remember { mutableStateOf<PreviewView?>(null) }
+    val view = LocalView.current
     var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var camera by remember { mutableStateOf<androidx.camera.core.Camera?>(null) }
     var flashOn by remember { mutableStateOf(false) }
@@ -226,11 +234,7 @@ private fun CameraContent(
     val backLenses = remember { CameraHardware.backLenses(ctx) }
     var lensId by rememberSaveable { mutableStateOf(backLenses.firstOrNull()?.id ?: "0") }
     var maxHardwareZoom by remember { mutableFloatStateOf(1f) }
-    var filterExpanded by remember { mutableStateOf(false) }
-    var zoomExpanded by remember { mutableStateOf(false) }
-    var shutterExpanded by remember { mutableStateOf(false) }
-    var isoExpanded by remember { mutableStateOf(false) }
-    var evExpanded by remember { mutableStateOf(false) }
+    var panel by remember { mutableStateOf<CameraPanel?>(null) }
     var shutterValue by rememberSaveable { mutableStateOf("AUTO") }
     var isoValue by rememberSaveable { mutableStateOf("AUTO") }
     var evIndex by rememberSaveable { mutableIntStateOf(EV_DEFAULT_INDEX) }
@@ -252,40 +256,25 @@ private fun CameraContent(
     var agentSource by remember { mutableStateOf<Bitmap?>(null) }
     var agentJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
-    // ===== 现场教练（AI 构图） =====
+    // ===== 智能构图与人像取景 =====
     val coachEnabled = remember { mutableStateOf(SettingsManager.aiCoachEnabled) }
+    var poseCoachEnabled by rememberSaveable { mutableStateOf(false) }
+    var poseSheetOpen by remember { mutableStateOf(false) }
+    var poseIndex by rememberSaveable { mutableIntStateOf(-1) }
+    var poseView by rememberSaveable { mutableStateOf(PoseView.FRONT) }
+    var poseMirrored by rememberSaveable { mutableStateOf(false) }
+    val selectedPose = PoseLibrary.all.getOrNull(poseIndex)
     val coachVoice = remember { mutableStateOf(SettingsManager.aiCoachVoice) }
-    var liveReport by remember { mutableStateOf<CompositionReport?>(null) }
-    // 一次拍摄只做一次构图决策：锁定后不再随画面重算取景框
-    var lockedFraming by remember { mutableStateOf<com.example.mpfor200.imaging.FramingSuggestion?>(null) }
-    // 预览框的像素尺寸：把"锁定的框"换算成屏幕像素后钉死，之后任何一帧都不再重算
-    var previewSize by remember { mutableStateOf(androidx.compose.ui.unit.IntSize.Zero) }
-    var lockedRect by remember { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
-    // 平滑后的主体位置（显著性重心逐帧跳动，不平滑的话引导箭头会抖）
-    var smoothSubject by remember { mutableStateOf<androidx.compose.ui.geometry.Offset?>(null) }
-    // "框中心那个圈"的屏幕坐标：跟着画面内容跑，用来和屏幕中心圈比对
-    var trackedScreen by remember { mutableStateOf<androidx.compose.ui.geometry.Offset?>(null) }
-    // 原型阶段：锚点是随机取的，用来验证"跟踪 + 对齐"这套手感
-    var anchorRandom by remember { mutableStateOf(false) }
-    // 云端请求进行中：这期间不要下"构图不错"的结论，否则会出现"先说不错、再跳框"
-    var awaitingCloud by remember { mutableStateOf(false) }
-    // 当前建议的来源：cloud / local（端侧兜底）
-    var framingSource by remember { mutableStateOf("") }
-    // 云端明确判定"不需要调整"（crop ≈ 整幅）：此时不画白框，只给"可以直接拍"的结论
-    var noAdjust by remember { mutableStateOf(false) }
-    var alignHold by remember { mutableIntStateOf(0) }
-    var alignedNow by remember { mutableStateOf(false) }
-    var composeLocked by remember { mutableStateOf(false) }
-    val composeSession = remember { com.example.mpfor200.imaging.ComposeSession() }
-    var frameZoomApplied by remember { mutableStateOf(false) }
-    // 相机"此刻"的实际倍率：推镜动画逐帧写入，白框尺寸跟着它走
-    var liveZoom by remember { mutableStateOf(1f) }
-    var coachTips by remember { mutableStateOf<List<String>>(emptyList()) }
-    var coachStyle by remember { mutableStateOf("") }
-    val coachDispatcher = remember { CoachDispatcher() }
+    var guide by remember { mutableStateOf(GuideState()) }
+    val frameAnalyzer = remember { CompositionFrameAnalyzer { guide = it } }
+    var analysisRevision by remember { mutableIntStateOf(0) }
+    var foreground by remember { mutableStateOf(false) }
+    var capturing by remember { mutableStateOf(false) }
+    var zoomJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var nextReviewAt by remember { mutableLongStateOf(0L) }
     val voiceCoach = remember { VoiceCoach() }
 
-        val compositionEnabled = remember { mutableStateOf(SettingsManager.compositionEnabled) }
+    val compositionEnabled = remember { mutableStateOf(SettingsManager.compositionEnabled) }
     val compositionMode = remember { mutableStateOf(SettingsManager.compositionMode) }
     val pipelineScope = rememberCoroutineScope()
     var flashAnimating by remember { mutableStateOf(false) }
@@ -310,7 +299,7 @@ private fun CameraContent(
         ) {
             selectedStyle = initialStyleIndex
             appliedStyleToken = styleRequestToken
-            statusText = "已套用「${PhotoStyle.fromIndex(initialStyleIndex).label}」风格"
+            if (styleRequestToken > 0) statusText = "已套用「${PhotoStyle.fromIndex(initialStyleIndex).label}」风格"
         }
     }
     val statusAlpha by animateFloatAsState(
@@ -325,242 +314,109 @@ private fun CameraContent(
     }
     // 分析线程：单线程足够，KEEP_ONLY_LATEST 会帮我们丢旧帧
     val analysisExecutor = remember { java.util.concurrent.Executors.newSingleThreadExecutor() }
-    // 自动变焦：主体进框后执行一次，之后不再动镜头
-    LaunchedEffect(alignedNow, lockedFraming, composeLocked) {
-        if (!composeLocked || !alignedNow || frameZoomApplied) return@LaunchedEffect
-        val framing = lockedFraming ?: return@LaunchedEffect
-        val wanted = framing.zoom.coerceIn(1f, maxOf(1f, maxHardwareZoom))
-        if (kotlin.math.abs(wanted - selectedZoom) < 0.15f) {
-            frameZoomApplied = true
-            return@LaunchedEffect
-        }
-
-        // ① 先让"白框 + 周围压黑"停住，让用户看清成片范围
-        kotlinx.coroutines.delay(1500)
-
-        // ② 再用 1.1s 平滑推镜。
-        //    关键：setZoomRatio 本身是瞬间生效的，必须逐帧写，硬件才会跟着缓动
-        val from = liveZoom
-        val frames = 33
-        for (i in 1..frames) {
-            val t = i / frames.toFloat()
-            val eased = t * t * (3f - 2f * t)          // smoothstep
-            val z = from + (wanted - from) * eased
-            runCatching { camera?.cameraControl?.setZoomRatio(z) }
-            liveZoom = z
-            kotlinx.coroutines.delay(34)
-        }
-        liveZoom = wanted
-        selectedZoom = wanted
-        frameZoomApplied = true
-        statusText = "已按取景框变焦到 ${formatZoom(wanted)}"
+    fun resetCoach() {
+        frameAnalyzer.stop()
+        zoomJob?.cancel()
+        zoomJob = null
+        guide = GuideState()
+        voiceCoach.stop()
+        analysisRevision++
     }
 
-    // 分析线程通过"合并通道"把最新一帧交给主线程：
-    // 用 LaunchedEffect(liveReport) 会被每一帧重启、把进行中的请求取消掉，
-    // 表现为永远只拿到本地兜底。这里改成单条常驻协程顺序消费。
-    val reportChannel = remember { kotlinx.coroutines.channels.Channel<CompositionReport>(kotlinx.coroutines.channels.Channel.CONFLATED) }
-    val frameAnalyzer = remember {
-        CompositionFrameAnalyzer(
-            enabled = { coachEnabled.value },
-            onReport = { report -> reportChannel.trySend(report) }
-        )
+    fun openPoseSheet() {
+        panel = null
+        resetCoach()
+        poseSheetOpen = true
     }
-    LaunchedEffect(Unit) {
-        for (report in reportChannel) {
-            liveReport = report
-            // 主体位置做 EMA 平滑：没有它，引导箭头会跟着噪声乱跳
-            val prev = smoothSubject
-            val target = androidx.compose.ui.geometry.Offset(report.subjectX, report.subjectY)
-            smoothSubject = if (prev == null) target else androidx.compose.ui.geometry.Offset(
-                prev.x * 0.62f + target.x * 0.38f,
-                prev.y * 0.62f + target.y * 0.38f
-            )
+    fun clearPose() {
+        resetCoach()
+        poseIndex = -1
+    }
+    androidx.activity.compose.BackHandler(selectedPose != null && !poseSheetOpen && panel == null) { clearPose() }
+    if (poseSheetOpen) {
+        PoseSheet(poseIndex, poseView, poseMirrored, onDismiss = { poseSheetOpen = false }) { index, angle, flip ->
+            poseIndex = index
+            poseView = angle
+            poseMirrored = flip
+            poseSheetOpen = false
+        }
+    }
 
-            // 白框 = 最终成片范围：当前视野 × 倍率后，框应占据 framing.width × zoom 的比例
-            if (composeLocked && !noAdjust && lockedFraming != null && previewSize.width > 0) {
-                val shownSide = (lockedFraming!!.width * liveZoom).coerceIn(0.05f, 1.2f)
-                lockedRect = if (shownSide >= 0.98f) {
-                    null   // 放大到位后画面本身就是成片范围，不需要白框
-                } else {
-                    screenRectCentered(0.5f, 0.5f, shownSide, report, previewSize)
+    DisposableEffect(lifecycleOwner) {
+        val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> foreground = true
+                androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> {
+                    foreground = false
+                    resetCoach()
                 }
+                else -> Unit
             }
-            // ---------- 内容跟踪：只让"圈"跟着内容走，框本身钉死不动 ----------
-            if (composeLocked && previewSize.width > 0 && lockedFraming != null) {
-                val tracked = frameAnalyzer.trackedCenter
-                val box = lockedRect
-                trackedScreen = tracked?.let { (tx, ty) ->
-                    val p = normalizedToScreen(tx, ty, report, previewSize)
-                    // 跟踪点被限制在框内：跑到框外说明已经跟丢或漂了，
-                    // 让它贴边停住，用户至少还能看到"目标在哪个方向"
-                    if (p != null && box != null) {
-                        val margin = 4f
-                        androidx.compose.ui.geometry.Offset(
-                            p.x.coerceIn(box.left + margin, box.right - margin),
-                            p.y.coerceIn(box.top + margin, box.bottom - margin)
-                        )
-                    } else p
-                }
-            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            frameAnalyzer.stop()
+        }
+    }
 
-            // ---------- 对齐判定：跟踪到的圈 ↔ 屏幕中心圈 ----------
-            val marker = trackedScreen
-            if (lockedRect != null && marker != null && previewSize.width > 0) {
-                val screenCx = previewSize.width / 2f
-                val screenCy = previewSize.height / 2f
-                val dist = kotlin.math.hypot(
-                    (marker.x - screenCx).toDouble(),
-                    (marker.y - screenCy).toDouble()
-                ).toFloat()
-                // 阈值取预览短边的 5%：大约 30px，手持能稳定达成
-                val threshold = minOf(previewSize.width, previewSize.height) * 0.05f
-                if (dist <= threshold) {
-                    alignHold = (alignHold + 1).coerceAtMost(8)
-                } else {
-                    alignHold = (alignHold - 1).coerceAtLeast(0)
-                }
-                alignedNow = alignHold >= 2
-            }
-            if (composeLocked) continue          // 已锁定：只更新实时主体，不重算框
+    // 同一锁定帧只请求一次。复核在单独协程等待，相机继续处理每帧位置和场景变化。
+    LaunchedEffect(guide.review) {
+        val review = guide.review ?: return@LaunchedEffect
+        nextReviewAt = android.os.SystemClock.elapsedRealtime() + 4000L
+        review.resolve {
+            val body = withContext(Dispatchers.Default) { review.requestBody() }
+            ApiClient.api.agentCompose(body = body)
+        }
+    }
 
-            // 交给会话状态机：连续稳定两帧才锁定，锁完不再变
-            if (!composeSession.onReport(report)) continue
-            lockedFraming = composeSession.framing
-            // 框一律画在屏幕正中：成片按中心裁切，AI 的"偏心"通过跟踪点表达——
-            // 也就是"把当初落在框中心的那个内容，移到屏幕中心来"
-            lockedRect = composeSession.framing?.let { f ->
-                screenRectCentered(0.5f, 0.5f, f.width, report, previewSize)
-            }
-            // 原型阶段：锚点随机取（离中心 15%~30%，保证"看得见、够得着"），
-            // 然后交给跟踪器钉在画面内容上——这就是"空间中固定"的含义
-            val cloudFirst = true
-            awaitingCloud = cloudFirst
-            framingSource = if (cloudFirst) "" else "local"
+    LaunchedEffect(guide.plan) {
+        val plan = guide.plan ?: return@LaunchedEffect
+        Log.d("CompositionGuide", "source=${if (plan.cloud) "cloud" else "local"} crop=${plan.crop != null} zoom=${plan.targetZoom}")
+        if (coachVoice.value && guide.stage != GuideStage.LOST) voiceCoach.speak(plan.tip)
+    }
 
-            if (cloudFirst) {
-                // 云端模式：出结果之前不显示任何框/结论，避免"端侧兜底先冒出来"
-                lockedFraming = null
-                lockedRect = null
-                frameAnalyzer.stopTracking()
-                trackedScreen = null
-                alignHold = 0
-                alignedNow = false
-            }
-            run {
-            val base = composeSession.framing
-            val ax: Float
-            val ay: Float
-            val trackRadius: Float
-            if (cloudFirst) {
-                // 云端主导：锚点就用 AI 框中心那块内容（正式态）
-                ax = base?.centerX ?: 0.5f
-                ay = base?.centerY ?: 0.5f
-                trackRadius = ((base?.width ?: 0.7f) * 0.22f).coerceIn(0.05f, 0.18f)
-                anchorRandom = false
-            } else {
-                // 端上主导（原型态）：随机取一个可达位置，验证双圈手感
-                val angle = Math.random() * 2 * Math.PI
-                val boxSide = base?.width ?: 0.7f
-                val maxRadius = (boxSide * 0.32f).coerceIn(0.08f, 0.24f)
-                val radius = maxRadius * (0.55f + Math.random().toFloat() * 0.45f)
-                ax = (0.5f + (Math.cos(angle) * radius).toFloat()).coerceIn(0.12f, 0.88f)
-                ay = (0.5f + (Math.sin(angle) * radius).toFloat()).coerceIn(0.12f, 0.88f)
-                trackRadius = 0.09f
-                anchorRandom = true
-            }
-            val anchor = frameAnalyzer.startTracking(ax, ay, trackRadius)
-            trackedScreen = normalizedToScreen(anchor.first, anchor.second, report, previewSize)
-            }
-            composeLocked = true
-            alignHold = 0
-            // ---------- 多 agent 协作（云端） ----------
-            // 端上先给出框，云端看图"复核或微调"；编排器已做 IoU 校验，
-            // 云端若给了一个完全不同的框会被拒掉，不会出现"框乱跳"。
-            var tips = emptyList<String>()
-            var style = ""
-            val jpeg = frameAnalyzer.latestJpeg
-            if (jpeg != null && UserManager.isLoggedIn) {
-                val outcome = runCatching {
-                    com.example.mpfor200.server.ApiClient.api.agentCompose(
-                        body = com.example.mpfor200.server.AgentComposeRequest(
-                            image_b64 = android.util.Base64.encodeToString(
-                                jpeg, android.util.Base64.NO_WRAP
-                            ),
-                            features = CoachDispatcher.featuresOf(report),
-                            scene = "",
-                            client_crop = composeSession.framing?.let {
-                                listOf(it.left, it.top, it.width)
-                            },
-                            mode = "compose",
-                            prefer = if (cloudFirst) "cloud" else "balanced",
-                        )
-                    )
-                }.getOrNull()
-                awaitingCloud = false
-                if (outcome != null) {
-                    tips = outcome.tips
-                    style = outcome.style
-                    framingSource = "cloud"
-                    val f = outcome.framing
-                    if (f != null && f.crop.size >= 3 && f.source != "client" && f.source != "none") {
-                        val left = f.crop[0]
-                        val top = f.crop[1]
-                        val side = f.crop[2].coerceIn(0.34f, 0.98f)
-                        val merged = com.example.mpfor200.imaging.FramingSuggestion(
-                            left = left.coerceIn(0f, 1f - side),
-                            top = top.coerceIn(0f, 1f - side),
-                            right = left.coerceIn(0f, 1f - side) + side,
-                            bottom = top.coerceIn(0f, 1f - side) + side,
-                            zoom = f.zoom.coerceIn(1f, 3.2f),
-                            gain = 0,
-                            reason = f.reason.ifBlank { "云端取景建议" }
-                        )
-                        lockedFraming = merged
-                        lockedRect = screenRectCentered(0.5f, 0.5f, merged.width, report, previewSize)
-                        if (cloudFirst) {
-                            noAdjust = merged.width >= 0.92f
-                            if (merged.width >= 0.92f) {
-                                lockedRect = null
-                                // 云端判断"不需要调整"：锚点直接放在正中，两圈一开始就重合，
-                                // 用户立刻得到"已经是好的构图"的反馈
-                                frameAnalyzer.stopTracking()
-                                trackedScreen = normalizedToScreen(0.5f, 0.5f, report, previewSize)
-                                alignHold = 8
-                                alignedNow = true
-                            } else {
-                                // 云端给了新框：锚点重新落在它的中心，双圈从头开始对齐
-                                val a2 = frameAnalyzer.startTracking(
-                                    merged.centerX, merged.centerY,
-                                    (merged.width * 0.22f).coerceIn(0.05f, 0.18f)
-                                )
-                                trackedScreen = normalizedToScreen(a2.first, a2.second, report, previewSize)
-                                alignHold = 0
-                                alignedNow = false
-                            }
-                        }
-                        statusText = "云端已复核取景框（${f.source}）"
-                    }
+    fun applyGuideZoom(immediate: Boolean) {
+        val current = camera ?: return
+        val plan = guide.plan ?: return
+        if (guide.stage != GuideStage.ALIGNED && guide.stage != GuideStage.TRACKING) return
+        if (poseCoachEnabled && guide.stage != GuideStage.ALIGNED) return
+        if (android.os.SystemClock.elapsedRealtime() - guide.frameTime > 350L) {
+            resetCoach()
+            return
+        }
+        val from = selectedZoom
+        val wanted = plan.targetZoom
+        if (wanted <= from || wanted > maxHardwareZoom) return
+        // 缩放本身会改变模板大小。已确认对齐后停止跟踪，防止推镜自我中断。
+        frameAnalyzer.stop()
+        guide = guide.copy(stage = GuideStage.ZOOMING, marker = null)
+        zoomJob = pipelineScope.launch {
+            try {
+                val steps = if (immediate) 1 else 18
+                for (i in 1..steps) {
+                    val t = i.toFloat() / steps
+                    val z = if (i == steps) wanted else from + (wanted - from) * t * t * (3f - 2f * t)
+                    val applied = current.cameraControl.setZoomRatio(z)
+                    selectedZoom = z
+                    if (i == steps) {
+                        withContext(Dispatchers.IO) { applied.get(1500, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                    } else delay(32)
                 }
+                guide = guide.copy(stage = GuideStage.READY)
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                Log.w("CompositionGuide", "镜头未完成变焦", error)
+                selectedZoom = current.cameraInfo.zoomState.value?.zoomRatio ?: from
+                guide = guide.copy(stage = GuideStage.UNAVAILABLE, plan = null)
             }
-            if (tips.isEmpty()) {
-                // 云端不可用：退回端侧（本地阈值），并明确告诉用户这是端侧兜底
-                awaitingCloud = false
-                framingSource = "local"
-                val fallback = coachDispatcher.request(report)
-                tips = fallback.tips
-                style = fallback.style
-            }
-            coachTips = tips
-            coachStyle = style
-            if (coachVoice.value && tips.isNotEmpty()) {
-                voiceCoach.speak(tips.first())
-            }
-            statusText = if (report.framing != null) {
-                "构图方案已确定，按提示移动手机"
-            } else {
-                "构图已经不错，可以直接拍"
-            }
+        }
+    }
+    LaunchedEffect(guide.stage, guide.plan) {
+        if (guide.stage == GuideStage.ALIGNED) {
+            delay(550)
+            if (guide.stage == GuideStage.ALIGNED) applyGuideZoom(immediate = false)
         }
     }
     DisposableEffect(Unit) {
@@ -570,7 +426,7 @@ private fun CameraContent(
     DisposableEffect(Unit) {
         onDispose {
             runCatching { analysisExecutor.shutdown() }
-            coachDispatcher.reset()
+            frameAnalyzer.stop()
         }
     }
 
@@ -595,6 +451,7 @@ private fun CameraContent(
     LaunchedEffect(previewView, cameraProvider, lensId) {
         val provider = cameraProvider ?: return@LaunchedEffect
         val view = previewView ?: return@LaunchedEffect
+        resetCoach()
         // 按 id 选具体物理镜头（主摄 / 超广角）；该 id 不存在时退回默认后摄
         val lensSelector = runCatching {
             CameraSelector.Builder()
@@ -667,7 +524,21 @@ private fun CameraContent(
         animationSpec = tween(1100, easing = androidx.compose.animation.core.FastOutSlowInEasing),
         label = "digitalZoom"
     )
+    LaunchedEffect(analysisRevision, coachEnabled.value, poseCoachEnabled, camera, foreground, capturing, poseSheetOpen, poseIndex) {
+        if (camera == null || !foreground || !coachEnabled.value || capturing || poseSheetOpen) return@LaunchedEffect
+        // 给镜头和数字预览一点收敛时间，再采集同一视野里的帧。
+        delay(220)
+        while (abs(animatedDigitalZoom - digitalZoom) > 0.01f) delay(32)
+        val network = ctx.getSystemService(android.net.ConnectivityManager::class.java)
+        val online = network?.getNetworkCapabilities(network.activeNetwork)
+            ?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        val review = UserManager.isLoggedIn && online && !ApiClient.offlineCheck() &&
+            android.os.SystemClock.elapsedRealtime() >= nextReviewAt
+        frameAnalyzer.start(selectedZoom, safeMaxHardwareZoom, poseCoachEnabled || selectedPose != null,
+            review && selectedPose == null, referenceOnly = selectedPose != null)
+    }
     LaunchedEffect(selectedZoom, camera, safeMaxHardwareZoom) {
+        if (guide.stage == GuideStage.ZOOMING || guide.stage == GuideStage.READY) return@LaunchedEffect
         val currentCamera = camera ?: return@LaunchedEffect
         try {
             val zoomState = currentCamera.cameraInfo.zoomState.value
@@ -697,31 +568,62 @@ private fun CameraContent(
     )
     val shutterOptions = listOf("AUTO","1/1000","1/500","1/250","1/125","1/60","1/30","1/15","1/8","1/4","1/2","1s")
     val isoOptions = listOf("AUTO","100","200","400","800","1600","3200","6400")
-    // EV 的唯一真相：显示、下发、入库都用这一份，避免"屏幕上 0.0 / 数据库里 +0.5"
-    fun closePanels() {
-        filterExpanded = false
-        zoomExpanded = false
-        shutterExpanded = false
-        isoExpanded = false
-        evExpanded = false
+    val tiers = listOf(0, 32, 50, 200)
+    var currentTier by remember {
+        mutableIntStateOf(when {
+            SettingsManager.multiFrameSuperRes -> SettingsManager.superResolutionTargetMp
+            SettingsManager.superResolution32 -> 32
+            else -> 0
+        })
     }
-    fun togglePanel(name: String) {
-        val wasOpen = when(name) {
-            "filter" -> filterExpanded
-            "zoom" -> zoomExpanded
-            "shutter" -> shutterExpanded
-            "iso" -> isoExpanded
-            else -> evExpanded
-        }
-        closePanels()
-        if (!wasOpen) when(name) {
-            "filter" -> filterExpanded = true
-            "zoom" -> zoomExpanded = true
-            "shutter" -> shutterExpanded = true
-            "iso" -> isoExpanded = true
-            else -> evExpanded = true
+    val mode = when {
+        !coachEnabled.value -> CameraMode.PHOTO
+        poseCoachEnabled -> CameraMode.PORTRAIT
+        else -> CameraMode.FRAME
+    }
+    fun setMode(next: CameraMode) {
+        if (capturing) return
+        resetCoach()
+        coachEnabled.value = next != CameraMode.PHOTO
+        SettingsManager.aiCoachEnabled = coachEnabled.value
+        poseCoachEnabled = next == CameraMode.PORTRAIT
+    }
+    fun setZoom(zoom: Float) {
+        if (capturing) return
+        resetCoach()
+        selectedZoom = zoom
+        statusText = if (zoom > safeMaxHardwareZoom) "${formatZoom(zoom)} 数字裁切" else ""
+    }
+    fun togglePanel(item: CameraPanel) {
+        if (!capturing) panel = item.takeUnless { panel == it }
+    }
+    fun selectOption(item: CameraPanel, index: Int) {
+        if (capturing || panel != item) return
+        when (item) {
+            CameraPanel.ZOOM -> setZoom(zoomOptions[index])
+            CameraPanel.FILTER -> {
+                selectedStyle = styleChoices[index]
+                val style = PhotoStyle.fromIndex(selectedStyle)
+                statusText = "${style.label} · ${style.desc}"
+            }
+            CameraPanel.RESOLUTION -> {
+                val tier = tiers[index]
+                currentTier = tier
+                SettingsManager.superResolution32 = tier == 32
+                SettingsManager.multiFrameSuperRes = tier == 50 || tier == 200
+                if (tier == 50 || tier == 200) SettingsManager.superResolutionTargetMp = tier
+                statusText = when (tier) {
+                    32 -> "32MP · 本地插值放大"
+                    50, 200 -> "${tier}MP · 连拍 6 帧并上传融合"
+                    else -> "标准单张拍摄"
+                }
+            }
+            CameraPanel.SHUTTER -> shutterValue = shutterOptions[index]
+            CameraPanel.ISO -> isoValue = isoOptions[index]
+            CameraPanel.EV -> evIndex = index
         }
     }
+    androidx.activity.compose.BackHandler(panel != null && !poseSheetOpen) { panel = null }
     fun applyCameraControls() {
         val currentCamera = camera ?: return
         try {
@@ -840,461 +742,162 @@ private fun CameraContent(
         }
     }
 
+    val cameraGlass = rememberLayerBackdrop()
+    val manual = isoValue != "AUTO" || shutterValue != "AUTO" || evIndex != EV_DEFAULT_INDEX
     Box(
-        Modifier
-            .fillMaxSize()
-            .background(Bg)
-            .padding(innerPadding)
+        Modifier.fillMaxSize().background(Bg).padding(innerPadding)
+            .consumeWindowInsets(innerPadding).safeDrawingPadding()
     ) {
+        CameraLight(cameraGlass)
         Column(
             Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // 取景框：吃掉剩余高度，且始终保持 3:4（预览比例 = 成片比例）。
-            // 以前是固定 3:4 + 底下 weight 撑开，屏幕一长中间就空出一条带。
+            CameraToolbar(cameraGlass, panel, currentTier,
+                if (selectedStyle == -1) null else PhotoStyle.fromIndex(selectedStyle).label,
+                manual, flashOn, aiEnabled,
+                onFlash = { if (!capturing) flashOn = !flashOn },
+                onAi = {
+                    if (!capturing) {
+                        aiEnabled = !aiEnabled
+                        statusText = if (aiEnabled) "AI 处理已开启 · 拍摄后将上传处理" else "AI 处理已关闭"
+                    }
+                },
+                onExpand = ::togglePanel
+            )
+            // 面板展开前后占用同样的高度，始终按 3:4 等比取景。
             Box(
                 Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 4.dp),
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
                 contentAlignment = Alignment.Center
             ) {
-            Box(
-                Modifier
-                    .fillMaxHeight()
-                    .aspectRatio(3f / 4f, matchHeightConstraintsFirst = true)
-                    .clip(RoundedCornerShape(18.dp))
-                    .background(Surface)
-                    .border(0.8.dp, AppColor.stroke, RoundedCornerShape(18.dp))
-                    .onSizeChanged { previewSize = it }
-            ) {
-                AndroidView(
-                    factory = {
-                        PreviewView(it).apply {
-                            scaleType = PreviewView.ScaleType.FILL_CENTER
-                            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                        }
-                    },
-                    update = {
-                        previewView = it
-                    },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(RoundedCornerShape(4.dp))
-                        .onSizeChanged { previewSize = it }
-                        .graphicsLayer {
-                            scaleX = animatedDigitalZoom
-                            scaleY = animatedDigitalZoom
-                        }
-                        .background(Color.Black, RoundedCornerShape(4.dp))
-                )
-                CompositionGuides(enabled = compositionEnabled.value, mode = compositionMode.value)
-                if (coachEnabled.value) {
-                    CoachOverlay(
-                        report = liveReport,
-                        boxRect = if (alignedNow) lockedRect else null,
-                        subject = smoothSubject,
-                        marker = trackedScreen,
-                        lost = frameAnalyzer.trackingLost,
-                        pending = awaitingCloud,
-                        source = framingSource,
-                        noAdjust = noAdjust,
-                        hasFraming = lockedFraming != null,
-                        wantedZoom = if (anchorRandom) selectedZoom else (lockedFraming?.zoom ?: 1f),
-                        locked = composeLocked,
-                        aligned = alignedNow,
-                        tips = coachTips,
-                        style = coachStyle,
-                        currentZoom = selectedZoom,
-                        onApplyZoom = { target ->
-                            val clamped = target.coerceIn(1f, maxOf(1f, maxHardwareZoom))
-                            selectedZoom = clamped
-                            liveZoom = clamped
-                            camera?.cameraControl?.setZoomRatio(clamped)
-                            frameZoomApplied = true
+                Box(
+                    Modifier
+                        .aspectRatio(3f / 4f, matchHeightConstraintsFirst = true)
+                        .testTag("cameraPreview")
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(Surface)
+                        .border(0.8.dp, AppColor.stroke, RoundedCornerShape(18.dp))
+                ) {
+                    AndroidView(
+                        factory = {
+                            PreviewView(it).apply {
+                                scaleType = PreviewView.ScaleType.FILL_CENTER
+                                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                            }
                         },
-                        onRecompose = {
-                            composeLocked = false
-                            lockedFraming = null
-                            lockedRect = null
-                            frameAnalyzer.stopTracking()
-                            smoothSubject = null
-                            trackedScreen = null
-                            anchorRandom = false
-                            alignHold = 0
-                            alignedNow = false
-                            // 重新构图：倍率退回 1×
-                            selectedZoom = 1f
-                            liveZoom = 1f
-                            camera?.cameraControl?.setZoomRatio(1f)
-                            frameZoomApplied = false
-                            awaitingCloud = true
-                            framingSource = ""
-                            composeSession.reset()
-                            frameZoomApplied = false
-                            coachTips = emptyList()
-                            statusText = "重新分析构图…"
-                        }
+                        update = {
+                            previewView = it
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(4.dp))
+                            .graphicsLayer {
+                                scaleX = animatedDigitalZoom
+                                scaleY = animatedDigitalZoom
+                            }
+                            .background(Color.Black, RoundedCornerShape(4.dp))
                     )
-                }
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(10.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    if (selectedZoom > safeMaxHardwareZoom) {
-                        Text(
-                            "DIGITAL ${formatZoom(digitalZoom)}",
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 9.sp,
-                            color = Color.White.copy(0.8f)
-                        )
-                    } else {
-                        Spacer(Modifier.width(1.dp))
+                    CompositionGuides(enabled = compositionEnabled.value, mode = compositionMode.value)
+                    if ((coachEnabled.value || selectedPose != null) && !capturing) {
+                        if (selectedPose != null) {
+                            PoseOverlay(
+                                selectedPose, poseView, poseMirrored, guide.people,
+                                onPick = { openPoseSheet() },
+                                onView = { poseView = it },
+                                onFlip = { poseMirrored = !poseMirrored },
+                                onExit = { clearPose() }
+                            )
+                        } else {
+                            CoachOverlay(
+                                guide = guide,
+                                currentZoom = selectedZoom,
+                                onApplyZoom = { applyGuideZoom(immediate = true) },
+                                onRecompose = {
+                                    resetCoach()
+                                    selectedZoom = 1f
+                                    statusText = "重新分析构图…"
+                                }
+                            )
+                        }
                     }
-                }
-                Box(
-                    Modifier
-                        .fillMaxSize()
-                        .alpha(flashAlpha)
-                        .background(Color.White)
-                )
-                Box(
-                    Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.BottomCenter
-                ) {
-                    if (!composeLocked) {
+                    if (selectedZoom > safeMaxHardwareZoom && selectedPose == null) {
+                        Text(
+                            "数字裁切 ${formatZoom(digitalZoom)}",
+                            Modifier.align(Alignment.TopEnd).padding(10.dp)
+                                .background(Color.Black.copy(0.5f), CircleShape).padding(horizontal = 9.dp, vertical = 5.dp),
+                            fontSize = 10.sp, color = Color.White
+                        )
+                    }
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .alpha(flashAlpha)
+                            .background(Color.White)
+                    )
+                    if (statusText.isNotEmpty()) {
                         Text(
                             statusText,
-                        Modifier
-                            .alpha(statusAlpha)
-                            .padding(bottom = 16.dp),
-                        fontFamily = FontFamily.Serif,
-                        fontSize = 13.sp,
-                        color = Color.White,
-                        letterSpacing = 2.5.sp
-                    )
-                    }
-                }
-            }
-            }
-            Spacer(Modifier.height(10.dp))
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 20.dp)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                CameraControlChip("倍率", formatZoom(selectedZoom), zoomExpanded) { togglePanel("zoom") }
-                CameraControlChip("滤镜", PhotoStyle.fromIndex(selectedStyle).label, filterExpanded) { togglePanel("filter") }
-                CameraControlChip("快门", shutterValue, shutterExpanded) { togglePanel("shutter") }
-                CameraControlChip("ISO", isoValue, isoExpanded) { togglePanel("iso") }
-                CameraControlChip("EV", EV_OPTIONS[evIndex], evExpanded) { togglePanel("ev") }
-            }
-            AnimatedVisibility(visible = filterExpanded) {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp, start = 20.dp, end = 20.dp)
-                        .background(Surface, RoundedCornerShape(4.dp))
-                        .padding(8.dp)
-                ) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        styleChoices.forEach { i ->
-                            Box(
-                                Modifier
-                                    .defaultMinSize(minWidth = 64.dp)
-                                    .background(
-                                        if (selectedStyle == i) AppColor.accent else Surface2,
-                                        RoundedCornerShape(2.dp)
-                                    )
-                                    .clickable(
-                                        remember { MutableInteractionSource() },
-                                        null
-                                    ) {
-                                        selectedStyle = i
-                                        filterExpanded = false
-                                    }
-                                    .padding(
-                                        horizontal = 14.dp,
-                                        vertical = 7.dp
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    PhotoStyle.fromIndex(i).label,
-                                    fontFamily = FontFamily.SansSerif,
-                                    fontSize = 10.sp,
-                                    color = if (selectedStyle == i) AppColor.accentOn else Light,
-                                    letterSpacing = 1.sp
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(7.dp))
-                    Text(
-                        PhotoStyle.fromIndex(selectedStyle).desc,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 8.sp,
-                        color = Muted.copy(0.7f),
-                        letterSpacing = 1.sp,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
-                }
-            }
-            AnimatedVisibility(visible = zoomExpanded) {
-                Column(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp, start = 20.dp, end = 20.dp)
-                        .background(Surface, RoundedCornerShape(4.dp))
-                        .padding(8.dp)
-                ) {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        zoomOptions.forEach { zoom ->
-                            Box(
-                                Modifier
-                                    .defaultMinSize(minWidth = 52.dp)
-                                    .background(
-                                        if (selectedZoom == zoom) AppColor.accent else Surface2,
-                                        RoundedCornerShape(2.dp)
-                                    )
-                                    .clickable(
-                                        remember { MutableInteractionSource() },
-                                        null
-                                    ) {
-                                        selectedZoom = zoom
-                                        zoomExpanded = false
-                                        statusText = if (zoom > safeMaxHardwareZoom) {
-                                            "${formatZoom(zoom)} 数字裁切"
-                                        } else {
-                                            "${formatZoom(zoom)} 已切换"
-                                        }
-                                    }
-                                    .padding(
-                                        horizontal = 10.dp,
-                                        vertical = 7.dp
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    formatZoom(zoom),
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.sp,
-                                    color = if (selectedZoom == zoom) AppColor.accentOn else Light,
-                                    letterSpacing = 0.5.sp
-                                )
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(7.dp))
-                    Text(
-                        "1× / 2× / 5× 常用 · 超过设备硬件上限后使用数字裁切",
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 8.sp,
-                        color = Muted.copy(0.7f),
-                        letterSpacing = 0.7.sp,
-                        modifier = Modifier.padding(horizontal = 4.dp)
-                    )
-                }
-            }
-            AnimatedVisibility(visible = shutterExpanded) {
-                ControlPanel {
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                        shutterOptions.forEach { value -> OptionChip(value,shutterValue==value) { shutterValue=value; shutterExpanded=false; statusText="快门 $value" } }
-                    }
-                }
-            }
-            AnimatedVisibility(visible = isoExpanded) {
-                ControlPanel {
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                        isoOptions.forEach { value -> OptionChip(value,isoValue==value) { isoValue=value; isoExpanded=false; statusText="ISO $value" } }
-                    }
-                }
-            }
-            AnimatedVisibility(visible = evExpanded) {
-                ControlPanel {
-                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                        EV_OPTIONS.forEachIndexed { index,value -> OptionChip(value,evIndex==index) { evIndex=index; evExpanded=false; statusText="曝光补偿 $value EV" } }
-                    }
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            if (!filterExpanded && !zoomExpanded && !shutterExpanded && !isoExpanded && !evExpanded) {
-                Text(
-                    if (selectedZoom > safeMaxHardwareZoom) {
-                        "硬件 ${formatZoom(safeMaxHardwareZoom)} · 数字 ${formatZoom(digitalZoom)} · ${PhotoStyle.fromIndex(selectedStyle).desc}"
-                    } else {
-                        PhotoStyle.fromIndex(selectedStyle).desc
-                    },
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 9.sp,
-                    color = Muted.copy(0.5f),
-                    letterSpacing = 1.5.sp
-                )
-            }
-            Spacer(Modifier.height(10.dp))
-
-            // 倍率快捷：1× / 2× / 5× 是这个 App 最常用的三档，直接摆出来
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                zoomOptions.take(3).forEach { zoom ->
-                    ZoomPill(
-                        label = formatZoom(zoom),
-                        active = selectedZoom == zoom,
-                        onClick = {
-                            selectedZoom = zoom
-                            statusText = if (zoom > safeMaxHardwareZoom) {
-                                "${formatZoom(zoom)} 数字裁切"
-                            } else {
-                                "${formatZoom(zoom)} 已切换"
-                            }
-                        }
-                    )
-                }
-            }
-
-            // 物理镜头切换：只有真拿到多颗后置镜头时才出现。
-            // 默认包名只放出主摄；借壳厂商白名单包名后超广角才会出现（详见 CameraHardware）。
-            if (backLenses.size > 1) {
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    backLenses.forEach { lens ->
-                        ZoomPill(
-                            label = lens.label,
-                            active = lensId == lens.id,
-                            onClick = {
-                                lensId = lens.id
-                                selectedZoom = 1f
-                                statusText = "已切到${lens.label}"
-                            }
+                            Modifier.align(Alignment.BottomCenter).alpha(statusAlpha)
+                                .padding(horizontal = 12.dp, vertical = if (coachEnabled.value || selectedPose != null) 90.dp else 16.dp)
+                                .background(Color.Black.copy(0.63f), RoundedCornerShape(18.dp))
+                                .padding(horizontal = 12.dp, vertical = 7.dp),
+                            fontSize = 12.sp, lineHeight = 16.sp, color = Color.White
                         )
                     }
                 }
             }
-            Spacer(Modifier.height(14.dp))
-
             Column(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 8.dp),
+                Modifier.fillMaxWidth().testTag("cameraControls"),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                Crossfade(
+                    targetState = panel, modifier = Modifier.fillMaxWidth().height(104.dp),
+                    animationSpec = tween(180), label = "cameraPanel"
+                ) { item ->
+                    if (item == null) {
+                        CameraQuickChoices(
+                            cameraGlass, backLenses, lensId, selectedZoom, mode, selectedPose != null,
+                            onLens = { id ->
+                                if (!capturing && id != lensId) {
+                                    resetCoach()
+                                    lensId = id
+                                    selectedZoom = 1f
+                                }
+                            },
+                            onZoom = ::setZoom, onMoreZoom = { togglePanel(CameraPanel.ZOOM) },
+                            onMode = ::setMode, onPose = { if (!capturing) openPoseSheet() }
+                        )
+                    } else {
+                        val (labels, index) = when (item) {
+                            CameraPanel.ZOOM -> zoomOptions.map(::formatZoom) to zoomOptions.indexOf(selectedZoom)
+                            CameraPanel.FILTER -> PhotoStyle.CHOICES.map { it.label } to styleChoices.indexOf(selectedStyle)
+                            CameraPanel.RESOLUTION -> listOf("标准", "32MP", "50MP", "200MP") to tiers.indexOf(currentTier)
+                            CameraPanel.SHUTTER -> shutterOptions to shutterOptions.indexOf(shutterValue)
+                            CameraPanel.ISO -> isoOptions to isoOptions.indexOf(isoValue)
+                            CameraPanel.EV -> EV_OPTIONS to evIndex
+                        }
+                        CameraAdjustments(cameraGlass, item, labels, index, ::togglePanel) { selectOption(item, it) }
+                    }
+                }
                 Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 22.dp),
+                    Modifier.widthIn(max = 430.dp).fillMaxWidth().height(94.dp).padding(horizontal = 32.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    // 左：相册入口（刚拍完的照片都在系统相册）
-                    GalleryEntry(
-                        modifier = Modifier.align(Alignment.CenterStart),
-                        onClick = { ctx.startActivity(Intent(ctx, GalleryActivity::class.java)) }
-                    )
-                    // 右：功能开关竖排，拇指够得到
-                    Column(
-                        Modifier.align(Alignment.CenterEnd),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        FuncToggle("构图", coachEnabled.value) {
-                            coachEnabled.value = !coachEnabled.value
-                            SettingsManager.aiCoachEnabled = coachEnabled.value
-                            if (!coachEnabled.value) {
-                                liveReport = null
-                                coachTips = emptyList()
-                                coachStyle = ""
-                                composeLocked = false
-                                lockedFraming = null
-                                lockedRect = null
-                                frameAnalyzer.stopTracking()
-                                composeSession.reset()
-                                frameZoomApplied = false
-                            }
-                            statusText = if (coachEnabled.value) {
-                                "AI 构图已开启，移动手机找角度"
-                            } else {
-                                "AI 构图已关闭"
-                            }
-                        }
-                        FuncToggle("AI", aiEnabled) {
-                            aiEnabled = !aiEnabled
-                            statusText = if (aiEnabled) "AI 一键处理已开启" else "AI 一键处理已关闭"
-                        }
-                        FuncToggle("闪光", flashOn) {
-                            flashOn = !flashOn
-                            statusText = if (flashOn) "闪光灯已开启" else "闪光灯已关闭"
-                        }
-                        // 三档高像素，互斥（同一时刻只能选一档）：
-                        //   32MP  —— 端侧 Lanczos3，拍完立刻出图，离线可用，不产生新细节
-                        //   50MP  —— 连拍 6 帧上传，服务端融合 + ESPCN×1，约 90 秒
-                        //   200MP —— 同上，但中间多一级 Lanczos×2 再 ESPCN×1，约 120 秒
-                        // 50/200 的细节都来自网络先验（感知清晰度），不是真实光学采样。
-                        var superRes32 by remember { mutableStateOf(SettingsManager.superResolution32) }
-                        var multiFrame by remember { mutableStateOf(SettingsManager.multiFrameSuperRes) }
-                        var targetMp by remember { mutableStateOf(SettingsManager.superResolutionTargetMp) }
-
-                        // 统一设置档位：0=关，32/50/200
-                        fun setTier(tier: Int) {
-                            superRes32 = tier == 32
-                            multiFrame = tier == 50 || tier == 200
-                            if (tier == 50 || tier == 200) targetMp = tier
-                            SettingsManager.superResolution32 = superRes32
-                            SettingsManager.multiFrameSuperRes = multiFrame
-                            if (tier == 50 || tier == 200) SettingsManager.superResolutionTargetMp = tier
-                        }
-                        val currentTier = when {
-                            superRes32 -> 32
-                            multiFrame -> targetMp
-                            else -> 0
-                        }
-
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            FuncToggle("32MP", currentTier == 32) {
-                                val next = if (currentTier == 32) 0 else 32
-                                setTier(next)
-                                statusText = if (next == 32)
-                                    "32MP：端侧放大（12.6MP 插值，不新增细节）"
-                                else "高像素已关闭，按 12.6MP 单张保存"
-                            }
-                            Spacer(Modifier.width(5.dp))
-                            FuncToggle("50MP", currentTier == 50) {
-                                val next = if (currentTier == 50) 0 else 50
-                                setTier(next)
-                                statusText = if (next == 50)
-                                    "50MP：连拍 6 帧上传融合，约 90 秒"
-                                else "高像素已关闭，按 12.6MP 单张保存"
-                            }
-                            Spacer(Modifier.width(5.dp))
-                            FuncToggle("200MP", currentTier == 200) {
-                                val next = if (currentTier == 200) 0 else 200
-                                setTier(next)
-                                statusText = if (next == 200)
-                                    "200MP：连拍 6 帧，中间加一级插值，约 120 秒"
-                                else "高像素已关闭，按 12.6MP 单张保存"
-                            }
-                        }
-                    }
+                    CameraRoundButton(
+                        cameraGlass, Icons.Rounded.PhotoLibrary, "相册", Modifier.align(Alignment.CenterStart)
+                    ) { ctx.startActivity(Intent(ctx, GalleryActivity::class.java)) }
+                    CameraRoundButton(
+                        cameraGlass, if (panel == null) Icons.Rounded.Tune else Icons.Rounded.Close,
+                        if (panel == null) "展开拍摄参数" else "收起拍摄参数", Modifier.align(Alignment.CenterEnd),
+                        active = panel != null || manual
+                    ) { if (panel == null) togglePanel(CameraPanel.EV) else panel = null }
                     Box(
                         modifier = Modifier
                             .size(80.dp)
+                            .semantics { contentDescription = "拍摄" }
                             .clip(CircleShape)
                             .border(2.5.dp, White, CircleShape)
                             .padding(7.dp)
@@ -1302,19 +905,39 @@ private fun CameraContent(
                                 remember { MutableInteractionSource() },
                                 null
                             ) {
+                                if (capturing || camera == null) return@clickable
+                                panel = null
+                                AppHaptics.shutter(view)
                                 flashAnimating = true
+                                // 在按快门这一刻冻结视野，拍摄期间禁止旧帧或网络回包再推动镜头。
+                                val hardware = camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: actualHardwareZoom
+                                val snapZoom = guide.captureZoom(animatedDigitalZoom, hardware)
+                                val snapSelectedZoom = hardware * snapZoom
+                                val snapTier = currentTier
+                                capturing = true
+                                resetCoach()
                                 // ===== 50MP 模式：连拍 → 上传 → 服务端融合+放大 =====
-                                if (SettingsManager.multiFrameSuperRes) {
+                                if (snapTier == 50 || snapTier == 200) {
                                     statusText = "准备连拍..."
                                     hires50Scope.launch {
-                                        captureHires50(
-                                            ctx = ctx,
-                                            imageCapture = imageCapture,
-                                            rotationProvider = { previewView?.display?.rotation ?: android.view.Surface.ROTATION_0 },
-                                            onStatus = { statusText = it },
-                                            onAeAwbLock = { burstLockAeAwb = it },
-                                            targetMp = SettingsManager.superResolutionTargetMp,
-                                        )
+                                        var collectingFrames = true
+                                        try {
+                                            captureHires50(
+                                                ctx = ctx,
+                                                imageCapture = imageCapture,
+                                                rotationProvider = { previewView?.display?.rotation ?: android.view.Surface.ROTATION_0 },
+                                                onStatus = { statusText = it },
+                                                onAeAwbLock = { burstLockAeAwb = it },
+                                                targetMp = snapTier,
+                                                remainingZoom = snapZoom,
+                                                onFramesCaptured = {
+                                                    collectingFrames = false
+                                                    capturing = false
+                                                }
+                                            )
+                                        } finally {
+                                            if (collectingFrames) capturing = false
+                                        }
                                     }
                                     return@clickable
                                 }
@@ -1329,23 +952,14 @@ private fun CameraContent(
                                     ContextCompat.getMainExecutor(ctx),
                                     object : ImageCapture.OnImageSavedCallback {
                                         override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                                            val snapZoom = digitalZoom
-                                            val snapSelectedZoom = selectedZoom
+                                            capturing = false
                                             val snapStyleIndex = selectedStyle
-                                            val snapFraming = liveReport?.framing
                                             val snapShutter = shutterValue
                                             val snapIso = isoValue
                                             // 只保留一份 EV 来源：显示什么就记录什么
                                             val snapEv = EV_OPTIONS.getOrNull(evIndex) ?: "0.0"
                                             val snapStyle = PhotoStyle.fromIndex(selectedStyle)
                                             val runAgent = aiEnabled
-                                            // 一张照片一次构图：拍完就解锁，下一张重新分析
-                                            composeLocked = false
-                                            lockedFraming = null
-                                            lockedRect = null
-                                            frameAnalyzer.stopTracking()
-                                            composeSession.reset()
-                                            frameZoomApplied = false
                                             pipelineScope.launch {
                                                 // 必须在 withContext 外面声明：
                                                 // 它要在 IO 块里被赋值、在协程体（主线程）里被读取。
@@ -1373,29 +987,9 @@ private fun CameraContent(
                                                         val cropped = cropBitmap(original, snapZoom)
                                                         if (cropped !== original) original.recycle()
 
-                                                        // AI 建议框：把"框住的那块"真正裁出来，
-                                                        // 保证成片和屏幕上看到的取景框一致
-                                                        // 取景框钉死、内容被用户移到中心：
-                                                        // 成片就按"以画面中心、边长=framing 宽度"裁
-                                                        val framed = snapFraming?.let { f ->
-                                                            val side = f.width.coerceIn(0.2f, 1f)
-                                                            val half = side / 2f
-                                                            cropFraming(
-                                                                cropped,
-                                                                f.copy(
-                                                                    left = (0.5f - half).coerceAtLeast(0f),
-                                                                    top = (0.5f - half).coerceAtLeast(0f),
-                                                                    right = (0.5f + half).coerceAtMost(1f),
-                                                                    bottom = (0.5f + half).coerceAtMost(1f)
-                                                                ),
-                                                                snapZoom
-                                                            )
-                                                        } ?: cropped
-                                                        if (framed !== cropped) cropped.recycle()
-
-                                                        // 关掉 AI 时保持"拍完立刻套滤镜存相册"的旧行为
-                                                        val styled = FilterProcessor.apply(framed, snapStyle)
-                                                        if (styled !== framed) framed.recycle()
+                                                        // 硬件变焦和剩余数字裁切已在快门时合并，不重复应用实时分析框。
+                                                        val styled = FilterProcessor.apply(cropped, snapStyle)
+                                                        if (styled !== cropped) cropped.recycle()
                                                         processed = styled
 
                                                         // ---- 12.6MP → 32MP 经典超分（可开关）----
@@ -1403,7 +997,7 @@ private fun CameraContent(
                                                         // 内存够才做：32MP 位图约 128MB，加上中间缓冲容易 OOM。
                                                         var upscaled: Bitmap? = null
                                                         var upscaleNote = ""
-                                                        if (SettingsManager.superResolution32) {
+                                                        if (snapTier == 32) {
                                                             val mp = SettingsManager.superResolutionMegapixels
                                                             val (dw, dh) = Upscaler.targetSize(styled.width, styled.height, mp)
                                                             val needBytes = Upscaler.estimatePeakBytes(
@@ -1491,6 +1085,7 @@ private fun CameraContent(
                                             }
                                         }
                                         override fun onError(exception: ImageCaptureException) {
+                                            capturing = false
                                             if (tempFile.exists()) tempFile.delete()
                                             statusText = "拍摄失败"
                                             Log.e("CameraX", "拍摄失败", exception)
@@ -1502,22 +1097,13 @@ private fun CameraContent(
                     ) {
                         Box(
                             Modifier
-                                .size(56.dp)
-                                .background(White, CircleShape)
+                                .size(if (capturing) 48.dp else 65.dp)
+                                .background(if (capturing) AppColor.accent else White, CircleShape)
                         )
                     }
                 }
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    "轻 按 拍 摄",
-                    fontFamily = FontFamily.Serif,
-                    fontSize = 10.sp,
-                    color = Muted,
-                    letterSpacing = 3.5.sp
-                )
             }
         }
-        CamGrain()
 
         // ==================== Agent 时间线 ====================
         val run = agentRun
@@ -1574,16 +1160,23 @@ private fun CameraContent(
                             launchAgent(src, opts, "AUTO", "AUTO", "0.0")
                         }
                     },
-                    // 回滚：退到上一个成功的处理步骤（分析/规划不算）
+                    // 回滚：放到后台线程解码与重编码，避免主线程掉帧
                     onRollback = {
                         val lastOk = run.steps.indexOfLast {
                             it.status == com.example.mpfor200.agent.StepStatus.OK
                         }
                         val target = lastOk - 1
-                        if (target >= 2 && agentOrchestrator.rollbackTo(run, target)) {
-                            Toast.makeText(ctx, "已回滚到上一步", Toast.LENGTH_SHORT).show()
-                        } else {
+                        if (target < 2) {
                             Toast.makeText(ctx, "没有可回滚的步骤", Toast.LENGTH_SHORT).show()
+                        } else {
+                            pipelineScope.launch {
+                                val ok = agentOrchestrator.rollbackToAsync(run, target)
+                                Toast.makeText(
+                                    ctx,
+                                    if (ok) "已回滚到上一步" else "没有可回滚的步骤",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
                         }
                     },
                     // 断点续跑：从失败的那一步继续，已完成的步骤不重跑
@@ -1619,69 +1212,11 @@ private fun CameraContent(
         }
     }
 }
-@Composable
-private fun CameraControlChip(label: String, value: String, expanded: Boolean, onClick: () -> Unit) {
-    // 单行胶囊：标签 + 当前值，比原来两行的方块省下约 30dp 竖向空间
-    Row(
-        Modifier
-            .clip(RoundedCornerShape(percent = 50))
-            .background(if (expanded) AppColor.accentSoft else Surface)
-            .border(
-                width = 0.8.dp,
-                color = if (expanded) AppColor.accent else AppColor.stroke,
-                shape = RoundedCornerShape(percent = 50)
-            )
-            .clickable(remember { MutableInteractionSource() }, null, onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = label,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 9.sp,
-            color = Muted,
-            letterSpacing = 0.6.sp
-        )
-        Spacer(Modifier.width(6.dp))
-        Text(
-            text = value,
-            fontFamily = FontFamily.SansSerif,
-            fontSize = 11.sp,
-            color = White,
-            fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
-            letterSpacing = 0.3.sp
-        )
-    }
-}
-@Composable
-private fun ControlPanel(content: @Composable ColumnScope.() -> Unit) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .padding(top=8.dp,start=20.dp,end=20.dp)
-            .background(Surface,RoundedCornerShape(4.dp))
-            .padding(8.dp),
-        content = content
-    )
-}
-@Composable
-private fun OptionChip(text: String, selected: Boolean, onClick: () -> Unit) {
-    Box(
-        Modifier
-            .defaultMinSize(minWidth=52.dp)
-            .background(if (selected) AppColor.accent else Surface2,RoundedCornerShape(2.dp))
-            .clickable(remember { MutableInteractionSource() },null,onClick=onClick)
-            .padding(horizontal=10.dp,vertical=7.dp),
-        contentAlignment=Alignment.Center
-    ) {
-        Text(text,fontFamily=FontFamily.Monospace,fontSize=9.sp,color=if (selected) AppColor.accentOn else Light,letterSpacing=0.3.sp)
-    }
-}
-private fun formatZoom(zoom: Float): String {
+internal fun formatZoom(zoom: Float): String {
     return if (zoom % 1f == 0f) {
         "${zoom.toInt()}×"
     } else {
-        "${zoom}×"
+        "${"%.1f".format(zoom)}×"
     }
 }
 
@@ -1699,184 +1234,6 @@ private fun shutterNanos(shutter: String): Long = when (shutter) {
     "1/2" -> 500_000_000L
     "1s" -> 1_000_000_000L
     else -> 0L
-}
-
-/**
- * 按 AI 建议框裁切。
- *
- * 先把"框"从整帧坐标换算到「数字裁切后的可视区」坐标：
- *   digitalZoom 裁掉的是四周，可视区宽度 = 1/zoom、左上偏移 = (1 - 1/zoom)/2。
- * 换算完再按归一化矩形裁，成片就和屏幕上的框一致了。
- */
-private fun cropFraming(
-    bitmap: Bitmap,
-    framing: com.example.mpfor200.imaging.FramingSuggestion,
-    digitalZoom: Float
-): Bitmap {
-    val safeZoom = digitalZoom.coerceAtLeast(1f)
-    val visible = 1f / safeZoom
-    val offset = (1f - visible) / 2f
-    val left = ((framing.left - offset) / visible).coerceIn(0f, 0.999f)
-    val top = ((framing.top - offset) / visible).coerceIn(0f, 0.999f)
-    val w = (framing.width / visible).coerceIn(0.05f, 1f - left)
-    val h = (framing.height / visible).coerceIn(0.05f, 1f - top)
-    val x = (left * bitmap.width).toInt().coerceIn(0, bitmap.width - 1)
-    val y = (top * bitmap.height).toInt().coerceIn(0, bitmap.height - 1)
-    val cw = (w * bitmap.width).toInt().coerceIn(8, bitmap.width - x)
-    val ch = (h * bitmap.height).toInt().coerceIn(8, bitmap.height - y)
-    return Bitmap.createBitmap(bitmap, x, y, cw, ch)
-}
-
-/**
- * 把"锁定的取景框"从帧坐标换算成预览框内的像素矩形。
- *
- * 只在锁定那一刻算一次，之后框就是死坐标——用户移动手机时，
- * 动的只有画面和主体点，框不会跟着跑。这是"永远对不上"的直接解法。
- */
-/** 主体归一化坐标 → 预览框内像素坐标（与 screenRectOf 用同一套映射） */
-private fun subjectPxOf(
-    subject: androidx.compose.ui.geometry.Offset,
-    report: CompositionReport,
-    size: androidx.compose.ui.unit.IntSize
-): androidx.compose.ui.geometry.Offset? {
-    if (size.width <= 0 || size.height <= 0) return null
-    val w = size.width.toFloat()
-    val h = size.height.toFloat()
-    val frameAspect = report.width.toFloat() / report.height.coerceAtLeast(1)
-    val boxAspect = w / h
-    val x = if (frameAspect >= boxAspect) {
-        val visible = boxAspect / frameAspect
-        ((subject.x - (1f - visible) / 2f) / visible) * w
-    } else subject.x * w
-    val y = if (frameAspect >= boxAspect) subject.y * h
-    else {
-        val visible = frameAspect / boxAspect
-        ((subject.y - (1f - visible) / 2f) / visible) * h
-    }
-    return androidx.compose.ui.geometry.Offset(x, y)
-}
-
-/** 屏幕坐标 → 归一化坐标（点选主体用） */
-private fun screenToNormalized(
-    p: androidx.compose.ui.geometry.Offset,
-    report: CompositionReport,
-    size: androidx.compose.ui.unit.IntSize
-): Pair<Float, Float>? {
-    if (size.width <= 0 || size.height <= 0) return null
-    val w = size.width.toFloat()
-    val h = size.height.toFloat()
-    val frameAspect = report.width.toFloat() / report.height.coerceAtLeast(1)
-    val boxAspect = w / h
-    val nx: Float
-    val ny: Float
-    if (frameAspect >= boxAspect) {
-        val visible = boxAspect / frameAspect
-        nx = (p.x / w) * visible + (1f - visible) / 2f
-        ny = p.y / h
-    } else {
-        val visible = frameAspect / boxAspect
-        nx = p.x / w
-        ny = (p.y / h) * visible + (1f - visible) / 2f
-    }
-    return nx.coerceIn(0f, 1f) to ny.coerceIn(0f, 1f)
-}
-
-/** 以某个点为中心给一版取景框（用户点选主体时用） */
-private fun framingAround(
-    point: androidx.compose.ui.geometry.Offset,
-    side: Float = 0.70f
-): com.example.mpfor200.imaging.FramingSuggestion {
-    val half = side / 2f
-    val left = (point.x - half).coerceIn(0f, 1f - side)
-    val top = (point.y - half).coerceIn(0f, 1f - side)
-    val zoom = (1f / side * 10f).toInt() / 10f
-    return com.example.mpfor200.imaging.FramingSuggestion(
-        left, top, left + side, top + side, zoom, 0, "以你选的主体为中心"
-    )
-}
-
-/** 归一化坐标 → 预览框内像素坐标 */
-private fun normalizedToScreen(
-    nx: Float,
-    ny: Float,
-    report: CompositionReport,
-    size: androidx.compose.ui.unit.IntSize
-): androidx.compose.ui.geometry.Offset? {
-    if (size.width <= 0 || size.height <= 0) return null
-    val w = size.width.toFloat()
-    val h = size.height.toFloat()
-    val frameAspect = report.width.toFloat() / report.height.coerceAtLeast(1)
-    val boxAspect = w / h
-    val x = if (frameAspect >= boxAspect) {
-        val visible = boxAspect / frameAspect
-        ((nx - (1f - visible) / 2f) / visible) * w
-    } else nx * w
-    val y = if (frameAspect >= boxAspect) ny * h
-    else {
-        val visible = frameAspect / boxAspect
-        ((ny - (1f - visible) / 2f) / visible) * h
-    }
-    return androidx.compose.ui.geometry.Offset(x, y)
-}
-
-/** 由"框中心 + 归一化边长"算出屏幕像素矩形（跟踪每帧都会用到） */
-private fun screenRectCentered(
-    cx: Float,
-    cy: Float,
-    side: Float,
-    report: CompositionReport,
-    size: androidx.compose.ui.unit.IntSize
-): androidx.compose.ui.geometry.Rect? {
-    if (size.width <= 0 || size.height <= 0 || side <= 0f) return null
-    val w = size.width.toFloat()
-    val h = size.height.toFloat()
-    val frameAspect = report.width.toFloat() / report.height.coerceAtLeast(1)
-    val boxAspect = w / h
-    fun mapX(nx: Float): Float =
-        if (frameAspect >= boxAspect) {
-            val visible = boxAspect / frameAspect
-            ((nx - (1f - visible) / 2f) / visible) * w
-        } else nx * w
-
-    fun mapY(ny: Float): Float =
-        if (frameAspect >= boxAspect) ny * h
-        else {
-            val visible = frameAspect / boxAspect
-            ((ny - (1f - visible) / 2f) / visible) * h
-        }
-    val half = side / 2f
-    val leftN = (cx - half).coerceIn(0f, 1f - side)
-    val topN = (cy - half).coerceIn(0f, 1f - side)
-    return androidx.compose.ui.geometry.Rect(
-        mapX(leftN), mapY(topN), mapX(leftN + side), mapY(topN + side)
-    )
-}
-
-private fun screenRectOf(
-    framing: com.example.mpfor200.imaging.FramingSuggestion,
-    report: CompositionReport,
-    size: androidx.compose.ui.unit.IntSize
-): androidx.compose.ui.geometry.Rect? {
-    if (size.width <= 0 || size.height <= 0) return null
-    val w = size.width.toFloat()
-    val h = size.height.toFloat()
-    val frameAspect = report.width.toFloat() / report.height.coerceAtLeast(1)
-    val boxAspect = w / h
-    fun mapX(nx: Float): Float =
-        if (frameAspect >= boxAspect) {
-            val visible = boxAspect / frameAspect
-            ((nx - (1f - visible) / 2f) / visible) * w
-        } else nx * w
-
-    fun mapY(ny: Float): Float =
-        if (frameAspect >= boxAspect) ny * h
-        else {
-            val visible = frameAspect / boxAspect
-            ((ny - (1f - visible) / 2f) / visible) * h
-        }
-    return androidx.compose.ui.geometry.Rect(
-        mapX(framing.left), mapY(framing.top), mapX(framing.right), mapY(framing.bottom)
-    )
 }
 
 private fun cropBitmap(bitmap: Bitmap, digitalZoom: Float): Bitmap {
@@ -1961,8 +1318,6 @@ private val hires50Scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.imm
  * 为什么下载用字节而不解码：
  *   6144x8192 的 ARGB_8888 位图要 201MB，解码即崩。服务端给的就是成品 JPEG。
  *
- * 已知限制：连拍期间没有锁 AE/AWB，帧间曝光可能有轻微漂移；
- *   后端的中值鲁棒加权能吸收一部分，但暗光下仍可能出色块。
  */
 private suspend fun captureHires50(
     ctx: android.content.Context,
@@ -1971,6 +1326,8 @@ private suspend fun captureHires50(
     onStatus: (String) -> Unit,
     onAeAwbLock: (Boolean) -> Unit,
     targetMp: Int,
+    remainingZoom: Float,
+    onFramesCaptured: () -> Unit,
 ) {
     val appCtx = ctx.applicationContext
     fun step(msg: String) {
@@ -1986,30 +1343,36 @@ private suspend fun captureHires50(
         // 先锁 AE/AWB 再拍：保证 6 帧共用同一组曝光与白平衡参数
         step("锁定曝光与白平衡...")
         onAeAwbLock(true)
-        // 给相机一点时间让 LOCK 真正生效到下发的帧上，否则第一帧可能还是未锁状态
-        delay(400)
+        try {
+            // 给相机一点时间让 LOCK 真正生效到下发的帧上，否则第一帧可能还是未锁状态
+            delay(400)
 
-        for (i in 0 until count) {
-            step("连拍 ${i + 1}/$count")
-            val f = File(appCtx.cacheDir, "hires_${System.currentTimeMillis()}_$i.jpg")
-            val frameStart = System.currentTimeMillis()
-            val ok = captureOnce(appCtx, imageCapture, f)
-            if (!ok) {
-                step("连拍第 ${i + 1} 帧失败，请重试")
-                return
+            for (i in 0 until count) {
+                step("连拍 ${i + 1}/$count")
+                val f = File(appCtx.cacheDir, "hires_${System.currentTimeMillis()}_$i.jpg")
+                files.add(f)
+                val frameStart = System.currentTimeMillis()
+                val ok = captureOnce(appCtx, imageCapture, f)
+                if (!ok) {
+                    step("连拍第 ${i + 1} 帧失败，请重试")
+                    return
+                }
+                Log.i("Hires50", "第 ${i + 1} 帧完成，用时 ${System.currentTimeMillis() - frameStart}ms")
+                // 间隔不需要太长：帧间位移来自手持抖动，几十毫秒也够；
+                // 留一点只是为了不和下一帧的 takePicture 撞车
+                if (i < count - 1) delay(60)
             }
-files.add(f)
-            Log.i("Hires50", "第 ${i + 1} 帧完成，用时 ${System.currentTimeMillis() - frameStart}ms")
-            // 间隔不需要太长：帧间位移来自手持抖动，几十毫秒也够；
-            // 留一点只是为了不和下一帧的 takePicture 撞车
-            delay(60)
+        } finally {
+            // 只锁采集阶段。上传可能持续几分钟，期间用户已经可以拍下一张。
+            onAeAwbLock(false)
         }
+        onFramesCaptured()
         Log.i("Hires50", "连拍完成 ${files.size} 帧，开始上传")
 
         val urls = ArrayList<String>(files.size)
         for ((i, f) in files.withIndex()) {
             step("上传 ${i + 1}/${files.size}")
-            val bytes = withContext(Dispatchers.IO) { f.readBytes() }
+            val bytes = withContext(Dispatchers.IO) { burstFrameBytes(f, remainingZoom) }
             val part = MultipartBody.Part.createFormData(
                 "file",
                 f.name,
@@ -2018,12 +1381,36 @@ files.add(f)
             val res = ApiClient.api.uploadImage(file = part)
             urls.add(res.url)
         }
-        Log.i("Hires50", "上传完成，调用 /api/ai/superres")
+        Log.i("Hires50", "上传完成，提交异步任务 /api/ai/superres/jobs")
 
-        step("云端融合中（${if (targetMp > 60) "约 120" else "约 90"} 秒，可切后台）...")
-        val resp = ApiClient.api.aiSuperRes(
-            body = AiSuperResRequest(image_urls = urls, target_mp = targetMp)
-        )
+        step("已提交 ${targetMp}MP 异步超分任务，排队中…")
+        val reqBody = AiSuperResRequest(image_urls = urls, target_mp = targetMp)
+        val resp = try {
+            val submitted = ApiClient.api.aiSuperResSubmit(body = reqBody)
+            var current = submitted
+            val deadline = System.currentTimeMillis() + 600_000L
+            while (current.status == "queued" || current.status == "running") {
+                val hint = current.message.ifBlank { "云端处理中…" }
+                step("$hint (${current.progress}%)")
+                if (System.currentTimeMillis() > deadline) {
+                    throw IllegalStateException("异步超分轮询超时")
+                }
+                kotlinx.coroutines.delay(1200L)
+                current = ApiClient.api.aiSuperResJob(jobId = submitted.job_id)
+            }
+            if (current.status != "done" || current.result == null) {
+                throw IllegalStateException(current.error.ifBlank { "服务端超分任务失败" })
+            }
+            current.result
+        } catch (e: retrofit2.HttpException) {
+            if (e.code() == 404) {
+                // 兼容旧版服务端：回退同步 /api/ai/superres
+                step("云端融合中（${if (targetMp > 60) "约 120" else "约 90"} 秒，可切后台）...")
+                ApiClient.api.aiSuperRes(body = reqBody)
+            } else {
+                throw e
+            }
+        }
         Log.i("Hires50", "融合返回 ${resp.width}x${resp.height} ${resp.megapixels}MP")
         if (resp.output_url.isBlank()) {
             step("融合失败：服务端没有返回图片")
@@ -2047,14 +1434,12 @@ files.add(f)
         }
     } catch (e: Exception) {
         Log.e("Hires50", "50MP 流程失败", e)
-        val msg = "50MP 失败：${e.message?.take(48) ?: e.javaClass.simpleName}"
+        val msg = "${targetMp}MP 失败：${e.message?.take(48) ?: e.javaClass.simpleName}"
         onStatus(msg)
         withContext(Dispatchers.Main) {
             android.widget.Toast.makeText(appCtx, msg, android.widget.Toast.LENGTH_LONG).show()
         }
     } finally {
-        // 无论成功失败都要解锁，否则回到预览会一直是锁死的曝光
-        onAeAwbLock(false)
         files.forEach { runCatching { it.delete() } }
     }
 }
@@ -2513,253 +1898,49 @@ private fun LevelSensorEffect(pitchRoll: androidx.compose.runtime.MutableState<P
         }
     }
 }
-@Composable
-private fun CamGrain() {
-    val d = remember {
-        List(500) {
-            Triple(
-                Random.nextFloat(),
-                Random.nextFloat(),
-                Random.nextFloat() * 1.2f + 0.3f
-            )
-        }
-    }
-    Canvas(Modifier.fillMaxSize()) {
-        d.forEach { (x, y, r) ->
-            drawCircle(
-                Color.White.copy(0.012f),
-                r,
-                Offset(
-                    x * size.width,
-                    y * size.height
-                )
-            )
-        }
-    }
-}
-
-/**
- * AI 构图叠加层：分数、主体点、地平线、建议。
- *
- * 坐标系有个坑：PreviewView 用的是 FILL_CENTER，分析帧（4:3）会被裁掉两侧或上下。
- * 直接按 0..1 画，点会偏。这里按"等比铺满 + 居中裁剪"反算回屏幕坐标。
- */
-/**
- * AI 取景引导的四段式叠加层。
- *
- *   ① 稳定 → 画面不抖了才开始分析（抖着给框只会让人更晕）
- *   ② 框选 → 压暗框外，画出建议取景框
- *   ③ 移动 → 屏幕正中一个准星 + 一条指向框中心的虚线路径 + 方位/距离
- *   ④ 对准 → 框变绿，自动把倍率落到建议值，提示可以按快门
- *
- * 坐标换算：PreviewView 是 FILL_CENTER，分析帧会被居中裁剪，
- * 所以归一化坐标要先按"铺满 + 居中裁"反算回屏幕。
- */
-/**
- * AI 取景引导（一次决策 + 逐步引导）。
- *
- * 关键：取景框在"锁定"之后**不再随画面重算**。
- * 用户移动手机时，变的只是"主体现在在哪"，框始终钉在原地——
- * 否则框会跟着镜头跑，用起来像每次移动都重新开始。
- *
- * 四个阶段：
- *   ① 扫描（未锁定、画面在抖）→ 顶部"保持稳定" + 进度
- *   ② 锁定（框出现）         → 框外压暗 + 中心准星
- *   ③ 移动（未对准）         → 主体点 → 框中心的箭头 + 距离百分比
- *   ④ 对准                   → 框变绿、自动落到建议倍率
- */
-/**
- * AI 取景引导（框钉死在屏幕上，移动的只有画面和主体点）。
- *
- * 关键修复：框在锁定那一刻就换算成**预览像素坐标**，之后不再参与任何计算。
- * 用户移动手机时，画面在动、主体点在动，框不动——这才可能"移到位"。
- * 判定也从"主体压到框中心"改成"主体进了框（内缩 12%）"，并带滞回防抖。
- */
-/** 倍率快捷胶囊：选中用实心深色，未选是描边浅底 */
-@Composable
-private fun ZoomPill(label: String, active: Boolean, onClick: () -> Unit) {
-    Box(
-        Modifier
-            .size(width = 48.dp, height = 30.dp)
-            .clip(CircleShape)
-            .background(if (active) AppColor.accent else Surface)
-            .border(
-                width = 0.8.dp,
-                color = if (active) Color.Transparent else AppColor.stroke,
-                shape = CircleShape
-            )
-            .clickable(remember { MutableInteractionSource() }, null, onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            fontFamily = FontFamily.SansSerif,
-            fontSize = 11.sp,
-            fontWeight = if (active) androidx.compose.ui.text.font.FontWeight.SemiBold
-            else androidx.compose.ui.text.font.FontWeight.Normal,
-            color = if (active) AppColor.accentOn else Light.copy(alpha = 0.75f),
-            letterSpacing = 0.3.sp
-        )
-    }
-}
-
-/** 左下角相册入口：拍完想马上看一眼时不用绕回首页 */
-@Composable
-private fun GalleryEntry(modifier: Modifier = Modifier, onClick: () -> Unit) {
-    Box(
-        modifier
-            .size(46.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(Surface)
-            .border(0.8.dp, AppColor.stroke, RoundedCornerShape(12.dp))
-            .clickable(remember { MutableInteractionSource() }, null, onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        androidx.compose.material3.Icon(
-            imageVector = Icons.Rounded.PhotoLibrary,
-            contentDescription = "相册",
-            tint = Light,
-            modifier = Modifier.size(20.dp)
-        )
-    }
-}
-
-/** 底部功能键：一个小胶囊开关，开启时高亮 */
-@Composable
-private fun FuncToggle(label: String, on: Boolean, onClick: () -> Unit) {
-    Box(
-        Modifier
-            .size(width = 52.dp, height = 30.dp)
-            .background(if (on) AppColor.accent.copy(alpha = 0.18f) else Surface2, RoundedCornerShape(15.dp))
-            .border(
-                width = 1.dp,
-                color = if (on) AppColor.accent.copy(alpha = 0.7f) else Color.Transparent,
-                shape = RoundedCornerShape(15.dp)
-            )
-            .clickable(remember { MutableInteractionSource() }, null) { onClick() },
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            label,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 10.sp,
-            letterSpacing = 0.5.sp,
-            color = if (on) AppColor.accent else Light.copy(alpha = 0.45f)
-        )
-    }
-}
-
+/** 稳定后锁定建议框，跟踪主体相对移动，映射到与分析帧相同的 3:4 取景区。 */
 @Composable
 private fun CoachOverlay(
-    report: CompositionReport?,
-    boxRect: androidx.compose.ui.geometry.Rect?,
-    subject: androidx.compose.ui.geometry.Offset?,
-    marker: androidx.compose.ui.geometry.Offset?,
-    lost: Boolean,
-    pending: Boolean,
-    source: String,
-    noAdjust: Boolean,
-    hasFraming: Boolean,
-    wantedZoom: Float,
-    locked: Boolean,
-    aligned: Boolean,
-    tips: List<String>,
-    style: String,
+    guide: GuideState,
     currentZoom: Float,
-    onApplyZoom: (Float) -> Unit,
+    onApplyZoom: () -> Unit,
     onRecompose: () -> Unit
 ) {
-    if (report == null) return
-
+    val report = guide.report
+    val plan = guide.plan
+    val stage = guide.stage
     val overlay = rememberPalette(dark = true)
     val accent = overlay.accent
     val ok = overlay.success
-    val scoreColor = when {
-        report.score >= 85 -> ok
-        report.score >= 70 -> overlay.warning
-        else -> overlay.danger
-    }
-    // 跟踪是 12fps 的，直接画会有"一格一格"的跳动；
-    // 用 120ms 的线性插值把两次更新之间补平，视觉上是连续移动
-    val markerAnimX by androidx.compose.animation.core.animateFloatAsState(
-        targetValue = marker?.x ?: 0f,
-        animationSpec = androidx.compose.animation.core.tween(280, easing = androidx.compose.animation.core.FastOutSlowInEasing),
-        label = "markerX"
-    )
-    val markerAnimY by androidx.compose.animation.core.animateFloatAsState(
-        targetValue = marker?.y ?: 0f,
-        animationSpec = androidx.compose.animation.core.tween(280, easing = androidx.compose.animation.core.FastOutSlowInEasing),
-        label = "markerY"
-    )
-
-    // 白框 + 压黑淡入淡出，避免"啪"地出现
-    val boxAlpha by androidx.compose.animation.core.animateFloatAsState(
-        targetValue = if (aligned && boxRect != null) 1f else 0f,
-        animationSpec = androidx.compose.animation.core.tween(420),
-        label = "boxAlpha"
-    )
-
-    val scanning = !locked
-    val zoomAligned = kotlin.math.abs(wantedZoom - currentZoom) <= 0.2f
+    val aligned = guide.aligned
+    val marker = guide.marker
+    val scanning = stage == GuideStage.SCANNING
+    val boxAlpha by animateFloatAsState(if (aligned) 1f else 0f, tween(180), label = "boxAlpha")
+    // 首帧直接出现在真实坐标，再对后续定位插值，避免从左上角飞入。
+    val markerX = marker?.let { animateFloatAsState(it.first, tween(95), label = "markerX").value }
+    val markerY = marker?.let { animateFloatAsState(it.second, tween(95), label = "markerY").value }
 
     Box(Modifier.fillMaxSize()) {
         Canvas(Modifier.fillMaxSize()) {
-            val frameAspect = report.width.toFloat() / report.height.coerceAtLeast(1)
-            val boxAspect = size.width / size.height
-            fun mapX(nx: Float): Float =
-                if (frameAspect >= boxAspect) {
-                    val visible = boxAspect / frameAspect
-                    ((nx - (1f - visible) / 2f) / visible) * size.width
-                } else nx * size.width
-
-            fun mapY(ny: Float): Float =
-                if (frameAspect >= boxAspect) ny * size.height
-                else {
-                    val visible = frameAspect / boxAspect
-                    ((ny - (1f - visible) / 2f) / visible) * size.height
-                }
-
-            // ② 框：坐标来自锁定那一刻，这里只负责画
-            if (locked && (boxRect != null || marker != null)) {
-                val l = boxRect?.left ?: 0f
-                val t = boxRect?.top ?: 0f
-                val r = boxRect?.right ?: 0f
-                val b = boxRect?.bottom ?: 0f
-                // 框可能有、也可能没有（放大到位后就不需要白框了），
-                // 但双圈和主体框必须照常画——它们才是引导的主体
-                if (boxRect != null) {
-                val dim = Color.Black.copy(alpha = (if (aligned) 0.26f else 0.46f) * boxAlpha)
-                drawRect(dim, Offset(0f, 0f), androidx.compose.ui.geometry.Size(size.width, t))
-                drawRect(dim, Offset(0f, b), androidx.compose.ui.geometry.Size(size.width, size.height - b))
+            if (aligned && plan != null) {
+                val side = (currentZoom / plan.targetZoom).coerceIn(0f, 1f)
+                val l = size.width * (1f - side) / 2
+                val t = size.height * (1f - side) / 2
+                val r = size.width - l
+                val b = size.height - t
+                val dim = Color.Black.copy(alpha = 0.26f * boxAlpha)
+                drawRect(dim, Offset.Zero, androidx.compose.ui.geometry.Size(size.width, t))
+                drawRect(dim, Offset(0f, b), androidx.compose.ui.geometry.Size(size.width, t))
                 drawRect(dim, Offset(0f, t), androidx.compose.ui.geometry.Size(l, b - t))
-                drawRect(dim, Offset(r, t), androidx.compose.ui.geometry.Size(size.width - r, b - t))
-
-                val boxColor = (if (aligned) ok else Color.White).copy(alpha = boxAlpha)
+                drawRect(dim, Offset(r, t), androidx.compose.ui.geometry.Size(l, b - t))
                 drawRect(
-                    color = boxColor,
-                    topLeft = Offset(l, t),
-                    size = androidx.compose.ui.geometry.Size(r - l, b - t),
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(if (aligned) 2.5f else 1.5f)
+                    ok.copy(alpha = boxAlpha), Offset(l, t), androidx.compose.ui.geometry.Size(r - l, b - t),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(2.5f)
                 )
-                val corner = minOf(r - l, b - t) * 0.14f
-                listOf(
-                    Offset(l, t) to Offset(l + corner, t),
-                    Offset(l, t) to Offset(l, t + corner),
-                    Offset(r, t) to Offset(r - corner, t),
-                    Offset(r, t) to Offset(r, t + corner),
-                    Offset(l, b) to Offset(l + corner, b),
-                    Offset(l, b) to Offset(l, b - corner),
-                    Offset(r, b) to Offset(r - corner, b),
-                    Offset(r, b) to Offset(r, b - corner)
-                ).forEach { (a, c) -> drawLine(boxColor, a, c, strokeWidth = 4f) }
-
-                }
-
-                // ③ 双圈：跟踪标记（跟着画面内容跑）↔ 屏幕中心圈
-                //    注意：框本身是钉死不动的，动的只有这个标记和画面
-                val hasMarker = marker != null
-                val targetCx = if (hasMarker) markerAnimX else (l + r) / 2f
-                val targetCy = if (hasMarker) markerAnimY else (t + b) / 2f
+            }
+            if (markerX != null && markerY != null) {
+                val targetCx = markerX * size.width
+                val targetCy = markerY * size.height
                 val screenCx = size.width / 2f
                 val screenCy = size.height / 2f
                 val ringRadius = minOf(size.width, size.height) * 0.055f
@@ -2813,178 +1994,92 @@ private fun CoachOverlay(
                 }
             }
 
-            // 地平线
-            if (kotlin.math.abs(report.tiltDegrees) > 0.3f) {
-                val slope = kotlin.math.tan(Math.toRadians(report.tiltDegrees.toDouble())).toFloat()
+            if (report != null && report.needsStraighten &&
+                stage != GuideStage.ZOOMING && stage != GuideStage.READY) {
+                val rise = kotlin.math.tan(Math.toRadians(report.tiltDegrees.toDouble())).toFloat() * size.width * 0.48f
+                val centerY = report.horizonY * size.height
                 drawLine(
                     overlay.warning.copy(alpha = 0.8f),
-                    Offset(mapX(0.02f), mapY(report.horizonY - 0.5f * slope)),
-                    Offset(mapX(0.98f), mapY(report.horizonY + 0.5f * slope)),
+                    Offset(0.02f * size.width, centerY - rise),
+                    Offset(0.98f * size.width, centerY + rise),
                     strokeWidth = 2f
                 )
             }
         }
 
-        // 评分
-        Row(
-            Modifier
-                .align(Alignment.TopStart)
-                .padding(10.dp)
-                .background(Color.Black.copy(alpha = 0.38f), RoundedCornerShape(4.dp))
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // 来源徽标：一眼看出这条建议是云端给的，还是端侧兜底
-            if (source.isNotEmpty()) {
-                val isCloud = source == "cloud"
-                Text(
-                    if (isCloud) "云端" else "端侧兜底",
-                    fontSize = 9.sp,
-                    color = if (isCloud) overlay.accent else overlay.warning,
-                    modifier = Modifier
-                        .background(
-                            (if (isCloud) overlay.accent else overlay.warning).copy(alpha = 0.18f),
-                            RoundedCornerShape(4.dp)
-                        )
-                        .padding(horizontal = 5.dp, vertical = 2.dp)
-                )
-                Spacer(Modifier.width(6.dp))
-            }
-            Text("评分 ${report.score}", fontFamily = FontFamily.Monospace, fontSize = 10.sp, color = scoreColor)
-            if (style.isNotBlank()) {
-                Text(
-                    "  ·  $style",
-                    fontFamily = FontFamily.SansSerif,
-                    fontSize = 9.sp,
-                    color = overlay.textSecondary.copy(0.75f),
-                    maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
-                    modifier = Modifier.widthIn(max = 110.dp)
-                )
-            }
-        }
-
-        if (scanning) {
-            Column(
-                Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 12.dp)
-                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+        if (report != null && report.hasDetail && !scanning && stage != GuideStage.NO_FACE && stage != GuideStage.LOST &&
+            stage != GuideStage.ZOOMING && stage != GuideStage.READY) {
+            Row(
+                Modifier.align(Alignment.TopStart).padding(10.dp)
+                    .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("保持稳定 · 正在分析画面", fontSize = 10.5.sp, color = overlay.textPrimary.copy(0.92f))
-                Spacer(Modifier.height(4.dp))
-                Box(
-                    Modifier
-                        .width(96.dp)
-                        .height(3.dp)
-                        .background(overlay.textPrimary.copy(0.22f), RoundedCornerShape(2.dp))
-                ) {
-                    Box(
-                        Modifier
-                            .fillMaxWidth(report.stability.coerceIn(0.05f, 1f))
-                            .height(3.dp)
-                            .background(accent, RoundedCornerShape(2.dp))
-                    )
+                if (plan != null) {
+                    Text(if (plan.cloud) "云端" else "本地", color = accent, fontSize = 10.sp)
+                    Spacer(Modifier.width(6.dp))
+                }
+                val people = report.portrait
+                if (people != null) {
+                    Text("人像 · ${people.count} 人", fontSize = 10.sp, color = overlay.textPrimary)
+                } else {
+                    Text("评分 ${report.score}", fontFamily = FontFamily.Monospace, fontSize = 10.sp,
+                        color = if (report.isGood) ok else overlay.textPrimary)
+                }
+                if (!plan?.style.isNullOrBlank()) {
+                    Text("  ·  ${plan?.style}", fontSize = 10.sp, color = overlay.textSecondary,
+                        maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                 }
             }
         }
 
+        val message = when (stage) {
+            GuideStage.SCANNING -> "保持稳定，正在分析画面"
+            GuideStage.LOW_DETAIL -> "画面细节不足，试试补光或换个角度"
+            GuideStage.REFERENCE -> "按参考线调整人物位置"
+            GuideStage.NO_FACE -> "人像 · 暂未识别到清晰正脸，保留原取景"
+            GuideStage.REVIEWING -> "正在复核取景…"
+            GuideStage.KEEP -> plan?.tip.orEmpty()
+            GuideStage.TRACKING -> "移动手机，让两个圈重合"
+            GuideStage.LOST -> "暂时跟丢了，正在重新定位"
+            GuideStage.ALIGNED -> "已对齐，保持稳定"
+            GuideStage.ZOOMING -> "正在变焦到 ${formatZoom(plan?.targetZoom ?: currentZoom)}"
+            GuideStage.READY -> "${formatZoom(currentZoom)} · 可以拍摄"
+            GuideStage.UNAVAILABLE -> "构图暂不可用，可直接拍摄"
+        }
         Column(
-            Modifier
-                .align(Alignment.BottomStart)
-                .padding(start = 10.dp, end = 10.dp, bottom = 66.dp)
-                .background(Color.Black.copy(alpha = 0.45f), RoundedCornerShape(4.dp))
+            Modifier.align(Alignment.BottomStart)
+                .padding(start = 10.dp, end = 10.dp, bottom = 10.dp)
+                .background(Color.Black.copy(alpha = 0.56f), RoundedCornerShape(15.dp))
                 .padding(horizontal = 9.dp, vertical = 6.dp)
         ) {
-            when {
-                scanning -> Text("等画面稳定后再给建议", fontSize = 10.5.sp, color = overlay.textPrimary.copy(0.9f))
-
-                // 云端还在算：先说"正在判断"，不要提前下"构图不错"的结论
-                pending -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("云端正在判断构图…", fontSize = 10.5.sp, color = overlay.accent)
-                }
-
-                // 云端明确说"不用调整"：不再要求用户对齐，直接给结论
-                noAdjust -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        if (source == "cloud") "云端判断：当前构图已好，可以直接拍"
-                        else "构图已经不错，直接拍就行",
-                        fontSize = 10.5.sp,
-                        color = ok
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    RecomposeChip(accent, onRecompose)
-                }
-
-                // 还没拿到任何建议（端上也没框）：这时候才说"构图不错"
-                !hasFraming -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        if (source == "cloud") "云端判断：当前构图已好，可以直接拍"
-                        else "构图已经不错，直接拍就行",
-                        fontSize = 10.5.sp,
-                        color = ok
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    RecomposeChip(accent, onRecompose)
-                }
-
-                aligned -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("●", fontSize = 9.sp, color = ok)
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        if (zoomAligned) "已重合 · ${formatZoom(currentZoom)} · 可以拍"
-                        else "已重合 · 正在变焦…",
-                        fontSize = 10.5.sp,
-                        color = ok
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    RecomposeChip(accent, onRecompose)
-                }
-
-                lost -> Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("这块画面纹理不足，挪一下手机或点重新构图", fontSize = 10.5.sp, color = overlay.danger)
-                    Spacer(Modifier.width(8.dp))
-                    RecomposeChip(accent, onRecompose)
-                }
-
-                else -> {
-                    Column {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "移动手机，让两个圈重合",
-                                fontSize = 10.5.sp,
-                                color = overlay.textPrimary.copy(0.95f)
-                            )
-                        }
-                        Spacer(Modifier.height(3.dp))
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                "对准后自动变焦到 ${formatZoom(wantedZoom)}",
-                                fontSize = 10.sp,
-                                color = overlay.textSecondary.copy(0.85f)
-                            )
-                            if (wantedZoom > currentZoom + 0.2f) {
-                                Spacer(Modifier.width(8.dp))
-                                Text(
-                                    "立即变焦",
-                                    fontSize = 9.5.sp,
-                                    color = accent,
-                                    modifier = Modifier
-                                        .background(accent.copy(alpha = 0.18f), RoundedCornerShape(3.dp))
-                                        .clickable { onApplyZoom(wantedZoom) }
-                                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
-                            Spacer(Modifier.width(8.dp))
-                            RecomposeChip(accent, onRecompose)
-                        }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    message, fontSize = 11.sp, lineHeight = 16.sp,
+                    modifier = Modifier.weight(1f, fill = false),
+                    color = when (stage) {
+                        GuideStage.ALIGNED, GuideStage.READY -> ok
+                        GuideStage.LOST, GuideStage.LOW_DETAIL, GuideStage.UNAVAILABLE -> overlay.warning
+                        else -> overlay.textPrimary
                     }
+                )
+                if (!scanning && stage != GuideStage.LOW_DETAIL && stage != GuideStage.NO_FACE) {
+                    Spacer(Modifier.width(8.dp))
+                    RecomposeChip(accent, onRecompose)
                 }
             }
-            tips.firstOrNull()?.takeIf { !scanning }?.let {
-                Text("· $it", fontSize = 10.sp, color = overlay.textPrimary.copy(0.85f), lineHeight = 14.sp)
+            if (stage == GuideStage.TRACKING && plan != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("对齐后自动变焦到 ${formatZoom(plan.targetZoom)}",
+                        fontSize = 10.sp, color = overlay.textSecondary)
+                    if (report?.portrait == null) {
+                        Text("立即变焦", fontSize = 10.sp, color = accent,
+                            modifier = Modifier.clickable(onClick = onApplyZoom).padding(6.dp))
+                    }
+                }
+                if (plan.tip.isNotBlank()) {
+                    Text(plan.tip, fontSize = 10.sp, color = overlay.textPrimary, lineHeight = 14.sp)
+                }
             }
         }
     }

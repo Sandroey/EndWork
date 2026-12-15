@@ -5,6 +5,7 @@ import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -22,12 +23,19 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.BookmarkAdd
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Done
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,7 +49,9 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.Image
@@ -50,12 +60,17 @@ import com.example.mpfor200.imaging.CompositionAnalyzer
 import com.example.mpfor200.imaging.CompositionOps
 import com.example.mpfor200.imaging.CompositionReport
 import com.example.mpfor200.imaging.GradeParams
+import com.example.mpfor200.imaging.GradePresetStore
 import com.example.mpfor200.imaging.ImageIo
 import com.example.mpfor200.imaging.PaletteSwatch
+import com.example.mpfor200.imaging.RecommendedScheme
+import com.example.mpfor200.imaging.SavedGradePreset
 import com.example.mpfor200.ui.glass.GlassButton
 import com.example.mpfor200.ui.glass.LiquidGlassSegmentedTabs
 import com.example.mpfor200.ui.glass.LiquidGlassSlider
 import com.example.mpfor200.ui.glass.LiquidRollingNumber
+import com.example.mpfor200.ui.glass.LiquidSlideConfirmDialog
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import com.example.mpfor200.ui.theme.Radius
@@ -151,6 +166,8 @@ private fun StudioScreen(
     onCancel: () -> Unit,
     onDone: suspend (Bitmap) -> Unit
 ) {
+    val ctx = LocalContext.current
+    val view = LocalView.current
     val scheme = MaterialTheme.colorScheme
     var tab by remember { mutableIntStateOf(0) }
     var params by remember { mutableStateOf(GradeParams()) }
@@ -158,6 +175,11 @@ private fun StudioScreen(
     var straighten by remember { mutableStateOf(false) }
     var crop by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
+    var activeSchemeName by remember(source) { mutableStateOf<String?>(null) }
+    var savedPresets by remember { mutableStateOf(GradePresetStore.list(ctx)) }
+    var showSaveDialog by remember { mutableStateOf(false) }
+    var saveDraftName by remember { mutableStateOf("") }
+    var pendingDeletePreset by remember { mutableStateOf<SavedGradePreset?>(null) }
     val scope = rememberCoroutineScope()
 
     // 预览用的底图（长边 900），所有交互都在这张上实时算
@@ -171,26 +193,36 @@ private fun StudioScreen(
         )
     }
 
-    val report: CompositionReport = remember(source) {
-        val w = previewBase.width
-        val h = previewBase.height
-        val pixels = IntArray(w * h)
-        previewBase.getPixels(pixels, 0, w, 0, 0, w, h)
-        CompositionAnalyzer.analyze(pixels, w, h)
-    }
+    // 构图分析、色板提取与智能配色推荐全部异步落到后台线程，消除进页首帧卡顿
+    var report by remember(source) { mutableStateOf<CompositionReport?>(null) }
+    var palette by remember(source) { mutableStateOf<List<PaletteSwatch>>(emptyList()) }
+    var recommended by remember(source) { mutableStateOf<List<RecommendedScheme>>(emptyList()) }
 
-    val palette: List<PaletteSwatch> = remember(source) {
-        val w = previewBase.width
-        val h = previewBase.height
-        val pixels = IntArray(w * h)
-        previewBase.getPixels(pixels, 0, w, 0, 0, w, h)
-        ColorGrader.extractPalette(pixels, 6)
+    LaunchedEffect(previewBase) {
+        val (comp, pal, rec) = withContext(Dispatchers.Default) {
+            val w = previewBase.width
+            val h = previewBase.height
+            val pixels = IntArray(w * h)
+            previewBase.getPixels(pixels, 0, w, 0, 0, w, h)
+            val compReport = CompositionAnalyzer.analyze(pixels, w, h)
+            val palSwatches = ColorGrader.extractPalette(pixels, 6)
+            val recSchemes = ColorGrader.recommendSchemes(palSwatches)
+            Triple(compReport, palSwatches, recSchemes)
+        }
+        report = comp
+        palette = pal
+        recommended = rec
     }
 
     var preview by remember { mutableStateOf<Bitmap?>(null) }
-    LaunchedEffect(previewBase, params, straighten, crop) {
+    LaunchedEffect(previewBase, report, params, straighten, crop) {
         preview = withContext(Dispatchers.Default) {
-            val composed = CompositionOps.apply(previewBase, report, straighten, crop)
+            val currentReport = report
+            val composed = if (currentReport != null && (straighten || crop)) {
+                CompositionOps.apply(previewBase, currentReport, straighten, crop)
+            } else {
+                previewBase
+            }
             ColorGrader.apply(composed, params, maxEdge = 900)
         }
     }
@@ -212,7 +244,10 @@ private fun StudioScreen(
                 Modifier
                     .size(40.dp)
                     .clip(CircleShape)
-                    .clickable { onCancel() },
+                    .clickable {
+                        AppHaptics.lightTap(view)
+                        onCancel()
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 Icon(Icons.Rounded.ArrowBack, contentDescription = "返回", tint = scheme.onSurface)
@@ -241,10 +276,16 @@ private fun StudioScreen(
                     backdrop = null,
                     text = "完成",
                     onClick = {
+                        AppHaptics.confirm(view)
                         saving = true
                         scope.launch {
                             val out = withContext(Dispatchers.Default) {
-                                val composed = CompositionOps.apply(source, report, straighten, crop)
+                                val currentReport = report
+                                val composed = if (currentReport != null && (straighten || crop)) {
+                                    CompositionOps.apply(source, currentReport, straighten, crop)
+                                } else {
+                                    source
+                                }
                                 ColorGrader.apply(composed, params, maxEdge = 2560)
                             }
                             onDone(out)
@@ -263,8 +304,14 @@ private fun StudioScreen(
                 .padding(horizontal = Space.l),
             horizontalArrangement = Arrangement.spacedBy(Space.s)
         ) {
-            StudioTab("调色盘", tab == 0, Modifier.weight(1f)) { tab = 0 }
-            StudioTab("智能构图", tab == 1, Modifier.weight(1f)) { tab = 1 }
+            StudioTab("调色盘", tab == 0, Modifier.weight(1f)) {
+                AppHaptics.detent(view)
+                tab = 0
+            }
+            StudioTab("智能构图", tab == 1, Modifier.weight(1f)) {
+                AppHaptics.detent(view)
+                tab = 1
+            }
         }
 
         // ---------- 预览 ----------
@@ -285,8 +332,9 @@ private fun StudioScreen(
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize()
                 )
-                if (tab == 1) {
-                    CompositionOverlay(report = report, corrected = straighten || crop, modifier = Modifier.fillMaxSize())
+                val currentReport = report
+                if (tab == 1 && currentReport != null) {
+                    CompositionOverlay(report = currentReport, corrected = straighten || crop, modifier = Modifier.fillMaxSize())
                 }
             } else {
                 CircularProgressIndicator(color = scheme.primary, strokeWidth = 2.dp)
@@ -297,7 +345,7 @@ private fun StudioScreen(
         Box(
             Modifier
                 .fillMaxWidth()
-                .heightIn(max = 360.dp)
+                .heightIn(max = 380.dp)
                 .clip(RoundedCornerShape(topStart = Radius.hero, topEnd = Radius.hero))
                 .background(scheme.surfaceContainerLow)
                 .navigationBarsPadding()
@@ -305,22 +353,114 @@ private fun StudioScreen(
             if (tab == 0) {
                 GradePanel(
                     params = params,
-                    onChange = { params = it },
+                    onChange = { next ->
+                        params = next
+                        if (next.isIdentity()) activeSchemeName = null
+                    },
                     palette = palette,
+                    recommended = recommended,
+                    activeSchemeName = activeSchemeName,
+                    onApplyRecommended = { rec ->
+                        AppHaptics.detent(view)
+                        params = rec.params
+                        activeSchemeName = rec.name
+                    },
+                    savedPresets = savedPresets,
+                    onRequestSave = {
+                        AppHaptics.tap(view)
+                        saveDraftName = activeSchemeName ?: "自定义方案 ${savedPresets.size + 1}"
+                        showSaveDialog = true
+                    },
+                    onApplySaved = { saved ->
+                        AppHaptics.detent(view)
+                        params = saved.params
+                        activeSchemeName = null
+                    },
+                    onRequestDeleteSaved = { saved ->
+                        AppHaptics.tap(view)
+                        pendingDeletePreset = saved
+                    },
                     target = gradeTarget,
                     onTargetChange = { gradeTarget = it }
                 )
             } else {
-                ComposePanel(
-                    report = report,
-                    straighten = straighten,
-                    crop = crop,
-                    onStraighten = { straighten = it },
-                    onCrop = { crop = it },
-                    onReset = { straighten = false; crop = false }
-                )
+                val currentReport = report
+                if (currentReport != null) {
+                    ComposePanel(
+                        report = currentReport,
+                        straighten = straighten,
+                        crop = crop,
+                        onStraighten = { straighten = it },
+                        onCrop = { crop = it },
+                        onReset = { straighten = false; crop = false }
+                    )
+                } else {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(160.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(color = scheme.primary, strokeWidth = 2.dp)
+                    }
+                }
             }
         }
+    }
+
+    if (showSaveDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveDialog = false },
+            title = { Text("保存调色方案") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(Space.s)) {
+                    Text(
+                        text = "当前参数：${params.summary()}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant
+                    )
+                    OutlinedTextField(
+                        value = saveDraftName,
+                        onValueChange = { if (it.length <= 20) saveDraftName = it },
+                        label = { Text("方案名称") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        savedPresets = GradePresetStore.save(ctx, saveDraftName, params)
+                        showSaveDialog = false
+                        AppHaptics.confirm(view)
+                        Toast.makeText(ctx, "已保存调色方案", Toast.LENGTH_SHORT).show()
+                    }
+                ) {
+                    Text("保存")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSaveDialog = false }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
+    pendingDeletePreset?.let { toDelete ->
+        LiquidSlideConfirmDialog(
+            title = "删除调色方案",
+            message = "确认删除「${toDelete.name}」吗？删除后无法恢复。",
+            slideLabel = "滑动删除方案",
+            icon = Icons.Rounded.Delete,
+            onConfirm = {
+                savedPresets = GradePresetStore.delete(ctx, toDelete.name)
+                pendingDeletePreset = null
+                AppHaptics.confirm(view)
+            },
+            onDismiss = { pendingDeletePreset = null }
+        )
     }
 }
 
@@ -357,17 +497,112 @@ private fun GradePanel(
     params: GradeParams,
     onChange: (GradeParams) -> Unit,
     palette: List<PaletteSwatch>,
+    recommended: List<RecommendedScheme>,
+    activeSchemeName: String?,
+    onApplyRecommended: (RecommendedScheme) -> Unit,
+    savedPresets: List<SavedGradePreset>,
+    onRequestSave: () -> Unit,
+    onApplySaved: (SavedGradePreset) -> Unit,
+    onRequestDeleteSaved: (SavedGradePreset) -> Unit,
     target: Int,
     onTargetChange: (Int) -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
+    val view = LocalView.current
     Column(
         Modifier
             .fillMaxWidth()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = Space.l, vertical = Space.m)
     ) {
-        // 预设
+        // 智能配色推荐（依据照片主体色板自动推导 3 套分离色调方案）
+        if (recommended.isNotEmpty()) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    imageVector = Icons.Rounded.AutoAwesome,
+                    contentDescription = null,
+                    tint = scheme.primary,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = "智能配色推荐",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = scheme.onSurface,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(Modifier.weight(1f))
+                Text(
+                    text = "按画面主色自动推演",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.height(Space.s))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(Space.s)
+            ) {
+                recommended.forEach { rec ->
+                    RecommendedSchemeCard(
+                        item = rec,
+                        selected = activeSchemeName == rec.name,
+                        modifier = Modifier.weight(1f),
+                        onClick = { onApplyRecommended(rec) }
+                    )
+                }
+            }
+            val activeRec = recommended.firstOrNull { it.name == activeSchemeName }
+            if (activeRec != null) {
+                Spacer(Modifier.height(Space.xs))
+                Text(
+                    text = activeRec.reason,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = scheme.primary,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(Radius.s))
+                        .background(scheme.primary.copy(alpha = 0.08f))
+                        .padding(horizontal = Space.m, vertical = 6.dp)
+                )
+            }
+            Spacer(Modifier.height(Space.m))
+        }
+
+        // 内置预设 + 我的调色方案
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "预设与我的方案",
+                style = MaterialTheme.typography.labelMedium,
+                color = scheme.onSurfaceVariant
+            )
+            Spacer(Modifier.weight(1f))
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(percent = 50))
+                    .background(
+                        if (!params.isIdentity()) scheme.primary.copy(alpha = 0.14f)
+                        else scheme.surfaceContainerHigh
+                    )
+                    .clickable(enabled = !params.isIdentity(), onClick = onRequestSave)
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.BookmarkAdd,
+                    contentDescription = null,
+                    tint = if (!params.isIdentity()) scheme.primary else scheme.onSurfaceVariant.copy(alpha = 0.45f),
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    text = "存为方案",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (!params.isIdentity()) scheme.primary else scheme.onSurfaceVariant.copy(alpha = 0.45f)
+                )
+            }
+        }
+        Spacer(Modifier.height(Space.s))
         Row(
             Modifier
                 .fillMaxWidth()
@@ -378,17 +613,31 @@ private fun GradePanel(
                 title = "原片",
                 selected = params.isIdentity(),
                 tintColor = scheme.onSurfaceVariant,
-                onClick = { onChange(GradeParams()) }
+                onClick = {
+                    AppHaptics.tap(view)
+                    onChange(GradeParams())
+                }
             )
+            savedPresets.forEach { saved ->
+                SavedPresetChip(
+                    item = saved,
+                    selected = saved.params == params,
+                    onClick = { onApplySaved(saved) },
+                    onDelete = { onRequestDeleteSaved(saved) }
+                )
+            }
             ColorGrader.PRESETS.forEach { preset ->
                 PresetChip(
                     title = preset.name,
-                    selected = false,
+                    selected = preset.params == params,
                     tintColor = Color(
-                    preset.params.shadowTint.takeIf { preset.params.shadowStrength > 0f }
-                        ?: preset.params.highlightTint
-                ),
-                    onClick = { onChange(preset.params) }
+                        preset.params.shadowTint.takeIf { preset.params.shadowStrength > 0f }
+                            ?: preset.params.highlightTint
+                    ),
+                    onClick = {
+                        AppHaptics.detent(view)
+                        onChange(preset.params)
+                    }
                 )
             }
         }
@@ -425,6 +674,7 @@ private fun GradePanel(
                             .background(Color(swatch.argb))
                             .border(1.dp, scheme.outlineVariant, CircleShape)
                             .clickable {
+                                AppHaptics.tap(view)
                                 val tone = ColorGrader.toneable(swatch.argb)
                                 onChange(
                                     if (target == 0) {
@@ -491,6 +741,129 @@ private fun GradePanel(
             style = MaterialTheme.typography.labelSmall,
             color = scheme.onSurfaceVariant
         )
+    }
+}
+
+@Composable
+private fun RecommendedSchemeCard(
+    item: RecommendedScheme,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    val shColor = Color(
+        item.params.shadowTint.takeIf { item.params.shadowStrength > 0f } ?: 0xFF2BB7D6.toInt()
+    )
+    val hiColor = Color(
+        item.params.highlightTint.takeIf { item.params.highlightStrength > 0f } ?: 0xFFF2A24A.toInt()
+    )
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(Radius.m))
+            .background(if (selected) scheme.primary.copy(alpha = 0.14f) else scheme.surfaceContainerHigh)
+            .border(
+                width = if (selected) 1.2.dp else 0.7.dp,
+                color = if (selected) scheme.primary else scheme.outlineVariant,
+                shape = RoundedCornerShape(Radius.m)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.width(24.dp).height(14.dp)) {
+                Box(
+                    Modifier
+                        .size(13.dp)
+                        .align(Alignment.CenterStart)
+                        .clip(CircleShape)
+                        .background(shColor)
+                        .border(0.8.dp, scheme.surface, CircleShape)
+                )
+                Box(
+                    Modifier
+                        .size(13.dp)
+                        .align(Alignment.CenterEnd)
+                        .clip(CircleShape)
+                        .background(hiColor)
+                        .border(0.8.dp, scheme.surface, CircleShape)
+                )
+            }
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = item.tag,
+                fontSize = 10.sp,
+                color = if (selected) scheme.primary else scheme.onSurfaceVariant,
+                maxLines = 1
+            )
+        }
+        Text(
+            text = item.name,
+            style = MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.SemiBold,
+            color = if (selected) scheme.primary else scheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun SavedPresetChip(
+    item: SavedGradePreset,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    val dotColor = Color(
+        item.params.shadowTint.takeIf { item.params.shadowStrength > 0f }
+            ?: item.params.highlightTint.takeIf { item.params.highlightStrength > 0f }
+            ?: 0xFF2BB7D6.toInt()
+    )
+    Row(
+        Modifier
+            .height(32.dp)
+            .clip(RoundedCornerShape(percent = 50))
+            .background(if (selected) scheme.primary.copy(alpha = 0.2f) else scheme.surfaceContainerHigh)
+            .border(
+                0.8.dp,
+                if (selected) scheme.primary.copy(alpha = 0.55f) else scheme.outlineVariant,
+                RoundedCornerShape(percent = 50)
+            )
+            .clickable(onClick = onClick)
+            .padding(start = Space.m, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(11.dp)
+                .clip(CircleShape)
+                .background(dotColor)
+        )
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = item.name,
+            style = MaterialTheme.typography.labelMedium,
+            color = if (selected) scheme.primary else scheme.onSurface,
+            maxLines = 1
+        )
+        Spacer(Modifier.width(4.dp))
+        Box(
+            Modifier
+                .size(20.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onDelete),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "删除方案",
+                tint = scheme.onSurfaceVariant,
+                modifier = Modifier.size(12.dp)
+            )
+        }
     }
 }
 

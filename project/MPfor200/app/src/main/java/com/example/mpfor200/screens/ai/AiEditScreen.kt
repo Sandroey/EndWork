@@ -1,7 +1,9 @@
 package com.example.mpfor200.screens.ai
 
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -22,6 +24,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -56,10 +59,13 @@ import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Publish
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Send
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -82,14 +88,19 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.asImageBitmap
+import com.example.mpfor200.ui.glass.AmbientStyle
+import com.example.mpfor200.ui.glass.DynamicAmbientBackground
 import com.example.mpfor200.ui.glass.LiquidGlassSurface
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.catalog.components.LiquidBottomTab
 import com.kyant.backdrop.catalog.components.LiquidBottomTabs
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -99,25 +110,33 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.mpfor200.LoginActivity
 import com.example.mpfor200.imaging.ImageIo
+import com.example.mpfor200.imaging.Watermark
+import com.example.mpfor200.screens.CreatePostActivity
 import com.example.mpfor200.screens.FeedPhotoViewerActivity
+import com.example.mpfor200.screens.editor.PhotoEditorActivity
 import com.example.mpfor200.screens.gallery.PhotoPickerActivity
 import com.example.mpfor200.server.AgentEditRequest
 import com.example.mpfor200.server.AgentPlan
 import com.example.mpfor200.server.ApiClient
+import com.example.mpfor200.tools.SettingsManager
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.Motion
 import com.example.mpfor200.ui.theme.Radius
 import com.example.mpfor200.ui.theme.Space
+import java.io.File
 import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
 import retrofit2.HttpException
 
 /**
@@ -177,6 +196,7 @@ fun AiEditScreen(
     onBack: () -> Unit
 ) {
     val ctx = LocalContext.current
+    val view = LocalView.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
@@ -190,12 +210,22 @@ fun AiEditScreen(
     var input by remember { mutableStateOf("") }
     var mode by remember { mutableStateOf(AiMode.Chat) }
     var busy by remember { mutableStateOf(false) }
+    var actionBusy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var needLogin by remember { mutableStateOf(!UserManager.isLoggedIn) }
+    var sessionReady by remember { mutableStateOf(false) }
 
     val hasImage = pickedUri != null || currentUrl.isNotBlank()
     /** 显示用的模型：优先服务端地址（结果图），否则本地 URI */
-    val displayModel: Any? = currentUrl.ifBlank { pickedUri?.toString() }
+    val displayModel: Any? = currentUrl
+        .takeIf { it.isNotBlank() }
+        ?.let { ApiClient.resolveImageUrl(it) }
+        ?: pickedUri?.toString()
+    /** 用于长按对比的原图模型：优先服务端已上传原图（跨会话稳定），否则本地 URI */
+    val originalModel: Any? = uploadedUrl
+        .takeIf { it.isNotBlank() }
+        ?.let { ApiClient.resolveImageUrl(it) }
+        ?: pickedUri?.toString()
 
     // 新的一轮进来就滚到底
     LaunchedEffect(turns.size, busy) {
@@ -204,15 +234,39 @@ fun AiEditScreen(
         }
     }
 
-    // 从相册「AI 一键美化」带图进来：直接当成已选，省掉再挑一次
+    // 入口初始化：外部带图进来直接开新会话；否则尝试恢复上次未重置的会话
     LaunchedEffect(initialUri) {
-        val uri = initialUri ?: return@LaunchedEffect
-        if (pickedUri != null) return@LaunchedEffect
-        pickedUri = uri
-        uploadedUrl = ""
-        currentUrl = ""
-        turns = emptyList()
+        if (initialUri != null) {
+            pickedUri = initialUri
+            uploadedUrl = ""
+            currentUrl = ""
+            turns = emptyList()
+            AiSessionStore.clear(ctx)
+        } else if (!sessionReady) {
+            val saved = withContext(Dispatchers.IO) { AiSessionStore.load(ctx) }
+            if (saved != null) {
+                pickedUri = saved.pickedUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
+                uploadedUrl = saved.uploadedUrl
+                currentUrl = saved.currentUrl
+                turns = saved.turns
+            }
+        }
+        sessionReady = true
     }
+
+    // 会话变动后自动轻量持久化，避免切出 AI 页后作品与历史立即丢失
+    LaunchedEffect(sessionReady, pickedUri, uploadedUrl, currentUrl, turns) {
+        if (!sessionReady) return@LaunchedEffect
+        val pStr = pickedUri?.toString().orEmpty()
+        withContext(Dispatchers.IO) {
+            if (pStr.isBlank() && uploadedUrl.isBlank() && currentUrl.isBlank() && turns.isEmpty()) {
+                AiSessionStore.clear(ctx)
+            } else {
+                AiSessionStore.save(ctx, pStr, uploadedUrl, currentUrl, turns)
+            }
+        }
+    }
+
     fun resetAll() {
         pickedUri = null
         uploadedUrl = ""
@@ -220,6 +274,7 @@ fun AiEditScreen(
         turns = emptyList()
         input = ""
         status = ""
+        AiSessionStore.clear(ctx)
     }
 
     val picker = rememberLauncherForActivityResult(
@@ -234,6 +289,113 @@ fun AiEditScreen(
         uploadedUrl = ""
         currentUrl = ""
         turns = emptyList()
+    }
+
+    // 专业编辑器精修回传：把精修成片设为当前编辑基图，方便继续 AI 迭代或直接去发布
+    val editorLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        val outStr = result.data?.getStringExtra(PhotoEditorActivity.EXTRA_RESULT_URI).orEmpty()
+        if (outStr.isBlank()) return@rememberLauncherForActivityResult
+        pickedUri = Uri.parse(outStr)
+        uploadedUrl = ""
+        currentUrl = ""
+        AppHaptics.confirm(view)
+        toast(ctx, "精修图已载入，可继续 AI 修图或直接发布")
+    }
+
+    /** 把服务端结果图原始字节写入缓存文件，避免二次压缩损画质 */
+    suspend fun downloadResultToCache(url: String, prefix: String): Uri? = withContext(Dispatchers.IO) {
+        val resolved = ApiClient.resolveImageUrl(url)
+        val bytes = ApiClient.downloadBytes(resolved) ?: return@withContext null
+        runCatching {
+            val file = File(ctx.cacheDir, "${prefix}_${System.currentTimeMillis()}.jpg")
+            file.writeBytes(bytes)
+            Uri.fromFile(file)
+        }.getOrNull()
+    }
+
+    /** 一键保存 AI 成片至系统相册（遵循设置页水印开关） */
+    fun saveResultToGallery(url: String) {
+        if (actionBusy || url.isBlank()) return
+        actionBusy = true
+        scope.launch {
+            try {
+                val savedUri = withContext(Dispatchers.IO) {
+                    val resolved = ApiClient.resolveImageUrl(url)
+                    val bytes = ApiClient.downloadBytes(resolved) ?: return@withContext null
+                    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@withContext null
+                    val finalBmp = try {
+                        if (SettingsManager.watermarkEnabled) {
+                            Watermark.apply(
+                                decoded,
+                                Watermark.Style(
+                                    text = UserManager.username.ifBlank { "留白" },
+                                    subText = "留白 · AI 精修"
+                                )
+                            )
+                        } else {
+                            decoded
+                        }
+                    } finally {
+                        if (SettingsManager.watermarkEnabled) decoded.recycle()
+                    }
+                    try {
+                        ImageIo.saveToMediaStore(ctx, finalBmp)
+                    } finally {
+                        finalBmp.recycle()
+                    }
+                }
+                if (savedUri != null) {
+                    AppHaptics.confirm(view)
+                    toast(ctx, "已保存到相册")
+                } else {
+                    toast(ctx, "保存失败，请检查网络")
+                }
+            } finally {
+                actionBusy = false
+            }
+        }
+    }
+
+    /** 送入专业编辑器二次精修 */
+    fun sendResultToEditor(url: String) {
+        if (actionBusy || url.isBlank()) return
+        actionBusy = true
+        scope.launch {
+            try {
+                val localUri = downloadResultToCache(url, "ai_refine")
+                if (localUri == null) {
+                    toast(ctx, "图片下载失败，请稍后重试")
+                    return@launch
+                }
+                val intent = Intent(ctx, PhotoEditorActivity::class.java).apply {
+                    putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI, localUri.toString())
+                }
+                editorLauncher.launch(intent)
+            } finally {
+                actionBusy = false
+            }
+        }
+    }
+
+    /** 一键带图与简要摘要跳转到发布页 */
+    fun publishResult(url: String, captionHint: String) {
+        if (actionBusy || url.isBlank()) return
+        actionBusy = true
+        scope.launch {
+            try {
+                val localUri = downloadResultToCache(url, "ai_publish")
+                if (localUri == null) {
+                    toast(ctx, "图片下载失败，请稍后重试")
+                    return@launch
+                }
+                ctx.startActivity(CreatePostActivity.intent(ctx, localUri, captionHint))
+            } finally {
+                actionBusy = false
+            }
+        }
     }
 
     /** 把本地图压到 2560 上传，返回服务端地址 */
@@ -373,58 +535,11 @@ fun AiEditScreen(
                 .fillMaxSize()
                 .layerBackdrop(aiBackdrop)
         ) {
-            // 会一直动的背景：竖向渐变打底 + 两团色雾缓慢漂移
-            val bgPhase by rememberInfiniteTransition(label = "ai_bg").animateFloat(
-                initialValue = 0f,
-                targetValue = 1f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(14000, easing = LinearEasing),
-                    repeatMode = RepeatMode.Restart
-                ),
-                label = "bg_phase"
-            )
-            Box(
-                Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0f to AppColor.background,
-                            0.45f to AppColor.background,
-                            1f to colors.accent.copy(alpha = if (colors.isDark) 0.38f else 0.26f)
-                        )
-                    )
-                    .drawBehind {
-                        val a = bgPhase * 6.2831853f
-                        val radius = size.minDimension * 0.9f
-                        val c1 = Offset(
-                            x = size.width * (0.30f + 0.22f * cos(a)),
-                            y = size.height * (0.64f + 0.16f * sin(a))
-                        )
-                        drawRect(
-                            Brush.radialGradient(
-                                colors = listOf(
-                                    colors.accent.copy(alpha = if (colors.isDark) 0.30f else 0.18f),
-                                    Color.Transparent
-                                ),
-                                center = c1,
-                                radius = radius
-                            )
-                        )
-                        val c2 = Offset(
-                            x = size.width * (0.72f - 0.20f * cos(a)),
-                            y = size.height * (0.32f - 0.14f * sin(a))
-                        )
-                        drawRect(
-                            Brush.radialGradient(
-                                colors = listOf(
-                                    colors.accentGlow.copy(alpha = if (colors.isDark) 0.22f else 0.14f),
-                                    Color.Transparent
-                                ),
-                                center = c2,
-                                radius = radius * 0.85f
-                            )
-                        )
-                    }
+            // GPU 流体极光动态背景（AI 专属强化版）：多色域扭曲流光 + 极光焦散丝带，处理时自动提速增亮
+            DynamicAmbientBackground(
+                style = AmbientStyle.AiHero,
+                energetic = busy,
+                modifier = Modifier.fillMaxSize()
             )
 
             LazyColumn(
@@ -448,10 +563,21 @@ fun AiEditScreen(
                     AiSourceCard(
                         model = displayModel,
                         isResult = currentUrl.isNotBlank(),
-                        onPick = { picker.launch(PhotoPickerActivity.intent(ctx, maxCount = 1)) },
+                        canQuickPublish = pickedUri != null && currentUrl.isBlank(),
+                        onPick = {
+                            AppHaptics.tap(view)
+                            picker.launch(PhotoPickerActivity.intent(ctx, maxCount = 1))
+                        },
+                        onQuickPublish = {
+                            pickedUri?.let { uri ->
+                                AppHaptics.tap(view)
+                                ctx.startActivity(CreatePostActivity.intent(ctx, uri))
+                            }
+                        },
                         onOpen = {
-                            val url = currentUrl.ifBlank { pickedUri?.toString().orEmpty() }
+                            val url = displayModel.toString()
                             if (url.isNotBlank()) {
+                                AppHaptics.tap(view)
                                 ctx.startActivity(
                                     FeedPhotoViewerActivity.intent(ctx, listOf(url), 0)
                                 )
@@ -463,9 +589,17 @@ fun AiEditScreen(
 
             items(if (mode == AiMode.Chat) turns else turns.filter { it.plan != null }) { turn ->
                 TurnUserBubble(turn.instruction)
-                TurnAiCard(turn, onOpenImage = { url ->
-                    ctx.startActivity(FeedPhotoViewerActivity.intent(ctx, listOf(url), 0))
-                })
+                TurnAiCard(
+                    turn = turn,
+                    originalModel = originalModel,
+                    actionBusy = actionBusy,
+                    onOpenImage = { url ->
+                        ctx.startActivity(FeedPhotoViewerActivity.intent(ctx, listOf(url), 0))
+                    },
+                    onSaveToGallery = { url -> saveResultToGallery(url) },
+                    onEditInEditor = { url -> sendResultToEditor(url) },
+                    onPublish = { url, summary -> publishResult(url, summary) }
+                )
             }
 
             if (busy) {
@@ -634,7 +768,9 @@ private fun CapabilityRow(title: String, desc: String) {
 private fun AiSourceCard(
     model: Any,
     isResult: Boolean,
+    canQuickPublish: Boolean,
     onPick: () -> Unit,
+    onQuickPublish: () -> Unit,
     onOpen: () -> Unit
 ) {
     Surface(
@@ -696,6 +832,18 @@ private fun AiSourceCard(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+                if (canQuickPublish) {
+                    Text(
+                        text = "去发布",
+                        color = AppColor.accent,
+                        fontSize = FontSize.label,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(percent = 50))
+                            .clickable(onClick = onQuickPublish)
+                            .padding(horizontal = Space.s, vertical = Space.xs)
+                    )
+                }
                 Text(
                     text = "换一张",
                     color = AppColor.accent,
@@ -737,7 +885,17 @@ private fun TurnUserBubble(text: String) {
 }
 
 @Composable
-private fun TurnAiCard(turn: AiTurn, onOpenImage: (String) -> Unit) {
+private fun TurnAiCard(
+    turn: AiTurn,
+    originalModel: Any?,
+    actionBusy: Boolean,
+    onOpenImage: (String) -> Unit,
+    onSaveToGallery: (String) -> Unit,
+    onEditInEditor: (String) -> Unit,
+    onPublish: (String, String) -> Unit
+) {
+    val view = LocalView.current
+    val scope = rememberCoroutineScope()
     val accent = when {
         turn.failed -> AppColor.danger
         turn.rejected -> AppColor.warning
@@ -798,17 +956,127 @@ private fun TurnAiCard(turn: AiTurn, onOpenImage: (String) -> Unit) {
 
             if (turn.outputUrl.isNotBlank()) {
                 Spacer(Modifier.height(Space.m))
-                AsyncImage(
-                    model = ApiClient.resolveImageUrl(turn.outputUrl),
-                    contentDescription = "处理结果",
-                    contentScale = ContentScale.Crop,
+                val resolvedOut = ApiClient.resolveImageUrl(turn.outputUrl)
+                var comparing by remember(turn.outputUrl) { mutableStateOf(false) }
+                var skipNextTap by remember(turn.outputUrl) { mutableStateOf(false) }
+
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(260.dp)
                         .clip(RoundedCornerShape(Radius.l))
                         .background(AppColor.placeholder)
-                        .clickable { onOpenImage(ApiClient.resolveImageUrl(turn.outputUrl)) }
-                )
+                        .pointerInput(resolvedOut, originalModel) {
+                            detectTapGestures(
+                                onPress = {
+                                    skipNextTap = false
+                                    val holdJob = if (originalModel != null) {
+                                        scope.launch {
+                                            delay(150L)
+                                            skipNextTap = true
+                                            comparing = true
+                                            AppHaptics.detent(view)
+                                        }
+                                    } else {
+                                        null
+                                    }
+                                    tryAwaitRelease()
+                                    holdJob?.cancel()
+                                    if (comparing) {
+                                        comparing = false
+                                        AppHaptics.lightTap(view)
+                                    }
+                                },
+                                onTap = {
+                                    if (!skipNextTap) {
+                                        AppHaptics.tap(view)
+                                        onOpenImage(resolvedOut)
+                                    }
+                                    skipNextTap = false
+                                }
+                            )
+                        }
+                ) {
+                    AsyncImage(
+                        model = resolvedOut,
+                        contentDescription = "处理结果",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (comparing && originalModel != null) {
+                        AsyncImage(
+                            model = originalModel,
+                            contentDescription = "原图对比",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    if (originalModel != null) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(Space.s)
+                                .clip(RoundedCornerShape(percent = 50))
+                                .background(
+                                    if (comparing) AppColor.accent.copy(alpha = 0.88f)
+                                    else Color.Black.copy(alpha = 0.48f)
+                                )
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Text(
+                                text = if (comparing) "原图" else "长按对比原图",
+                                color = if (comparing) AppColor.accentOn else Color.White,
+                                fontSize = FontSize.micro,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                }
+
+                // 出片闭环动作条：一键保存相册 / 送去专业编辑器精修 / 一键带图发布
+                Spacer(Modifier.height(Space.s))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(Space.s)
+                ) {
+                    ResultActionPill(
+                        label = "保存相册",
+                        icon = Icons.Rounded.Download,
+                        enabled = !actionBusy,
+                        primary = false,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            AppHaptics.tap(view)
+                            onSaveToGallery(turn.outputUrl)
+                        }
+                    )
+                    ResultActionPill(
+                        label = "专业精修",
+                        icon = Icons.Rounded.Tune,
+                        enabled = !actionBusy,
+                        primary = false,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            AppHaptics.tap(view)
+                            onEditInEditor(turn.outputUrl)
+                        }
+                    )
+                    ResultActionPill(
+                        label = "去发布",
+                        icon = Icons.Rounded.Publish,
+                        enabled = !actionBusy,
+                        primary = true,
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            AppHaptics.tap(view)
+                            val hint = turn.reply
+                                .takeIf { !turn.rejected && !turn.failed && it.isNotBlank() }
+                                .orEmpty()
+                                .take(80)
+                            onPublish(turn.outputUrl, hint)
+                        }
+                    )
+                }
             }
 
             if (turn.notes.isNotEmpty()) {
@@ -838,6 +1106,45 @@ private fun TurnAiCard(turn: AiTurn, onOpenImage: (String) -> Unit) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun ResultActionPill(
+    label: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    enabled: Boolean,
+    primary: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val bg = if (primary) AppColor.accentSoft else AppColor.surfaceRaised
+    val fg = if (primary) AppColor.accent else AppColor.textPrimary
+    val borderColor = if (primary) AppColor.accent.copy(alpha = 0.35f) else AppColor.stroke.copy(alpha = 0.6f)
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(percent = 50))
+            .background(bg)
+            .border(0.7.dp, borderColor, RoundedCornerShape(percent = 50))
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = Space.s, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = fg.copy(alpha = if (enabled) 1f else 0.45f),
+            modifier = Modifier.size(15.dp)
+        )
+        Spacer(Modifier.width(5.dp))
+        Text(
+            text = label,
+            color = fg.copy(alpha = if (enabled) 1f else 0.45f),
+            fontSize = FontSize.caption,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1
+        )
     }
 }
 
@@ -1122,12 +1429,16 @@ private fun AiInputDock(
 
                 val enabled = value.isNotBlank() && !busy
                 val alpha by animateFloatAsState(if (enabled) 1f else 0.30f, label = "send_alpha")
+                val dockView = LocalView.current
                 // 纯图标发送：没有圆底，只留箭头本身
                 Box(
                     Modifier
                         .size(48.dp)
                         .clip(CircleShape)
-                        .clickable(enabled = enabled, onClick = onSend),
+                        .clickable(enabled = enabled) {
+                            AppHaptics.aiRipple(dockView)
+                            onSend()
+                        },
                     contentAlignment = Alignment.Center
                 ) {
                     if (busy) {
@@ -1161,4 +1472,137 @@ private fun providerLabel(raw: String): String = when {
 
 private fun toast(ctx: android.content.Context, text: String) {
     Toast.makeText(ctx, text, Toast.LENGTH_SHORT).show()
+}
+
+// ============================================================
+// 会话轻量持久化（SharedPreferences JSON，保留最近 20 轮）
+// ============================================================
+
+private data class SavedAiSession(
+    val pickedUri: String,
+    val uploadedUrl: String,
+    val currentUrl: String,
+    val turns: List<AiTurn>
+)
+
+private object AiSessionStore {
+    private const val PREF = "ai_edit_session_v1"
+    private const val KEY_JSON = "session_json"
+    private const val MAX_TURNS = 20
+
+    fun save(
+        ctx: Context,
+        pickedUri: String,
+        uploadedUrl: String,
+        currentUrl: String,
+        turns: List<AiTurn>
+    ) {
+        runCatching {
+            val root = JSONObject().apply {
+                put("pickedUri", pickedUri)
+                put("uploadedUrl", uploadedUrl)
+                put("currentUrl", currentUrl)
+                val arr = JSONArray()
+                turns.takeLast(MAX_TURNS).forEach { t ->
+                    val obj = JSONObject().apply {
+                        put("instruction", t.instruction)
+                        put("reply", t.reply)
+                        put("action", t.action)
+                        put("outputUrl", t.outputUrl)
+                        put("provider", t.provider)
+                        put("durationMs", t.durationMs)
+                        put("rejected", t.rejected)
+                        put("failed", t.failed)
+                        put("notes", JSONArray(t.notes))
+                        t.plan?.let { p ->
+                            put(
+                                "plan",
+                                JSONObject().apply {
+                                    put("action", p.action)
+                                    put("preset", p.preset)
+                                    put("strength", p.strength)
+                                    put("edit_prompt", p.edit_prompt)
+                                    put("target", p.target)
+                                    put("reason", p.reason)
+                                    put("reply", p.reply)
+                                    put("source", p.source)
+                                }
+                            )
+                        }
+                    }
+                    arr.put(obj)
+                }
+                put("turns", arr)
+            }
+            ctx.applicationContext
+                .getSharedPreferences(PREF, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_JSON, root.toString())
+                .apply()
+        }
+    }
+
+    fun load(ctx: Context): SavedAiSession? = runCatching {
+        val raw = ctx.applicationContext
+            .getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .getString(KEY_JSON, null)
+            ?.takeIf { it.isNotBlank() }
+            ?: return null
+        val root = JSONObject(raw)
+        val arr = root.optJSONArray("turns") ?: JSONArray()
+        val turns = buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                val notesArr = o.optJSONArray("notes")
+                val notes = buildList {
+                    if (notesArr != null) {
+                        for (j in 0 until notesArr.length()) {
+                            notesArr.optString(j).takeIf { it.isNotBlank() }?.let(::add)
+                        }
+                    }
+                }
+                val planObj = o.optJSONObject("plan")
+                val plan = planObj?.let { p ->
+                    AgentPlan(
+                        action = p.optString("action", ""),
+                        preset = p.optString("preset", ""),
+                        strength = p.optDouble("strength", 0.0),
+                        edit_prompt = p.optString("edit_prompt", ""),
+                        target = p.optString("target", ""),
+                        reason = p.optString("reason", ""),
+                        reply = p.optString("reply", ""),
+                        source = p.optString("source", "")
+                    )
+                }
+                add(
+                    AiTurn(
+                        instruction = o.optString("instruction", ""),
+                        reply = o.optString("reply", ""),
+                        action = o.optString("action", ""),
+                        outputUrl = o.optString("outputUrl", ""),
+                        plan = plan,
+                        provider = o.optString("provider", ""),
+                        durationMs = o.optInt("durationMs", 0),
+                        notes = notes,
+                        rejected = o.optBoolean("rejected", false),
+                        failed = o.optBoolean("failed", false)
+                    )
+                )
+            }
+        }
+        SavedAiSession(
+            pickedUri = root.optString("pickedUri", ""),
+            uploadedUrl = root.optString("uploadedUrl", ""),
+            currentUrl = root.optString("currentUrl", ""),
+            turns = turns
+        )
+    }.getOrNull()
+
+    fun clear(ctx: Context) {
+        ctx.applicationContext
+            .getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_JSON)
+            .apply()
+    }
 }

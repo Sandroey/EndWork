@@ -26,10 +26,14 @@ import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material3.AlertDialog
+import androidx.compose.foundation.border
+import com.example.mpfor200.ui.glass.AmbientStyle
+import com.example.mpfor200.ui.glass.DynamicAmbientBackground
 import com.example.mpfor200.ui.glass.LiquidButtonVariant
 import com.example.mpfor200.ui.glass.LiquidGlassButton
 import com.example.mpfor200.ui.glass.LiquidRollingNumber
 import com.example.mpfor200.ui.glass.LiquidSlideConfirmDialog
+import com.example.mpfor200.ui.haptics.AppHaptics
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -43,6 +47,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -99,15 +104,19 @@ fun ProfileScreen(
     }
 
     Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(AppColor.background)
-            .padding(top = innerPadding.calculateTopPadding())
+        modifier = Modifier.fillMaxSize()
     ) {
+        DynamicAmbientBackground(
+            style = AmbientStyle.Page,
+            modifier = Modifier.fillMaxSize()
+        )
         AnimatedVisibility(
             visible = loaded,
             enter = fadeIn(),
-            exit = fadeOut()
+            exit = fadeOut(),
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = innerPadding.calculateTopPadding())
         ) {
             Column(
                 modifier = Modifier
@@ -214,13 +223,17 @@ fun ProfileScreen(
 
 @Composable
 private fun ProfileHeader(onAvatarClick: () -> Unit = {}) {
+    val view = LocalView.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = onAvatarClick
+                onClick = {
+                    AppHaptics.lightTap(view)
+                    onAvatarClick()
+                }
             ),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -406,6 +419,7 @@ private fun ProfileItem(
     icon: @Composable () -> Unit,
     click: () -> Unit
 ) {
+    val view = LocalView.current
     FrostedCard(
         modifier = Modifier
             .fillMaxWidth()
@@ -414,7 +428,10 @@ private fun ProfileItem(
             .clickable(
                 interactionSource = remember { MutableInteractionSource() },
                 indication = null,
-                onClick = click
+                onClick = {
+                    AppHaptics.lightTap(view)
+                    click()
+                }
             ),
         radius = 21.dp
     ) {
@@ -555,6 +572,7 @@ private fun FrostedCard(
         modifier = modifier
             .clip(RoundedCornerShape(radius))
             .background(AppColor.surface)
+            .border(0.6.dp, AppColor.stroke.copy(alpha = 0.65f), RoundedCornerShape(radius))
     ) {
         Column(
             modifier = Modifier.fillMaxWidth(),

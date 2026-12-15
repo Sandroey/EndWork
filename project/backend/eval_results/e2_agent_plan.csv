@@ -1,0 +1,17 @@
+﻿instruction,expected,actual,source,correct,latency_ms
+把这张调成胶片色,grade,grade,rule,True,0.023
+换成青橙色调,grade,grade,rule,True,0.009
+画面再通透一点,grade,grade,rule,True,0.007
+调成暖调日落氛围,grade,grade,rule,True,0.007
+去掉画面里的路人,erase,erase,rule,True,0.008
+擦除背景里的电线杆,erase,erase,rule,True,0.007
+帮我P掉右下角垃圾桶,erase,erase,rule,True,0.007
+在天空里加一只飞鸟,add,add,rule,True,0.008
+湖面增加一叶小舟,add,add,rule,True,0.007
+把屋顶换成蓝色,recolor,recolor,rule,True,0.008
+把外套染成米白色,recolor,recolor,rule,True,0.008
+转成二次元动漫风格,reject,reject,guard,True,0.001
+变成赛博朋克霓虹风,reject,reject,guard,True,0.002
+改成宫崎骏水彩插画,reject,reject,guard,True,0.001
+画成油画质感,reject,reject,guard,True,0.001
+做成像素风手绘,reject,reject,guard,True,0.001

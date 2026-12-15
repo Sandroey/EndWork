@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import com.kyant.backdrop.drawPlainBackdrop
@@ -381,7 +382,7 @@ fun <T> LiquidGlassSelectPopup(
     LaunchedEffect(p, expanded) {
         if (expanded && !snapHapticFired && p >= snapPoint) {
             snapHapticFired = true
-            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            AppHaptics.dropletPop(view)
         }
     }
 
@@ -690,7 +691,7 @@ fun <T> LiquidGlassSelectPopup(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
                             ) {
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                AppHaptics.tap(view)
                                 onSelect(option.value)
                             }
                             .padding(horizontal = 12.dp),
@@ -792,7 +793,7 @@ fun LiquidGlassMenuPopup(
     LaunchedEffect(p, expanded) {
         if (expanded && !snapHapticFired && p >= snapPoint) {
             snapHapticFired = true
-            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+            AppHaptics.dropletPop(view)
         }
     }
 
@@ -1069,7 +1070,7 @@ fun LiquidGlassMenuPopup(
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null
                             ) {
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                AppHaptics.tap(view)
                                 item.onClick()
                             }
                             .padding(horizontal = 12.dp),

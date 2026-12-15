@@ -42,6 +42,8 @@ data class AiCaptionRequest(
     val image_url: String,
     val location_name: String = "",
     val style: String = "",
+    val tone: String = "",
+    val seed: Int = 0,
     val count: Int = 3
 )
 
@@ -154,13 +156,36 @@ data class UploadResult(
 /** AI 处理审计记录（论文"可追溯流水线"的数据面） */
 data class AiRecordItem(
     val id: Long = 0,
+    val post_id: Long? = null,
     val process_type: String = "",
     val provider: String = "",
     val status: String = "",
+    val error_msg: String = "",
     val duration_ms: Int = 0,
     val input_url: String = "",
     val output_url: String = "",
     val created_at: String = ""
+)
+
+/** 端侧 Agent 流水线执行轨迹回传请求 */
+data class AiAgentRunReportRequest(
+    val run_id: String = "",
+    val planner_source: String = "rule",
+    val input_url: String = "",
+    val output_url: String = "",
+    val post_id: Long? = null,
+    val status: String = "success",
+    val error_msg: String = "",
+    val duration_ms: Int = 0,
+    val quality_before: Int = 0,
+    val quality_after: Int = 0,
+    val reflected: Boolean = false,
+    val steps: List<Map<String, Any>> = emptyList()
+)
+
+data class AiAgentRunReportResponse(
+    val id: Long = 0,
+    val status: String = ""
 )
 
 // ==================== 响应体 ====================
@@ -594,6 +619,13 @@ interface ApiService {
         @Query("limit") limit: Int = 20
     ): List<AiRecordItem>
 
+    /** 端侧 Agent 流水线执行轨迹回传（写入 ai_process_records 审计表） */
+    @POST("api/ai/agent/runs")
+    suspend fun reportAgentRun(
+        @Header("Authorization") token: String? = null,
+        @Body body: AiAgentRunReportRequest
+    ): AiAgentRunReportResponse
+
     /**
      * 一句话自然语言修图（毕设核心链路，后端已按 grade/erase/add/recolor/reject 分类）。
      *
@@ -605,12 +637,26 @@ interface ApiService {
         @Body body: AgentEditRequest
     ): AgentEditResponse
 
-    /** 多帧超分：连拍多帧 → 服务端配准融合 → 学习型放大 → 高像素图 */
+    /** 多帧超分：连拍多帧 → 服务端配准融合 → 学习型放大 → 高像素图（同步兼容） */
     @POST("api/ai/superres")
     suspend fun aiSuperRes(
         @Header("Authorization") token: String? = null,
         @Body body: AiSuperResRequest
     ): AiSuperResResponse
+
+    /** 异步提交 50MP/200MP 多帧超分任务（返回 job_id + 阶段进度，防止长连接超时） */
+    @POST("api/ai/superres/jobs")
+    suspend fun aiSuperResSubmit(
+        @Header("Authorization") token: String? = null,
+        @Body body: AiSuperResRequest
+    ): AiSuperResJobStatus
+
+    /** 轮询异步超分任务阶段进度与最终结果 */
+    @GET("api/ai/superres/jobs/{job_id}")
+    suspend fun aiSuperResJob(
+        @Path("job_id") jobId: String,
+        @Header("Authorization") token: String? = null
+    ): AiSuperResJobStatus
 }
 
 /**
@@ -641,6 +687,16 @@ data class AiSuperResResponse(
     val base_height: Int = 0,
     val elapsed_ms: Long = 0,
     val process_id: Long = 0
+)
+
+data class AiSuperResJobStatus(
+    val job_id: String = "",
+    val status: String = "queued",
+    val stage: String = "queued",
+    val progress: Int = 0,
+    val message: String = "",
+    val result: AiSuperResResponse? = null,
+    val error: String = ""
 )
 
 /** 自然语言编辑请求：image_url 必须是 /api/upload 返回的服务端地址 */
@@ -724,6 +780,10 @@ object ApiClient {
     @Volatile
     var tokenProvider: () -> String? = { null }
 
+    /** 离线降级模拟开关钩子（由应用层注入，避免 server 包反向依赖 tools 包） */
+    @Volatile
+    var offlineCheck: () -> Boolean = { false }
+
     private val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
@@ -732,6 +792,12 @@ object ApiClient {
             // （Http2Stream.StreamTimeout），现象是"6 帧传完就卡死、没有任何结果"。
             .readTimeout(600, TimeUnit.SECONDS)
             .writeTimeout(120, TimeUnit.SECONDS) // 上传大图要更久
+            .addInterceptor { chain ->
+                if (offlineCheck()) {
+                    throw java.io.IOException("离线降级模拟已开启（已拦截云端请求）")
+                }
+                chain.proceed(chain.request())
+            }
             .addInterceptor(AuthInterceptor { tokenProvider() })
             .addInterceptor(
                 HttpLoggingInterceptor().apply {

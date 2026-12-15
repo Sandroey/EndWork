@@ -51,6 +51,7 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
@@ -59,6 +60,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.fastCoerceIn
 import androidx.compose.ui.util.fastRoundToInt
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.kyant.backdrop.Backdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
@@ -137,6 +139,7 @@ fun LiquidBottomTabs(
     val tabsCopy = rememberLayerBackdrop()
 
     val density = LocalDensity.current
+    val view = LocalView.current
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
     val animationScope = rememberCoroutineScope()
     val offsetAnimation = remember { Animatable(0f) }
@@ -160,6 +163,8 @@ fun LiquidBottomTabs(
         }
 
         val dampedDragAnimation = remember(animationScope, tabsCount, tabWidth) {
+            var lastDragTab = currentSelected
+            var lastDragMicroStep = (currentSelected * 5)
             DampedDragAnimation(
                 animationScope = animationScope,
                 initialValue = currentSelected.toFloat(),
@@ -169,20 +174,37 @@ fun LiquidBottomTabs(
                 // 药丸的放大改成"长个子"（见下面的 basePillH / pressOverhang），不再整体缩放，
                 // 这样玻璃变大、里面的图标还是原来的大小，只是边缘被折射
                 pressedScale = 1f,
-                onDragStarted = {},
+                onDragStarted = {
+                    lastDragTab = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
+                    lastDragMicroStep = (targetValue * 5f).roundToInt()
+                },
                 onDragStopped = {
                     val targetIndex = targetValue.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
                     animateToValue(targetIndex.toFloat())
                     animationScope.launch {
                         offsetAnimation.animateTo(0f, spring(1f, 300f, 0.5f))
                     }
-                    if (targetIndex != currentSelected) currentOnTabSelected(targetIndex)
+                    if (targetIndex != currentSelected) {
+                        AppHaptics.tap(view)
+                        currentOnTabSelected(targetIndex)
+                    } else {
+                        AppHaptics.lightTap(view)
+                    }
                 },
                 onDrag = { _, dragAmount ->
-                    updateValue(
-                        (targetValue + dragAmount.x / tabWidth * if (isLtr) 1f else -1f)
-                            .fastCoerceIn(0f, (tabsCount - 1).toFloat())
-                    )
+                    val nextVal = (targetValue + dragAmount.x / tabWidth * if (isLtr) 1f else -1f)
+                        .fastCoerceIn(0f, (tabsCount - 1).toFloat())
+                    updateValue(nextVal)
+                    val nearestTab = nextVal.fastRoundToInt().fastCoerceIn(0, tabsCount - 1)
+                    val microStep = (nextVal * 5f).roundToInt()
+                    if (nearestTab != lastDragTab) {
+                        lastDragTab = nearestTab
+                        lastDragMicroStep = microStep
+                        AppHaptics.detent(view)
+                    } else if (microStep != lastDragMicroStep) {
+                        lastDragMicroStep = microStep
+                        AppHaptics.microTick(view, intensity = 0.20f, minIntervalMs = 26L)
+                    }
                     animationScope.launch {
                         offsetAnimation.snapTo(offsetAnimation.value + dragAmount.x)
                     }
@@ -237,6 +259,7 @@ fun LiquidBottomTabs(
 
                             dampedDragAnimation.press()
                             dampedDragAnimation.updateValue(activeIndex.toFloat())
+                            AppHaptics.lightTap(view)
 
                             try {
                                 while (true) {
@@ -258,6 +281,7 @@ fun LiquidBottomTabs(
                                                 val target = tabIndexAt(lastPos.x)
                                                 dampedDragAnimation.settleAndRelease(target.toFloat())
                                                 if (target != currentSelected) {
+                                                    AppHaptics.tap(view)
                                                     currentOnTabSelected(target)
                                                 }
                                             } else {

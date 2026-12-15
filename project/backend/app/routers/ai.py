@@ -10,19 +10,23 @@
 from __future__ import annotations
 
 import logging
-
+import threading
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Callable
 
 from fastapi import APIRouter, Depends, HTTPException
 from PIL import Image, ImageEnhance, ImageFilter
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth import get_current_user
 from app.config import UPLOAD_DIR
 from app.database import get_db
 from app.models import AiProcessRecord, User
 from app.schemas import (
+    AiAgentRunReportRequest,
     AiCaptionRequest,
     AiCaptionResponse,
     AiChatRequest,
@@ -48,6 +52,7 @@ from app.schemas import (  # noqa: F811 —— 自然语言编辑
     AgentEditResponse,
 )
 from app.schemas import (  # noqa: F811 —— 多帧超分
+    AiSuperResJobStatus,
     AiSuperResRequest,
     AiSuperResResult,
 )
@@ -60,6 +65,14 @@ from app.services.images import save_bytes, store_image
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/ai", tags=["ai"])
+
+# 50MP/200MP 高算力超分并发闸门与轻量异步任务表：
+# 同一时刻仅允许 1 个超分作业执行，避免多并发触发 3~4GB 峰值内存 OOM。
+_SR_SEMAPHORE = threading.Semaphore(1)
+_SR_EXECUTOR = ThreadPoolExecutor(max_workers=1, thread_name_prefix="superres")
+_SR_LOCK = threading.Lock()
+_SR_JOBS: dict[str, dict] = {}
+_SR_MAX_JOBS = 32
 
 # enhance_type -> 中文说明，供前端 Agent 时间线展示
 ENHANCE_NOTES = {
@@ -297,6 +310,24 @@ def edit_image(
         except Exception as exc:  # noqa: BLE001
             logger.warning("画风漂移检测跳过：%s", exc)
         if verdict is not None and not verdict["passed"]:
+            db.add(
+                AiProcessRecord(
+                    user_id=user.id,
+                    process_type="edit",
+                    input_url=body.image_url,
+                    params={
+                        "prompt": body.prompt,
+                        "code": "style_drift",
+                        "reasons": verdict["reasons"],
+                        "metrics": verdict["metrics"],
+                    },
+                    api_provider=str(result.get("provider", "remote"))[:30],
+                    status="rejected",
+                    error_msg="；".join(verdict["reasons"])[:500] or "画风漂移已拦截",
+                    duration_ms=int(result.get("duration_ms", 0) or 0),
+                )
+            )
+            db.commit()
             raise HTTPException(
                 status_code=422,
                 detail={
@@ -332,15 +363,56 @@ def agent_edit_endpoint(
     红线：只改内容和色调，任何改变画风的请求都会被拒绝（422），
     生成结果还会过一遍风格漂移检测，漂了就丢弃、不落盘。
     """
+    started = time.time()
     try:
         result = agent_edit.run(body.instruction, body.image_url, model=body.model)
     except agent_edit.AgentEditError as exc:
+        elapsed = int((time.time() - started) * 1000)
+        rec_status = "rejected" if exc.code in ("reject", "drift") else "failed"
+        try:
+            db.add(
+                AiProcessRecord(
+                    user_id=user.id,
+                    process_type=f"agent_{exc.code}",
+                    input_url=body.image_url,
+                    params={
+                        "instruction": body.instruction,
+                        "code": exc.code,
+                        "plan": exc.plan,
+                        **(exc.detail or {}),
+                    },
+                    api_provider="guard" if exc.code in ("reject", "drift") else "local",
+                    status=rec_status,
+                    error_msg=str(exc)[:500],
+                    duration_ms=elapsed,
+                )
+            )
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
         status = {"not_found": 404, "invalid": 400, "reject": 422, "drift": 422}.get(exc.code, 502)
         raise HTTPException(
             status_code=status,
             detail={"message": str(exc), "code": exc.code, "plan": exc.plan, **exc.detail},
         ) from exc
     except genimg.GenImgUnavailable as exc:
+        elapsed = int((time.time() - started) * 1000)
+        try:
+            db.add(
+                AiProcessRecord(
+                    user_id=user.id,
+                    process_type="agent_edit",
+                    input_url=body.image_url,
+                    params={"instruction": body.instruction, "model": body.model},
+                    api_provider="remote",
+                    status="failed",
+                    error_msg=str(exc)[:500],
+                    duration_ms=elapsed,
+                )
+            )
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
         raise HTTPException(status_code=502, detail=f"图像编辑失败: {exc}") from exc
 
     stored = save_bytes(result["raw"])
@@ -395,6 +467,8 @@ def caption(
         image_url=body.image_url,
         location=body.location_name,
         style=body.style,
+        tone=body.tone,
+        seed=body.seed,
         count=body.count,
     )
     elapsed = int((time.time() - start) * 1000)
@@ -404,7 +478,7 @@ def caption(
         process_type="caption",
         input_url=body.image_url,
         result_text=candidates[0] if candidates else "",
-        params={"candidates": candidates, "style": body.style},
+        params={"candidates": candidates, "style": body.style, "tone": body.tone, "seed": body.seed},
         api_provider=provider,
         status="success",
         duration_ms=elapsed,
@@ -532,140 +606,281 @@ def aesthetic_endpoint(
     )
 
 
+def _execute_superres(
+    body: AiSuperResRequest,
+    user_id: int,
+    db: Session,
+    on_stage: Callable[[str, int, str], None] | None = None,
+) -> AiSuperResResult:
+    """核心多帧融合 + 学习型超分执行器（同步/异步接口共享，由 _SR_SEMAPHORE 串行保护）。"""
+    def _notify(stage: str, progress: int, message: str) -> None:
+        if on_stage is not None:
+            on_stage(stage, progress, message)
+
+    if len(body.image_urls) < 2:
+        raise HTTPException(status_code=400, detail="至少需要 2 帧")
+
+    with _SR_SEMAPHORE:
+        _notify("loading", 15, f"正在解码 {len(body.image_urls)} 帧连拍图像…")
+        paths = [_load_local(u) for u in body.image_urls]
+        frames = []
+        for p in paths:
+            try:
+                with Image.open(p) as raw:
+                    raw.load()
+                    frames.append(raw.convert("RGB").copy())
+            except OSError as exc:
+                raise HTTPException(status_code=400, detail=f"图片无法解析: {p.name}") from exc
+
+        base_w, base_h = frames[0].size
+        for i, f in enumerate(frames[1:], start=1):
+            if f.size != (base_w, base_h):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"第 {i + 1} 帧尺寸 {f.size} 与首帧 {base_w}x{base_h} 不一致",
+                )
+
+        start = time.time()
+
+        # ---- 1/2. 原生分辨率鲁棒融合（不放大，放大交给网络）----
+        _notify("fusing", 40, "亚像素相位配准与鲁棒多帧融合中…")
+        try:
+            fused = multiframe.fuse(
+                frames, base_w, base_h,
+                robust=body.robust,
+                sharpen=body.sharpen,
+            )
+        except multiframe.SuperResError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        base_img = fused["image"]
+
+        # ---- 3. 学习型放大 ----
+        _notify("upscaling", 72, f"正在执行 {body.target_mp}MP 学习型超分放大…")
+        used_model = "classical"
+        if body.model and body.model.lower() not in ("none", "off", "classical"):
+            try:
+                if body.target_mp > 60:
+                    mid = base_img.resize(
+                        (base_img.width * 2, base_img.height * 2), Image.LANCZOS
+                    )
+                    up = learned_sr.upscale(mid, body.model.lower(), tile=1024)
+                else:
+                    up = learned_sr.upscale(base_img, body.model.lower())
+                final_img = up["image"]
+                used_model = up["model"]
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("学习型放大失败，降级为 Lanczos: %s", exc)
+                factor = 4 if body.target_mp > 60 else 2
+                final_img = base_img.resize(
+                    (base_img.width * factor, base_img.height * factor), Image.LANCZOS
+                )
+                used_model = "lanczos(降级)"
+        else:
+            factor = 4 if body.target_mp > 60 else 2
+            final_img = base_img.resize(
+                (base_img.width * factor, base_img.height * factor), Image.LANCZOS
+            )
+
+        # ---- 落盘 ----
+        _notify("saving", 92, "高像素成片编码与落盘中…")
+        stored = save_bytes(
+            multiframe.encode_jpeg(final_img, body.quality),
+            long_edge=0,
+            allow_huge=True,
+        )
+        elapsed = int((time.time() - start) * 1000)
+
+        record = AiProcessRecord(
+            user_id=user_id,
+            process_type="superres",
+            input_url=body.image_urls[0],
+            output_url=stored.url,
+            params={
+                "frames": len(frames),
+                "model": used_model,
+                "robust": body.robust,
+                "shifts": fused["shifts"],
+            },
+            api_provider=f"multiframe+{used_model}",
+            status="success",
+            duration_ms=elapsed,
+        )
+        db.add(record)
+        db.commit()
+        db.refresh(record)
+
+        result = AiSuperResResult(
+            output_url=stored.url,
+            thumbnail_url=stored.thumbnail_url,
+            width=final_img.width,
+            height=final_img.height,
+            megapixels=round(final_img.width * final_img.height / 1e6, 2),
+            frames=len(frames),
+            model=used_model,
+            robust=body.robust,
+            scale=fused["scale"],
+            shifts=[[round(float(dy), 3), round(float(dx), 3)] for dy, dx in fused["shifts"]],
+            base_width=base_w,
+            base_height=base_h,
+            elapsed_ms=elapsed,
+            process_id=record.id,
+        )
+        _notify("done", 100, f"已完成 {result.megapixels}MP 超分")
+        return result
+
+
 @router.post("/superres", response_model=AiSuperResResult)
 def superres(
     body: AiSuperResRequest,
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """连拍多帧 → 高像素图（鲁棒融合 + 学习型放大）。
+    """同步多帧超分入口（保留兼容，内部由并发闸门保护）。"""
+    return _execute_superres(body, user.id, db)
 
-    链路：
-        1. 各帧按相位相关做亚像素配准
-        2. 原生分辨率鲁棒融合（中值加权，抑制运动/遮挡造成的重影）
-        3. ESPCN/FSRCNN 放大 2 倍 → 12.6MP × 4 ≈ 50MP
 
-    这是「感知清晰度」方案：放大后的高频来自网络先验，不是传感器真实采样。
-    """
+@router.post("/superres/jobs", response_model=AiSuperResJobStatus)
+def submit_superres_job(
+    body: AiSuperResRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """异步提交 50MP/200MP 多帧超分任务，立即返回 job_id，客户端轮询阶段进度。"""
     if len(body.image_urls) < 2:
         raise HTTPException(status_code=400, detail="至少需要 2 帧")
 
-    paths = [_load_local(u) for u in body.image_urls]
-    frames = []
-    for p in paths:
+    job_id = uuid.uuid4().hex[:12]
+    job_state = {
+        "job_id": job_id,
+        "user_id": user.id,
+        "status": "queued",
+        "stage": "queued",
+        "progress": 5,
+        "message": "任务已排队，等待算力槽位…",
+        "result": None,
+        "error": "",
+    }
+    with _SR_LOCK:
+        if len(_SR_JOBS) >= _SR_MAX_JOBS:
+            oldest = next(iter(_SR_JOBS))
+            _SR_JOBS.pop(oldest, None)
+        _SR_JOBS[job_id] = job_state
+
+    # 绑定与当前请求相同的引擎，兼容生产 MySQL 与 pytest 测试库
+    bind = db.get_bind()
+    session_factory = sessionmaker(bind=bind, autoflush=False, expire_on_commit=False)
+    user_id = user.id
+
+    def _run_job() -> None:
+        def _update(stage: str, progress: int, message: str) -> None:
+            with _SR_LOCK:
+                if job_id in _SR_JOBS:
+                    _SR_JOBS[job_id]["status"] = "done" if stage == "done" else "running"
+                    _SR_JOBS[job_id]["stage"] = stage
+                    _SR_JOBS[job_id]["progress"] = progress
+                    _SR_JOBS[job_id]["message"] = message
+
+        worker_db = session_factory()
         try:
-            with Image.open(p) as raw:
-                raw.load()
-                frames.append(raw.convert("RGB").copy())
-        except OSError as exc:
-            raise HTTPException(status_code=400, detail=f"图片无法解析: {p.name}") from exc
-
-    base_w, base_h = frames[0].size
-    for i, f in enumerate(frames[1:], start=1):
-        if f.size != (base_w, base_h):
-            raise HTTPException(
-                status_code=400,
-                detail=f"第 {i + 1} 帧尺寸 {f.size} 与首帧 {base_w}x{base_h} 不一致",
-            )
-
-    start = time.time()
-
-    # ---- 1/2. 原生分辨率鲁棒融合（不放大，放大交给网络）----
-    try:
-        fused = multiframe.fuse(
-            frames, base_w, base_h,
-            robust=body.robust,
-            sharpen=body.sharpen,
-        )
-    except multiframe.SuperResError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    base_img = fused["image"]
-
-    # ---- 3. 学习型放大 ----
-    # 两条路线（实测见 backend/tools/bench_superres.py 与本文注释）：
-    #   50MP  : 融合结果(12.6MP) --ESPCN x2--> 50.3MP                —— 一次网络
-    #   200MP : 融合结果 --Lanczos x2--> 50.3MP --ESPCN x2--> 201MP  —— 一次网络
-    # 200MP 不走「网络连放两次」：第二遍是在第一遍编出来的细节上再编，
-    # 误差累积成塑料感（实测 1:1 观感明显劣化）。中间那级用经典插值更稳。
-    #
-    # 另外 200MP 这一级【必须分块】：单次推理时 64 通道 × 8192 × 6144 ≈ 3.2e9，
-    # 超过 OpenCV DNN 的 int32 形状上限（2.1e9），会报 total(os[i]) is -1073741824。
-    used_model = "classical"
-    if body.model and body.model.lower() not in ("none", "off", "classical"):
-        try:
-            use_network = True
-            if body.target_mp > 60:
-                # 先经典放大到约 50MP，再交给网络做最后一级
-                mid = base_img.resize(
-                    (base_img.width * 2, base_img.height * 2), Image.LANCZOS
-                )
-                up = learned_sr.upscale(mid, body.model.lower(), tile=1024)
-            else:
-                up = learned_sr.upscale(base_img, body.model.lower())
-            if use_network:
-                final_img = up["image"]
-                used_model = up["model"]
+            _update("loading", 10, "正在启动多帧超分管线…")
+            result = _execute_superres(body, user_id, worker_db, on_stage=_update)
+            with _SR_LOCK:
+                if job_id in _SR_JOBS:
+                    _SR_JOBS[job_id]["status"] = "done"
+                    _SR_JOBS[job_id]["stage"] = "done"
+                    _SR_JOBS[job_id]["progress"] = 100
+                    _SR_JOBS[job_id]["message"] = f"已完成 {result.megapixels}MP 超分"
+                    _SR_JOBS[job_id]["result"] = result
         except Exception as exc:  # noqa: BLE001
-            # 模型缺失或推理失败 → 明确降级，并在返回里体现，不静默假装成功
-            logger.warning("学习型放大失败，降级为 Lanczos: %s", exc)
-            factor = 4 if body.target_mp > 60 else 2
-            final_img = base_img.resize(
-                (base_img.width * factor, base_img.height * factor), Image.LANCZOS
-            )
-            used_model = "lanczos(降级)"
-    else:
-        factor = 4 if body.target_mp > 60 else 2
-        final_img = base_img.resize(
-            (base_img.width * factor, base_img.height * factor), Image.LANCZOS
+            err_text = exc.detail if isinstance(exc, HTTPException) else str(exc)
+            err_str = str(err_text)[:500]
+            try:
+                worker_db.add(
+                    AiProcessRecord(
+                        user_id=user_id,
+                        process_type="superres",
+                        input_url=body.image_urls[0] if body.image_urls else "",
+                        params={"frames": len(body.image_urls), "target_mp": body.target_mp},
+                        api_provider="multiframe",
+                        status="failed",
+                        error_msg=err_str,
+                        duration_ms=0,
+                    )
+                )
+                worker_db.commit()
+            except Exception:  # noqa: BLE001
+                worker_db.rollback()
+            with _SR_LOCK:
+                if job_id in _SR_JOBS:
+                    _SR_JOBS[job_id]["status"] = "failed"
+                    _SR_JOBS[job_id]["stage"] = "failed"
+                    _SR_JOBS[job_id]["error"] = err_str
+                    _SR_JOBS[job_id]["message"] = f"超分失败：{err_str}"
+        finally:
+            worker_db.close()
+
+    _SR_EXECUTOR.submit(_run_job)
+    return AiSuperResJobStatus(
+        job_id=job_id,
+        status="queued",
+        stage="queued",
+        progress=5,
+        message="任务已排队，等待算力槽位…",
+    )
+
+
+@router.get("/superres/jobs/{job_id}", response_model=AiSuperResJobStatus)
+def get_superres_job(
+    job_id: str,
+    user: User = Depends(get_current_user),
+):
+    """查询异步超分任务状态与成片结果。"""
+    with _SR_LOCK:
+        job = _SR_JOBS.get(job_id)
+        if job is None or job["user_id"] != user.id:
+            raise HTTPException(status_code=404, detail="超分任务不存在或已过期")
+        return AiSuperResJobStatus(
+            job_id=job["job_id"],
+            status=job["status"],
+            stage=job["stage"],
+            progress=job["progress"],
+            message=job["message"],
+            result=job["result"],
+            error=job["error"],
         )
 
-    # ---- 落盘 ----
-    # long_edge=0：不要按 FULL_LONG_EDGE(4096) 再压回去，否则 50MP 会被缩成 12.6MP
-    stored = save_bytes(
-        multiframe.encode_jpeg(final_img, body.quality),
-        long_edge=0,
-        # 200MP 成品超过 PIL 的解压炸弹上限，这里是服务端自己生成的受信图，
-        # 显式豁免（作用域只在这一次调用内，见 images.load_image）
-        allow_huge=True,
-    )
-    elapsed = int((time.time() - start) * 1000)
 
+@router.post("/agent/runs")
+def report_agent_run(
+    body: AiAgentRunReportRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """端侧 Agent 执行轨迹回传：把完整步骤、耗时、反思自修正与作品关联写入审计表。"""
     record = AiProcessRecord(
         user_id=user.id,
-        process_type="superres",
-        input_url=body.image_urls[0],
-        output_url=stored.url,
+        post_id=body.post_id,
+        process_type="agent_run",
+        input_url=body.input_url[:512],
+        output_url=body.output_url[:512],
         params={
-            "frames": len(frames),
-            "model": used_model,
-            "robust": body.robust,
-            "shifts": fused["shifts"],
+            "run_id": body.run_id,
+            "planner_source": body.planner_source,
+            "quality_before": body.quality_before,
+            "quality_after": body.quality_after,
+            "reflected": body.reflected,
+            "steps": body.steps[:20],
         },
-        api_provider=f"multiframe+{used_model}",
-        status="success",
-        duration_ms=elapsed,
+        api_provider=(body.planner_source or "rule")[:30],
+        status=(body.status or "success")[:20],
+        error_msg=(body.error_msg or "")[:500],
+        duration_ms=max(0, int(body.duration_ms)),
     )
     db.add(record)
     db.commit()
     db.refresh(record)
-
-    return AiSuperResResult(
-        output_url=stored.url,
-        thumbnail_url=stored.thumbnail_url,
-        width=final_img.width,
-        height=final_img.height,
-        megapixels=round(final_img.width * final_img.height / 1e6, 2),
-        frames=len(frames),
-        model=used_model,
-        robust=body.robust,
-        scale=fused["scale"],
-        shifts=[[round(float(dy), 3), round(float(dx), 3)] for dy, dx in fused["shifts"]],
-        base_width=base_w,
-        base_height=base_h,
-        elapsed_ms=elapsed,
-        process_id=record.id,
-    )
+    return {"id": record.id, "status": record.status}
 
 
 @router.get("/records")
@@ -685,9 +900,11 @@ def my_records(
     return [
         {
             "id": r.id,
+            "post_id": r.post_id,
             "process_type": r.process_type,
             "provider": r.api_provider,
             "status": r.status,
+            "error_msg": r.error_msg or "",
             "duration_ms": r.duration_ms,
             "input_url": r.input_url,
             "output_url": r.output_url,

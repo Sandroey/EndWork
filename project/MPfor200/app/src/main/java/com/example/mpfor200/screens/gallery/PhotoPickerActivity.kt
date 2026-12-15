@@ -71,6 +71,7 @@ import coil.compose.AsyncImage
 import com.example.mpfor200.tools.GalleryPhoto
 import com.example.mpfor200.tools.PhotoDayGroup
 import com.example.mpfor200.tools.PhotoLibrary
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import com.example.mpfor200.ui.theme.Radius
@@ -136,6 +137,7 @@ private fun PhotoPickerScreen(
     onConfirm: (List<Uri>) -> Unit
 ) {
     val ctx = LocalContext.current
+    val pickerView = androidx.compose.ui.platform.LocalView.current
     var granted by remember { mutableStateOf(hasMediaPermission(ctx)) }
     var loading by remember { mutableStateOf(true) }
     var groups by remember { mutableStateOf(listOf<PhotoDayGroup>()) }
@@ -240,6 +242,7 @@ private fun PhotoPickerScreen(
                         .clip(RoundedCornerShape(percent = 50))
                         .background(AppColor.accent.copy(alpha = btnAlpha))
                         .clickable(enabled = enabled) {
+                            AppHaptics.confirm(pickerView)
                             val uris = selectedUris.map { Uri.parse(it) }
                             if (uris.isNotEmpty()) onConfirm(uris)
                         }
@@ -269,8 +272,12 @@ private fun PhotoPickerScreen(
                 else -> PhotoGrid(
                     groups = groups,
                     selectedUris = selectedUris,
-                    onToggle = { toggle(it) },
+                    onToggle = {
+                        AppHaptics.tap(pickerView)
+                        toggle(it)
+                    },
                     onOpenViewer = { photo ->
+                        AppHaptics.lightTap(pickerView)
                         val idx = flat.indexOfFirst { it.uri == photo.uri }
                         if (idx >= 0) {
                             viewIndex = idx

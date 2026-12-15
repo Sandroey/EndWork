@@ -69,6 +69,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.AppTheme
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
@@ -159,7 +160,7 @@ private fun PhotoViewerContent(
         sheetProgress = 0f
         if (pagerState.currentPage != lastHapticPage) {
             lastHapticPage = pagerState.currentPage
-            view.performHapticFeedback(android.view.HapticFeedbackConstants.CLOCK_TICK)
+            AppHaptics.microTick(view, intensity = 0.30f)
         }
     }
 

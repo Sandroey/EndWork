@@ -36,11 +36,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.mpfor200.ui.glass.LiquidGlassBox
 import com.example.mpfor200.ui.glass.LiquidGlassSurface
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.GlassRole
 import com.example.mpfor200.ui.theme.Space
@@ -123,6 +125,7 @@ fun AppTopBar(
 
 @Composable
 private fun BackButton(onBack: () -> Unit) {
+    val view = LocalView.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val scale by animateFloatAsState(
@@ -138,7 +141,10 @@ private fun BackButton(onBack: () -> Unit) {
             .clickable(
                 interactionSource = interaction,
                 indication = null,
-                onClick = onBack
+                onClick = {
+                    AppHaptics.lightTap(view)
+                    onBack()
+                }
             ),
         contentAlignment = Alignment.Center
     ) {

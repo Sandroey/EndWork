@@ -22,9 +22,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import com.kyant.backdrop.drawBackdrop
 import com.kyant.backdrop.effects.blur
@@ -57,8 +59,10 @@ fun LiquidGlassSurface(
     chromaticAberration: Boolean = false,
     shadowElevation: Dp = 10.dp,
     isDark: Boolean = false,
+    haptic: Boolean = true,
     content: @Composable BoxScope.() -> Unit
 ) {
+    val view = LocalView.current
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
     val progress by animateFloatAsState(
@@ -92,7 +96,10 @@ fun LiquidGlassSurface(
             indication = null,
             role = Role.Button,
             onClickLabel = onClickLabel,
-            onClick = onClick
+            onClick = {
+                if (haptic) AppHaptics.lightTap(view)
+                onClick()
+            }
         )
     } else Modifier
 

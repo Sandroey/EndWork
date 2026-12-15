@@ -52,6 +52,7 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
@@ -254,7 +255,7 @@ fun LiquidGlassSegmentedTabs(
                             indication = null
                         ) {
                             if (index != selectedIndex) {
-                                view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                AppHaptics.tap(view)
                                 onSelect(index)
                             }
                         },

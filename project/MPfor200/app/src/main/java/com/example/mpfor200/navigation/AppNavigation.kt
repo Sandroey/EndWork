@@ -65,6 +65,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
@@ -82,6 +83,7 @@ import com.example.mpfor200.ui.glass.sweep.SweepHandoff
 import com.example.mpfor200.ui.glass.sweep.SweepLaunch
 import com.example.mpfor200.ui.glass.sweep.findActivity
 import com.example.mpfor200.ui.glass.LiquidGlassSurface
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.kyant.backdrop.backdrops.LayerBackdrop
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
@@ -416,6 +418,7 @@ private fun GlassRoundButton(
     onPressed: (Offset, Float) -> Unit = { _, _ -> }
 ) {
     val dark = AppColor.isDark
+    val view = LocalView.current
     // 窗口坐标：PixelCopy 抓到的是整窗，两者必须同一个坐标系
     var center by remember { mutableStateOf(Offset.Zero) }
     var shortSide by remember { mutableStateOf(0f) }
@@ -429,7 +432,11 @@ private fun GlassRoundButton(
         blurRadius = 2.dp,
         shadowElevation = 5.dp,
         isDark = dark,
-        onClick = { onClick(center, shortSide) },
+        haptic = false,
+        onClick = {
+            if (accented) AppHaptics.aiRipple(view) else AppHaptics.tap(view)
+            onClick(center, shortSide)
+        },
         onClickLabel = label,
         modifier = Modifier
             .minimumInteractiveComponentSize()

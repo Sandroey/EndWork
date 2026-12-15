@@ -9,12 +9,19 @@
 from __future__ import annotations
 
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 from app.agents import framing as framing_agent
 from app.agents import stylist as stylist_agent
-from app.agents.base import AgentOutcome, merge_framing
+from app.agents.base import AgentOutcome, merge_framing, normalize_crop
+
+
+def _outcome(task: Future, name: str) -> AgentOutcome:
+    try:
+        return task.result()
+    except Exception as exc:  # 任何一个 Agent 出错都不能让其余结果一起丢失
+        return AgentOutcome(name, False, note=type(exc).__name__)
 
 
 def compose(
@@ -32,11 +39,8 @@ def compose(
     started = time.time()
 
     client_tuple = None
-    if prefer != "cloud" and isinstance(client_crop, (list, tuple)) and len(client_crop) >= 3:
-        try:
-            client_tuple = (float(client_crop[0]), float(client_crop[1]), float(client_crop[2]))
-        except (TypeError, ValueError):
-            client_tuple = None
+    if isinstance(client_crop, (tuple, list)) and len(client_crop) in (3, 4):
+        client_tuple = normalize_crop([*client_crop[:3], client_crop[2]] if len(client_crop) == 3 else client_crop)
 
     outcomes: list[AgentOutcome] = []
     with ThreadPoolExecutor(max_workers=3) as pool:
@@ -45,16 +49,20 @@ def compose(
         framing_future = pool.submit(
             framing_agent.run,
             image_b64,
-            None if cloud_only else features,
+            None if cloud_only else {**features, "scene": scene},
             use_hints=not cloud_only,
             subject_hint=subject_hint,
         )
         style_future = pool.submit(stylist_agent.run_style, features, scene)
-        pose_future = pool.submit(stylist_agent.run_pose, pose_deltas or {}) if mode == "pose" else None
+        pose_future = (
+            pool.submit(stylist_agent.run_pose, pose_deltas or {})
+            if mode in ("pose", "both")
+            else None
+        )
 
-        framing_out = framing_future.result()
-        style_out = style_future.result()
-        pose_out = pose_future.result() if pose_future else None
+        framing_out = _outcome(framing_future, "framing")
+        style_out = _outcome(style_future, "stylist")
+        pose_out = _outcome(pose_future, "pose") if pose_future else None
 
     outcomes.append(framing_out)
     outcomes.append(style_out)
@@ -62,26 +70,15 @@ def compose(
         outcomes.append(pose_out)
 
     # ---------- 取景框合并 ----------
-    cloud_crop = None
-    if framing_out.ok:
-        crop = framing_out.data.get("crop")
-        if isinstance(crop, list) and len(crop) == 4:
-            cloud_crop = (float(crop[0]), float(crop[1]), float(crop[2]))
+    cloud_crop = normalize_crop(framing_out.data.get("crop")) if framing_out.ok else None
     # 合并策略由调用方指定：
     #   balanced（默认）→ 云端只能微调，IoU < 0.35 就回退端上（防跳框）
     #   cloud          → 云端主导，只要 crop 合法就用它；端上只做兜底
     if prefer == "cloud":
         if cloud_crop is not None:
             chosen, source = cloud_crop, "cloud"
-        elif isinstance(client_crop, (list, tuple)) and len(client_crop) >= 3:
-            # 云端不可用：端上框只作"离线兜底"，不参与云端决策
-            try:
-                chosen = (float(client_crop[0]), float(client_crop[1]), float(client_crop[2]))
-                source = "client-fallback"
-            except (TypeError, ValueError):
-                chosen, source = None, "none"
         else:
-            chosen, source = None, "none"
+            chosen, source = (client_tuple, "client-fallback") if client_tuple else (None, "none")
     else:
         chosen, source = merge_framing(client_tuple, cloud_crop)
 
@@ -93,7 +90,6 @@ def compose(
         reason = ""
         if source in ("cloud", "merged") and framing_out.ok:
             reason = str(framing_out.data.get("reason") or "")
-            zoom = float(framing_out.data.get("zoom") or zoom)
         framing_payload = {
             "crop": [round(left, 4), round(top, 4), round(side, 4), round(side, 4)],
             "zoom": min(3.2, max(1.0, zoom)),
@@ -103,8 +99,8 @@ def compose(
 
     # ---------- 文字提示 ----------
     tips: list[str] = []
-    if framing_out.ok and framing_out.data.get("reason"):
-        tips.append(str(framing_out.data["reason"]))
+    if framing_payload and framing_payload["reason"]:
+        tips.append(framing_payload["reason"])
     if pose_out and pose_out.ok:
         tips.extend(pose_out.data.get("tips") or [])
     dedup: list[str] = []

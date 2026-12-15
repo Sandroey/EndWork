@@ -36,6 +36,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
@@ -146,7 +147,7 @@ fun LiquidGlassSlider(
                         if (isDoubleTap) {
                             val rSpan = (latestValueRange.endInclusive - latestValueRange.start).coerceAtLeast(1e-5f)
                             val resetFrac = ((latestResetValue - latestValueRange.start) / rSpan).coerceIn(0f, 1f)
-                            view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            AppHaptics.detent(view)
                             dragAnim.animateToValue(resetFrac)
                             latestOnChange(latestResetValue)
                             // 等待抬手避免连带触发拖动
@@ -161,10 +162,14 @@ fun LiquidGlassSlider(
 
                         dragging = true
                         dragAnim.press()
+                        AppHaptics.lightTap(view)
 
-                        fun emitFromX(x: Float, prevSide: Int): Int {
+                        var lastTickBucket = (fraction / 0.026f).toInt()
+
+                        fun emitFromX(x: Float, prevSide: Int, allowMicroTick: Boolean): Int {
                             var f = ((x - sidePadPx) / usableW).coerceIn(0f, 1f)
                             var curSide = prevSide
+                            var hitZero = false
                             if (bipolar) {
                                 // 0 点柔和磁吸（±2% 吸附到 0）
                                 if (abs(f - zeroFraction) < 0.02f) {
@@ -176,8 +181,16 @@ fun LiquidGlassSlider(
                                     else -> 0
                                 }
                                 if (curSide == 0 && prevSide != 0) {
-                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                    hitZero = true
+                                    AppHaptics.detent(view)
                                 }
+                            }
+                            val bucket = (f / 0.026f).toInt()
+                            if (allowMicroTick && !hitZero && bucket != lastTickBucket) {
+                                lastTickBucket = bucket
+                                AppHaptics.microTick(view, intensity = 0.24f, minIntervalMs = 20L)
+                            } else if (!allowMicroTick) {
+                                lastTickBucket = bucket
                             }
                             dragAnim.updateValue(f)
                             val mapped = latestValueRange.start +
@@ -186,7 +199,7 @@ fun LiquidGlassSlider(
                             return curSide
                         }
 
-                        var side = emitFromX(down.position.x, if (fraction > zeroFraction) 1 else -1)
+                        var side = emitFromX(down.position.x, if (fraction > zeroFraction) 1 else -1, allowMicroTick = false)
                         var moved = false
 
                         while (true) {
@@ -201,7 +214,7 @@ fun LiquidGlassSlider(
                                 moved = true
                             }
                             change.consume()
-                            side = emitFromX(change.position.x, side)
+                            side = emitFromX(change.position.x, side, allowMicroTick = true)
                         }
 
                         dragging = false

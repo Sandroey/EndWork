@@ -25,6 +25,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -35,6 +36,9 @@ import android.widget.Toast
 import com.example.mpfor200.tools.FavoriteManager
 import com.example.mpfor200.tools.FollowManager
 import com.example.mpfor200.tools.UserManager
+import com.example.mpfor200.ui.glass.AmbientStyle
+import com.example.mpfor200.ui.glass.DynamicAmbientBackground
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -63,6 +67,7 @@ class LoginActivity : ComponentActivity() {
 @Composable
 private fun LoginContent(onFinish: () -> Unit) {
     val ctx = LocalContext.current
+    val view = LocalView.current
     val scope = rememberCoroutineScope()
     var isLogin by remember { mutableStateOf(true) }
     var loaded by remember { mutableStateOf(false) }
@@ -77,7 +82,11 @@ private fun LoginContent(onFinish: () -> Unit) {
     val alpha by animateFloatAsState(if (loaded) 1f else 0f, tween(600, easing = EaseOutCubic))
     val y by animateFloatAsState(if (loaded) 0f else 30f, tween(600, easing = EaseOutCubic))
 
-    Box(Modifier.fillMaxSize().background(LBg)) {
+    Box(Modifier.fillMaxSize()) {
+        DynamicAmbientBackground(
+            style = AmbientStyle.AiHero,
+            modifier = Modifier.fillMaxSize()
+        )
         Column(
             Modifier.fillMaxSize().alpha(alpha).offset(y = y.dp).padding(horizontal = 32.dp),
             horizontalAlignment = Alignment.CenterHorizontally
@@ -98,11 +107,13 @@ private fun LoginContent(onFinish: () -> Unit) {
                 Text("登录", fontFamily = FontFamily.Serif, fontSize = 15.sp,
                     color = if (isLogin) AppColor.accent else LMuted, letterSpacing = 3.sp,
                     modifier = Modifier.clickable(remember { MutableInteractionSource() }, null) {
+                        AppHaptics.lightTap(view)
                         isLogin = true; err = ""
                     }.padding(horizontal = 20.dp, vertical = 8.dp))
                 Text("注册", fontFamily = FontFamily.Serif, fontSize = 15.sp,
                     color = if (!isLogin) AppColor.accent else LMuted, letterSpacing = 3.sp,
                     modifier = Modifier.clickable(remember { MutableInteractionSource() }, null) {
+                        AppHaptics.lightTap(view)
                         isLogin = false; err = ""
                     }.padding(horizontal = 20.dp, vertical = 8.dp))
             }
@@ -139,9 +150,11 @@ private fun LoginContent(onFinish: () -> Unit) {
                     .clickable(remember { MutableInteractionSource() }, null) {
                         if (isLogin) {
                             if (email.isEmpty() || password.isEmpty()) {
+                                AppHaptics.error(view)
                                 Toast.makeText(ctx, "请填写完整", Toast.LENGTH_SHORT).show()
                                 return@clickable
                             }
+                            AppHaptics.tap(view)
                             scope.launch {
                                 val result = UserManager.login(ctx, email, password)
                                 withContext(Dispatchers.Main) {

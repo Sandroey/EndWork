@@ -6,28 +6,16 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * 单点区域跟踪（模板匹配）。
- *
- * 为什么需要它：
- *   用户要的是"AI 框框住画面里的那块东西，我移动手机时框跟着那块画面走，
- *   等我把框中心的圈移到屏幕中心的圈上，再放大裁切"。
- *   如果没有跟踪，框只能钉在屏幕上，那"两个圈重合"就没有意义了——
- *   框根本不知道那块内容跑到哪去了。
- *
- * 做法（刻意选了最朴素、最可控的一种）：
- *   1. 锁定那一刻，从分析帧里抠出一块**灰度模板**（框中心的方形区域）；
- *   2. 之后每帧在上一位置附近 ±25% 的窗口里滑窗，用 SAD（绝对差和）找最像的位置；
- *   3. 亚像素不做，网格步长 2，够引导用；找不到（SAD 太大）就返回 null，
- *      调用方保持上一位置几帧，再判定丢失。
- *
- * 为什么不光流/特征点：这套代码要在 12fps 的分析线程里跑，
- * 还要能在单元测试里用合成图验证；模板匹配的失败模式最好预测。
+ * 在上一位置附近做零均值归一化互相关。相关系数对曝光的平移和缩放不敏感。
+ * 保留锁定帧的模板，拒绝重复图案和低方差区域，避免把误匹配写回模板。
  */
 class RegionTracker {
-
-    private var template: FloatArray = FloatArray(0)
-    private var tw = 0
-    private var th = 0
+    private var offsets = IntArray(0)
+    private var template = FloatArray(0)
+    private var radius = 0
+    private var width = 0
+    private var height = 0
+    private var scores = FloatArray(0)
 
     /** 上一次命中的归一化中心（0..1） */
     var centerX: Float = 0.5f
@@ -59,160 +47,121 @@ class RegionTracker {
      * @param radius 模板半径（归一化，相对画面短边）
      */
     fun init(luma: FloatArray, w: Int, h: Int, cx: Float, cy: Float, radius: Float) {
+        reset()
         if (w < 16 || h < 16 || luma.size < w * h) return
-        val r = (radius.coerceIn(0.04f, 0.3f) * min(w, h)).roundToInt().coerceAtLeast(6)
+        this.width = w
+        this.height = h
+        val r = (radius.coerceIn(0.04f, 0.15f) * min(w, h)).roundToInt().coerceAtLeast(6)
+        this.radius = r
         val px = (cx * w).roundToInt().coerceIn(r, w - r - 1)
         val py = (cy * h).roundToInt().coerceIn(r, h - r - 1)
-        tw = r * 2 + 1
-        th = tw
-        template = FloatArray(tw * th)
+        // 只稀疏采样模板，搜索位置仍逐像素移动，静止画面不会在奇偶格间跳动。
+        val stride = (r + 9) / 10
+        val count = (2 * r / stride + 1).let { it * it }
+        offsets = IntArray(count)
+        template = FloatArray(count)
         var i = 0
-        for (y in py - r..py + r) {
-            for (x in px - r..px + r) {
-                template[i++] = luma[y * w + x]
-            }
+        for (y in -r..r step stride) for (x in -r..r step stride) {
+            offsets[i] = y * w + x
+            template[i] = luma[py * w + px + offsets[i]]
+            i++
         }
-        centerX = cx
-        centerY = cy
+        val mean = template.average().toFloat()
+        var energy = 0f
+        for (j in template.indices) {
+            template[j] -= mean
+            energy += template[j] * template[j]
+        }
+        if (energy < count * MIN_VARIANCE) return
+        val norm = kotlin.math.sqrt(energy)
+        for (j in template.indices) template[j] /= norm
+        centerX = px.toFloat() / w
+        centerY = py.toFloat() / h
         lastScore = 0f
         confidence = 1f
-        rejects = 0
-        vx = 0f
-        vy = 0f
         initialized = true
     }
 
-    /**
-     * 在新的一帧里找模板。
-     * @return 新的归一化中心；找不到就返回 null（调用方自己决定保活多久）
-     */
     fun track(luma: FloatArray, w: Int, h: Int): Pair<Float, Float>? {
-        if (!initialized || luma.size < w * h) return null
-        val r = tw / 2
-
-        // 用速度预测下一帧的位置：手在匀速移动时，搜索窗跟着走，
-        // 不再死盯上一帧（那样快速移动会直接甩出窗口）
-        val predictX = (centerX + vx).coerceIn(0.05f, 0.95f)
-        val predictY = (centerY + vy).coerceIn(0.05f, 0.95f)
-        val prevX = (centerX * w).roundToInt()
-        val prevY = (centerY * h).roundToInt()
-        val baseX = (predictX * w).roundToInt()
-        val baseY = (predictY * h).roundToInt()
-
-        // 搜索窗收到 ±9%：宁可跟丢，也不要跳到画面另一头
+        if (!initialized || w != width || h != height || luma.size < w * h) return reject()
+        val baseX = ((centerX + vx) * w).roundToInt()
+        val baseY = ((centerY + vy) * h).roundToInt()
         val spanX = max(10, (w * 0.09f).roundToInt())
         val spanY = max(10, (h * 0.09f).roundToInt())
-        val step = 2
-
-        // 先把所有候选的 SAD 收下来：算"第二像"时要排除最佳位置附近，
-        // 否则相邻 2px 的位置几乎一样，永远会被判成"模棱两可"
-        val scores = ArrayList<Float>(256)
-        val xs = ArrayList<Int>(256)
-        val ys = ArrayList<Int>(256)
-        var bestSAD = Float.MAX_VALUE
+        val x0 = max(radius, baseX - spanX)
+        val x1 = min(w - radius - 1, baseX + spanX)
+        val y0 = max(radius, baseY - spanY)
+        val y1 = min(h - radius - 1, baseY + spanY)
+        if (x1 < x0 || y1 < y0) return reject()
+        val n = (x1 - x0 + 1) * (y1 - y0 + 1)
+        if (scores.size < n) scores = FloatArray(n)
+        var best = -1f
         var bestX = baseX
         var bestY = baseY
-
-        val x0 = (baseX - spanX).coerceAtLeast(r)
-        val x1 = (baseX + spanX).coerceAtMost(w - r - 1)
-        val y0 = (baseY - spanY).coerceAtLeast(r)
-        val y1 = (baseY + spanY).coerceAtMost(h - r - 1)
-        if (x1 <= x0 || y1 <= y0) return null
-
-        var y = y0
-        while (y <= y1) {
-            var x = x0
-            while (x <= x1) {
-                var sad = 0f
-                var i = 0
-                var yy = y - r
-                while (yy <= y + r) {
-                    val rowBase = yy * w
-                    var xx = x - r
-                    while (xx <= x + r) {
-                        sad += abs(luma[rowBase + xx] - template[i++])
-                        xx++
-                    }
-                    yy++
-                }
-                scores.add(sad)
-                xs.add(x)
-                ys.add(y)
-                if (sad < bestSAD) {
-                    bestSAD = sad
-                    bestX = x
-                    bestY = y
-                }
-                x += step
+        var index = 0
+        for (y in y0..y1) for (x in x0..x1) {
+            val base = y * w + x
+            var sum = 0f
+            var square = 0f
+            var dot = 0f
+            for (j in offsets.indices) {
+                val v = luma[base + offsets[j]]
+                sum += v
+                square += v * v
+                dot += v * template[j]
             }
-            y += step
-        }
-
-        val count = (tw * th).toFloat()
-        val score = (bestSAD / count).coerceIn(0f, 1f)
-        lastScore = score
-
-        // 判据一：绝对误差太大 → 已不是同一块内容
-        if (score > 0.12f) {
-            rejects++
-            confidence = (confidence * 0.7f).coerceAtLeast(0f)
-            return null
-        }
-
-        // 判据二：和"第二像"的位置拉不开差距 → 画面里到处都长得差不多（白墙、键盘），
-        // 这种时候匹配结果没有意义，强行用就会"乱跑"
-        var secondSAD = Float.MAX_VALUE
-        for (i in scores.indices) {
-            // 抑制半径 = 模板半径：离最佳位置太近的候选不算"另一个位置"
-            if (abs(xs[i] - bestX) <= r && abs(ys[i] - bestY) <= r) continue
-            if (scores[i] < secondSAD) secondSAD = scores[i]
-        }
-        if (secondSAD < Float.MAX_VALUE) {
-            val secondScore = (secondSAD / count).coerceIn(0f, 1f)
-            val gap = secondScore - score
-            // 两个条件都满足才算"分不清"：差距很小，且比值也咬得紧。
-            // 只看比值会把"两处都是 0.002"的纯色画面误判成歧义，
-            // 只看绝对差又会被整体亮度偏移骗过。
-            if (gap < 0.02f && score > secondScore * 0.7f) {
-                rejects++
-                confidence = (confidence * 0.7f).coerceAtLeast(0f)
-                return null
+            val variance = square - sum * sum / offsets.size
+            val similarity = if (variance >= offsets.size * MIN_VARIANCE) dot / kotlin.math.sqrt(variance) else -1f
+            scores[index++] = similarity
+            if (similarity > best) {
+                best = similarity
+                bestX = x
+                bestY = y
             }
         }
+        lastScore = (1f - best).coerceIn(0f, 1f)
+        if (best < 0.70f) return reject()
 
-        // 判据三：单帧位移过大 → 物理上手不可能动那么多，必然是误匹配
-        val dxPix = bestX - prevX
-        val dyPix = bestY - prevY
-        val disp = kotlin.math.hypot(dxPix.toFloat(), dyPix.toFloat()) / w
-        if (disp > 0.12f) {
-            rejects++
-            confidence = (confidence * 0.7f).coerceAtLeast(0f)
-            return null
+        // 排除同一个峰的邻域，第二个同样好的峰意味着锚点不唯一。
+        val exclusion = (radius / 3).coerceIn(3, 7)
+        index = 0
+        for (y in y0..y1) for (x in x0..x1) {
+            val other = scores[index++]
+            if (abs(x - bestX) <= exclusion && abs(y - bestY) <= exclusion) continue
+            if (best - other < 0.045f) return reject()
         }
-
-        // 命中：更新位置与速度
         val nx = bestX.toFloat() / w
         val ny = bestY.toFloat() / h
-        vx = vx * 0.45f + (nx - centerX) * 0.55f
-        vy = vy * 0.45f + (ny - centerY) * 0.55f
+        if (kotlin.math.hypot(nx - centerX, ny - centerY) > 0.12f) return reject()
+        vx = 0.45f * vx + 0.55f * (nx - centerX)
+        vy = 0.45f * vy + 0.55f * (ny - centerY)
         centerX = nx
         centerY = ny
-        confidence = (1f - score / 0.10f).coerceIn(0f, 1f)
+        confidence = best.coerceIn(0f, 1f)
         rejects = 0
-        return centerX to centerY
+        return nx to ny
+    }
+
+    private fun reject(): Pair<Float, Float>? {
+        rejects++
+        vx *= 0.4f
+        vy *= 0.4f
+        confidence = 0f
+        return null
     }
 
     fun reset() {
         initialized = false
-        template = FloatArray(0)
         lastScore = 1f
-        confidence = 1f
+        confidence = 0f
         rejects = 0
         vx = 0f
         vy = 0f
     }
 
     companion object {
+        private const val MIN_VARIANCE = 0.0005f
+
         /**
          * 在 (cx, cy) 附近找一个**有纹理**的位置当锚点。
          *

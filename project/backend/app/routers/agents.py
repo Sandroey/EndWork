@@ -9,10 +9,12 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
 
 from app.agents import coordinator
 from app.auth import get_current_user
-from app.models import User
+from app.database import get_db
+from app.models import AiProcessRecord, User
 
 router = APIRouter(prefix="/api/agent", tags=["agent"])
 
@@ -58,6 +60,7 @@ class ComposeResponse(BaseModel):
 def compose(
     body: ComposeRequest,
     user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
     result = coordinator.compose(
         image_b64=body.image_b64,
@@ -70,10 +73,34 @@ def compose(
         subject_hint=body.subject_hint,
     )
     framing = result.get("framing")
+    tips = result.get("tips", [])
+    # 多智能体协同审计落库（不影响实时取景响应）
+    try:
+        db.add(
+            AiProcessRecord(
+                user_id=user.id,
+                process_type="agent_compose",
+                params={
+                    "mode": body.mode,
+                    "prefer": body.prefer,
+                    "scene": body.scene,
+                    "agents": result.get("agents", []),
+                    "framing_source": framing.get("source", "") if isinstance(framing, dict) else "",
+                },
+                result_text="；".join(tips[:2]) if tips else result.get("style", ""),
+                api_provider=str(result.get("provider", "local"))[:30],
+                status="success",
+                duration_ms=int(result.get("latency_ms", 0) or 0),
+            )
+        )
+        db.commit()
+    except Exception:  # noqa: BLE001
+        db.rollback()
+
     return ComposeResponse(
         framing=Framing(**framing) if framing else None,
         style=result.get("style", ""),
-        tips=result.get("tips", []),
+        tips=tips,
         agents=result.get("agents", []),
         latency_ms=result.get("latency_ms", 0),
         provider=result.get("provider", "local"),

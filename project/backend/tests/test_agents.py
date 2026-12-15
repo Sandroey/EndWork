@@ -18,9 +18,10 @@ from app.agents.base import iou, merge_framing, normalize_crop
 
 def test_normalize_crop_accepts_square_and_clamps():
     assert normalize_crop([0.2, 0.3, 0.6, 0.6]) == (0.2, 0.3, 0.6)
-    # 非方形按平均边长处理
-    l, t, side = normalize_crop([0.1, 0.1, 0.5, 0.7])
-    assert abs(side - 0.6) < 1e-6
+    # 按原始中心和较长边等比扩展，不能切掉原始矩形中的主体。
+    l, t, side = normalize_crop([0.2, 0.1, 0.5, 0.7])
+    assert (l, t, side) == pytest.approx((0.1, 0.1, 0.7))
+    assert normalize_crop([0, 0, 1, 1]) == (0, 0, 1)
     # 越界被拉回
     l, t, side = normalize_crop([0.9, 0.9, 0.6, 0.6])
     assert l + side <= 1.0 + 1e-6 and t + side <= 1.0 + 1e-6
@@ -36,6 +37,15 @@ def test_normalize_crop_handles_percent_and_garbage():
     assert normalize_crop(None) is None
     assert normalize_crop([1, 2, 3]) is None
     assert normalize_crop(["a", "b", "c", "d"]) is None
+
+
+@pytest.mark.parametrize("bad", [
+    [float("nan"), 0.1, 0.5, 0.5], [0, 0, float("inf"), 0.4],
+    [0.1, 0.1, -0.5, 0.6], [0, 0, 0.7, 0], [0, 0, 640, 480],
+    [True, 0, 0.6, 0.6], [0, 0, 0.3, 60],
+])
+def test_invalid_geometry_is_not_actionable(bad):
+    assert normalize_crop(bad) is None
 
 
 def test_iou_bounds():
@@ -89,6 +99,45 @@ def test_compose_falls_back_to_client_crop_without_model():
     names = {a["agent"] for a in result["agents"]}
     assert {"framing", "stylist"} <= names
     assert result["provider"] in ("local", "remote")
+
+
+def test_rejected_cloud_does_not_leak_its_directions(monkeypatch):
+    from app.agents.base import AgentOutcome
+
+    def fake(*args, **kwargs):
+        return AgentOutcome("framing", True, {"crop": [0.6, 0.6, 0.4, 0.4], "reason": "向右移动"})
+
+    monkeypatch.setattr(coordinator.framing_agent, "run", fake)
+    result = coordinator.compose("", _features(), client_crop=[0.05, 0.05, 0.5])
+    assert result["framing"]["source"] == "client-rejected-cloud"
+    assert not result["tips"]
+
+
+def test_bad_agent_does_not_break_local_fallback(monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("bad model response")
+
+    monkeypatch.setattr(coordinator.framing_agent, "run", broken)
+    result = coordinator.compose("", _features(), client_crop=[0.1, 0.2, 0.6], prefer="cloud")
+    assert result["framing"]["source"] == "client-fallback"
+    assert result["framing"]["crop"] == [0.1, 0.2, 0.6, 0.6]
+    assert result["style"]
+
+
+def test_framing_uses_vision_model_and_rejects_bad_json_shapes(monkeypatch):
+    from app.agents import framing
+
+    calls = []
+
+    def reply(*args, **kwargs):
+        calls.append(kwargs["model"])
+        return "[]"
+
+    monkeypatch.setattr(framing.llm, "is_available", lambda: True)
+    monkeypatch.setattr(framing.llm, "LLM_VISION_MODEL", "test-vision")
+    monkeypatch.setattr(framing.llm, "chat_json", reply)
+    assert not framing.run("test").ok
+    assert calls == ["test-vision"]
 
 
 def test_compose_returns_style_even_when_model_off():
@@ -162,3 +211,133 @@ def test_subject_hint_is_accepted_and_does_not_crash():
     assert result["framing"] is not None
     framing_agents = [a for a in result["agents"] if a["agent"] == "framing"]
     assert framing_agents
+
+
+def test_compose_both_mode_runs_all_three_agents():
+    """mode=both 同时启动 framing / stylist / pose 三个 Agent 并发协同。"""
+    result = coordinator.compose(
+        image_b64="",
+        features=_features(),
+        scene="人像",
+        mode="both",
+        pose_deltas={"head": 18, "torso": -15},
+    )
+    names = {a["agent"] for a in result["agents"]}
+    assert {"framing", "stylist", "pose"} <= names
+    assert any("头部" in t or "身体" in t for t in result["tips"])
+
+
+def test_agent_compose_and_run_report_write_audit_records(client, auth_headers):
+    """多智能体协同与端侧 Agent 运行轨迹都写入 ai_process_records 审计表。"""
+    resp = client.post(
+        "/api/agent/compose",
+        headers=auth_headers,
+        json={
+            "image_b64": "",
+            "features": _features(),
+            "mode": "both",
+            "pose_deltas": {"head": 20},
+        },
+    )
+    assert resp.status_code == 200
+
+    run_resp = client.post(
+        "/api/ai/agent/runs",
+        headers=auth_headers,
+        json={
+            "run_id": "test-run-001",
+            "planner_source": "rule",
+            "status": "success",
+            "duration_ms": 420,
+            "quality_before": 62,
+            "quality_after": 78,
+            "reflected": True,
+            "steps": [{"tool": "auto_exposure", "status": "ok", "duration_ms": 110}],
+        },
+    )
+    assert run_resp.status_code == 200
+    assert run_resp.json()["id"] > 0
+
+    records = client.get("/api/ai/records?limit=10", headers=auth_headers).json()
+    types = {r["process_type"] for r in records}
+    assert "agent_compose" in types
+    assert "agent_run" in types
+
+
+def test_multi_tone_captions_vary_by_tone_and_seed(client, auth_headers):
+    """不同文风（tone）与换一批（seed）返回对应风格的候选文案。"""
+    r_min = client.post(
+        "/api/ai/caption",
+        headers=auth_headers,
+        json={"image_url": "/static/uploads/demo.jpg", "location_name": "北京", "tone": "minimal", "seed": 0},
+    )
+    r_poe = client.post(
+        "/api/ai/caption",
+        headers=auth_headers,
+        json={"image_url": "/static/uploads/demo.jpg", "location_name": "北京", "tone": "poetic", "seed": 0},
+    )
+    r_next = client.post(
+        "/api/ai/caption",
+        headers=auth_headers,
+        json={"image_url": "/static/uploads/demo.jpg", "location_name": "北京", "tone": "minimal", "seed": 1},
+    )
+    assert r_min.status_code == 200 and r_poe.status_code == 200 and r_next.status_code == 200
+    assert r_min.json()["candidates"] != r_poe.json()["candidates"]
+    assert r_min.json()["candidates"] != r_next.json()["candidates"]
+
+
+def test_async_superres_job_lifecycle(client, auth_headers, sample_jpeg):
+    """异步超分接口立即返回 job_id，轮询最终收敛到 done 并返回高像素成片。"""
+    import time as _time
+
+    urls = []
+    for i in range(2):
+        up = client.post(
+            "/api/upload",
+            headers=auth_headers,
+            files={"file": (f"sr_{i}.jpg", sample_jpeg, "image/jpeg")},
+        )
+        assert up.status_code == 200
+        urls.append(up.json()["url"])
+
+    sub = client.post(
+        "/api/ai/superres/jobs",
+        headers=auth_headers,
+        json={"image_urls": urls, "model": "none", "target_mp": 50},
+    )
+    assert sub.status_code == 200, sub.text
+    job_id = sub.json()["job_id"]
+    assert job_id
+
+    final = None
+    for _ in range(40):
+        poll = client.get(f"/api/ai/superres/jobs/{job_id}", headers=auth_headers)
+        assert poll.status_code == 200
+        body = poll.json()
+        if body["status"] in ("done", "failed"):
+            final = body
+            break
+        _time.sleep(0.1)
+
+    assert final is not None and final["status"] == "done", final
+    assert final["progress"] == 100
+    assert "/static/uploads/" in final["result"]["output_url"]
+
+
+def test_soft_delete_preserves_uploaded_file(client, auth_headers, sample_jpeg):
+    """软删除作品后保留磁盘原图以便审计/恢复，不会造成缩略图 404。"""
+    from app.config import UPLOAD_DIR
+
+    up = client.post(
+        "/api/upload",
+        headers=auth_headers,
+        files={"file": ("keep_soft.jpg", sample_jpeg, "image/jpeg")},
+    ).json()
+    post = client.post(
+        "/api/posts",
+        headers=auth_headers,
+        json={"image_url": up["url"]},
+    ).json()
+    assert client.delete(f"/api/posts/{post['id']}", headers=auth_headers).status_code == 200
+    filename = up["url"].rsplit("/", 1)[-1]
+    assert (UPLOAD_DIR / filename).is_file()

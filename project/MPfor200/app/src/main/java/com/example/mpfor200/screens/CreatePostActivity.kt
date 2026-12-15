@@ -5,6 +5,7 @@ import android.content.Intent
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -37,8 +38,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AutoAwesome
-import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.LocationOn
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
@@ -64,9 +68,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.mpfor200.imaging.CardLayout
 import com.example.mpfor200.imaging.FilterProcessor
 import com.example.mpfor200.imaging.ImageIo
+import com.example.mpfor200.imaging.PhotoCardComposer
 import com.example.mpfor200.imaging.PhotoStyle
+import com.example.mpfor200.screens.editor.PhotoEditorActivity
 import com.example.mpfor200.server.AiCaptionRequest
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.PostCreateRequest
@@ -79,6 +86,9 @@ import com.example.mpfor200.ui.components.EmptyState
 import com.example.mpfor200.ui.components.LoadingState
 import com.example.mpfor200.ui.components.TopBarTextButton
 import com.example.mpfor200.screens.gallery.PhotoPickerActivity
+import com.example.mpfor200.ui.glass.AmbientStyle
+import com.example.mpfor200.ui.glass.DynamicAmbientBackground
+import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.LineHeight
@@ -86,6 +96,7 @@ import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import com.example.mpfor200.ui.theme.Radius
 import com.example.mpfor200.ui.theme.Space
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -107,14 +118,31 @@ class CreatePostActivity : ComponentActivity() {
 
     companion object {
         const val RESULT_POST_ID = "result_post_id"
+        const val EXTRA_INITIAL_URI = "extra_initial_uri"
+        const val EXTRA_INITIAL_CAPTION = "extra_initial_caption"
+
+        fun intent(
+            context: android.content.Context,
+            initialUri: Uri? = null,
+            initialCaption: String = ""
+        ): Intent = Intent(context, CreatePostActivity::class.java).apply {
+            if (initialUri != null) putExtra(EXTRA_INITIAL_URI, initialUri.toString())
+            if (initialCaption.isNotBlank()) putExtra(EXTRA_INITIAL_CAPTION, initialCaption)
+        }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val initialUri = intent.getStringExtra(EXTRA_INITIAL_URI)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { runCatching { Uri.parse(it) }.getOrNull() }
+        val initialCaption = intent.getStringExtra(EXTRA_INITIAL_CAPTION).orEmpty()
         setContent {
             NegativeSpaceTheme {
                 CreatePostScreen(
+                    initialUri = initialUri,
+                    initialCaption = initialCaption,
                     onClose = { finish() },
                     onPublished = { postId ->
                         setResult(
@@ -135,6 +163,13 @@ class CreatePostActivity : ComponentActivity() {
  * 只存 URI + EXIF，不存 Bitmap：一条作品最多 9 张，9 张 2048px 的原图加起来
  * 上百 MB，很容易 OOM。预览和上传独立解码，发布时一次只处理一张。
  */
+private val CAPTION_TONES = listOf(
+    "minimal" to "极简留白",
+    "poetic" to "胶片诗意",
+    "documentary" to "城市纪实",
+    "technical" to "专业参数"
+)
+
 private data class DraftImage(
     val uri: Uri,
     val exif: Map<String, String>
@@ -142,10 +177,13 @@ private data class DraftImage(
 
 @Composable
 fun CreatePostScreen(
+    initialUri: Uri? = null,
+    initialCaption: String = "",
     onClose: () -> Unit,
     onPublished: (Long) -> Unit
 ) {
     val ctx = LocalContext.current
+    val view = androidx.compose.ui.platform.LocalView.current
     val scope = rememberCoroutineScope()
 
     // 多图草稿：1~9 张，和后端校验、选图页用的是同一个上限
@@ -155,7 +193,11 @@ fun CreatePostScreen(
     var styleIndex by remember { mutableStateOf(-1) } // -1 = 原图
     var preview by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
 
-    var caption by remember { mutableStateOf("") }
+    var caption by remember { mutableStateOf(initialCaption.take(300)) }
+    var captionTone by remember { mutableStateOf("minimal") }
+    var captionSeed by remember { mutableIntStateOf(0) }
+    var cardLayout by remember { mutableStateOf(CardLayout.NONE) }
+    var exportingCard by remember { mutableStateOf(false) }
     var candidates by remember { mutableStateOf<List<String>>(emptyList()) }
     var locationName by remember { mutableStateOf("") }
     var locating by remember { mutableStateOf(false) }
@@ -228,6 +270,22 @@ fun CreatePostScreen(
         }
     }
 
+    // 从 AI 修图页等入口直接带图进来：自动载入首张草稿并触发定位
+    LaunchedEffect(initialUri) {
+        val uri = initialUri ?: return@LaunchedEffect
+        if (drafts.isNotEmpty()) return@LaunchedEffect
+        decoding = true
+        val exif = withContext(Dispatchers.IO) { readExif(ctx, uri) }
+        decoding = false
+        drafts = listOf(DraftImage(uri, exif))
+        currentIndex = 0
+        styleIndex = -1
+        uploads = emptyMap()
+        if (latitude == 0.0 && longitude == 0.0) {
+            resolveLocation()
+        }
+    }
+
     // 调色盘 / 智能构图：处理完把图交回来，替换掉当前这一张（风格归零，因为已经手动调过）
     val studioLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -243,6 +301,23 @@ fun CreatePostScreen(
         drafts = drafts.toMutableList().also { it[currentIndex] = replaced }
         styleIndex = -1
         uploads = emptyMap()
+    }
+
+    // 专业编辑器（15 项参数 + 8 色带 HSL + 裁剪）：回传精修结果替换当前草稿
+    val editorLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        val outStr = result.data?.getStringExtra(PhotoEditorActivity.EXTRA_RESULT_URI).orEmpty()
+        if (outStr.isBlank() || drafts.isEmpty()) return@rememberLauncherForActivityResult
+        val replaced = DraftImage(
+            uri = Uri.parse(outStr),
+            exif = current?.exif ?: emptyMap()
+        )
+        drafts = drafts.toMutableList().also { it[currentIndex] = replaced }
+        styleIndex = -1
+        uploads = emptyMap()
+        AppHaptics.confirm(view)
     }
 
     // 选图：走自建相册页（PhotoPickerActivity），支持 1~9 张多选
@@ -280,16 +355,20 @@ fun CreatePostScreen(
         }
     }
 
-    // 当前这张 + 风格变化时重算预览
-    LaunchedEffect(current, styleIndex) {
+    // 当前这张 + 风格 + 展签排版变化时重算预览（文案输入期仅启用展签时轻微防抖）
+    val cardPreviewCaption = if (cardLayout != CardLayout.NONE && currentIndex == 0) caption else ""
+    val cardPreviewLocation = if (cardLayout != CardLayout.NONE && currentIndex == 0) locationName else ""
+    LaunchedEffect(current, currentIndex, styleIndex, cardLayout, cardPreviewCaption, cardPreviewLocation) {
         val source = current ?: run {
             preview = null
             return@LaunchedEffect
         }
-        preview = null
+        if (cardLayout != CardLayout.NONE && currentIndex == 0 && preview != null) {
+            delay(120L)
+        }
         preview = withContext(Dispatchers.Default) {
             val bmp = ImageIo.decodeSampledFromUri(ctx, source.uri, maxEdge = 900) ?: return@withContext null
-            if (styleIndex < 0) {
+            val styled = if (styleIndex < 0) {
                 bmp
             } else {
                 FilterProcessor.applyPreview(
@@ -298,14 +377,35 @@ fun CreatePostScreen(
                     maxEdge = 900
                 )
             }
+            if (cardLayout != CardLayout.NONE && currentIndex == 0) {
+                val composed = PhotoCardComposer.compose(
+                    source = styled,
+                    layout = cardLayout,
+                    caption = cardPreviewCaption,
+                    location = cardPreviewLocation,
+                    exif = source.exif,
+                    author = UserManager.username
+                )
+                if (styled !== bmp && styled !== composed) styled.recycle()
+                if (bmp !== composed) bmp.recycle()
+                composed
+            } else {
+                styled
+            }
         }
     }
 
-    /** 把第 [index] 张按当前风格编码上传，结果按「uri-风格」缓存 */
-    suspend fun uploadOne(index: Int): UploadResult? {
+    /** 把第 [index] 张按当前风格（及可选展签排版）编码上传，结果按组合键缓存 */
+    suspend fun uploadOne(index: Int, applyCard: Boolean = false): UploadResult? {
         val src = drafts.getOrNull(index) ?: return null
         val style = styleIndex
-        val key = "${src.uri}-$style"
+        val layout = if (applyCard) cardLayout else CardLayout.NONE
+        val cardKey = if (layout != CardLayout.NONE) {
+            "${layout.id}-${caption.trim().hashCode()}-${locationName.trim().hashCode()}"
+        } else {
+            "raw"
+        }
+        val key = "${src.uri}-$style-$cardKey"
         uploads[key]?.let { return it }
 
         return try {
@@ -316,10 +416,26 @@ fun CreatePostScreen(
                 } finally {
                     if (style >= 0) full.recycle()
                 }
-                try {
-                    ImageIo.compressToJpeg(styled, maxEdge = ImageIo.POST_LONG_EDGE, quality = 95)
+                val finalBmp = try {
+                    if (layout != CardLayout.NONE) {
+                        PhotoCardComposer.compose(
+                            source = styled,
+                            layout = layout,
+                            caption = caption,
+                            location = locationName,
+                            exif = src.exif,
+                            author = UserManager.username
+                        )
+                    } else {
+                        styled
+                    }
                 } finally {
-                    styled.recycle()
+                    if (layout != CardLayout.NONE) styled.recycle()
+                }
+                try {
+                    ImageIo.compressToJpeg(finalBmp, maxEdge = ImageIo.POST_LONG_EDGE, quality = 95)
+                } finally {
+                    finalBmp.recycle()
                 }
             }
             val part = MultipartBody.Part.createFormData(
@@ -344,7 +460,7 @@ fun CreatePostScreen(
             val results = mutableListOf<UploadResult>()
             drafts.forEachIndexed { index, _ ->
                 uploadNote = "上传中 ${index + 1}/${drafts.size}"
-                val up = uploadOne(index) ?: return null
+                val up = uploadOne(index, applyCard = (index == 0 && cardLayout != CardLayout.NONE)) ?: return null
                 results += up
             }
             results
@@ -354,14 +470,59 @@ fun CreatePostScreen(
         }
     }
 
-    fun requestCaption() {
+    fun exportGalleryCard() {
+        val cover = drafts.firstOrNull() ?: return
+        if (cardLayout == CardLayout.NONE || exportingCard) return
+        exportingCard = true
+        scope.launch {
+            try {
+                val saved = withContext(Dispatchers.Default) {
+                    val full = ImageIo.decodeForPost(ctx, cover.uri)
+                    val styled = try {
+                        if (styleIndex < 0) full else FilterProcessor.apply(full, PhotoStyle.fromIndex(styleIndex))
+                    } finally {
+                        if (styleIndex >= 0) full.recycle()
+                    }
+                    val composed = try {
+                        PhotoCardComposer.compose(
+                            source = styled,
+                            layout = cardLayout,
+                            caption = caption,
+                            location = locationName,
+                            exif = cover.exif,
+                            author = UserManager.username
+                        )
+                    } finally {
+                        styled.recycle()
+                    }
+                    try {
+                        ImageIo.saveToMediaStore(ctx, composed)
+                    } finally {
+                        composed.recycle()
+                    }
+                }
+                if (saved != null) {
+                    AppHaptics.confirm(view)
+                    Toast.makeText(ctx, "展签图文成片已保存到相册", Toast.LENGTH_SHORT).show()
+                } else {
+                    error = "展签导出失败，请重试"
+                }
+            } finally {
+                exportingCard = false
+            }
+        }
+    }
+
+    fun requestCaption(regenerate: Boolean = false) {
         if (drafts.isEmpty() || captioning) return
+        val nextSeed = if (regenerate) captionSeed + 1 else captionSeed
+        captionSeed = nextSeed
         captioning = true
         scope.launch {
             try {
                 uploading = true
                 uploadNote = "上传中 1/${drafts.size}"
-                val up = uploadOne(0)
+                val up = uploadOne(0, applyCard = false)
                 uploading = false
                 uploadNote = ""
                 if (up == null) {
@@ -373,6 +534,8 @@ fun CreatePostScreen(
                         image_url = up.url,
                         location_name = locationName,
                         style = if (styleIndex >= 0) PhotoStyle.fromIndex(styleIndex).label else "",
+                        tone = captionTone,
+                        seed = nextSeed,
                         count = 3
                     )
                 )
@@ -380,7 +543,10 @@ fun CreatePostScreen(
                     listOf(resp.caption).filter { it.isNotBlank() }
                 }
                 candidates = list
-                if (list.isNotEmpty()) caption = list.first()
+                if (list.isNotEmpty()) {
+                    caption = list.first()
+                    AppHaptics.confirm(view)
+                }
             } catch (e: Exception) {
                 uploading = false
                 uploadNote = ""
@@ -436,11 +602,12 @@ fun CreatePostScreen(
 
     val canPublish = drafts.isNotEmpty() && !publishing && !uploading && !decoding
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(AppColor.background)
-    ) {
+    Box(Modifier.fillMaxSize()) {
+        DynamicAmbientBackground(
+            style = AmbientStyle.Page,
+            modifier = Modifier.fillMaxSize()
+        )
+        Column(Modifier.fillMaxSize()) {
         AppTopBar(
             title = "发布作品",
             subtitle = if (publishing) "正在发布…" else "分享你捕捉到的那一束光",
@@ -480,7 +647,11 @@ fun CreatePostScreen(
                     p != null -> Image(
                         bitmap = p.asImageBitmap(),
                         contentDescription = "待发布的作品",
-                        contentScale = ContentScale.Crop,
+                        contentScale = if (cardLayout != CardLayout.NONE && currentIndex == 0) {
+                            ContentScale.Fit
+                        } else {
+                            ContentScale.Crop
+                        },
                         modifier = Modifier.fillMaxSize()
                     )
 
@@ -609,11 +780,18 @@ fun CreatePostScreen(
                         )
                     }
                     Spacer(Modifier.height(Space.s))
-                    // 调色盘与智能构图：比"选一个滤镜"更细的手动控制
-                    Row(horizontalArrangement = Arrangement.spacedBy(Space.s)) {
+                    // 调色盘与智能构图 + 专业精修直达
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(Space.s),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
                         CompactButton(
                             text = "调色盘 · 构图",
                             onClick = {
+                                AppHaptics.tap(view)
                                 current?.uri?.let { uri ->
                                     studioLauncher.launch(StudioActivity.intent(ctx, uri))
                                 }
@@ -621,13 +799,66 @@ fun CreatePostScreen(
                             enabled = !decoding && !uploading,
                             icon = Icons.Rounded.Tune
                         )
-                        Text(
-                            text = "色温/分离色调 + 水平与三分校正",
-                            color = AppColor.textMuted,
-                            fontSize = FontSize.caption,
-                            modifier = Modifier.align(Alignment.CenterVertically)
+                        CompactButton(
+                            text = "专业精修",
+                            onClick = {
+                                AppHaptics.tap(view)
+                                current?.uri?.let { uri ->
+                                    editorLauncher.launch(
+                                        Intent(ctx, PhotoEditorActivity::class.java).apply {
+                                            putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI, uri.toString())
+                                        }
+                                    )
+                                }
+                            },
+                            enabled = !decoding && !uploading,
+                            icon = Icons.Rounded.Edit
                         )
                     }
+
+                    // ============ 图文展签排版 ============
+                    Spacer(Modifier.height(Space.l))
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = "图文展签排版",
+                            color = AppColor.textSecondary,
+                            fontSize = FontSize.body,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Spacer(Modifier.weight(1f))
+                        if (cardLayout != CardLayout.NONE) {
+                            CompactButton(
+                                text = if (exportingCard) "导出中" else "保存展签图",
+                                onClick = {
+                                    AppHaptics.tap(view)
+                                    exportGalleryCard()
+                                },
+                                enabled = !exportingCard && !decoding && !uploading,
+                                icon = Icons.Rounded.Download
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(Space.s))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(Space.s)
+                    ) {
+                        CardLayout.entries.forEach { layout ->
+                            StyleChip(layout.label, cardLayout == layout) {
+                                AppHaptics.detent(view)
+                                cardLayout = layout
+                                currentIndex = 0
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(Space.xs))
+                    Text(
+                        text = cardLayout.desc,
+                        color = AppColor.textMuted,
+                        fontSize = FontSize.caption
+                    )
                 }
             }
 
@@ -643,12 +874,44 @@ fun CreatePostScreen(
                             fontWeight = FontWeight.Medium
                         )
                         Spacer(Modifier.weight(1f))
+                        if (candidates.isNotEmpty() && !captioning) {
+                            CompactButton(
+                                text = "换一批",
+                                onClick = {
+                                    AppHaptics.tap(view)
+                                    requestCaption(regenerate = true)
+                                },
+                                enabled = !captioning && !uploading,
+                                icon = Icons.Rounded.Refresh
+                            )
+                            Spacer(Modifier.width(Space.s))
+                        }
                         CompactButton(
                             text = if (captioning) "生成中" else "AI 帮我写",
-                            onClick = { requestCaption() },
+                            onClick = {
+                                AppHaptics.tap(view)
+                                requestCaption(regenerate = false)
+                            },
                             enabled = !captioning && !uploading,
                             icon = Icons.Rounded.AutoAwesome
                         )
+                    }
+                    Spacer(Modifier.height(Space.s))
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(Space.s)
+                    ) {
+                        CAPTION_TONES.forEach { (toneId, toneLabel) ->
+                            StyleChip(toneLabel, captionTone == toneId) {
+                                AppHaptics.detent(view)
+                                if (captionTone != toneId) {
+                                    captionTone = toneId
+                                    captionSeed = 0
+                                }
+                            }
+                        }
                     }
                     Spacer(Modifier.height(Space.s))
                     TextField(
@@ -856,7 +1119,10 @@ fun CreatePostScreen(
                         if (canPublish) AppColor.accent
                         else AppColor.surface
                     )
-                    .clickable(enabled = canPublish) { publish() },
+                    .clickable(enabled = canPublish) {
+                        AppHaptics.confirm(view)
+                        publish()
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -871,11 +1137,13 @@ fun CreatePostScreen(
                 )
             }
         }
+        }
     }
 }
 
 @Composable
 private fun StyleChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    val view = androidx.compose.ui.platform.LocalView.current
     Box(
         Modifier
             .height(34.dp)
@@ -886,7 +1154,10 @@ private fun StyleChip(label: String, selected: Boolean, onClick: () -> Unit) {
                 if (selected) Color.Transparent else AppColor.stroke,
                 RoundedCornerShape(Radius.pill)
             )
-            .clickable(onClick = onClick)
+            .clickable {
+                AppHaptics.microTick(view, intensity = 0.28f)
+                onClick()
+            }
             .padding(horizontal = Space.l),
         contentAlignment = Alignment.Center
     ) {

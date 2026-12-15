@@ -1,0 +1,5 @@
+﻿scenario,mode,prefer,agent_count,agents,framing_source,tip_count,latency_ms
+compose_balanced,compose,balanced,2,"framing,stylist",client,0,638.02
+pose_only,pose,balanced,3,"framing,stylist,pose",client,2,793.69
+both_3agents,both,balanced,3,"framing,stylist,pose",client,2,791.28
+cloud_prefer_offline,both,cloud,3,"framing,stylist,pose",client-fallback,2,1046.94

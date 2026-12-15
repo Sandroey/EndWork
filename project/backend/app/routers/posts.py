@@ -20,7 +20,7 @@ from sqlalchemy.orm import Session, joinedload
 
 from app.auth import get_current_user, get_optional_user
 from app.database import get_db
-from app.models import Comment, Favorite, Follow, Like, Post, PostImage, User
+from app.models import AiProcessRecord, Comment, Favorite, Follow, Like, Post, PostImage, User
 from app.schemas import (
     CommentItem,
     CommentRequest,
@@ -384,6 +384,28 @@ def create_post(
             db.refresh(post)
             # 规则初审：新作品先过一遍审核，结论写回 status / review_note
             apply_review(post, db)
+            # 回填关联 AI 审计记录的 post_id（显式 ai_process_ids 或按图片 URL 自动归集）
+            if body.ai_process_ids:
+                (
+                    db.query(AiProcessRecord)
+                    .filter(
+                        AiProcessRecord.user_id == user.id,
+                        AiProcessRecord.id.in_(body.ai_process_ids),
+                    )
+                    .update({"post_id": post.id}, synchronize_session=False)
+                )
+            (
+                db.query(AiProcessRecord)
+                .filter(
+                    AiProcessRecord.user_id == user.id,
+                    AiProcessRecord.post_id.is_(None),
+                    or_(
+                        AiProcessRecord.output_url.in_(urls),
+                        AiProcessRecord.input_url.in_(urls),
+                    ),
+                )
+                .update({"post_id": post.id}, synchronize_session=False)
+            )
             db.commit()
             db.refresh(post)
             return to_items(db, [post], user)[0]
@@ -480,15 +502,9 @@ def delete_post(
     if post.user_id != user.id:
         raise HTTPException(status_code=403, detail="只能删除自己的作品")
 
-    # 软删除：点赞/评论/收藏记录保留，统计口径不变；
-    # 不再依赖数据库级联（历史上 schema 与 ORM 不一致时这里会 1451 报错）。
+    # 软删除：保留数据库行、关联互动记录与磁盘原图，确保审计可追溯且避免缓存缩略图 404。
     post.deleted_at = datetime.now()
     db.commit()
-
-    # 真正清理文件（软删除评价期内可注释掉）
-    remove_stored(post.image_url)
-    if post.thumbnail_url and post.thumbnail_url != post.image_url:
-        remove_stored(post.thumbnail_url)
     return MessageResponse(message="作品已删除")
 
 
