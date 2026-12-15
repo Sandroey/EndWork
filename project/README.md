@@ -4,16 +4,16 @@
 > Android (Jetpack Compose) · FastAPI · MySQL
 
 ![backend tests](https://img.shields.io/badge/backend_tests-181_passed-4ADE80)
-![android tests](https://img.shields.io/badge/android_jvm_tests-127_passed-4ADE80)
+![android tests](https://img.shields.io/badge/android_jvm_tests-136_passed-4ADE80)
 ![android build](https://img.shields.io/badge/assembleDebug-BUILD_SUCCESSFUL-4ADE80)
-![api](https://img.shields.io/badge/API-v3.9-00D2FC)
+![api](https://img.shields.io/badge/API-v4.0-00D2FC)
 
 | 项 | 说明 |
 |---|---|
 | 组成 | `backend/`（FastAPI + Dockerfile）+ `database/`（MySQL DDL）+ `MPfor200/`（Android）+ `docker-compose.yml` |
-| 验证状态 | 后端 `pytest` **181 passed** · Android JVM **127 passed**（共 **308 passed**）· `assembleDebug` 通过 · 真机（motorola edge 70 / Android 16）实测 |
+| 验证状态 | 后端 `pytest` **181 passed** · Android JVM **136 passed**（共 **317 passed**）· `assembleDebug` 通过 · 真机（motorola edge 70 / Android 16）实测 |
 | 评测数据 | `backend/tools/run_eval_suite.py` 一键生成 E1–E6 论文实验 CSV 与 `backend/eval_results/summary.md` |
-| 文档 | 仓库顶层 `docs/`（架构、各版本变更清单 `CHANGELOG-v3 ~ v3.9`、评审、截图） |
+| 文档 | 仓库顶层 `docs/`（架构、各版本变更清单 `CHANGELOG-v3 ~ v4.0`、评审、截图） |
 
 ---
 
@@ -29,7 +29,7 @@
 | **智能 Agent** | 把「拍摄→修图→滤镜→超分→文案→上传→发布」做成**有状态、可中断、可回滚、可解释**的任务流水线；LLM 只负责规划，执行交给确定性工具 | `agent/AgentOrchestrator.kt`、`agent/AgentTools.kt` |
 
 实现细节见 [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md)，
-历次改造清单见 [`docs/CHANGELOG-v3.md`](../docs/CHANGELOG-v3.md)、[`docs/CHANGELOG-v3.1.md`](../docs/CHANGELOG-v3.1.md)、[`docs/CHANGELOG-v3.5.md`](../docs/CHANGELOG-v3.5.md)、[`docs/CHANGELOG-v3.7.md`](../docs/CHANGELOG-v3.7.md)、[`docs/CHANGELOG-v3.8.md`](../docs/CHANGELOG-v3.8.md)、[`docs/CHANGELOG-v3.9.md`](../docs/CHANGELOG-v3.9.md)。
+历次改造清单见 [`docs/CHANGELOG-v3.md`](../docs/CHANGELOG-v3.md)、[`docs/CHANGELOG-v3.1.md`](../docs/CHANGELOG-v3.1.md)、[`docs/CHANGELOG-v3.5.md`](../docs/CHANGELOG-v3.5.md)、[`docs/CHANGELOG-v3.7.md`](../docs/CHANGELOG-v3.7.md)、[`docs/CHANGELOG-v3.8.md`](../docs/CHANGELOG-v3.8.md)、[`docs/CHANGELOG-v3.9.md`](../docs/CHANGELOG-v3.9.md)、[`docs/CHANGELOG-v4.0.md`](../docs/CHANGELOG-v4.0.md)。
 
 ---
 
@@ -43,12 +43,14 @@
 - **发布作品**：相册选图 → 套风格 → 写文案（可一键 AI）→ 定位 → 发布
 - 我的作品 / 我的收藏 / 资料编辑 / 改密码
 
-**拍摄与实时人像/构图引导**
-- 手动参数：快门、ISO、曝光补偿（真正下发到 Camera2 `CaptureRequest`）
-- 8 种影调滤镜 + 强度调节；硬件变焦 + 数字裁切混合变焦
-- 构图辅助：三分法 / 黄金分割 / 对角线 / 中心 / 水平仪 + 主体追踪与云端多 Agent 构图复核
+**拍摄、计算摄影引擎与实时人像/构图引导**
+- **全新相机 UI 与 120× 超长焦变焦**：顶部可变参数胶囊 + 底部悬浮变焦药丸 + `0.5× ~ 120× (13MM ~ 3120MM)` 对数半圆弧刻度盘（含 6ms 棘轮微震与主焦段磁吸）+ ≥10× 右上角画中画定位雷达 + 磨砂 3×3 参数面板与底部选项框
+- **画幅系统（含 XPAN 65:24）**：支持 `4:3 / 65:24 XPAN / 3:2 / 1:1 / 16:9 / FULL` 实时暗幕取景遮罩、无拉伸中心裁切与可选同步保留未裁切原图
+- **五大端侧计算摄影引擎**：FAST 非阻塞极速连拍（有界队列 + 110ms 快门帘）、HQ 多帧 4-DOF 相似变换抗鬼影融合 + Starlet À Trous 空洞小波精修、夜景 ART 流式线性光累加 + Reinhard-Knee 高光滚降、LiveArt 动态照片（3s 环形缓冲 + CDF 影调同步 + Google Motion Photo XMP/MP4 封装）、HQ RAW 16-bit DNG 探测与线性域局部 HDR
+- **暗房负片显影 AGSL 动效**：Android 13+ 原生 `RuntimeShader` 胶片底片液态扫光 + 中性灰过渡 + 330ms 阻尼弹簧飞入相册缩略图，配套 HQ 五柱微光 HUD 与夜景 ART 倒计时双晕圆环
+- 手动参数：快门、ISO、曝光补偿（真正下发到 Camera2 `CaptureRequest`）；8 种影调滤镜；构图辅助线 + 主体追踪与云端多 Agent 构图复核
 - **实时人像骨骼检测与场景配准**：接入 ML Kit 骨骼点检测（`PreviewPoseDetector`）与背景角点场景配准（`SceneRegistration`），结合候选姿势筛选（`PoseRecommendation`）与云端三 Agent 协同（`mode="both"`），人物进出画面后仍可稳定锚定原物理站位
-- 50MP / 200MP 异步多帧超分队列（`POST /api/ai/superres/jobs` + 阶段进度轮询 + `Semaphore(1)` 防 OOM）
+- 50MP / 200MP 异步多帧超分队列（接入锐度优选首帧重排 + `POST /api/ai/superres/jobs` + 阶段进度轮询 + `Semaphore(1)` 防 OOM）
 - GPS 定位 + 逆地理编码打卡
 
 **AI 修图闭环、智能配色与图文展签排版**
