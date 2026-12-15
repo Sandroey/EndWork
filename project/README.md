@@ -3,16 +3,17 @@
 > 基于**数字图像智能处理**与**智能 Agent**的移动端摄影社区
 > Android (Jetpack Compose) · FastAPI · MySQL
 
-![backend tests](https://img.shields.io/badge/backend_tests-144_passed-4ADE80)
+![backend tests](https://img.shields.io/badge/backend_tests-181_passed-4ADE80)
+![android tests](https://img.shields.io/badge/android_jvm_tests-127_passed-4ADE80)
 ![android build](https://img.shields.io/badge/assembleDebug-BUILD_SUCCESSFUL-4ADE80)
-![api](https://img.shields.io/badge/API-v3.7-00D2FC)
+![api](https://img.shields.io/badge/API-v3.9-00D2FC)
 
 | 项 | 说明 |
 |---|---|
-| 组成 | `backend/`（FastAPI）+ `database/`（MySQL DDL）+ `MPfor200/`（Android） |
-| 规模 | Kotlin 13.8k+ 行 / Python 3.5k+ 行 / SQL 200 行 |
-| 验证状态 | `pytest` 144 passed · `assembleDebug` 通过 · 真机（motorola edge 70 / Android 16）跑通全流程 |
-| 文档 | 仓库顶层 `docs/`（架构、各版本变更清单 `CHANGELOG-v3 ~ v3.7`、评审、截图） |
+| 组成 | `backend/`（FastAPI + Dockerfile）+ `database/`（MySQL DDL）+ `MPfor200/`（Android）+ `docker-compose.yml` |
+| 验证状态 | 后端 `pytest` **181 passed** · Android JVM **127 passed**（共 **308 passed**）· `assembleDebug` 通过 · 真机（motorola edge 70 / Android 16）实测 |
+| 评测数据 | `backend/tools/run_eval_suite.py` 一键生成 E1–E6 论文实验 CSV 与 `backend/eval_results/summary.md` |
+| 文档 | 仓库顶层 `docs/`（架构、各版本变更清单 `CHANGELOG-v3 ~ v3.9`、评审、截图） |
 
 ---
 
@@ -28,7 +29,7 @@
 | **智能 Agent** | 把「拍摄→修图→滤镜→超分→文案→上传→发布」做成**有状态、可中断、可回滚、可解释**的任务流水线；LLM 只负责规划，执行交给确定性工具 | `agent/AgentOrchestrator.kt`、`agent/AgentTools.kt` |
 
 实现细节见 [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md)，
-历次改造清单见 [`docs/CHANGELOG-v3.md`](../docs/CHANGELOG-v3.md)、[`docs/CHANGELOG-v3.1.md`](../docs/CHANGELOG-v3.1.md)、[`docs/CHANGELOG-v3.5.md`](../docs/CHANGELOG-v3.5.md)、[`docs/CHANGELOG-v3.7.md`](../docs/CHANGELOG-v3.7.md)。
+历次改造清单见 [`docs/CHANGELOG-v3.md`](../docs/CHANGELOG-v3.md)、[`docs/CHANGELOG-v3.1.md`](../docs/CHANGELOG-v3.1.md)、[`docs/CHANGELOG-v3.5.md`](../docs/CHANGELOG-v3.5.md)、[`docs/CHANGELOG-v3.7.md`](../docs/CHANGELOG-v3.7.md)、[`docs/CHANGELOG-v3.8.md`](../docs/CHANGELOG-v3.8.md)、[`docs/CHANGELOG-v3.9.md`](../docs/CHANGELOG-v3.9.md)。
 
 ---
 
@@ -42,19 +43,29 @@
 - **发布作品**：相册选图 → 套风格 → 写文案（可一键 AI）→ 定位 → 发布
 - 我的作品 / 我的收藏 / 资料编辑 / 改密码
 
-**拍摄**
+**拍摄与实时人像/构图引导**
 - 手动参数：快门、ISO、曝光补偿（真正下发到 Camera2 `CaptureRequest`）
-- 8 种影调滤镜 + 强度调节
-- 硬件变焦 + 数字裁切混合变焦
-- 构图辅助：三分法 / 黄金分割 / 对角线 / 中心 / 水平仪
+- 8 种影调滤镜 + 强度调节；硬件变焦 + 数字裁切混合变焦
+- 构图辅助：三分法 / 黄金分割 / 对角线 / 中心 / 水平仪 + 主体追踪与云端多 Agent 构图复核
+- **实时人像骨骼检测与场景配准**：接入 ML Kit 骨骼点检测（`PreviewPoseDetector`）与背景角点场景配准（`SceneRegistration`），结合候选姿势筛选（`PoseRecommendation`）与云端三 Agent 协同（`mode="both"`），人物进出画面后仍可稳定锚定原物理站位
+- 50MP / 200MP 异步多帧超分队列（`POST /api/ai/superres/jobs` + 阶段进度轮询 + `Semaphore(1)` 防 OOM）
 - GPS 定位 + 逆地理编码打卡
 
-**图片编辑（iPhone 相册风格）**
-- 15 项专业参数：曝光 / 鲜明度 / 高光 / 阴影 / 亮度 / 对比度 / 黑点 / 饱和度 / 自然饱和度 / 色温 / 色调 / 清晰度 / 锐度 / 降噪 / 晕影
-- HSL 分色：8 个色相带 × 色相/饱和度/明度，余弦窗平滑过渡
-- 裁剪：自由拖拽四角四边、比例快捷项、旋转与翻转、一键还原
-- 8 款滤镜 + 强度滑杆；7 个内置预设，支持保存自定义调色方案
-- 拖动滑杆实时预览（StateFlow 合并渲染，约 30ms 一帧）
+**AI 修图闭环、智能配色与图文展签排版**
+- **AI 修图页出片闭环**：自然语言修图 + 画风红线拦截 + 长按对比原图 + 保存相册（遵循水印开关）+ 送专业精修回流 + 一键带图发布 + 最近 20 轮会话轻量持久化
+- **智能配色与调色方案持久化**：基于画面色板自动推演 3 套可解释分离色调方案（电影互补 / 胶片邻近 / 留白通透），支持自定义方案命名保存、一键复用与滑动确认删除
+- **多风格文案 + 图文展签组合排版**：4 种文风（极简留白 / 胶片诗意 / 城市纪实 / 专业参数）与「换一批」；3 套高清展签模板（展签留白 / 拍立得 / 暗房画廊）自动带入 EXIF、地点与作者，支持实时预览、保存展签图或一键发布
+
+**图片编辑（iPhone 相册风格 + Liquid Glass）**
+- 15 项专业参数 + 8 色带 HSL 分色 + 自由裁剪/旋转翻转 + 8 款滤镜与自定义预设
+- 拖动滑杆实时预览（StateFlow 合并渲染，约 30ms 一帧，内置纳秒级 `p50/p95/p99` 帧耗时埋点）
+- 导出 JPEG 完整回写机身/镜头/光圈/快门/ISO/焦距/EV/GPS EXIF 元数据
+
+**智能处理、Agent 反思与全链路审计**
+- `ToneOps` 升级为 O(N) 自导向滤波（Guided Filter）保边降噪 + 确定性三角抖动（TPDF）自动色阶 + USM 锐化 + CLAHE + 径向暗角 + 直方图匹配
+- 端侧 `AgentOrchestrator`（15 个工具，含 `one_tap_enhance`）：入口防 32MP OOM 降采样、后台线程异步回滚、最小质量反思自修正闭环（画质劣化自动降幅重跑或撤销）
+- 全链路审计（`ai_process_records`）：完整记录成功、护栏拦截（`rejected`）、异常（`failed`）、多 Agent 协同（`agent_compose`）与端侧运行轨迹（`/api/ai/agent/runs`），发帖自动回填 `post_id`
+- **视觉、触感与离线诊断**：全套 Liquid Glass UI 交互、120fps 单遍 AGSL 动态柔光背景、三级自适应线性马达触感引擎；「设置 → 关于 → 连续点击标题 5 次」打开实验评测诊断与「模拟断网 / 离线降级」开关
 
 **社区互动**
 - 点赞 / 收藏（含实时收藏数 `favorite_count`）/ 评论全部走接口并落库，服务端返回值为唯一数据源

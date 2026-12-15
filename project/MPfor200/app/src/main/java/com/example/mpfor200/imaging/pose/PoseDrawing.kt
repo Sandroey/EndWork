@@ -33,8 +33,18 @@ internal fun PosePreset.referenceImage(width: Int = 768, height: Int = 1024, dep
     return image
 }
 
-internal data class Projection(val scale: Float, val origin: Offset) {
-    fun map(p: Point3) = origin + Offset(p.x, p.y) * scale
+internal data class Projection(
+    val scale: Float, val origin: Offset, val cos: Float = 1f, val sin: Float = 0f
+) {
+    fun map(p: Point3) = origin + Offset(p.x * cos - p.y * sin, p.x * sin + p.y * cos) * scale
+}
+
+internal fun PosePlacement.project(diagram: PoseDiagram, scene: SceneTransform, w: Float, h: Float): Projection {
+    val center = Offset(scene.x(cx, cy, w / h) * w, scene.y(cx, cy, w / h) * h)
+    val x = (diagram.left + diagram.right) / 2
+    val y = (diagram.top + diagram.bottom) / 2
+    val origin = center - Offset(scene.a * x - scene.b * y, scene.b * x + scene.a * y) * (scale * h)
+    return Projection(scale * h * scene.scale, origin, scene.a / scene.scale, scene.b / scene.scale)
 }
 
 internal fun PoseDiagram.fit(width: Float, height: Float, zoom: Float, pan: Offset): Projection {

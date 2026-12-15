@@ -116,6 +116,9 @@ def merge_framing(
         return cloud_crop, "cloud"
     if cloud_crop is None:
         return client_crop, "client"
+    # 已经找到具体主体时，全景式回答不应冲掉端上更聚焦的候选。
+    if cloud_crop[2] >= 0.81 and client_crop[2] <= 0.72:
+        return client_crop, "client-rejected-cloud"
     score = iou(client_crop, cloud_crop)
     if score >= min_iou:
         return cloud_crop, "merged"

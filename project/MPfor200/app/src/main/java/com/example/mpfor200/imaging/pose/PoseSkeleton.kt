@@ -33,7 +33,9 @@ internal data class Point3(val x: Float, val y: Float, val z: Float = 0f) {
 internal enum class Part { LIMB, JOINT, BODY, HEAD, DETAIL }
 internal data class Bone(val a: Point3, val b: Point3, val from: Float, val to: Float, val part: Part)
 
-internal class PoseDiagram(val bones: List<Bone>, val eyes: Point3) {
+internal class PoseDiagram(
+    val bones: List<Bone>, val eyes: Point3, val joints: Map<Joint, Point3>, val shoes: List<Bone>
+) {
     val left = bones.minOf { min(it.a.x - it.from, it.b.x - it.to) }
     val top = bones.minOf { min(it.a.y - it.from, it.b.y - it.to) }
     val right = bones.maxOf { max(it.a.x + it.from, it.b.x + it.to) }
@@ -44,6 +46,8 @@ internal class PoseDiagram(val bones: List<Bone>, val eyes: Point3) {
 internal object PoseSkeleton {
     fun project(pose: Pose, view: PoseView, mirrored: Boolean): PoseDiagram {
         val parts = ArrayList<Bone>()
+        val shoes = ArrayList<Bone>(2)
+        val joints = mutableMapOf<Joint, Point3>()
         val lying = pose.stance in setOf(SUPINE, SIDE_LIE, PRONE, BENT_LIE, HIGH_LEGS)
         val sideTurn = when (pose.stance) {
             PRONE -> 85
@@ -81,6 +85,11 @@ internal object PoseSkeleton {
 
         for (sign in listOf(-1f, 1f)) {
             val left = sign < 0
+            // 按画面左右对应检测点，镜像时标签和坐标一起翻转。
+            val first = left != mirrored
+            fun mark(a: Joint, b: Joint, p: Point3) {
+                joints[if (first) a else b] = project(p)
+            }
             fun relative(x: Int, y: Int, z: Int = 0) = Point3(x * sign, y.toFloat(), z.toFloat())
             val hip = relative(10, 0)
             val (thigh, shin) = when (pose.stance) {
@@ -113,6 +122,9 @@ internal object PoseSkeleton {
             val knee = hip + thigh.unit() * 42f
             val ankle = knee + shin.unit() * 40f
             if (!pose.upperOnly) {
+                mark(Joint.L_HIP, Joint.R_HIP, hip)
+                mark(Joint.L_KNEE, Joint.R_KNEE, knee)
+                mark(Joint.L_ANKLE, Joint.R_ANKLE, ankle)
                 val foot = when (pose.stance) {
                     TIPTOE -> relative(2, 14, 5)
                     KNEEL, FOLDED -> relative(4, 1, -13)
@@ -122,6 +134,7 @@ internal object PoseSkeleton {
                 link(hip, knee, 8.6f, 5.7f)
                 link(knee, ankle, 5.6f, 3.4f)
                 link(ankle, ankle + foot, 3.9f, 3.2f)
+                shoes += parts.last()
                 joint(knee, 5.5f)
                 joint(ankle, 3.6f)
             }
@@ -180,6 +193,9 @@ internal object PoseSkeleton {
             val along = (29f * 29f - 25f * 25f + distance * distance) / (2 * distance)
             val across = sqrt(max(0f, 29f * 29f - along * along))
             val elbow = root + direction * along + (pole - direction * pole.dot(direction)).unit() * across
+            mark(Joint.L_SHOULDER, Joint.R_SHOULDER, root)
+            mark(Joint.L_ELBOW, Joint.R_ELBOW, elbow)
+            mark(Joint.L_WRIST, Joint.R_WRIST, wrist)
             link(root, elbow, 5.3f, 3.9f)
             link(elbow, wrist, 4.3f, 2.7f)
             joint(root, 5.8f)
@@ -211,6 +227,6 @@ internal object PoseSkeleton {
             }
             for (tip in fingers) link(palm, palm + tip, if (fingers.size == 1) 1.9f else 1.05f, 0.85f)
         }
-        return PoseDiagram(parts.sortedBy { (it.a.z + it.b.z) / 2 }, project(eyes))
+        return PoseDiagram(parts.sortedBy { (it.a.z + it.b.z) / 2 }, project(eyes), joints, shoes)
     }
 }

@@ -57,6 +57,17 @@ class CompositionGuideTest {
         assertNull(CompositionAnalyzer.analyze(horizon, w, h).framing)
     }
 
+    @Test fun zoomTargetsAnOffCenterDetailInsteadOfApplyingTheMinimumEverywhere() {
+        val small = advance(CompositionGuide(1f, 6f, false, false), scene(39, 61, 16))
+        val medium = advance(CompositionGuide(1f, 6f, false, false), scene(60, 80, 45))
+        assertTrue(small.plan!!.targetZoom >= 2f)
+        assertTrue(small.plan.targetZoom > medium.plan!!.targetZoom)
+        assertEquals(GuideStage.TRACKING, small.stage)
+        assertEquals(39f / w, small.marker!!.first, 0.025f)
+        assertEquals(61f / h, small.marker.second, 0.025f)
+        assertEquals(1f, small.captureZoom(1f, 1f), 0f)
+    }
+
     @Test fun aSingleOutlierCannotChangeTheLockedZoom() {
         val session = ComposeSession(framesToLock = 4)
         assertNotNull(report.framing)
@@ -92,7 +103,7 @@ class CompositionGuideTest {
     @Test fun targetMovesByTheActualTranslationAndNotToTheTexturedCorner() {
         val guide = CompositionGuide(1f, 8f, false, false)
         val state = advance(guide, scene(41, 68))
-        val crop = state.plan!!.crop!!
+        val crop = state.plan!!.crop
         assertEquals(crop.centerX, state.marker!!.first, 0.005f)
         assertEquals(crop.centerY, state.marker.second, 0.005f)
         val moved = guide.analyze(scene(46, 71), w, h, 1300)
@@ -110,36 +121,37 @@ class CompositionGuideTest {
             remote(listOf(0f, 0f, 0.34f)), remote(listOf(0f, 0f, -0.5f))
         )
         for (bad in invalid) {
-            val choice = FramingPlan.choose(report, 1f, 10f, false, bad)
+            val choice = FramingPlan.choose(report, 1f, 10f, bad)
             assertFalse(choice.cloud)
-            assertEquals(report.framing!!.width, choice.crop!!.width, 0.001f)
+            assertEquals(report.framing!!.width, choice.crop.width, 0.001f)
             assertFalse(choice.tip.contains("旧场景"))
         }
     }
 
-    @Test fun fullFrameCloudMeansKeepAndEmptyTipsDoNotDiscardValidGeometry() {
-        val keep = FramingPlan.choose(report, 2f, 8f, false, remote(listOf(0f, 0f, 1f)))
-        assertTrue(keep.cloud)
-        assertNull(keep.crop)
-        assertEquals(2f, keep.targetZoom, 0f)
-        val plan = FramingPlan.choose(report, 2f, 8f, false, remote())
+    @Test fun fullFrameCloudStillTightensAndEmptyTipsDoNotDiscardValidGeometry() {
+        val keep = FramingPlan.choose(report, 2f, 8f, remote(listOf(0f, 0f, 1f)))
+        assertFalse(keep.cloud)
+        assertEquals(report.framing!!.width, keep.crop.width, 0.0001f)
+        assertTrue(keep.targetZoom > 2.2f)
+        val plan = FramingPlan.choose(report, 2f, 8f, remote())
         assertTrue(plan.cloud)
         assertEquals(2f / 0.6f, plan.targetZoom, 0.001f)
         assertTrue(plan.tip.isNotBlank())
     }
 
     @Test fun respectsExistingZoomAndNeverCropsTwice() {
-        val choice = FramingPlan.choose(report, 2f, 3f, false, remote())
+        val choice = FramingPlan.choose(report, 2f, 3f, remote())
         assertEquals(3f, choice.targetZoom, 0f)
-        assertEquals(2f / 3, choice.crop!!.width, 0.001f)
+        assertEquals(2f / 3, choice.crop.width, 0.001f)
         val state = GuideState(GuideStage.ALIGNED, plan = choice)
         assertEquals(1.5f, state.captureZoom(1f, 2f), 0.001f)
         assertEquals(1.2f, state.copy(stage = GuideStage.ZOOMING).captureZoom(1f, 2.5f), 0.001f)
         assertEquals(1f, state.copy(stage = GuideStage.READY).captureZoom(1f, 3f), 0.001f)
         assertEquals(1f, state.copy(stage = GuideStage.TRACKING).captureZoom(1f, 2f), 0.001f)
-        val maxed = FramingPlan.choose(report, 12f, 8f, false, remote())
-        assertNull(maxed.crop)
-        assertEquals(12f, maxed.targetZoom, 0f)
+        val maxed = FramingPlan.choose(report, 12f, 8f, remote())
+        assertEquals(1.1f, maxed.crop.zoom, 0.0001f)
+        assertEquals(13.2f, maxed.targetZoom, 0.0001f)
+        assertEquals(1.65f, GuideState(GuideStage.READY, plan = maxed).captureZoom(1.5f, 8f), 0.0001f)
     }
 
     @Test fun timeoutAndNetworkFailureNeedOnlyOneRequest() = runBlocking {
@@ -179,7 +191,61 @@ class CompositionGuideTest {
         val local = advance(guide, scene(41, 68), 17)
         assertFalse(local.plan!!.cloud)
         assertNull(local.review)
-        assertTrue(abs(local.plan.crop!!.centerX - 0.5f) > 0.025f)
+        assertTrue(abs(local.plan.crop.centerX - 0.5f) > 0.025f)
+    }
+
+    @Test fun noUniqueAnchorStillProducesAndAppliesARealCrop() {
+        val horizon = IntArray(w * h) { if (it / w < 70) 0xff606060.toInt() else 0xff999999.toInt() }
+        val state = advance(CompositionGuide(1f, 1f, false, false), horizon, count = 22)
+        assertEquals(GuideStage.ALIGNED, state.stage)
+        assertEquals(1.1f, state.plan!!.targetZoom, 0.0001f)
+        assertTrue(state.captureZoom(1f, 1f) > 1f)
+    }
+
+    @Test fun allValidReviewsLeadToInBoundsCropsIncludingAtHardwareLimit() {
+        for (base in listOf(1f, 4.95f, 5f, 12f, 120f)) {
+            for (x in listOf(0.01f, 0.35f, 0.95f)) for (side in listOf(0.34f, 0.91f, 0.95f, 1f, Float.NaN)) {
+                val source = report.copy(subjectX = x, framing = null, subjectBox = CropRect(x - .04f, .3f, x + .04f, .45f))
+                val plan = FramingPlan.choose(source, base, 5f, remote(listOf(0f, 0f, side)))
+                assertTrue(plan.targetZoom >= base * 1.1f)
+                assertTrue(plan.crop.left >= 0 && plan.crop.top >= 0 && plan.crop.right <= 1 && plan.crop.bottom <= 1)
+                assertEquals(base, plan.crop.width * plan.targetZoom, 0.0001f)
+            }
+        }
+    }
+
+    @Test fun lockedSubjectMovesDuringReviewAndHoldingOffCenterNeverBypassesAlignment() = runBlocking {
+        val guide = CompositionGuide(1f, 5f, false, true)
+        val old = advance(guide, scene(), count = 7).review!!
+        for (i in 1..4) {
+            val state = guide.analyze(scene(60 + 5 * i), w, h, (7 + i) * 100L)
+            assertSame(old, state.review)
+        }
+        old.resolve { remote() }
+        val moving = guide.analyze(scene(80), w, h, 1200)
+        assertTrue(moving.plan!!.cloud)
+        assertEquals(0.5f + 20f / w, moving.marker!!.first, 0.015f)
+        val settled = advance(guide, scene(80), 13, 35)
+        assertEquals(GuideStage.TRACKING, settled.stage)
+        assertEquals(1f, settled.captureZoom(1f, 1f), 0f)
+        assertNotNull(settled.marker)
+        for (i in 1..4) guide.analyze(scene(80 - i * 5), w, h, (47 + i) * 100L)
+        val aligned = advance(guide, scene(60), 52, 8)
+        assertEquals(GuideStage.ALIGNED, aligned.stage)
+        assertTrue(aligned.captureZoom(1f, 1f) >= 1.1f)
+        assertSame(moving.plan, aligned.plan)
+        val shifted = guide.analyze(scene(66), w, h, 6000)
+        assertFalse(shifted.aligned)
+        assertEquals(1f, shifted.captureZoom(1f, 1f), 0f)
+    }
+
+    @Test fun briefOcclusionReacquiresOriginalPlanBeyondFirstSearchRadius() {
+        val guide = CompositionGuide(1f, 8f, false, false)
+        val before = advance(guide, scene())
+        repeat(3) { assertEquals(GuideStage.LOST, guide.analyze(blank, w, h, 1300L + it * 100).stage) }
+        val back = advance(guide, scene(80), 16, 4)
+        assertSame(before.plan, back.plan)
+        assertEquals(0.5f + 20f / w, back.marker!!.first, 0.015f)
     }
 
     @Test fun templateIsInvariantToExposureButRejectsRepeatedOrFlatPatterns() {

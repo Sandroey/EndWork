@@ -1,64 +1,84 @@
 package com.example.mpfor200.imaging
 
+import com.example.mpfor200.imaging.pose.BodyPose
+import com.example.mpfor200.imaging.pose.PoseAdvice
+import com.example.mpfor200.imaging.pose.SceneTransform
 import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 internal enum class GuideStage {
-    SCANNING, LOW_DETAIL, NO_FACE, REFERENCE, REVIEWING, KEEP, TRACKING, LOST, ALIGNED, ZOOMING, READY, UNAVAILABLE
+    SCANNING, LOW_DETAIL, REVIEWING, PLACING, TRACKING, LOST, ALIGNED, ZOOMING, READY, UNAVAILABLE
 }
 
 internal data class GuideState(
     val stage: GuideStage = GuideStage.SCANNING,
     val report: CompositionReport? = null,
-    val review: FramingReview? = null,
+    val review: PreviewReview? = null,
     val plan: FramingPlan? = null,
     val marker: Pair<Float, Float>? = null,
     val frameTime: Long = 0L,
-    val people: PortraitTarget? = report?.portrait
+    val people: PortraitTarget? = report?.portrait,
+    val recommendation: PoseAdvice? = null,
+    val body: BodyPose? = null,
+    val scene: SceneTransform? = null
 ) {
     val aligned get() = stage == GuideStage.ALIGNED || stage == GuideStage.ZOOMING
-    // 硬件已经放大的部分不再裁第二遍。未对齐、已丢失和未锁定均保留所见视野。
-    fun captureZoom(digitalZoom: Float, hardwareZoom: Float): Float =
-        if (aligned && plan?.crop != null) maxOf(digitalZoom, plan.targetZoom / hardwareZoom)
-        else digitalZoom
+
+    fun direction(): String {
+        val (x, y) = marker ?: return "移动手机，让两个圈重合"
+        val dx = x - 0.5f
+        val dy = y - 0.5f
+        val horizontal = when {
+            dx < -0.018f -> "左"
+            dx > 0.018f -> "右"
+            else -> ""
+        }
+        val vertical = when {
+            dy < -0.014f -> "上"
+            dy > 0.014f -> "下"
+            else -> ""
+        }
+        return if (horizontal.isEmpty() && vertical.isEmpty()) "微调手机，让两个圈重合"
+        else "手机向${horizontal}${vertical}移，让两个圈重合"
+    }
+
+    /** 未对齐时快门只保留用户手选视野。对齐后仅补齐硬件尚未完成的倍率。 */
+    fun captureZoom(digitalZoom: Float, hardwareZoom: Float): Float {
+        val choice = plan ?: return digitalZoom
+        if (!aligned && stage != GuideStage.READY) return digitalZoom
+        return maxOf(digitalZoom, choice.targetZoom / hardwareZoom)
+    }
 }
 
-/** 仅由 CameraX 单线程分析器使用。一次拍摄最多复核一次，不在预览线程上等待网络。 */
+/** 仅由 CameraX 单线程分析器使用。两种模式只共享预览亮度和稳定性估计。 */
 internal class CompositionGuide(
     private val baseZoom: Float,
     private val maxZoom: Float,
-    private val portrait: Boolean,
+    portrait: Boolean,
     private var allowCloud: Boolean
 ) {
     private val session = ComposeSession(framesToLock = 4)
-    private val tracker = RegionTracker()
+    private val tracker = SubjectTracker()
     private var previous: FloatArray? = null
     private var motion = 0f
-    private var reference: FloatArray? = null
     private var referenceGrid: FloatArray? = null
-    private var lockedPeople: PortraitTarget? = null
-    private var previousPeople: PortraitTarget? = null
-    private var pending: FramingReview? = null
+    private val portraitGuide = if (portrait) PortraitGuide(allowCloud) else null
+    private var pending: PreviewReview? = null
     private var requestedAt = 0L
     private var plan: FramingPlan? = null
-    private var offsetX = 0f
-    private var offsetY = 0f
     private var hits = 0
     private var misses = 0
     private var differentFrames = 0
     private var lastReport: CompositionReport? = null
     private var lastTime = 0L
 
-    fun analyze(pixels: IntArray, w: Int, h: Int, now: Long, faces: PortraitTarget? = null): GuideState {
-        val base = CompositionAnalyzer.analyze(pixels, w, h)
-        val people = faces?.takeIf { portrait && base.hasDetail }
-        val raw = if (people == null) base else base.copy(
-            subjectX = people.eyesX, subjectY = people.eyesY, subjectBox = people.heads,
-            framing = people.suggest(), portrait = people
-        )
-        if (lastReport?.let { it.width != w || it.height != h || now - lastTime > 700L } == true) {
+    fun analyze(
+        pixels: IntArray, w: Int, h: Int, now: Long, faces: PortraitTarget? = null, body: BodyPose? = null,
+        previewZoom: Float = baseZoom
+    ): GuideState {
+        if (lastReport?.let { it.width != w || it.height != h || now - lastTime > 900L } == true) {
             clearLock()
             lastReport = null
             previous = null
@@ -72,118 +92,82 @@ internal class CompositionGuide(
         val diff = previous?.let { difference(grid, it) }
         motion = if (diff == null) 0.05f else maxOf(diff, motion * 0.6f + diff * 0.4f)
         previous = grid
-        val report = smooth(raw).copy(stability = (1f - motion / 0.085f).coerceIn(0f, 1f))
+        val stability = (1f - motion / 0.085f).coerceIn(0f, 1f)
+        if (portraitGuide != null) {
+            val state = portraitGuide.analyze(pixels, luma, w, h, now, stability, faces, body, previewZoom / baseZoom)
+            lastReport = state.report
+            return state
+        }
+        val raw = CompositionAnalyzer.analyze(pixels, w, h, seekDetail = !session.locked)
+        val report = smooth(raw).copy(stability = stability)
         lastReport = report
         fun state(stage: GuideStage, marker: Pair<Float, Float>? = null) =
             GuideState(stage, report, pending, plan, marker, now)
 
-        if (portrait && people == null) {
+        fun missing(): GuideState {
+            hits = 0
+            if (++misses < 9) return state(GuideStage.LOST)
             clearLock()
-            return state(if (report.hasDetail) GuideStage.NO_FACE else GuideStage.LOW_DETAIL)
+            return state(if (raw.hasDetail) GuideStage.SCANNING else GuideStage.LOW_DETAIL)
         }
-        if (people != null) {
-            // 人数、距离或面部位置突变就重新确认，禁止沿用单人框裁切刚进入画面的第二个人。
-            val changed = previousPeople?.consistentWith(people, 0.10f) == false ||
-                lockedPeople?.consistentWith(people, if (plan?.crop == null) 0.055f else 0.32f) == false
-            if (changed) clearLock()
-            previousPeople = people
-        }
-        // 仅在等待答复或没有跟踪任务时比较整幅场景。移动双圈本身会改变画面。
-        if (referenceGrid != null && plan?.crop == null) {
-            val changed = !raw.hasDetail || difference(grid, referenceGrid!!) > 0.085f
+        var delta: Pair<Float, Float>? = 0f to 0f
+        if (session.locked) {
+            delta = when {
+                !raw.hasDetail -> null
+                tracker.initialized -> tracker.track(luma, w, h)
+                else -> 0f to 0f
+            }
+            // 只在缺少可靠锚点时用全图变化判定切景，手持平移不会丢掉待返回的云端方案。
+            val changed = !raw.hasDetail || ((delta == null || !tracker.initialized) &&
+                difference(grid, checkNotNull(referenceGrid)) > 0.12f)
             differentFrames = if (changed) differentFrames + 1 else 0
-            if (differentFrames >= 3) clearLock()
-            else if (changed) return state(if (pending == null) GuideStage.SCANNING else GuideStage.REVIEWING)
+            if ((differentFrames >= 3 && pending != null) || differentFrames >= 6) {
+                clearLock()
+                return state(if (raw.hasDetail) GuideStage.SCANNING else GuideStage.LOW_DETAIL)
+            }
+            if (changed || delta == null) return missing()
         }
+        misses = 0
         if (!session.locked) {
             if (!session.onReport(report)) {
                 return state(if (raw.hasDetail) GuideStage.SCANNING else GuideStage.LOW_DETAIL)
             }
             val locked = report.copy(framing = session.framing)
-            reference = luma
             referenceGrid = grid
-            lockedPeople = people
-            val review = FramingReview(locked, pixels, baseZoom, maxZoom, portrait)
+            tracker.lock(luma, locked)
+            val review = PreviewReview(locked, pixels)
             if (allowCloud) {
                 pending = review
                 requestedAt = now
                 allowCloud = false
                 return state(GuideStage.REVIEWING)
             }
-            apply(review.local(), w, h)
+            plan = FramingPlan.choose(locked, baseZoom, maxZoom)
         }
         pending?.let { review ->
-            val choice = review.result ?: if (now - requestedAt >= 4000L) review.local() else null
-            if (choice == null) return state(GuideStage.REVIEWING)
+            val response = review.result
+            if (response == null && now - requestedAt < 4000L) return state(GuideStage.REVIEWING)
             pending = null
-            apply(choice, w, h)
+            plan = FramingPlan.choose(review.report, baseZoom, maxZoom, response)
         }
-        if (plan?.crop == null) return state(GuideStage.KEEP)
 
-        val match = when {
-            people != null -> people.eyesX to people.eyesY
-            raw.hasDetail -> tracker.track(luma, w, h)
-            else -> null
-        }
-        if (match == null) {
-            hits = 0
-            misses++
-            if (misses >= 10) {
-                clearLock()
-                return state(if (raw.hasDetail) GuideStage.SCANNING else GuideStage.LOW_DETAIL)
-            }
-            return state(GuideStage.LOST)
-        }
-        misses = 0
-        val x = match.first - offsetX
-        val y = match.second - offsetY
+        val choice = checkNotNull(plan)
+        val (dx, dy) = checkNotNull(delta)
+        val x = choice.crop.centerX + dx
+        val y = choice.crop.centerY + dy
         val distance = hypot((x - 0.5f) * w, (y - 0.5f) * h) / min(w, h)
-        // 进入和退出的半径分开，手持轻抖时不会反复打断对齐。
-        val tolerance = if (hits >= 4) 0.060f else 0.038f
-        val side = checkNotNull(plan?.crop).width
-        val pad = (1f - side) / 2 + side * 0.025f
-        val safe = people == null || people.heads.let {
-            it.left >= pad && it.top >= pad && it.right <= 1f - pad && it.bottom <= 1f - pad
-        }
-        hits = if (safe && distance <= tolerance && report.stability >= 0.50f) min(4, hits + 1) else 0
+        // 对齐前没有计时放行或立即变焦。退出阈值略大，避免手持轻抖反复拆掉双圈。
+        val tolerance = if (hits >= 4) 0.028f else 0.018f
+        hits = if (distance <= tolerance && report.stability >= 0.5f) min(4, hits + 1) else 0
         return state(if (hits >= 4) GuideStage.ALIGNED else GuideStage.TRACKING,
             x.coerceIn(0.04f, 0.96f) to y.coerceIn(0.04f, 0.96f))
-    }
-
-    private fun apply(choice: FramingPlan, w: Int, h: Int) {
-        plan = choice
-        val locked = checkNotNull(reference)
-        reference = null
-        val crop = choice.crop ?: return
-        lockedPeople?.let {
-            // 人像直接跟踪双眼中点，避免把背景的文字、树叶当作人脸的锚。
-            offsetX = it.eyesX - crop.centerX
-            offsetY = it.eyesY - crop.centerY
-            return
-        }
-        val (point, energy) = RegionTracker.findTexturedPointWithEnergy(
-            locked, w, h, crop.centerX, crop.centerY, spanRatio = 0.22f
-        )
-        if (energy > 5f) {
-            tracker.init(locked, w, h, point.first, point.second, 0.085f)
-        }
-        if (!tracker.initialized || tracker.track(locked, w, h) == null) {
-            plan = choice.copy(crop = null, targetZoom = baseZoom, tip = "缺少可靠跟踪点，保持当前视野")
-            return
-        }
-        // 纹理点只用于测位移，目标仍然是原始裁剪中心。
-        offsetX = tracker.centerX - crop.centerX
-        offsetY = tracker.centerY - crop.centerY
     }
 
     private fun clearLock() {
         session.reset()
         tracker.reset()
         plan = null
-        reference = null
         referenceGrid = null
-        lockedPeople = null
-        previousPeople = null
         pending = null
         hits = 0
         misses = 0

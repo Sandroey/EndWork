@@ -15,8 +15,22 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import com.example.mpfor200.ui.theme.AppTheme
 import com.example.mpfor200.tools.CameraHardware
+import com.example.mpfor200.imaging.pose.PoseAdvice
+import com.example.mpfor200.imaging.pose.PoseLibrary
+import com.example.mpfor200.imaging.pose.PosePreset
+import com.example.mpfor200.imaging.pose.PoseView
+import com.example.mpfor200.imaging.pose.StandingArea
+import com.example.mpfor200.imaging.pose.SceneTransform
+import com.example.mpfor200.imaging.pose.place
+import com.example.mpfor200.imaging.pose.project
+import com.example.mpfor200.imaging.GuideState
+import com.example.mpfor200.imaging.GuideStage
+import com.example.mpfor200.imaging.CropRect
+import androidx.compose.runtime.mutableStateOf
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.performTouchInput
@@ -27,11 +41,11 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.navigationBars
 import com.example.mpfor200.navigation.NavReservedSpace
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.junit4.createComposeRule
-import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -72,7 +86,7 @@ class CompositionScreenTest {
                                 onFlash = {}, onAi = {}, onExpand = {})
                             CameraQuickChoices(glass,
                                 listOf(CameraHardware.Lens("0", "主摄", 5f), CameraHardware.Lens("1", "超广角", 2f)),
-                                "0", 1f, CameraMode.PORTRAIT, false, {}, {}, {}, {}, {})
+                                "0", 1f, CameraMode.PORTRAIT, {}, {}, {}, {})
                             CameraAdjustments(glass, CameraPanel.SHUTTER,
                                 listOf("AUTO", "1/1000", "1/500", "1/250", "1/125", "1/60"), 1, {}, {})
                         }
@@ -82,9 +96,62 @@ class CompositionScreenTest {
         }
         compose.onNodeWithText("人像").assertIsSelected()
         compose.onNodeWithText("1/1000").assertIsSelected()
-        compose.onNodeWithText("动作").assertIsDisplayed()
+        compose.onNodeWithText("动作").assertDoesNotExist()
+        compose.onNodeWithText("动作不满意？换一个").assertDoesNotExist()
         compose.onNodeWithContentDescription("曝光").assertIsDisplayed()
         captureGallery("poses-compact.png", "compact")
+    }
+
+    @Test fun emptySceneShowsOnlyTheSampleUntilGroundIsConfirmed() {
+        val preset = PosePreset(PoseLibrary.all.first(), PoseView.FRONT, false)
+        val advice = mutableStateOf(PoseAdvice(preset, 0.5f, matched = false))
+        compose.setContent {
+            NegativeSpaceTheme {
+                Box(Modifier.width(300.dp).height(400.dp)) {
+                    PoseOverlay(advice.value, false, null, null, SceneTransform()) {}
+                }
+            }
+        }
+        compose.onNodeWithTag("poseSample").assertIsDisplayed()
+        compose.onNodeWithTag("poseOutline").assertDoesNotExist()
+        compose.runOnIdle {
+            advice.value = advice.value.copy(ground = StandingArea(CropRect(.12f, .68f, .88f, .94f), .65f, .85f))
+        }
+        compose.onNodeWithTag("poseOutline").assertIsDisplayed()
+        compose.onNodeWithTag("poseSample").assertDoesNotExist()
+        compose.onNodeWithText("站位已固定", substring = true).assertIsDisplayed()
+        compose.runOnIdle { advice.value = advice.value.copy(ground = null) }
+        compose.onNodeWithTag("poseOutline").assertDoesNotExist()
+    }
+
+    @Test fun parkFootPositionRemainsVisibleAndMovesWithTheScene() {
+        val preset = PosePreset(PoseLibrary.all.first(), PoseView.FRONT, false)
+        val ground = StandingArea(CropRect(.38f, .72f, .62f, .98f), .55f, .95f)
+        val advice = PoseAdvice(preset, 0.5f, matched = false, cloud = true, ground = ground)
+        val motion = mutableStateOf(SceneTransform())
+        compose.setContent {
+            NegativeSpaceTheme {
+                Box(Modifier.width(300.dp).height(400.dp)) {
+                    val guide = GuideState(GuideStage.PLACING, recommendation = advice, scene = motion.value)
+                    PoseOverlay(advice, false, null, null, motion.value) {}
+                    PortraitControls(guide, true, {}, {})
+                }
+            }
+        }
+        val frame = compose.onNodeWithTag("poseOutline").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+        val controls = compose.onNodeWithTag("portraitControls").fetchSemanticsNode().boundsInRoot
+        assertTrue(controls.bottom < frame.top + frame.height * 0.4f)
+        val diagram = preset.diagram
+        val layout = checkNotNull(advice.place(diagram, 0.75f))
+        val before = layout.project(diagram, motion.value, frame.width, frame.height)
+        val shoe = diagram.shoes.maxBy { it.b.y + it.to }
+        assertEquals(0.95f, (before.map(shoe.b).y + shoe.to * before.scale) / frame.height, 0.001f)
+        compose.runOnIdle { motion.value = SceneTransform(dx = -0.15f, dy = -0.08f) }
+        val after = layout.project(diagram, motion.value, frame.width, frame.height)
+        assertEquals(-0.15f, (after.map(shoe.b).x - before.map(shoe.b).x) / frame.width, 0.001f)
+        assertEquals(-0.08f, (after.map(shoe.b).y - before.map(shoe.b).y) / frame.height, 0.001f)
+        compose.onNodeWithTag("poseOutline").assertIsDisplayed()
+        compose.onNodeWithText("重新构图").assertDoesNotExist()
     }
 
     @Test fun offlineCameraCanTogglePortraitZoomAndRecompose() {
@@ -105,7 +172,7 @@ class CompositionScreenTest {
                 }
             }
             val controls = hasText("重新构图")
-            val detail = hasText("画面细节不足", substring = true) or hasText("暂未识别到清晰正脸", substring = true)
+            val detail = hasText("画面细节不足", substring = true)
             fun awaitDecision() {
                 compose.waitUntil(12000) {
                     compose.onAllNodes(controls or detail).fetchSemanticsNodes().isNotEmpty()
@@ -142,34 +209,54 @@ class CompositionScreenTest {
             compose.onNodeWithContentDescription("收起拍摄参数").performClick()
             compose.onNodeWithTag("cameraModes").performTouchInput { swipeLeft() }
             compose.onNodeWithText("人像").assertIsSelected()
-            awaitDecision()
-            compose.onNodeWithText("动作").performClick()
+            val change = "动作不满意？换一个"
+            fun awaitPortrait() {
+                compose.waitUntil(15000) { compose.onAllNodes(hasText(change)).fetchSemanticsNodes().isNotEmpty() }
+                compose.onNodeWithTag("portraitControls").assertIsDisplayed()
+                compose.onNodeWithTag("poseReference").assertIsDisplayed()
+                compose.onNodeWithText("重新推荐").assertIsDisplayed()
+                compose.onNodeWithText("动作").assertDoesNotExist()
+                compose.onNodeWithTag("poseGallery").assertDoesNotExist()
+                compose.onNodeWithText("双圈", substring = true).assertDoesNotExist()
+                compose.onNodeWithText("两个圈", substring = true).assertDoesNotExist()
+                compose.onNodeWithText("变焦", substring = true).assertDoesNotExist()
+                compose.onNodeWithText("评分", substring = true).assertDoesNotExist()
+                compose.onNode(controls).assertDoesNotExist()
+            }
+            awaitPortrait()
+            compose.onNodeWithText("重新推荐").performClick()
+            awaitPortrait()
+            fun galleryText(text: String) = compose.onNode(hasText(text) and hasAnyAncestor(hasTestTag("poseGallery")))
+            compose.onNodeWithText(change).performClick()
+            galleryText("站姿").performClick()
             captureGallery("poses-front.png")
-            compose.onNodeWithText("斜侧").performClick()
-            compose.onNodeWithText("镜像").performClick()
-            compose.onNodeWithText("自然偏重心").performClick()
+            galleryText("斜侧").performClick()
+            galleryText("镜像").performClick()
+            galleryText("自然偏重心").performClick()
+            compose.onNodeWithText("自选 · 自然偏重心").assertIsDisplayed()
             compose.onNodeWithText("斜侧").performClick()
             compose.onNodeWithText("侧面").assertExists()
             compose.onNodeWithContentDescription("镜像姿势").performClick()
-            compose.onNodeWithContentDescription("重置参考线").performClick()
-            compose.onNodeWithText("自然偏重心").performClick()
-            compose.onNodeWithText("半身").performClick()
-            compose.onNodeWithText("正面").performClick()
+            compose.onNodeWithText(change).performClick()
+            galleryText("半身").performClick()
+            galleryText("正面").performClick()
             captureGallery("poses-upper.png")
-            compose.onNodeWithText("线稿").performClick()
-            compose.onNodeWithText("心意在胸前").performClick()
-            compose.onNodeWithContentDescription("移除姿势").performClick()
-            awaitDecision()
-            compose.onAllNodes(hasText("2×")).onLast().performClick()
-            awaitDecision()
+            galleryText("线稿").performClick()
+            galleryText("心意在胸前").performClick()
+            compose.onNodeWithText("自选 · 心意在胸前").assertIsDisplayed()
+            awaitPortrait()
+            compose.onNodeWithText("2×").performClick()
+            awaitPortrait()
+            compose.onNodeWithText("自选 · 心意在胸前").assertIsDisplayed()
             compose.onNodeWithTag("cameraModes").performTouchInput { swipeRight() }
             compose.onNodeWithText("构图").assertIsSelected()
+            compose.onNodeWithTag("poseReference").assertDoesNotExist()
+            compose.onNodeWithText(change).assertDoesNotExist()
             compose.onNodeWithText("拍照").performClick()
             compose.onNode(controls).assertDoesNotExist()
             compose.onNode(detail).assertDoesNotExist()
-            compose.onNodeWithText("动作").performClick()
-            compose.onNodeWithText("自然偏重心").performClick()
-            compose.onNodeWithContentDescription("移除姿势").performClick()
+            compose.onNodeWithText("动作").assertDoesNotExist()
+            compose.onNodeWithTag("poseGallery").assertDoesNotExist()
             compose.onNodeWithText("构图").performClick()
             awaitDecision()
         } finally {

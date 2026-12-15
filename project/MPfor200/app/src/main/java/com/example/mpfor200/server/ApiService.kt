@@ -95,7 +95,8 @@ data class AgentComposeRequest(
     /** balanced = 端上主导；cloud = 云端主导 */
     val prefer: String = "balanced",
     /** 用户点选的主体位置（归一化 x,y），有值时构图围绕它 */
-    val subject_hint: List<Float>? = null
+    val subject_hint: List<Float>? = null,
+    val pose_options: List<String> = emptyList()
 )
 
 data class AgentFraming(
@@ -105,12 +106,16 @@ data class AgentFraming(
     val reason: String = ""
 )
 
+data class AgentGround(val surface: String, val zone: List<Float>, val height: Float, val feet_y: Float? = null)
+data class AgentPose(val name: String, val x: Float, val ground: AgentGround? = null)
+
 data class AgentComposeResponse(
     val framing: AgentFraming? = null,
     val style: String = "",
     val tips: List<String> = emptyList(),
     val latency_ms: Int = 0,
-    val provider: String = "local"
+    val provider: String = "local",
+    val pose: AgentPose? = null
 )
 
 data class CoachRequest(

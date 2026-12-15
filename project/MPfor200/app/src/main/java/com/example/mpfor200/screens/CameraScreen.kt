@@ -71,7 +71,8 @@ import androidx.core.content.ContextCompat
 import com.example.mpfor200.imaging.FilterProcessor
 import com.example.mpfor200.GalleryActivity
 import com.example.mpfor200.imaging.pose.PoseLibrary
-import com.example.mpfor200.imaging.pose.PoseView
+import com.example.mpfor200.imaging.pose.PosePreset
+import com.example.mpfor200.imaging.pose.PoseAdvice
 import com.example.mpfor200.imaging.GuideState
 import com.example.mpfor200.imaging.GuideStage
 import com.example.mpfor200.imaging.requestBody
@@ -88,6 +89,7 @@ import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import com.example.mpfor200.ui.theme.rememberPalette
 import kotlin.math.abs
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.time.Duration.Companion.milliseconds
 
@@ -259,19 +261,25 @@ private fun CameraContent(
     // ===== 智能构图与人像取景 =====
     val coachEnabled = remember { mutableStateOf(SettingsManager.aiCoachEnabled) }
     var poseCoachEnabled by rememberSaveable { mutableStateOf(false) }
-    var poseSheetOpen by remember { mutableStateOf(false) }
-    var poseIndex by rememberSaveable { mutableIntStateOf(-1) }
-    var poseView by rememberSaveable { mutableStateOf(PoseView.FRONT) }
-    var poseMirrored by rememberSaveable { mutableStateOf(false) }
-    val selectedPose = PoseLibrary.all.getOrNull(poseIndex)
+    var picker by remember { mutableStateOf<PoseAdvice?>(null) }
+    val poseSheetOpen = picker != null
+    var manualPose by remember { mutableStateOf<PoseAdvice?>(null) }
     val coachVoice = remember { mutableStateOf(SettingsManager.aiCoachVoice) }
     var guide by remember { mutableStateOf(GuideState()) }
+    val advice = if (poseCoachEnabled) manualPose?.let { picked ->
+        guide.recommendation?.copy(preset = picked.preset) ?: picked.copy(ground = null, anchor = null)
+    } ?: guide.recommendation else null
+    // 手选倍率独立于本次自动构图。连拍结束或重构图后不在上次结果上继续放大。
+    var autoZoom by remember { mutableFloatStateOf(1f) }
+    var extraDigitalZoom by remember { mutableFloatStateOf(1f) }
+    val currentZoom = selectedZoom * autoZoom
     val frameAnalyzer = remember { CompositionFrameAnalyzer { guide = it } }
     var analysisRevision by remember { mutableIntStateOf(0) }
     var foreground by remember { mutableStateOf(false) }
     var capturing by remember { mutableStateOf(false) }
     var zoomJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var nextReviewAt by remember { mutableLongStateOf(0L) }
+    var nextPortraitReviewAt by remember { mutableLongStateOf(0L) }
     val voiceCoach = remember { VoiceCoach() }
 
     val compositionEnabled = remember { mutableStateOf(SettingsManager.compositionEnabled) }
@@ -314,31 +322,23 @@ private fun CameraContent(
     }
     // 分析线程：单线程足够，KEEP_ONLY_LATEST 会帮我们丢旧帧
     val analysisExecutor = remember { java.util.concurrent.Executors.newSingleThreadExecutor() }
-    fun resetCoach() {
-        frameAnalyzer.stop()
+    fun resetCoach(keepPortrait: Boolean = false) {
+        frameAnalyzer.stop(keepPortrait)
         zoomJob?.cancel()
         zoomJob = null
-        guide = GuideState()
+        autoZoom = 1f
+        extraDigitalZoom = 1f
+        guide = if (keepPortrait) guide.copy(scene = null, people = null, body = null) else GuideState()
         voiceCoach.stop()
         analysisRevision++
     }
 
-    fun openPoseSheet() {
-        panel = null
-        resetCoach()
-        poseSheetOpen = true
-    }
-    fun clearPose() {
-        resetCoach()
-        poseIndex = -1
-    }
-    androidx.activity.compose.BackHandler(selectedPose != null && !poseSheetOpen && panel == null) { clearPose() }
-    if (poseSheetOpen) {
-        PoseSheet(poseIndex, poseView, poseMirrored, onDismiss = { poseSheetOpen = false }) { index, angle, flip ->
-            poseIndex = index
-            poseView = angle
-            poseMirrored = flip
-            poseSheetOpen = false
+    picker?.let { opened ->
+        val preset = opened.preset
+        PoseSheet(PoseLibrary.all.indexOf(preset.pose), preset.view, preset.mirrored,
+            onDismiss = { picker = null }) { index, angle, flip ->
+            manualPose = opened.copy(preset = PosePreset(PoseLibrary.all[index], angle, flip))
+            picker = null
         }
     }
 
@@ -363,7 +363,8 @@ private fun CameraContent(
     // 同一锁定帧只请求一次。复核在单独协程等待，相机继续处理每帧位置和场景变化。
     LaunchedEffect(guide.review) {
         val review = guide.review ?: return@LaunchedEffect
-        nextReviewAt = android.os.SystemClock.elapsedRealtime() + 4000L
+        val next = android.os.SystemClock.elapsedRealtime() + 4000L
+        if (review.portrait) nextPortraitReviewAt = next else nextReviewAt = next
         review.resolve {
             val body = withContext(Dispatchers.Default) { review.requestBody() }
             ApiClient.api.agentCompose(body = body)
@@ -372,51 +373,62 @@ private fun CameraContent(
 
     LaunchedEffect(guide.plan) {
         val plan = guide.plan ?: return@LaunchedEffect
-        Log.d("CompositionGuide", "source=${if (plan.cloud) "cloud" else "local"} crop=${plan.crop != null} zoom=${plan.targetZoom}")
+        Log.d("CompositionGuide", "source=${if (plan.cloud) "cloud" else "local"} zoom=${plan.targetZoom}")
         if (coachVoice.value && guide.stage != GuideStage.LOST) voiceCoach.speak(plan.tip)
     }
 
-    fun applyGuideZoom(immediate: Boolean) {
+    fun applyGuideZoom() {
         val current = camera ?: return
         val plan = guide.plan ?: return
-        if (guide.stage != GuideStage.ALIGNED && guide.stage != GuideStage.TRACKING) return
-        if (poseCoachEnabled && guide.stage != GuideStage.ALIGNED) return
+        if (poseCoachEnabled || guide.stage != GuideStage.ALIGNED) return
+        if (poseSheetOpen || capturing || !foreground) return
         if (android.os.SystemClock.elapsedRealtime() - guide.frameTime > 350L) {
             resetCoach()
             return
         }
         val from = selectedZoom
-        val wanted = plan.targetZoom
-        if (wanted <= from || wanted > maxHardwareZoom) return
+        val useLens = plan.targetZoom <= maxHardwareZoom
         // 缩放本身会改变模板大小。已确认对齐后停止跟踪，防止推镜自我中断。
         frameAnalyzer.stop()
         guide = guide.copy(stage = GuideStage.ZOOMING, marker = null)
         zoomJob = pipelineScope.launch {
             try {
-                val steps = if (immediate) 1 else 18
-                for (i in 1..steps) {
-                    val t = i.toFloat() / steps
-                    val z = if (i == steps) wanted else from + (wanted - from) * t * t * (3f - 2f * t)
-                    val applied = current.cameraControl.setZoomRatio(z)
-                    selectedZoom = z
-                    if (i == steps) {
-                        withContext(Dispatchers.IO) { applied.get(1500, java.util.concurrent.TimeUnit.MILLISECONDS) }
-                    } else delay(32)
+                // 以帧时间控制推镜，按倍率比例平滑过渡。高刷新率屏幕也限制镜头指令频率。
+                val duration = (530f + 360f * (plan.crop.zoom - 1f)).coerceAtMost(1040f)
+                val started = withFrameNanos { it }
+                var previousFrame = 0L
+                while (true) {
+                    val frame = withFrameNanos { it }
+                    val t = ((frame - started) / 1_000_000f / duration).coerceIn(0f, 1f)
+                    if (t < 1f && frame - previousFrame < 24_000_000L) continue
+                    previousFrame = frame
+                    val progress = t * t * (3f - 2f * t)
+                    autoZoom = plan.crop.zoom.pow(progress)
+                    if (useLens) {
+                        val applied = current.cameraControl.setZoomRatio(minOf(from * autoZoom, maxHardwareZoom))
+                        if (t >= 1f) {
+                            withContext(Dispatchers.IO) { applied.get(1500, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                        }
+                    } else {
+                        extraDigitalZoom = autoZoom
+                    }
+                    if (t >= 1f) break
                 }
-                guide = guide.copy(stage = GuideStage.READY)
             } catch (cancel: kotlinx.coroutines.CancellationException) {
                 throw cancel
             } catch (error: Exception) {
-                Log.w("CompositionGuide", "镜头未完成变焦", error)
-                selectedZoom = current.cameraInfo.zoomState.value?.zoomRatio ?: from
-                guide = guide.copy(stage = GuideStage.UNAVAILABLE, plan = null)
+                Log.w("CompositionGuide", "镜头未完成变焦，补齐数字裁切", error)
+                val hardware = current.cameraInfo.zoomState.value?.zoomRatio ?: from
+                autoZoom = plan.crop.zoom
+                extraDigitalZoom = (plan.targetZoom / hardware).coerceAtLeast(1f)
             }
+            guide = guide.copy(stage = GuideStage.READY)
         }
     }
-    LaunchedEffect(guide.stage, guide.plan) {
-        if (guide.stage == GuideStage.ALIGNED) {
-            delay(550)
-            if (guide.stage == GuideStage.ALIGNED) applyGuideZoom(immediate = false)
+    LaunchedEffect(guide.stage, guide.plan, poseCoachEnabled) {
+        if (!poseCoachEnabled && guide.stage == GuideStage.ALIGNED) {
+            delay(450L)
+            if (guide.stage == GuideStage.ALIGNED) applyGuideZoom()
         }
     }
     DisposableEffect(Unit) {
@@ -425,8 +437,9 @@ private fun CameraContent(
     }
     DisposableEffect(Unit) {
         onDispose {
-            runCatching { analysisExecutor.shutdown() }
             frameAnalyzer.stop()
+            analysisExecutor.execute { frameAnalyzer.release() }
+            analysisExecutor.shutdown()
         }
     }
 
@@ -524,21 +537,21 @@ private fun CameraContent(
         animationSpec = tween(1100, easing = androidx.compose.animation.core.FastOutSlowInEasing),
         label = "digitalZoom"
     )
-    LaunchedEffect(analysisRevision, coachEnabled.value, poseCoachEnabled, camera, foreground, capturing, poseSheetOpen, poseIndex) {
-        if (camera == null || !foreground || !coachEnabled.value || capturing || poseSheetOpen) return@LaunchedEffect
+    LaunchedEffect(analysisRevision, coachEnabled.value, poseCoachEnabled, camera, foreground, capturing) {
+        if (camera == null || !foreground || !coachEnabled.value || capturing) return@LaunchedEffect
         // 给镜头和数字预览一点收敛时间，再采集同一视野里的帧。
         delay(220)
         while (abs(animatedDigitalZoom - digitalZoom) > 0.01f) delay(32)
         val network = ctx.getSystemService(android.net.ConnectivityManager::class.java)
         val online = network?.getNetworkCapabilities(network.activeNetwork)
             ?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
+        val earliest = if (poseCoachEnabled) nextPortraitReviewAt else nextReviewAt
         val review = UserManager.isLoggedIn && online && !ApiClient.offlineCheck() &&
-            android.os.SystemClock.elapsedRealtime() >= nextReviewAt
-        frameAnalyzer.start(selectedZoom, safeMaxHardwareZoom, poseCoachEnabled || selectedPose != null,
-            review && selectedPose == null, referenceOnly = selectedPose != null)
+            android.os.SystemClock.elapsedRealtime() >= earliest
+        frameAnalyzer.start(selectedZoom, safeMaxHardwareZoom, poseCoachEnabled, review)
     }
-    LaunchedEffect(selectedZoom, camera, safeMaxHardwareZoom) {
-        if (guide.stage == GuideStage.ZOOMING || guide.stage == GuideStage.READY) return@LaunchedEffect
+    LaunchedEffect(selectedZoom, camera, safeMaxHardwareZoom, analysisRevision, capturing) {
+        if (capturing || guide.stage == GuideStage.ZOOMING || guide.stage == GuideStage.READY) return@LaunchedEffect
         val currentCamera = camera ?: return@LaunchedEffect
         try {
             val zoomState = currentCamera.cameraInfo.zoomState.value
@@ -584,13 +597,16 @@ private fun CameraContent(
     fun setMode(next: CameraMode) {
         if (capturing) return
         resetCoach()
+        manualPose = null
+        picker = null
         coachEnabled.value = next != CameraMode.PHOTO
         SettingsManager.aiCoachEnabled = coachEnabled.value
         poseCoachEnabled = next == CameraMode.PORTRAIT
     }
     fun setZoom(zoom: Float) {
         if (capturing) return
-        resetCoach()
+        resetCoach(keepPortrait = poseCoachEnabled && guide.recommendation != null &&
+            (guide.scene != null || guide.stage == GuideStage.LOST))
         selectedZoom = zoom
         statusText = if (zoom > safeMaxHardwareZoom) "${formatZoom(zoom)} 数字裁切" else ""
     }
@@ -795,37 +811,36 @@ private fun CameraContent(
                             .fillMaxSize()
                             .clip(RoundedCornerShape(4.dp))
                             .graphicsLayer {
-                                scaleX = animatedDigitalZoom
-                                scaleY = animatedDigitalZoom
+                                scaleX = animatedDigitalZoom * extraDigitalZoom
+                                scaleY = scaleX
                             }
                             .background(Color.Black, RoundedCornerShape(4.dp))
                     )
-                    CompositionGuides(enabled = compositionEnabled.value, mode = compositionMode.value)
-                    if ((coachEnabled.value || selectedPose != null) && !capturing) {
-                        if (selectedPose != null) {
-                            PoseOverlay(
-                                selectedPose, poseView, poseMirrored, guide.people,
-                                onPick = { openPoseSheet() },
-                                onView = { poseView = it },
-                                onFlip = { poseMirrored = !poseMirrored },
-                                onExit = { clearPose() }
-                            )
-                        } else {
-                            CoachOverlay(
-                                guide = guide,
-                                currentZoom = selectedZoom,
-                                onApplyZoom = { applyGuideZoom(immediate = true) },
-                                onRecompose = {
-                                    resetCoach()
-                                    selectedZoom = 1f
-                                    statusText = "重新分析构图…"
+                    if (!poseCoachEnabled) CompositionGuides(enabled = compositionEnabled.value, mode = compositionMode.value)
+                    if (coachEnabled.value && !capturing) {
+                        if (poseCoachEnabled) {
+                            if (advice != null) {
+                                PoseOverlay(advice, manualPose != null, guide.people, guide.body, guide.scene) {
+                                    manualPose = advice.copy(preset = it)
                                 }
-                            )
+                            }
+                            PortraitControls(guide, advice != null,
+                                onChangePose = { panel = null; picker = advice },
+                                onRestart = {
+                                    manualPose = null
+                                    nextPortraitReviewAt = 0L
+                                    resetCoach()
+                                })
+                        } else {
+                            CoachOverlay(guide, currentZoom) {
+                                resetCoach()
+                                statusText = "重新分析构图…"
+                            }
                         }
                     }
-                    if (selectedZoom > safeMaxHardwareZoom && selectedPose == null) {
+                    if (selectedZoom > safeMaxHardwareZoom && advice == null) {
                         Text(
-                            "数字裁切 ${formatZoom(digitalZoom)}",
+                            "数字裁切 ${formatZoom(digitalZoom * extraDigitalZoom)}",
                             Modifier.align(Alignment.TopEnd).padding(10.dp)
                                 .background(Color.Black.copy(0.5f), CircleShape).padding(horizontal = 9.dp, vertical = 5.dp),
                             fontSize = 10.sp, color = Color.White
@@ -841,7 +856,7 @@ private fun CameraContent(
                         Text(
                             statusText,
                             Modifier.align(Alignment.BottomCenter).alpha(statusAlpha)
-                                .padding(horizontal = 12.dp, vertical = if (coachEnabled.value || selectedPose != null) 90.dp else 16.dp)
+                                .padding(horizontal = 12.dp, vertical = if (coachEnabled.value) 90.dp else 16.dp)
                                 .background(Color.Black.copy(0.63f), RoundedCornerShape(18.dp))
                                 .padding(horizontal = 12.dp, vertical = 7.dp),
                             fontSize = 12.sp, lineHeight = 16.sp, color = Color.White
@@ -859,7 +874,7 @@ private fun CameraContent(
                 ) { item ->
                     if (item == null) {
                         CameraQuickChoices(
-                            cameraGlass, backLenses, lensId, selectedZoom, mode, selectedPose != null,
+                            cameraGlass, backLenses, lensId, currentZoom, mode,
                             onLens = { id ->
                                 if (!capturing && id != lensId) {
                                     resetCoach()
@@ -868,7 +883,7 @@ private fun CameraContent(
                                 }
                             },
                             onZoom = ::setZoom, onMoreZoom = { togglePanel(CameraPanel.ZOOM) },
-                            onMode = ::setMode, onPose = { if (!capturing) openPoseSheet() }
+                            onMode = ::setMode
                         )
                     } else {
                         val (labels, index) = when (item) {
@@ -911,7 +926,8 @@ private fun CameraContent(
                                 flashAnimating = true
                                 // 在按快门这一刻冻结视野，拍摄期间禁止旧帧或网络回包再推动镜头。
                                 val hardware = camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: actualHardwareZoom
-                                val snapZoom = guide.captureZoom(animatedDigitalZoom, hardware)
+                                val snapZoom = if (poseCoachEnabled) animatedDigitalZoom
+                                    else guide.captureZoom(animatedDigitalZoom, hardware)
                                 val snapSelectedZoom = hardware * snapZoom
                                 val snapTier = currentTier
                                 capturing = true
@@ -1900,12 +1916,45 @@ private fun LevelSensorEffect(pitchRoll: androidx.compose.runtime.MutableState<P
 }
 /** 稳定后锁定建议框，跟踪主体相对移动，映射到与分析帧相同的 3:4 取景区。 */
 @Composable
-private fun CoachOverlay(
-    guide: GuideState,
-    currentZoom: Float,
-    onApplyZoom: () -> Unit,
-    onRecompose: () -> Unit
+internal fun BoxScope.PortraitControls(
+    guide: GuideState, hasPose: Boolean, onChangePose: () -> Unit, onRestart: () -> Unit
 ) {
+    val accent = rememberPalette(dark = true).accent
+    val hint = when (guide.stage) {
+        GuideStage.SCANNING -> "稳住手机，正在识别场景"
+        GuideStage.REVIEWING -> "正在推荐动作和站位…"
+        GuideStage.LOW_DETAIL -> "画面细节不足，请对准人物或地面"
+        GuideStage.UNAVAILABLE -> "暂时无法识别，可直接拍摄"
+        GuideStage.LOST -> "请转回原场景，或重新推荐"
+        else -> if (guide.scene == null && guide.people == null) "未确认可站立的地面，请让人物入镜" else null
+    }
+    // 原始站位决定控件布局，跟踪过程不反复换边。低处的鞋底留在两个按钮之间。
+    val site = guide.recommendation?.ground
+    val roomAbove = site != null && site.feetY > 0.80f && site.feetY - site.height >= 0.3f
+    val dock = if (roomAbove) Modifier.align(Alignment.TopCenter).padding(top = 74.dp)
+        else Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp)
+    Column(dock.fillMaxWidth().padding(horizontal = 8.dp).testTag("portraitControls")) {
+        val chip = Modifier.clip(CircleShape).background(Color.Black.copy(alpha = 0.62f))
+        if (hint != null) Text(hint, color = Color.White, fontSize = 12.sp,
+            modifier = chip.padding(horizontal = 12.dp, vertical = 7.dp))
+        if (hasPose) {
+            if (hint != null) Spacer(Modifier.height(5.dp))
+            val left = (guide.recommendation?.x ?: 0.5f) < 0.48f
+            Box(Modifier.fillMaxWidth()) {
+                Text("动作不满意？换一个", color = accent, fontSize = 12.sp,
+                    modifier = Modifier.align(if (left) Alignment.CenterEnd else Alignment.CenterStart)
+                        .then(chip).testTag("changePose").clickable(onClick = onChangePose)
+                        .padding(horizontal = 9.dp, vertical = 11.dp))
+                Text("重新推荐", color = Color.White, fontSize = 12.sp,
+                    modifier = Modifier.align(if (left) Alignment.CenterStart else Alignment.CenterEnd)
+                        .then(chip).clickable(onClick = onRestart).padding(horizontal = 9.dp, vertical = 11.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun CoachOverlay(guide: GuideState, currentZoom: Float, onRecompose: () -> Unit) {
     val report = guide.report
     val plan = guide.plan
     val stage = guide.stage
@@ -1945,20 +1994,38 @@ private fun CoachOverlay(
                 val screenCy = size.height / 2f
                 val ringRadius = minOf(size.width, size.height) * 0.055f
                 val ringColor = if (aligned) ok else accent
+                val outline = Color.Black.copy(alpha = 0.48f)
+                // 跟踪时先标出即将放大的具体区域。重合后由收边动画接管。
+                if (stage == GuideStage.TRACKING && plan != null) {
+                    val halfW = size.width * plan.crop.width / 2
+                    val halfH = size.height * plan.crop.height / 2
+                    val length = minOf(halfW, halfH) * 0.16f
+                    for (sx in listOf(-1f, 1f)) for (sy in listOf(-1f, 1f)) {
+                        val corner = Offset(targetCx + sx * halfW, targetCy + sy * halfH)
+                        val right = corner - Offset(sx * length, 0f)
+                        val down = corner - Offset(0f, sy * length)
+                        drawLine(outline, corner, right, strokeWidth = 3.dp.toPx())
+                        drawLine(outline, corner, down, strokeWidth = 3.dp.toPx())
+                        drawLine(accent, corner, right, strokeWidth = 1.6.dp.toPx())
+                        drawLine(accent, corner, down, strokeWidth = 1.6.dp.toPx())
+                    }
+                }
+                drawCircle(outline, ringRadius, Offset(screenCx, screenCy), style = androidx.compose.ui.graphics.drawscope.Stroke(2.3.dp.toPx()))
+                drawCircle(outline, ringRadius, Offset(targetCx, targetCy), style = androidx.compose.ui.graphics.drawscope.Stroke(2.3.dp.toPx()))
 
                 // 屏幕中心圈（固定不动）
                 drawCircle(
-                    color = Color.White.copy(alpha = if (aligned) 0.9f else 0.55f),
+                    color = Color.White.copy(alpha = if (aligned) 0.95f else 0.82f),
                     radius = ringRadius,
                     center = Offset(screenCx, screenCy),
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(2f)
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(1.2.dp.toPx())
                 )
                 // AI 框中心圈（跟着内容走）
                 drawCircle(
                     color = ringColor,
                     radius = ringRadius,
                     center = Offset(targetCx, targetCy),
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(2.5f)
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(1.6.dp.toPx())
                 )
                 drawCircle(ringColor, radius = 3f, center = Offset(targetCx, targetCy))
 
@@ -2007,7 +2074,7 @@ private fun CoachOverlay(
             }
         }
 
-        if (report != null && report.hasDetail && !scanning && stage != GuideStage.NO_FACE && stage != GuideStage.LOST &&
+        if (report != null && report.hasDetail && !scanning && stage != GuideStage.LOST &&
             stage != GuideStage.ZOOMING && stage != GuideStage.READY) {
             Row(
                 Modifier.align(Alignment.TopStart).padding(10.dp)
@@ -2019,13 +2086,8 @@ private fun CoachOverlay(
                     Text(if (plan.cloud) "云端" else "本地", color = accent, fontSize = 10.sp)
                     Spacer(Modifier.width(6.dp))
                 }
-                val people = report.portrait
-                if (people != null) {
-                    Text("人像 · ${people.count} 人", fontSize = 10.sp, color = overlay.textPrimary)
-                } else {
-                    Text("评分 ${report.score}", fontFamily = FontFamily.Monospace, fontSize = 10.sp,
-                        color = if (report.isGood) ok else overlay.textPrimary)
-                }
+                Text("评分 ${report.score}", fontFamily = FontFamily.Monospace, fontSize = 10.sp,
+                    color = if (report.isGood) ok else overlay.textPrimary)
                 if (!plan?.style.isNullOrBlank()) {
                     Text("  ·  ${plan?.style}", fontSize = 10.sp, color = overlay.textSecondary,
                         maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
@@ -2034,16 +2096,13 @@ private fun CoachOverlay(
         }
 
         val message = when (stage) {
-            GuideStage.SCANNING -> "保持稳定，正在分析画面"
+            GuideStage.SCANNING, GuideStage.PLACING -> "保持稳定，正在分析画面"
             GuideStage.LOW_DETAIL -> "画面细节不足，试试补光或换个角度"
-            GuideStage.REFERENCE -> "按参考线调整人物位置"
-            GuideStage.NO_FACE -> "人像 · 暂未识别到清晰正脸，保留原取景"
-            GuideStage.REVIEWING -> "正在复核取景…"
-            GuideStage.KEEP -> plan?.tip.orEmpty()
-            GuideStage.TRACKING -> "移动手机，让两个圈重合"
-            GuideStage.LOST -> "暂时跟丢了，正在重新定位"
-            GuideStage.ALIGNED -> "已对齐，保持稳定"
-            GuideStage.ZOOMING -> "正在变焦到 ${formatZoom(plan?.targetZoom ?: currentZoom)}"
+            GuideStage.REVIEWING -> "正在选择取景主体…"
+            GuideStage.TRACKING -> guide.direction()
+            GuideStage.LOST -> "正在重新定位主体"
+            GuideStage.ALIGNED -> "双圈已重合，保持稳定"
+            GuideStage.ZOOMING -> "正在拉近  ${formatZoom(currentZoom)}  →  ${formatZoom(plan?.targetZoom ?: currentZoom)}"
             GuideStage.READY -> "${formatZoom(currentZoom)} · 可以拍摄"
             GuideStage.UNAVAILABLE -> "构图暂不可用，可直接拍摄"
         }
@@ -2063,20 +2122,13 @@ private fun CoachOverlay(
                         else -> overlay.textPrimary
                     }
                 )
-                if (!scanning && stage != GuideStage.LOW_DETAIL && stage != GuideStage.NO_FACE) {
+                if (!scanning && stage != GuideStage.LOW_DETAIL) {
                     Spacer(Modifier.width(8.dp))
                     RecomposeChip(accent, onRecompose)
                 }
             }
             if (stage == GuideStage.TRACKING && plan != null) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("对齐后自动变焦到 ${formatZoom(plan.targetZoom)}",
-                        fontSize = 10.sp, color = overlay.textSecondary)
-                    if (report?.portrait == null) {
-                        Text("立即变焦", fontSize = 10.sp, color = accent,
-                            modifier = Modifier.clickable(onClick = onApplyZoom).padding(6.dp))
-                    }
-                }
+                Text("对齐后自动变焦到 ${formatZoom(plan.targetZoom)}", fontSize = 10.sp, color = overlay.textSecondary)
                 if (plan.tip.isNotBlank()) {
                     Text(plan.tip, fontSize = 10.sp, color = overlay.textPrimary, lineHeight = 14.sp)
                 }

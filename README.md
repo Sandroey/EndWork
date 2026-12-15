@@ -13,9 +13,10 @@ Android（Kotlin / Jetpack Compose）· FastAPI · MySQL
 ```
 D:\EndWork\
 ├── project\                    ★ 当前版本源码（可编译、可跑测试）
-│   ├── backend\                  FastAPI 后端（32 个 py 文件 / 6 个测试文件）
+│   ├── backend\                  FastAPI 后端（含多智能体协同、异步超分队列、E1–E6 评测脚本与 Dockerfile）
 │   ├── database\                 schema.sql · seed.sql · migrate_v3.py · migrate_review.py
-│   ├── MPfor200\                 Android 工程（106 个 .kt，app + core 两个模块）
+│   ├── MPfor200\                 Android 工程（app + core 两个模块，含液态玻璃、触感、人像骨骼与场景配准）
+│   ├── docker-compose.yml        MySQL 8 + FastAPI 一键容器化部署编排
 │   ├── tools\gradle-fix.ps1      Gradle 发行包缓存地址修复
 │   ├── pyproject.toml            pytest / ruff 配置
 │   └── README.md                 项目主文档（功能、技术栈、快速开始）
@@ -28,6 +29,8 @@ D:\EndWork\
 │   ├── CHANGELOG-v3.4.md          v3.4 专业修图与编辑
 │   ├── CHANGELOG-v3.5.md          v3.5 社区互动落库与定位链路
 │   ├── CHANGELOG-v3.7.md          v3.7 城市优先搜索、串文详情页与滤镜/安全加固
+│   ├── CHANGELOG-v3.8.md          v3.8 全套 Liquid Glass UI 交互与深浅色主题
+│   ├── CHANGELOG-v3.9.md          v3.9 AI 创作闭环、人像骨骼与场景配准、三 Agent 审计、异步超分与导向滤波
 │   ├── 任务书-功能对照与实现状态.md
 │   ├── 09250815何博文 任务书.docx   课题任务书原件
 │   ├── *评审与改进方案 / *工程化整改方案 / 各专题实现说明
@@ -202,6 +205,11 @@ powershell -ExecutionPolicy Bypass -File .\restore.ps1
 | `pytest`（v3.7 改动后全量） | **144 passed**（含搜索/城市归属/收藏数） | 2026-12-10 16:12 |
 | 城市优先地区搜索 | 搜「泰州」「南京」「江苏」「北京」顶部优先对应城市，下方展示包含字段的地名 | 2026-12-10 15:28 |
 | 串文风格帖子详情真机验收 | 多图并排露边、收藏数同步、图标防抖、评论长按菜单、到底上滑震动返回首页 | 2026-12-10 19:14 |
+| Liquid Glass 全套组件 & 深浅色主题（v3.8） | 渐进柔光顶栏、Metaball 水滴菜单、折射开关/滑块/滑动确认、滚轮数字真机验收通过 | 2026-12-13 15:20 |
+| 动态柔光背景 & 全站触感引擎 | AI 页掉帧率 0.36%、Feed 快速滚动 GPU p99=9ms；`dumpsys vibrator_manager` 验证毫秒级波形播放 | 2026-12-13 22:40 |
+| v3.9 全栈闭环 & 异步超分 & 导向滤波 | AI 页长按对比/保存/精修/发布、智能配色与方案持久化、多风格文案+展签、异步超分队列、自导向滤波+EXIF 完整回写 | 2026-12-14 18:50 |
+| E1–E6 自动化实验套件（`run_eval_suite.py`） | 画风护栏通过/拦截率 100%（4.53ms）、多帧融合 PSNR +7.86 dB、核心接口最高 p95 17.33 ms | 2026-12-14 18:47 |
+| 人像骨骼检测 & 背景场景配准 & 双端单测全量 | 后端 `pytest` **181 passed** · Android JVM 单测 **127 passed**（共 **308 passed, 0 failed**） | 2026-12-15 19:38 |
 
 > 后端现在仍在 8000 端口运行（从新路径启动）；日志在 `project\backend\uvicorn.*.log`。
 

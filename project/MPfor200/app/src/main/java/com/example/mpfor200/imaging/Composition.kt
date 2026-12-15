@@ -104,7 +104,7 @@ object CompositionAnalyzer {
     /** 分析用的目标网格长边：统计量不需要全分辨率 */
     private const val GRID_LONG_EDGE = 192
 
-    fun analyze(pixels: IntArray, width: Int, height: Int): CompositionReport {
+    fun analyze(pixels: IntArray, width: Int, height: Int, seekDetail: Boolean = false): CompositionReport {
         if (width < 8 || height < 8 || width.toLong() * height > pixels.size) {
             return emptyReport(width, height)
         }
@@ -263,8 +263,8 @@ object CompositionAnalyzer {
         } else null
 
         // 杂乱背景的高频点往往覆盖整张照片。仅在有一个明显占优的连通区域时局部化。
-        val focus = if (bounds != null && max(bounds.width, bounds.height) > 0.78f) {
-            dominantRegion(sal, gw, gh)
+        val focus = if (bounds != null && max(bounds.width, bounds.height) > (if (seekDetail) 0.68f else 0.78f)) {
+            dominantRegion(sal, gw, gh, seekDetail)
         } else null
         val subjectBox = focus ?: bounds
         // 连通区域决定候选裁切，整体显著性质心用于跨帧稳定性判断。
@@ -295,7 +295,7 @@ object CompositionAnalyzer {
             ).roundToInt().coerceIn(0, 100)
 
         val framing = subjectBox?.let {
-            suggestFraming(sal, gw, gh, subjectX, subjectY, it, strongThreshold, strongMass, focus != null)
+            suggestFraming(sal, gw, gh, subjectX, subjectY, it, strongThreshold, strongMass, focus != null, seekDetail)
         }
         return CompositionReport(
             score = total,
@@ -317,7 +317,7 @@ object CompositionAnalyzer {
     }
 
     /** 在粗网格上找显著性密集的连通块，拒绝重复纹理、多个同样突出的目标和细长边。 */
-    private fun dominantRegion(sal: FloatArray, w: Int, h: Int): CropRect? {
+    private fun dominantRegion(sal: FloatArray, w: Int, h: Int, seekDetail: Boolean): CropRect? {
         val cols = (w / 8).coerceIn(6, 24)
         val rows = (h / 8).coerceIn(6, 24)
         val cells = FloatArray(cols * rows)
@@ -331,7 +331,8 @@ object CompositionAnalyzer {
         for (i in cells.indices) cells[i] /= count[i].coerceAtLeast(1)
         val mean = cells.average().toFloat()
         val peak = cells.maxOrNull() ?: return null
-        if (peak < max(0.028f, mean * 1.85f)) return null
+        val detail = if (seekDetail) detailRegion(cells, cols, rows, mean) else null
+        if (peak < max(0.028f, mean * 1.85f)) return detail
         // 对边缘高频背景减权。未经加权的数据仍用于末尾的全局保留率校验。
         for (i in cells.indices) {
             val dx = (i % cols + 0.5f) / cols - 0.5f
@@ -381,7 +382,46 @@ object CompositionAnalyzer {
                 )
             }
         }
-        return best?.takeIf { largest > total * 0.55f }
+        return best?.takeIf { largest > total * 0.55f && (!seekDetail || max(it.width, it.height) < 0.62f) } ?: detail
+    }
+
+    /** 多处景物相互竞争时，比较不同尺度内的细节和周围一圈的反差，选出局部视觉中心。
+     * 需要横纵两个方向都有信息，不能把一整条地平线、等密度纹理或边角噪声当成放大目标。 */
+    private fun detailRegion(cells: FloatArray, w: Int, h: Int, mean: Float): CropRect? {
+        var best = 0.012f
+        var result: CropRect? = null
+        for (size in floatArrayOf(0.20f, 0.31f, 0.42f)) {
+            val rx = (size * w / 2).roundToInt().coerceAtLeast(1)
+            val ry = (size * h / 2).roundToInt().coerceAtLeast(1)
+            for (y in ry + 1 until h - ry - 1) for (x in rx + 1 until w - rx - 1) {
+                var inner = 0f
+                var ring = 0f
+                var rows = 0
+                var cols = 0
+                for (v in -ry - 1..ry + 1) for (u in -rx - 1..rx + 1) {
+                    val value = cells[(y + v) * w + x + u]
+                    if (abs(u) > rx || abs(v) > ry) ring += value
+                    else {
+                        inner += value
+                        if (value > mean * 1.24f + 0.007f) {
+                            rows = rows or (1 shl (ry + v))
+                            cols = cols or (1 shl (rx + u))
+                        }
+                    }
+                }
+                if (rows.countOneBits() < max(2, ry) || cols.countOneBits() < max(2, rx)) continue
+                inner /= (2 * rx + 1) * (2 * ry + 1)
+                ring /= 4 * (rx + ry + 2)
+                if (inner < mean * 1.18f || inner < ring * 1.16f) continue
+                val distance = hypot((x + 0.5f) / w - 0.5f, (y + 0.5f) / h - 0.5f)
+                val score = (inner - 0.65f * ring - 0.35f * mean) * (1f - distance) * sqrt(size)
+                if (score <= best) continue
+                best = score
+                result = CropRect((x - rx).toFloat() / w, (y - ry).toFloat() / h,
+                    (x + rx + 1f) / w, (y + ry + 1f) / h)
+            }
+        }
+        return result
     }
 
     // ==================== 打分细则 ====================
@@ -392,7 +432,7 @@ object CompositionAnalyzer {
      */
     private fun suggestFraming(
         sal: FloatArray, gw: Int, gh: Int, subjectX: Float, subjectY: Float,
-        box: CropRect, strongThreshold: Float, strongMass: Float, localized: Boolean
+        box: CropRect, strongThreshold: Float, strongMass: Float, localized: Boolean, seekDetail: Boolean
     ): FramingSuggestion? {
         // 整幅纹理、细长的单条边、贴着画面边缘的主体均不自动收紧。
         if (max(box.width, box.height) > 0.78f || min(box.width, box.height) < 0.045f ||
@@ -415,8 +455,9 @@ object CompositionAnalyzer {
             val y1 = ((t + side) * gh).roundToInt() * stride
             return (integral[y1 + x1] - integral[y1 + x0] - integral[y0 + x1] + integral[y0 + x0]) / strongMass
         }
-        val sx = (box.left + box.right) * 0.4f + subjectX * 0.2f
-        val sy = (box.top + box.bottom) * 0.4f + subjectY * 0.2f
+        val bias = if (seekDetail) 0f else 0.2f
+        val sx = (box.left + box.right) * 0.5f * (1 - bias) + subjectX * bias
+        val sy = (box.top + box.bottom) * 0.5f * (1 - bias) + subjectY * bias
         val size = max(box.width, box.height)
         fun score(l: Float, t: Float, side: Float, kept: Float): Float {
             val x = (sx - l) / side
@@ -424,18 +465,27 @@ object CompositionAnalyzer {
             val thirds = hypot(min(abs(x - 1f / 3), abs(x - 2f / 3)), min(abs(y - 1f / 3), abs(y - 2f / 3)))
             val composition = min(thirds, hypot(x - 0.5f, y - 0.5f))
             val move = hypot(l + side / 2 - 0.5f, t + side / 2 - 0.5f)
+            if (seekDetail) {
+                // 先保证选中区域完整。允许用户平移到目标，不为省掉移动而退回全景。
+                val target = if (localized) 0.55f else 0.62f
+                return 100f - 78f * abs(size / side - target) - 52f * composition -
+                    9f * hypot(x - 0.5f, y - 0.5f) + 9f * (1f - side) + 5f * (kept - side * side)
+            }
             val densityGain = if (localized) 26f * (kept - side * side) else 0f
             return 100f + densityGain - 85f * composition - 42f * abs(size / side - 0.58f) -
                 18f * move - 10f * (1f - side) + 28f * (1f - side) * (1f - size / 0.5f).coerceIn(0f, 1f)
         }
         val baseline = score(0f, 0f, 1f, 1f)
-        var best = baseline + 4f
+        var best = baseline + if (seekDetail) 0f else 4f
         var result: FramingSuggestion? = null
-        for (zoom in floatArrayOf(1.1f, 1.2f, 1.3f, 1.4f, 1.5f, 1.6f, 1.7f)) {
-            // 复杂背景下只建议轻度收紧，同时保留大部分全局显著性。
-            if (localized && zoom > 1.3f) break
+        for (zoom in floatArrayOf(1.1f, 1.2f, 1.3f, 1.4f, 1.5f, 1.6f, 1.7f, 1.8f, 2f, 2.2f, 2.4f)) {
+            if (!seekDetail && (zoom > 1.7f || localized && zoom > 1.3f)) break
             val side = 1f / zoom
-            val requiredMass = if (localized) max(0.68f, side * side + 0.035f) else 0.965f
+            val requiredMass = when {
+                !localized -> 0.965f
+                seekDetail -> side * side * 0.78f
+                else -> max(0.68f, side * side + 0.035f)
+            }
             val pad = side * 0.045f
             val xs = floatArrayOf((1f - side) / 2, sx - side / 2, sx - side / 3, sx - side * 2 / 3)
             val ys = floatArrayOf((1f - side) / 2, sy - side / 2, sy - side / 3, sy - side * 2 / 3)

@@ -10,17 +10,21 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
+import com.example.mpfor200.imaging.pose.PreviewPoseDetector
 
-/** 每次换镜头、手动调倍率或重拍都创建独立会话。旧帧和旧请求不能写进新会话。 */
+/** 换物理镜头或重拍创建新会话。仅人像手动调倍率时复用原场景。 */
 internal class CompositionFrameAnalyzer(
     private val onState: (GuideState) -> Unit
 ) : ImageAnalysis.Analyzer {
-    private class Scan(val guide: CompositionGuide, val digitalZoom: Float, val portrait: Boolean, val referenceOnly: Boolean) {
+    private class Scan(
+        val guide: CompositionGuide, val digitalZoom: Float, val portrait: Boolean, val previewZoom: Float
+    ) {
         var lastAt = 0L
         var failures = 0
     }
 
     // 仅在单线程分析器内复用，普通构图不执行人脸检测。
+    private val poses = PreviewPoseDetector()
     private var detector: FaceDetector? = null
     private var detectorSize = 0 to 0
     private val faces = arrayOfNulls<FaceDetector.Face>(8)
@@ -62,15 +66,19 @@ internal class CompositionFrameAnalyzer(
 
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var active: Scan? = null
+    private var pausedPortrait: CompositionGuide? = null
 
-    fun start(baseZoom: Float, maxZoom: Float, portrait: Boolean, allowCloud: Boolean, referenceOnly: Boolean = false) {
-        active = Scan(
-            CompositionGuide(baseZoom, maxZoom, portrait, allowCloud),
-            maxOf(1f, baseZoom / maxZoom), portrait, referenceOnly
-        )
+    fun start(baseZoom: Float, maxZoom: Float, portrait: Boolean, allowCloud: Boolean) {
+        val guide = pausedPortrait?.takeIf { portrait } ?: CompositionGuide(baseZoom, maxZoom, portrait, allowCloud)
+        pausedPortrait = null
+        active = Scan(guide, maxOf(1f, baseZoom / maxZoom), portrait, baseZoom)
     }
 
-    fun stop() {
+    /** 排在最后一帧之后，由单线程分析器释放原生模型。 */
+    fun release() = poses.close()
+
+    fun stop(keepPortrait: Boolean = false) {
+        pausedPortrait = if (keepPortrait) active?.takeIf { it.portrait }?.guide ?: pausedPortrait else null
         active = null
     }
 
@@ -78,7 +86,7 @@ internal class CompositionFrameAnalyzer(
         try {
             val scan = active ?: return
             val now = SystemClock.elapsedRealtime()
-            if (now - scan.lastAt < 85L) return
+            if (now - scan.lastAt < 70L) return
             scan.lastAt = now
             val state = try {
                 val raw = image.toBitmap()
@@ -108,31 +116,34 @@ internal class CompositionFrameAnalyzer(
             .toInt().coerceIn(1, raw.width)
         val height = (minOf(raw.height.toFloat(), raw.width / aspect) / scan.digitalZoom)
             .toInt().coerceIn(1, raw.height)
-        val scale = 320f / maxOf(width, height)
+        val scale = (if (scan.portrait) 480f else 320f) / maxOf(width, height)
         val matrix = Matrix().apply {
             postRotate(degrees.toFloat())
             postScale(scale, scale)
         }
-        val scaled = Bitmap.createBitmap(
-            raw, (raw.width - width) / 2, (raw.height - height) / 2, width, height, matrix, true
-        )
+        val preview = Bitmap.createBitmap(raw, (raw.width - width) / 2, (raw.height - height) / 2,
+            width, height, matrix, true)
         try {
-            val w = scaled.width
-            val h = scaled.height
-            val people = if (scan.portrait) detectPeople(scaled) else null
-            // 手选模板由用户控制取景，不生成云端请求，也不触发自动推镜。
-            if (scan.referenceOnly) return GuideState(GuideStage.REFERENCE, frameTime = now, people = people)
-            val pixels = IntArray(w * h)
-            scaled.getPixels(pixels, 0, w, 0, 0, w, h)
-            return scan.guide.analyze(pixels, w, h, now, people)
+            val body = if (scan.portrait) poses.detect(preview) else null
+            val scaled = if (scan.portrait) Bitmap.createScaledBitmap(preview, 240, 320, true) else preview
+            try {
+                val w = scaled.width
+                val h = scaled.height
+                val faces = if (scan.portrait) detectPeople(scaled) else null
+                val pixels = IntArray(w * h)
+                scaled.getPixels(pixels, 0, w, 0, 0, w, h)
+                return scan.guide.analyze(pixels, w, h, now, faces, body, scan.previewZoom)
+            } finally {
+                if (scaled !== preview) scaled.recycle()
+            }
         } finally {
-            if (scaled !== raw) scaled.recycle()
+            if (preview !== raw) preview.recycle()
         }
     }
 }
 
 /** 只编码锁定帧，避免把上一秒的缩略图和本帧坐标一起送给模型。 */
-internal fun FramingReview.requestBody(): com.example.mpfor200.server.AgentComposeRequest {
+internal fun PreviewReview.requestBody(): com.example.mpfor200.server.AgentComposeRequest {
     val bitmap = Bitmap.createBitmap(pixels, report.width, report.height, Bitmap.Config.ARGB_8888)
     val jpeg = try {
         val out = java.io.ByteArrayOutputStream(32 * 1024)
@@ -146,9 +157,10 @@ internal fun FramingReview.requestBody(): com.example.mpfor200.server.AgentCompo
         features = CoachDispatcher.featuresOf(report),
         scene = if (portrait) "人像" else "",
         client_crop = report.framing?.let { listOf(it.left, it.top, it.width) },
-        mode = if (portrait) "both" else "compose",
+        mode = if (portrait) "portrait" else "compose",
         prefer = "balanced",
-        subject_hint = report.portrait?.let { listOf(it.eyesX, it.eyesY) }
+        subject_hint = report.portrait?.let { listOf(it.eyesX, it.eyesY) },
+        pose_options = candidates?.presets.orEmpty().map { it.pose.name }
     )
 }
 

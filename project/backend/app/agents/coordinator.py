@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import math
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
@@ -33,10 +34,19 @@ def compose(
     pose_deltas: dict[str, float] | None = None,
     prefer: str = "balanced",
     subject_hint: list[float] | None = None,
+    pose_options: list[str] | None = None,
 ) -> dict[str, Any]:
     """并行跑取景 / 风格（姿势模式额外跑姿势），返回合并结果。"""
     features = features or {}
     started = time.time()
+
+    if mode == "portrait":
+        pose = framing_agent.portrait(image_b64, pose_options or [], bool(subject_hint))
+        return {
+            "pose": pose.data.get("pose"), "framing": None, "style": "", "tips": [],
+            "agents": [pose.as_dict()], "latency_ms": pose.latency_ms,
+            "provider": pose.provider if pose.ok else "local",
+        }
 
     client_tuple = None
     if isinstance(client_crop, (tuple, list)) and len(client_crop) in (3, 4):
@@ -52,6 +62,7 @@ def compose(
             None if cloud_only else {**features, "scene": scene},
             use_hints=not cloud_only,
             subject_hint=subject_hint,
+            pose_options=pose_options if mode in ("both", "pose") else None,
         )
         style_future = pool.submit(stylist_agent.run_style, features, scene)
         pose_future = (
@@ -82,13 +93,29 @@ def compose(
     else:
         chosen, source = merge_framing(client_tuple, cloud_crop)
 
+    # 只在合并后约束倍率，保留原始候选的 IoU 判断。四位小数向下取整保证至少 1.1 倍。
+    max_side = 0.909
+    if chosen is None and image_b64:
+        def edge(value: Any) -> float:
+            center = value if isinstance(value, (float, int)) and math.isfinite(value) else 0.5
+            return min(1 - max_side, max(0.0, center - max_side / 2))
+        chosen = edge(features.get("subject_x")), edge(features.get("subject_y")), max_side
+        source = "local"
+
     framing_payload: dict[str, Any] | None = None
     if chosen is not None:
         left, top, side = chosen
+        tightened = side > max_side
+        if tightened:
+            left += (side - max_side) / 2
+            top += (side - max_side) / 2
+            side = max_side
         zoom = round(1.0 / max(side, 0.01), 1)
         # 采纳云端时用它的 reason；否则用端上的框 + 中性描述
         reason = ""
-        if source in ("cloud", "merged") and framing_out.ok:
+        if tightened:
+            reason = "轻微收紧画面，保留主体周围的空间"
+        elif source in ("cloud", "merged") and framing_out.ok:
             reason = str(framing_out.data.get("reason") or "")
         framing_payload = {
             "crop": [round(left, 4), round(top, 4), round(side, 4), round(side, 4)],
@@ -110,6 +137,7 @@ def compose(
 
     return {
         "framing": framing_payload,
+        "pose": framing_out.data.get("pose"),
         # 注意：风格 agent 失败时会给出规则表兜底，那个值也要用——
         # ok 表示"云端答没答"，不等于"有没有结果"
         "style": (style_out.data.get("style") or ""),

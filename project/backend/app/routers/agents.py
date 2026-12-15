@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
@@ -34,6 +36,9 @@ class ComposeRequest(BaseModel):
     client_crop: list[float] | None = None
     mode: str = "compose"
     pose_deltas: dict[str, float] = Field(default_factory=dict)
+    pose_options: list[Annotated[str, Field(min_length=1, max_length=20)]] = Field(
+        default_factory=list, max_length=12
+    )
     # balanced = 端上主导（云端只微调）；cloud = 云端主导
     prefer: str = "balanced"
     # 用户点选的主体位置（归一化），有值时云端构图要围绕它
@@ -47,8 +52,22 @@ class Framing(BaseModel):
     reason: str = ""
 
 
+class StandingArea(BaseModel):
+    surface: str
+    zone: list[float]
+    height: float
+    feet_y: float | None = None
+
+
+class PoseSuggestion(BaseModel):
+    name: str
+    x: float = Field(ge=0.30, le=0.70)
+    ground: StandingArea | None = None
+
+
 class ComposeResponse(BaseModel):
     framing: Framing | None = None
+    pose: PoseSuggestion | None = None
     style: str = ""
     tips: list[str] = Field(default_factory=list)
     agents: list[dict] = Field(default_factory=list)
@@ -69,6 +88,7 @@ def compose(
         client_crop=body.client_crop,
         mode=body.mode,
         pose_deltas=body.pose_deltas,
+        pose_options=body.pose_options,
         prefer=body.prefer,
         subject_hint=body.subject_hint,
     )
@@ -99,6 +119,7 @@ def compose(
 
     return ComposeResponse(
         framing=Framing(**framing) if framing else None,
+        pose=result.get("pose"),
         style=result.get("style", ""),
         tips=tips,
         agents=result.get("agents", []),

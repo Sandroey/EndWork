@@ -6,6 +6,7 @@ import com.example.mpfor200.imaging.pose.PoseBookmarks
 import com.example.mpfor200.imaging.pose.PoseLibrary
 import com.example.mpfor200.imaging.pose.PosePreset
 import com.example.mpfor200.imaging.pose.PoseView
+import com.example.mpfor200.imaging.pose.PreviewPoseDetector
 import com.example.mpfor200.imaging.pose.referenceImage
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
@@ -87,6 +88,42 @@ class CompositionDeviceTest {
         }
     }
 
+    @Test fun onDevicePoseModelRecognizesPersonAndRecommendsFromDetectedJoints() {
+        // Google MediaPipe 测试照片，仅装入测试包。https://storage.googleapis.com/mediapipe-assets/pose.jpg
+        val image = InstrumentationRegistry.getInstrumentation().context.assets.open("mediapipe-pose.jpg")
+            .use { BitmapFactory.decodeStream(it) }
+        try {
+            PreviewPoseDetector().use { detector ->
+                val body = checkNotNull(detector.detect(image)) { "未识别出样本人物" }
+                assertTrue(body.points.size >= 10)
+                assertNotNull(body.target.body)
+                val preview = android.graphics.Bitmap.createScaledBitmap(image, 320, 213, true)
+                val pixels = IntArray(preview.width * preview.height)
+                preview.getPixels(pixels, 0, preview.width, 0, 0, preview.width, preview.height)
+                val guide = CompositionGuide(1f, 8f, true, false)
+                var state = GuideState()
+                repeat(18) { i -> state = guide.analyze(pixels, preview.width, preview.height, 100L * i, body = body) }
+                assertTrue(state.recommendation!!.matched)
+                assertFalse(state.recommendation!!.preset.pose.upperOnly)
+                assertEquals(GuideStage.PLACING, state.stage)
+                assertNotNull(state.scene)
+                assertNull(state.marker)
+                assertNull(state.plan)
+                assertEquals(1f, state.captureZoom(1f, 1f), 0f)
+                val review = CompositionGuide(1f, 8f, true, true)
+                repeat(12) { state = review.analyze(pixels, preview.width, preview.height, 100L * it, body = body) }
+                val request = checkNotNull(state.review).requestBody()
+                assertEquals("portrait", request.mode)
+                assertTrue(request.pose_options.isNotEmpty())
+                assertNull(request.client_crop)
+                Log.i("CompositionTest", "sample joints=${body.points.size} pose=${request.pose_options.first()}")
+                preview.recycle()
+            }
+        } finally {
+            image.recycle()
+        }
+    }
+
     @Test fun localCameraStreamCanStopAndResumeWithoutUploadingFrames() {
         assumeTrue(ctx.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
         val executor = Executors.newSingleThreadExecutor()
@@ -121,6 +158,7 @@ class CompositionDeviceTest {
         } finally {
             analyzer.stop()
             analysis.clearAnalyzer()
+            executor.execute { analyzer.release() }
             executor.shutdown()
         }
     }

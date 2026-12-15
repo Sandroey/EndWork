@@ -4,7 +4,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -20,7 +19,6 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Flip
-import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.ModalBottomSheet
@@ -34,7 +32,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -174,60 +171,76 @@ internal fun PoseSheet(
 
 @Composable
 internal fun PoseOverlay(
-    pose: Pose, view: PoseView, mirrored: Boolean, people: PortraitTarget?,
-    onPick: () -> Unit, onView: (PoseView) -> Unit, onFlip: () -> Unit, onExit: () -> Unit
+    advice: PoseAdvice, manual: Boolean, people: PortraitTarget?, body: BodyPose?, scene: SceneTransform?,
+    onAdjust: (PosePreset) -> Unit
 ) {
+    val preset = advice.preset
+    val (pose, view, mirrored) = preset
     val accent = rememberPalette(dark = true).accent
-    val diagram = remember(pose, view, mirrored) { PoseSkeleton.project(pose, view, mirrored) }
-    var zoom by remember(pose, view) { mutableFloatStateOf(0.77f) }
-    var pan by remember(pose, view) { mutableStateOf(Offset.Zero) }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
+    val diagram = remember(preset) { preset.diagram }
+    BoxWithConstraints(Modifier.fillMaxSize().testTag("poseReference")) {
         val width = constraints.maxWidth.toFloat()
         val height = constraints.maxHeight.toFloat()
-        val projection = diagram.fit(width, height, zoom, pan)
-        val eyes = projection.map(diagram.eyes)
+        val placement = remember(advice, diagram, width, height) { advice.place(diagram, width / height) }
+        val projection = if (scene != null) placement?.project(diagram, scene, width, height) else null
+        val eyes = projection?.map(diagram.eyes)
         val message = when {
-            people == null -> "拖动或双指缩放参考线"
-            people.count != 1 -> "多人入镜，按参考线手动调整"
-            abs(people.eyesX - eyes.x / width) > 0.06f ->
-                if (people.eyesX > eyes.x / width) "脸部向画面左侧移一点" else "脸部向画面右侧移一点"
-            abs(people.eyesY - eyes.y / height) > 0.05f ->
-                if (people.eyesY > eyes.y / height) "脸部向画面上方移一点" else "脸部向画面下方移一点"
-            else -> "头部位置合适，按参考线调整四肢"
-        }
-        Canvas(
-            Modifier.fillMaxSize().pointerInput(pose, view, width, height) {
-                detectTransformGestures { centroid, delta, scale, _ ->
-                    val next = (zoom * scale).coerceIn(0.35f, 1.8f)
-                    val pivot = Offset(centroid.x / width - 0.5f, centroid.y / height - 0.5f)
-                    val adjusted = pivot + (pan - pivot) * (next / zoom) + Offset(delta.x / width, delta.y / height)
-                    pan = Offset(adjusted.x.coerceIn(-0.42f, 0.42f), adjusted.y.coerceIn(-0.42f, 0.42f))
-                    zoom = next
-                }
+            scene == null && (advice.anchor != null || advice.ground != null) -> "请转回原来的场景"
+            projection == null && advice.ground != null -> "此处不适合该动作，仅展示小样"
+            projection == null && people == null -> "动作参考 · 等待人物入镜"
+            projection == null -> "请参考小样调整姿势"
+            eyes == null || eyes.x !in 0f..width || eyes.y !in 0f..height -> "站位在画面外，请转回原处"
+            people == null -> "站位已固定 · 请按轮廓入镜"
+            people.count != 1 -> "站位已固定 · 按轮廓调整"
+            abs(people.eyesX - eyes.x / width) > 0.065f ->
+                if (people.eyesX > eyes.x / width) "人物向画面左侧移" else "人物向画面右侧移"
+            abs(people.eyesY - eyes.y / height) > 0.07f -> "请对照轮廓调整站姿"
+            else -> {
+                // 只对有检测值的手腕给方向提示，左右以当前画面为准。
+                val wrist = listOf(Joint.L_WRIST, Joint.R_WRIST).mapNotNull { joint ->
+                    val actual = body?.points?.get(joint) ?: return@mapNotNull null
+                    val goal = diagram.joints[joint] ?: return@mapNotNull null
+                    joint to (actual.y - projection.map(goal).y / height)
+                }.maxByOrNull { abs(it.second) }
+                if (wrist == null || abs(wrist.second) < 0.09f) "头部已对齐，放松肩膀"
+                else (if (wrist.first == Joint.L_WRIST) "画面左侧手臂" else "画面右侧手臂") +
+                    if (wrist.second > 0f) "抬高一点" else "放低一点"
             }
-        ) {
+        }
+        if (projection != null) Canvas(Modifier.fillMaxSize().testTag("poseOutline")) {
             drawPose(diagram, projection, Color.White, Color.Black, accent, true)
         }
         Row(
             Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(8.dp)
-                .background(Color.Black.copy(alpha = 0.55f), CircleShape).padding(horizontal = 5.dp),
+                .background(Color.Black.copy(alpha = 0.58f), RoundedCornerShape(16.dp)).padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(pose.name, modifier = Modifier.weight(1f).clip(CircleShape).clickable(onClick = onPick)
-                .padding(horizontal = 9.dp, vertical = 10.dp), color = Color.White, fontSize = 12.sp, maxLines = 1)
+            if (projection == null) {
+                Canvas(Modifier.size(40.dp, 50.dp).testTag("poseSample")) {
+                    drawPose(diagram, diagram.fit(size.width, size.height, 0.88f, Offset.Zero),
+                        Color.White, Color.Black, accent, true)
+                }
+            }
+            Column(Modifier.weight(1f).padding(start = 6.dp, top = 6.dp, bottom = 6.dp)) {
+                val origin = when {
+                    manual -> "自选"
+                    advice.matched -> "相近动作"
+                    advice.cloud -> "AI 推荐"
+                    else -> "推荐"
+                }
+                Text("$origin · ${pose.name}", color = Color.White, fontSize = 13.sp, maxLines = 1,
+                    fontWeight = FontWeight.Medium, overflow = TextOverflow.Ellipsis)
+                Text(message, color = Color.White.copy(alpha = 0.86f),
+                    fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
             Text(view.title, color = accent, fontSize = 12.sp,
                 modifier = Modifier.clip(CircleShape).clickable {
-                    onView(PoseView.entries[(view.ordinal + 1) % PoseView.entries.size])
+                    onAdjust(preset.copy(view = PoseView.entries[(view.ordinal + 1) % PoseView.entries.size]))
                 }.padding(9.dp))
             Icon(Icons.Rounded.Flip, contentDescription = "镜像姿势", tint = if (mirrored) accent else Color.White,
-                modifier = Modifier.size(37.dp).clip(CircleShape).clickable(onClick = onFlip).padding(9.dp))
-            Icon(Icons.Rounded.RestartAlt, contentDescription = "重置参考线", tint = Color.White,
-                modifier = Modifier.size(37.dp).clip(CircleShape).clickable { zoom = 0.77f; pan = Offset.Zero }.padding(9.dp))
-            Icon(Icons.Rounded.Close, contentDescription = "移除姿势", tint = Color.White,
-                modifier = Modifier.size(37.dp).clip(CircleShape).clickable(onClick = onExit).padding(9.dp))
+                modifier = Modifier.size(38.dp).clip(CircleShape).clickable {
+                    onAdjust(preset.copy(mirrored = !mirrored))
+                }.padding(9.dp))
         }
-        Text(message, fontSize = 11.sp, color = Color.White,
-            modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)
-                .background(Color.Black.copy(alpha = 0.54f), CircleShape).padding(horizontal = 12.dp, vertical = 6.dp))
     }
 }

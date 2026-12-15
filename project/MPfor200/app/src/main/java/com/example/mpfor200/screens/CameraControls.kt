@@ -181,8 +181,8 @@ private fun StripLabel(text: String, active: Boolean, modifier: Modifier = Modif
 @Composable
 internal fun CameraQuickChoices(
     backdrop: LayerBackdrop, lenses: List<CameraHardware.Lens>, lensId: String, zoom: Float,
-    mode: CameraMode, poseActive: Boolean, onLens: (String) -> Unit, onZoom: (Float) -> Unit,
-    onMoreZoom: () -> Unit, onMode: (CameraMode) -> Unit, onPose: () -> Unit
+    mode: CameraMode, onLens: (String) -> Unit, onZoom: (Float) -> Unit,
+    onMoreZoom: () -> Unit, onMode: (CameraMode) -> Unit
 ) {
     Column(Modifier.fillMaxWidth().height(104.dp).padding(horizontal = 14.dp),
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.SpaceEvenly) {
@@ -208,20 +208,8 @@ internal fun CameraQuickChoices(
                 }
             }
         }
-        Row(Modifier.widthIn(max = 352.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            CameraGlass(backdrop, Modifier.weight(1f)) {
-                CameraModeSelector(mode, onMode)
-            }
-            Spacer(Modifier.width(10.dp))
-            CameraGlass(backdrop, Modifier.height(48.dp), poseActive, onPose) {
-                Row(Modifier.align(Alignment.Center).padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    val tint = if (poseActive) AppColor.accent else AppColor.textPrimary
-                    Icon(Icons.Rounded.AccessibilityNew, null, Modifier.size(18.dp), tint = tint)
-                    Spacer(Modifier.width(4.dp))
-                    Text("动作", fontSize = 14.sp, color = tint, fontWeight = FontWeight.Medium)
-                }
-            }
+        CameraGlass(backdrop, Modifier.widthIn(max = 352.dp).fillMaxWidth()) {
+            CameraModeSelector(mode, onMode)
         }
     }
 }

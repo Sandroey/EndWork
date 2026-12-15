@@ -46,10 +46,11 @@
            $ssl=New-Object Net.Security.SslStream($tcp.GetStream(),$false,({param($a,$b,$c,$d) $true}))
            $ssl.AuthenticateAsClient('frp-six.com')
            $c=New-Object Security.Cryptography.X509Certificates.X509Certificate2($ssl.RemoteCertificate)
+           $edge = '-' * 5
            [IO.File]::WriteAllText('<此文件路径>',
-             "-----BEGIN CERTIFICATE-----`r`n" +
+             "${edge}BEGIN CERTIFICATE${edge}`r`n" +
              [Convert]::ToBase64String($c.RawData,[Base64FormattingOptions]::InsertLineBreaks) +
-             "`r`n-----END CERTIFICATE-----`r`n") -->
+             "`r`n${edge}END CERTIFICATE${edge}`r`n") -->
     <domain-config>
         <domain includeSubdomains="true">frp-six.com</domain>
         <trust-anchors>

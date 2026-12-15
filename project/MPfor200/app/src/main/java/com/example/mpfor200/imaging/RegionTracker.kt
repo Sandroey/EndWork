@@ -84,10 +84,12 @@ class RegionTracker {
 
     fun track(luma: FloatArray, w: Int, h: Int): Pair<Float, Float>? {
         if (!initialized || w != width || h != height || luma.size < w * h) return reject()
+        // 正常移动先搜预测位置。遮挡后扩大到短边约 1/4，仍须通过唯一性和更高的相关性门槛。
+        val reach = (0.105f + 0.045f * rejects).coerceAtMost(0.26f)
         val baseX = ((centerX + vx) * w).roundToInt()
         val baseY = ((centerY + vy) * h).roundToInt()
-        val spanX = max(10, (w * 0.09f).roundToInt())
-        val spanY = max(10, (h * 0.09f).roundToInt())
+        val spanX = max(10, (w * reach).roundToInt())
+        val spanY = max(10, (h * reach).roundToInt())
         val x0 = max(radius, baseX - spanX)
         val x1 = min(w - radius - 1, baseX + spanX)
         val y0 = max(radius, baseY - spanY)
@@ -120,7 +122,8 @@ class RegionTracker {
             }
         }
         lastScore = (1f - best).coerceIn(0f, 1f)
-        if (best < 0.70f) return reject()
+        val threshold = if (rejects > 0) 0.78f else 0.70f
+        if (best < threshold) return reject()
 
         // 排除同一个峰的邻域，第二个同样好的峰意味着锚点不唯一。
         val exclusion = (radius / 3).coerceIn(3, 7)
@@ -132,9 +135,9 @@ class RegionTracker {
         }
         val nx = bestX.toFloat() / w
         val ny = bestY.toFloat() / h
-        if (kotlin.math.hypot(nx - centerX, ny - centerY) > 0.12f) return reject()
-        vx = 0.45f * vx + 0.55f * (nx - centerX)
-        vy = 0.45f * vy + 0.55f * (ny - centerY)
+        if (kotlin.math.hypot(nx - centerX, ny - centerY) > reach + 0.025f) return reject()
+        vx = 0.45f * vx + 0.55f * (nx - centerX) / (rejects + 1)
+        vy = 0.45f * vy + 0.55f * (ny - centerY) / (rejects + 1)
         centerX = nx
         centerY = ny
         confidence = best.coerceIn(0f, 1f)
@@ -206,14 +209,18 @@ class RegionTracker {
             while (y <= (baseY + spanY).coerceAtMost(h - patchRadius - 1)) {
                 var x = (baseX - spanX).coerceAtLeast(patchRadius)
                 while (x <= (baseX + spanX).coerceAtMost(w - patchRadius - 1)) {
-                    var energy = 0f
+                    var horizontal = 0f
+                    var vertical = 0f
                     for (yy in y - patchRadius + 1 until y + patchRadius - 1) {
                         val rowBase = yy * w
                         for (xx in x - patchRadius + 1 until x + patchRadius - 1) {
                             val c = luma[rowBase + xx]
-                            energy += abs(c - luma[rowBase + xx + 1]) + abs(c - luma[(yy + 1) * w + xx])
+                            horizontal += abs(c - luma[rowBase + xx + 1])
+                            vertical += abs(c - luma[(yy + 1) * w + xx])
                         }
                     }
+                    // 两个方向都有结构的角点优先于沿边缘滑动的单条直线。
+                    val energy = horizontal + vertical + 2f * min(horizontal, vertical)
                     if (energy > bestScore) {
                         bestScore = energy
                         bestX = x

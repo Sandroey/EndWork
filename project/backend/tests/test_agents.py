@@ -146,6 +146,112 @@ def test_compose_returns_style_even_when_model_off():
     assert result["framing"] is None or result["framing"]["source"] in ("client", "cloud")
 
 
+@pytest.mark.parametrize("prefer", ["balanced", "cloud"])
+def test_full_frame_or_missing_verdict_still_crops_preview(monkeypatch, prefer):
+    from app.agents.base import AgentOutcome
+
+    missing = coordinator.compose("test-image", _features(), prefer=prefer)["framing"]
+    assert missing["zoom"] >= 1.1
+    assert missing["source"] == "local"
+    monkeypatch.setattr(coordinator.framing_agent, "run", lambda *a, **k: AgentOutcome(
+        "framing", True, {"crop": [0, 0, 1, 1], "reason": "保持原图"}
+    ))
+    result = coordinator.compose("test-image", _features(), prefer=prefer)
+    left, top, side, height = result["framing"]["crop"]
+    assert side == height and side <= 1 / 1.1
+    assert left + side / 2 == pytest.approx(0.5)
+    assert top + side / 2 == pytest.approx(0.5)
+    assert "保持原图" not in result["tips"]
+
+
+@pytest.mark.parametrize(("name", "x", "valid"), [
+    ("自然偏重心", 0.33, True), ("虚构动作", 0.5, False), ("自然偏重心", 1.2, False),
+])
+def test_pose_must_come_from_preview_shortlist(client, auth_headers, monkeypatch, name, x, valid):
+    import json
+    from app.agents import framing
+
+    def reply(messages, **kwargs):
+        if isinstance(messages[-1]["content"], str):
+            return '{"style":"清新"}'
+        assert "自然偏重心" in messages[-1]["content"][0]["text"]
+        return json.dumps({"crop": [0.1, 0.1, 0.8, 0.8], "pose": {"name": name, "x": x}})
+
+    monkeypatch.setattr(framing.llm, "is_available", lambda: True)
+    monkeypatch.setattr(framing.llm, "chat_json", reply)
+    response = client.post("/api/agent/compose", headers=auth_headers, json={
+        "mode": "both", "scene": "人像", "pose_options": ["自然偏重心", "背手远望"], "image_b64": "test",
+    })
+    assert response.status_code == 200
+    assert response.json()["framing"]["source"] == "cloud"
+    assert response.json()["pose"] == ({"name": name, "x": x, "ground": None} if valid else None)
+
+
+@pytest.mark.parametrize("surface", ["wall", "water", "table", "chair", "unknown", None])
+def test_empty_scene_cannot_place_people_on_non_ground(surface):
+    from app.agents.framing import _standing_area
+    area = {"surface": surface, "zone": [0.2, 0.68, 0.8, 0.92], "clear": True, "height": 0.6}
+    assert _standing_area(area) is None
+    area["surface"] = "path"
+    assert _standing_area(area)["zone"] == area["zone"]
+    assert _standing_area({**area, "clear": False}) is None
+    assert _standing_area({**area, "zone": [0.04, 0.12, 0.8, 0.46]}) is None
+    assert _standing_area({**area, "zone": [0.2, 0.62, 0.25, 0.99]}) is None
+    assert _standing_area({**area, "height": float("nan")}) is None
+
+
+def test_portrait_only_uses_one_vision_call_and_returns_no_crop(client, auth_headers, monkeypatch):
+    import json
+    from app.agents import framing
+
+    calls = []
+    site = dict(surface="path", zone=[0.24, 0.68, 0.78, 0.96], feet_y=0.85, height=0.68,
+                clear=True, reachable=True)
+
+    def reply(messages, **kwargs):
+        calls.append(messages)
+        return json.dumps(dict(name="自然偏重心", x=0.41, ground=site, crop=[0.1, 0.1, 0.8, 0.8]))
+
+    monkeypatch.setattr(framing.llm, "is_available", lambda: True)
+    monkeypatch.setattr(framing.llm, "chat_json", reply)
+    body = dict(mode="portrait", image_b64="test", pose_options=["自然偏重心"], client_crop=[0, 0, 0.5])
+    answer = client.post("/api/agent/compose", headers=auth_headers, json=body).json()
+    assert len(calls) == 1 and "crop" not in str(calls)
+    assert answer["framing"] is None and not answer["style"]
+    assert answer["pose"]["ground"]["feet_y"] == 0.85
+    assert [a["agent"] for a in answer["agents"]] == ["portrait"]
+    body["subject_hint"] = [0.4, 0.46]
+    people = coordinator.compose(**body)
+    assert len(calls) == 2 and people["pose"].get("ground") is None
+
+
+@pytest.mark.parametrize("change", [
+    dict(surface="water"), dict(surface="wall"), dict(surface="table"), dict(reachable=False),
+    dict(clear=False), dict(feet_y=0.61), dict(height=0.85), dict(zone=[0.55, 0.71, 0.94, 0.96]),
+])
+def test_portrait_rejects_blocked_or_inconsistent_feet_but_keeps_the_action(monkeypatch, change):
+    from app.agents import framing
+
+    site = dict(surface="grass", zone=[0.16, 0.68, 0.88, 0.94], height=0.65, feet_y=0.82,
+                clear=True, reachable=True)
+    monkeypatch.setattr(framing.llm, "is_available", lambda: True)
+    monkeypatch.setattr(framing, "_vision", lambda *args: dict(name="转肩回看", x=0.4, ground={**site, **change}))
+    result = coordinator.compose("test", mode="portrait", pose_options=["转肩回看"])
+    assert result["pose"] == {"name": "转肩回看", "x": 0.4}
+    assert result["framing"] is None
+
+
+def test_portrait_offline_never_issues_a_framing_fallback():
+    result = coordinator.compose("test", mode="portrait", pose_options=["自然偏重心"])
+    assert result["pose"] is result["framing"] is None
+    assert result["provider"] == "local"
+
+
+def test_near_full_frame_does_not_erase_a_clear_local_subject():
+    local = (0.1, 0.24, 0.61)
+    assert merge_framing(local, (0.02, 0.02, 0.90))[0] == local
+
+
 def test_compose_pose_mode_includes_pose_tips():
     result = coordinator.compose(
         image_b64="",
