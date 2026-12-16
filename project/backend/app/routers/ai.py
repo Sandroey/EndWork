@@ -60,7 +60,7 @@ from app.services import agent_edit
 from app.services import coach as coach_service
 from app.services import genimg, learned_sr, multiframe, style_guard
 from app.services import llm
-from app.services.images import save_bytes, store_image
+from app.services.images import save_bytes, store_bgr_fast, store_image
 
 logger = logging.getLogger(__name__)
 
@@ -218,7 +218,7 @@ def _persist_generated(
         width=stored.width,
         height=stored.height,
         process_id=record.id,
-        provider="volcengine-agentplan",
+        provider="volcengine-ark",
         model=result["model"],
         duration_ms=result["elapsed_ms"],
         usage=result.get("usage") or {},
@@ -232,7 +232,7 @@ def generate_image(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """生图：文本提示词 → 新图（火山方舟 AgentPlan · Seedream 5.0）。"""
+    """生图：文本提示词 → 新图（火山方舟按量付费 · Seedream 5.5）。"""
     if not genimg.is_available():
         raise HTTPException(status_code=503, detail="图片生成未配置：.env 里缺少 ARK_API_KEY")
 
@@ -642,53 +642,100 @@ def _execute_superres(
 
         start = time.time()
 
-        # ---- 1/2. 原生分辨率鲁棒融合（不放大，放大交给网络）----
-        _notify("fusing", 40, "亚像素相位配准与鲁棒多帧融合中…")
+        # ---- 1/2. 锐度门控 + 两级金字塔仿射配准 + 锚定抗鬼影融合 ----
+        _notify("fusing", 32, "锐度优选 + 仿射配准与多帧抗鬼影融合中…")
+        use_fast_bgr = multiframe.cv2 is not None
         try:
-            fused = multiframe.fuse(
-                frames, base_w, base_h,
-                robust=body.robust,
-                sharpen=body.sharpen,
-            )
+            if use_fast_bgr:
+                fused = multiframe.fuse_to_bgr(
+                    frames, base_w, base_h,
+                    robust=body.robust,
+                    sharpen=body.sharpen,
+                )
+            else:
+                fused = multiframe.fuse(
+                    frames, base_w, base_h,
+                    robust=body.robust,
+                    sharpen=body.sharpen,
+                )
         except multiframe.SuperResError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            # 融合完成后立即释放多帧原始像素，为 50MP/200MP 放大腾出内存
+            frames.clear()
 
-        base_img = fused["image"]
-
-        # ---- 3. 学习型放大 ----
-        _notify("upscaling", 72, f"正在执行 {body.target_mp}MP 学习型超分放大…")
+        # ---- 3. 50MP / 200MP 清晰度优先放大管线 ----
+        # 关键修正：200MP 必须「先在原生清晰融合图上跑 ESPCN×2 得锐利 50MP，
+        # 再进行 Y 通道细节精修 + 二阶段 SIMD Lanczos4×2 + 边缘微锐化」，
+        # 彻底摒弃旧版「先 Lanczos 变糊再慢跑 50MP ESPCN」的低效做法！
+        _notify("upscaling", 62, f"正在执行 {body.target_mp}MP 并行学习型超分…")
         used_model = "classical"
-        if body.model and body.model.lower() not in ("none", "off", "classical"):
-            try:
-                if body.target_mp > 60:
-                    mid = base_img.resize(
-                        (base_img.width * 2, base_img.height * 2), Image.LANCZOS
+        want_learned = bool(body.model and body.model.lower() not in ("none", "off", "classical"))
+
+        if use_fast_bgr:
+            cv2 = multiframe.cv2
+            base_bgr = fused["bgr"]
+            if want_learned:
+                try:
+                    up = learned_sr.upscale_bgr(base_bgr, body.model.lower())
+                    sr50_bgr = up["bgr"]
+                    used_model = up["model"]
+                    del base_bgr
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("学习型放大失败，降级为 Lanczos4: %s", exc)
+                    sr50_bgr = cv2.resize(
+                        base_bgr, (base_w * 2, base_h * 2), interpolation=cv2.INTER_LANCZOS4
                     )
-                    up = learned_sr.upscale(mid, body.model.lower(), tile=1024)
-                else:
-                    up = learned_sr.upscale(base_img, body.model.lower())
-                final_img = up["image"]
-                used_model = up["model"]
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("学习型放大失败，降级为 Lanczos: %s", exc)
-                factor = 4 if body.target_mp > 60 else 2
-                final_img = base_img.resize(
-                    (base_img.width * factor, base_img.height * factor), Image.LANCZOS
+                    used_model = "lanczos(降级)"
+                    del base_bgr
+            else:
+                sr50_bgr = cv2.resize(
+                    base_bgr, (base_w * 2, base_h * 2), interpolation=cv2.INTER_LANCZOS4
                 )
-                used_model = "lanczos(降级)"
+                del base_bgr
+
+            # 亮度通道边缘自适应细节精修（零增噪、零色边、防白边晕环）
+            _notify("refining", 80, "亮度通道多尺度边缘细节精修中…")
+            if body.target_mp > 60:
+                sr50_bgr = multiframe.refine_luma_detail_bgr(
+                    sr50_bgr, strength=0.45, radius=1.05, noise_floor=14.0, halo_limit=15.0
+                )
+                _notify("upscaling_200mp", 86, "二阶段 200MP 超清重建中…")
+                final_bgr = cv2.resize(
+                    sr50_bgr, (base_w * 4, base_h * 4), interpolation=cv2.INTER_LANCZOS4
+                )
+                del sr50_bgr
+                final_bgr = multiframe.refine_luma_detail_bgr(
+                    final_bgr,
+                    strength=0.42,
+                    radius=1.35,
+                    noise_floor=16.0,
+                    halo_limit=14.0,
+                    band_rows=1024,
+                )
+            else:
+                final_bgr = multiframe.refine_luma_detail_bgr(
+                    sr50_bgr, strength=0.58, radius=1.10, noise_floor=14.0, halo_limit=16.0
+                )
+                del sr50_bgr
+
+            out_h_px, out_w_px = final_bgr.shape[:2]
+            _notify("saving", 93, "高像素成片高速单次编码落盘中…")
+            stored = store_bgr_fast(final_bgr, quality=body.quality)
+            del final_bgr
         else:
+            base_img = fused["image"]
             factor = 4 if body.target_mp > 60 else 2
             final_img = base_img.resize(
                 (base_img.width * factor, base_img.height * factor), Image.LANCZOS
             )
-
-        # ---- 落盘 ----
-        _notify("saving", 92, "高像素成片编码与落盘中…")
-        stored = save_bytes(
-            multiframe.encode_jpeg(final_img, body.quality),
-            long_edge=0,
-            allow_huge=True,
-        )
+            out_w_px, out_h_px = final_img.width, final_img.height
+            _notify("saving", 92, "高像素成片编码与落盘中…")
+            stored = save_bytes(
+                multiframe.encode_jpeg(final_img, body.quality),
+                long_edge=0,
+                allow_huge=True,
+            )
         elapsed = int((time.time() - start) * 1000)
 
         record = AiProcessRecord(
@@ -697,7 +744,10 @@ def _execute_superres(
             input_url=body.image_urls[0],
             output_url=stored.url,
             params={
-                "frames": len(frames),
+                "frames": fused["frames"],
+                "used_frames": fused.get("used_frames", fused["frames"]),
+                "dropped_frames": fused.get("dropped_frames", 0),
+                "ref_index": fused.get("ref_index", 0),
                 "model": used_model,
                 "robust": body.robust,
                 "shifts": fused["shifts"],
@@ -713,10 +763,10 @@ def _execute_superres(
         result = AiSuperResResult(
             output_url=stored.url,
             thumbnail_url=stored.thumbnail_url,
-            width=final_img.width,
-            height=final_img.height,
-            megapixels=round(final_img.width * final_img.height / 1e6, 2),
-            frames=len(frames),
+            width=out_w_px,
+            height=out_h_px,
+            megapixels=round(out_w_px * out_h_px / 1e6, 2),
+            frames=fused["frames"],
             model=used_model,
             robust=body.robust,
             scale=fused["scale"],

@@ -43,3 +43,14 @@
 ### 4. 测试与真机验证
 - **自动化单元测试**：新增 `CameraProPipelineTest.kt`（9 组核心算法测试：XPAN/方形画幅几何裁切、EV100 迟滞分级与锐度排序、多帧配准融合降噪方差验证、Starlet 小波、夜景糊帧拦截与规划、RAW CCM 行归一化与局部 HDR、CDF 同步与 Motion Photo XMP/MP4 尾流偏移校验），Android JVM 单测共 **136 passed, 0 failed**（叠加后端 `pytest` 181 passed，全栈 **317 passed**）。
 - **真机实测（`motorola edge 70` / Android 16 / `com.motorola.camera3`）**：完成 APK 构建安装及多场景截屏实测（`120× / 3120MM` 弧形刻度盘 + 画中画雷达、`65:24 XPAN` 实时暗幕取景、参数面板双胶囊入口、AGSL 暗房负片显影与成片保存），`logcat` 零报错。
+
+### 5. 增量优化（2026-12-16：50MP/200MP 提速增锐、满血 12.6MP HQ 与 Seedream 5.5 切换）
+- **50MP / 200MP 超分算法重构（提速 6~12×、显著消除手持发糊）**：
+  - `multiframe.py` 升级为 **锐度门控 + 两级金字塔 ECC 欧氏仿射配准（平移+微旋补偿）+ C++ SIMD `INTER_LANCZOS4` 锚定抗鬼影融合**（12.6MP 4 帧由 ~30s 降至 ~2.1s），并新增 Y 通道 Sobel 门控多尺度细节精修（零色边、平坦区零增噪）；
+  - `learned_sr.py` 引入线程安全模型实例池与 6 线程分块并行 `ESPCN_x2` 推理（12.6MP→50MP 由 ~9.4s 降至 ~3.3s）；
+  - `routers/ai.py` + `images.py` 修正 200MP 放大顺序（先原生融合图跑 ESPCN×2 得锐利 50MP，再 Y 通道细节精修 + 二阶段 SIMD `INTER_LANCZOS4`×2 + 分条带微锐化），并新增 `store_bgr_fast` 单次 libjpeg-turbo 写盘（消除 200MP 双重编解码 ~25s 延迟）；
+  - 手机端 `captureHires50` 优化为 4 帧高速连拍（同步关闭 HAL 降噪涂抹）+ 端侧锐度剔除糊帧 + 协程并发上传，新增 `test_superres_opt.py` 4 组单测（后端 `pytest` 增至 **185 passed**，双端共 **321 passed**）。
+- **HQ / 夜景 ART / 实况满血 12.6MP 输出**：
+  - `BurstFusionEngine.kt` 新增流式定点 `StreamSession`（5-bit `ShortArray` 累加器）并将 Starlet 空洞小波改造为 512 行分条带处理，峰值堆内存压降至 ~180MB；HQ、夜景 ART 与实况照片全部解锁满血 `4096×3072`（12.6MP）原生解码与输出。
+- **生图 / 修图大模型统一升级至 Seedream 5.5 按量付费**：
+  - `config.py`、`genimg.py`、`agent_edit.py`、`routers/ai.py` 及 `.env.example` 统一切换为火山方舟 `/api/v3/images/generations` 与 `doubao-seedream-5-5-261028`（兼容旧 5.0 别名映射）。

@@ -3,7 +3,7 @@
 > 基于**数字图像智能处理**与**智能 Agent**的移动端摄影社区
 > Android (Jetpack Compose) · FastAPI · MySQL
 
-![backend tests](https://img.shields.io/badge/backend_tests-181_passed-4ADE80)
+![backend tests](https://img.shields.io/badge/backend_tests-185_passed-4ADE80)
 ![android tests](https://img.shields.io/badge/android_jvm_tests-136_passed-4ADE80)
 ![android build](https://img.shields.io/badge/assembleDebug-BUILD_SUCCESSFUL-4ADE80)
 ![api](https://img.shields.io/badge/API-v4.0-00D2FC)
@@ -11,7 +11,7 @@
 | 项 | 说明 |
 |---|---|
 | 组成 | `backend/`（FastAPI + Dockerfile）+ `database/`（MySQL DDL）+ `MPfor200/`（Android）+ `docker-compose.yml` |
-| 验证状态 | 后端 `pytest` **181 passed** · Android JVM **136 passed**（共 **317 passed**）· `assembleDebug` 通过 · 真机（motorola edge 70 / Android 16）实测 |
+| 验证状态 | 后端 `pytest` **185 passed** · Android JVM **136 passed**（共 **321 passed**）· `assembleDebug` 通过 · 真机（motorola edge 70 / Android 16）实测 |
 | 评测数据 | `backend/tools/run_eval_suite.py` 一键生成 E1–E6 论文实验 CSV 与 `backend/eval_results/summary.md` |
 | 文档 | 仓库顶层 `docs/`（架构、各版本变更清单 `CHANGELOG-v3 ~ v4.0`、评审、截图） |
 

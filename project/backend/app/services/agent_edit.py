@@ -304,7 +304,7 @@ def run(instruction: str, image_url: str, *, model: str = "auto") -> dict:
         "image": generated,
         "raw": result["raw"],
         "notes": [],
-        "provider": "volcengine-agentplan",
+        "provider": "volcengine-ark",
         "model": result["model"],
         "duration_ms": int((time.time() - started) * 1000),
         "style_check": check,

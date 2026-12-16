@@ -131,8 +131,11 @@ import com.example.mpfor200.server.AiSuperResRequest
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -950,8 +953,8 @@ private fun CameraContent(
             val items = listOf(
                 CameraOptionItem("12 MP", "12 MP", "主摄原生 12.6MP 单张直出，极速响应。"),
                 CameraOptionItem("32 MP", "32 MP", "端侧 Lanczos3 + 降噪 + USM 经典超分，离线可用。"),
-                CameraOptionItem("50 MP", "50 MP", "连拍 6 帧上传服务端鲁棒融合 + ESPCN×2 异步超分。"),
-                CameraOptionItem("200 MP", "200 MP", "连拍 6 帧融合 + 两级高像素异步超分（感知清晰度）。")
+                CameraOptionItem("50 MP", "50 MP", "高速连拍 4 帧（锐度筛选）→ 仿射配准融合 + 并行 ESPCN×2 细节精修。"),
+                CameraOptionItem("200 MP", "200 MP", "高速连拍 4 帧 → ESPCN×2 锐利基图 + 二阶段 200MP 边缘细节重建。")
             )
             items to tiers.indexOf(currentTier).coerceAtLeast(0)
         }
@@ -1019,7 +1022,7 @@ private fun CameraContent(
                 if (tier == 50 || tier == 200) SettingsManager.superResolutionTargetMp = tier
                 statusText = when (tier) {
                     32 -> "32MP · 本地经典超分"
-                    50, 200 -> "${tier}MP · 6 帧异步超分"
+                    50, 200 -> "${tier}MP · 4 帧高速仿射超分"
                     else -> "12MP · 原生直出"
                 }
             }
@@ -1315,9 +1318,11 @@ private fun CameraContent(
                                     captureHires50(
                                         ctx = ctx,
                                         imageCapture = imageCapture,
+                                        lensId = snapLensId,
                                         rotationProvider = { previewView?.display?.rotation ?: android.view.Surface.ROTATION_0 },
                                         onStatus = { statusText = it },
                                         onAeAwbLock = { burstLockAeAwb = it },
+                                        onDisableAnr = { disableHalAnr = it },
                                         targetMp = snapTier,
                                         remainingZoom = snapZoom,
                                         onFramesCaptured = {
@@ -1976,9 +1981,11 @@ private val hires50Scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.imm
 private suspend fun captureHires50(
     ctx: android.content.Context,
     imageCapture: ImageCapture,
+    lensId: String,
     rotationProvider: () -> Int,
     onStatus: (String) -> Unit,
     onAeAwbLock: (Boolean) -> Unit,
+    onDisableAnr: (Boolean) -> Unit,
     targetMp: Int,
     remainingZoom: Float,
     onFramesCaptured: () -> Unit,
@@ -1989,20 +1996,21 @@ private suspend fun captureHires50(
         onStatus(msg)
     }
 
-    val count = 6
+    // 4 帧高速连拍：相比 6 帧大幅缩短手持曝光窗口，显著降低手抖微旋发糊与上传耗时
+    val count = 4
     val files = ArrayList<File>(count)
     try {
         imageCapture.targetRotation = rotationProvider()
 
-        // 先锁 AE/AWB 再拍：保证 6 帧共用同一组曝光与白平衡参数
-        step("锁定曝光与白平衡...")
+        // 先锁 AE/AWB 并关闭 HAL 硬件涂抹降噪，保留原生纹理高频供服务端仿射融合 + ESPCN 重建
+        step("锁定曝光与高频采样...")
         onAeAwbLock(true)
+        onDisableAnr(!DeviceBlacklistStore.isBroken(appCtx, "anr_off", lensId))
         try {
-            // 给相机一点时间让 LOCK 真正生效到下发的帧上，否则第一帧可能还是未锁状态
-            delay(400)
+            delay(160)
 
             for (i in 0 until count) {
-                step("连拍 ${i + 1}/$count")
+                step("高速连拍 ${i + 1}/$count")
                 val f = File(appCtx.cacheDir, "hires_${System.currentTimeMillis()}_$i.jpg")
                 files.add(f)
                 val frameStart = System.currentTimeMillis()
@@ -2012,22 +2020,20 @@ private suspend fun captureHires50(
                     return
                 }
                 Log.i("Hires50", "第 ${i + 1} 帧完成，用时 ${System.currentTimeMillis() - frameStart}ms")
-                // 间隔不需要太长：帧间位移来自手持抖动，几十毫秒也够；
-                // 留一点只是为了不和下一帧的 takePicture 撞车
-                if (i < count - 1) delay(60)
+                if (i < count - 1) delay(20)
             }
         } finally {
-            // 只锁采集阶段。上传可能持续几分钟，期间用户已经可以拍下一张。
             onAeAwbLock(false)
+            onDisableAnr(false)
         }
         onFramesCaptured()
-        Log.i("Hires50", "连拍完成 ${files.size} 帧，开始按锐度优选基准帧并上传")
+        Log.i("Hires50", "连拍完成 ${files.size} 帧，开始端侧锐度筛选与并发上传")
 
-        // 复用 Hassle-Kam 锐度优选策略：把最清晰的一帧排在首位，确保服务端多帧配准锚定在最锐利帧
+        // 锐度优选 + 模糊帧剔除：最清晰帧排首位，明显糊帧 (< 55% 最高锐度) 直接舍弃（保底 ≥ 2 帧）
         val orderedFiles = withContext(Dispatchers.Default) {
-            if (files.size <= 1) files
+            if (files.size <= 2) files
             else {
-                val scores = files.map { f ->
+                val scored = files.map { f ->
                     val thumb = ImageIo.decodeSampled(f.absolutePath, maxEdge = 480)
                     val score = if (thumb != null) {
                         val px = IntArray(thumb.width * thumb.height)
@@ -2037,31 +2043,40 @@ private suspend fun captureHires50(
                         s
                     } else 0f
                     f to score
+                }.sortedByDescending { it.second }
+                val bestScore = scored.firstOrNull()?.second ?: 0f
+                val kept = scored.filterIndexed { idx, (_, s) ->
+                    idx < 2 || bestScore <= 0f || s >= bestScore * 0.55f
+                }.map { it.first }
+                if (kept.size < scored.size) {
+                    Log.i("Hires50", "端侧锐度筛选：保留 ${kept.size}/${scored.size} 帧（已剔除糊帧）")
                 }
-                val bestIdx = scores.indices.maxByOrNull { scores[it].second } ?: 0
-                if (bestIdx == 0) files
-                else buildList(files.size) {
-                    add(files[bestIdx])
-                    files.forEachIndexed { idx, file -> if (idx != bestIdx) add(file) }
-                }
+                kept
             }
         }
 
-        val urls = ArrayList<String>(orderedFiles.size)
-        for ((i, f) in orderedFiles.withIndex()) {
-            step("上传 ${i + 1}/${orderedFiles.size}")
-            val bytes = withContext(Dispatchers.IO) { burstFrameBytes(f, remainingZoom) }
-            val part = MultipartBody.Part.createFormData(
-                "file",
-                f.name,
-                bytes.toRequestBody("image/jpeg".toMediaType())
-            )
-            val res = ApiClient.api.uploadImage(file = part)
-            urls.add(res.url)
+        // 并发上传所有入选帧（保持锐度排序顺序，耗时降低 ~3×）
+        step("并发上传 ${orderedFiles.size} 帧...")
+        val uploadedCount = java.util.concurrent.atomic.AtomicInteger(0)
+        val urls = coroutineScope {
+            orderedFiles.map { f ->
+                async(Dispatchers.IO) {
+                    val bytes = burstFrameBytes(f, remainingZoom)
+                    val part = MultipartBody.Part.createFormData(
+                        "file",
+                        f.name,
+                        bytes.toRequestBody("image/jpeg".toMediaType())
+                    )
+                    val res = ApiClient.api.uploadImage(file = part)
+                    val done = uploadedCount.incrementAndGet()
+                    step("并发上传 $done/${orderedFiles.size}")
+                    res.url
+                }
+            }.awaitAll()
         }
-        Log.i("Hires50", "上传完成，提交异步任务 /api/ai/superres/jobs")
+        Log.i("Hires50", "并发上传完成 ${urls.size} 帧，提交异步任务 /api/ai/superres/jobs")
 
-        step("已提交 ${targetMp}MP 异步超分任务，排队中…")
+        step("已提交 ${targetMp}MP 异步超分任务，处理中…")
         val reqBody = AiSuperResRequest(image_urls = urls, target_mp = targetMp)
         val resp = try {
             val submitted = ApiClient.api.aiSuperResSubmit(body = reqBody)
@@ -2073,7 +2088,7 @@ private suspend fun captureHires50(
                 if (System.currentTimeMillis() > deadline) {
                     throw IllegalStateException("异步超分轮询超时")
                 }
-                kotlinx.coroutines.delay(1200L)
+                kotlinx.coroutines.delay(500L)
                 current = ApiClient.api.aiSuperResJob(jobId = submitted.job_id)
             }
             if (current.status != "done" || current.result == null) {
@@ -2913,14 +2928,37 @@ private suspend fun runHqBurstCapture(
         }
 
         return withContext(Dispatchers.Default) {
-            onProgress(54, "解码并校验画幅…")
+            // 第一遍：480px 缩略图快速评锐度，将最锐利帧排在首位作基准锚点（几乎零内存开销）
+            onProgress(52, "锐度评估优选基准帧…")
+            val validFiles = files.filter { it.exists() && it.length() > 0L }
+            if (validFiles.isEmpty()) throw IllegalStateException("未采集到有效帧")
+            val orderedFiles = if (validFiles.size <= 1) validFiles else {
+                val scored = validFiles.map { f ->
+                    val thumb = ImageIo.decodeSampled(f.absolutePath, maxEdge = 480)
+                    val score = if (thumb != null) {
+                        val px = IntArray(thumb.width * thumb.height)
+                        thumb.getPixels(px, 0, thumb.width, 0, 0, thumb.width, thumb.height)
+                        val s = SceneAnalyzer.estimateSharpness(px, thumb.width, thumb.height)
+                        thumb.recycle()
+                        s
+                    } else 0f
+                    f to score
+                }.sortedByDescending { it.second }
+                scored.map { it.first }
+            }
+
+            // 第二遍：满血原生 4096px（12.6MP）流式逐帧解码进入 StreamSession，单帧喂入后立即回收防 OOM
+            val fullEdge = if (Runtime.getRuntime().maxMemory() >= 384L * 1024L * 1024L) 4096 else 2560
             var baseExif = mutableMapOf<String, String>()
-            var targetW = 0
-            var targetH = 0
-            for ((idx, f) in files.withIndex()) {
-                if (!f.exists() || f.length() <= 0L) continue
+            var session: BurstFusionEngine.StreamSession? = null
+
+            for ((idx, f) in orderedFiles.withIndex()) {
+                onProgress(
+                    56 + (idx * 24 / orderedFiles.size.coerceAtLeast(1)),
+                    if (idx == 0) "满像素解码基准帧…" else "4-DOF 配准融合 ${idx + 1}/${orderedFiles.size}…"
+                )
                 if (idx == 0) baseExif = readShootingExif(f.absolutePath).toMutableMap()
-                val dec = ImageIo.decodeSampled(f.absolutePath, maxEdge = 2560) ?: continue
+                val dec = ImageIo.decodeSampled(f.absolutePath, maxEdge = fullEdge) ?: continue
                 val ori = fixOrientation(dec, f.absolutePath)
                 if (ori !== dec) dec.recycle()
                 val z = cropBitmap(ori, snapZoom)
@@ -2931,34 +2969,26 @@ private suspend fun runHqBurstCapture(
                 }
                 if (asp !== z) z.recycle()
 
-                if (targetW == 0) {
-                    targetW = asp.width
-                    targetH = asp.height
-                    bitmaps.add(asp)
-                } else if (asp.width == targetW && asp.height == targetH) {
-                    bitmaps.add(asp)
+                val activeSession = session ?: BurstFusionEngine.StreamSession(asp.width, asp.height).also {
+                    session = it
+                }
+                val aligned = if (asp.width == activeSession.width && asp.height == activeSession.height) {
+                    asp
                 } else {
-                    val aligned = Bitmap.createScaledBitmap(asp, targetW, targetH, true)
-                    asp.recycle()
-                    bitmaps.add(aligned)
+                    Bitmap.createScaledBitmap(asp, activeSession.width, activeSession.height, true).also {
+                        asp.recycle()
+                    }
                 }
-            }
-            if (bitmaps.isEmpty()) throw IllegalStateException("未采集到有效帧")
+                val px = IntArray(activeSession.width * activeSession.height)
+                aligned.getPixels(px, 0, activeSession.width, 0, 0, activeSession.width, activeSession.height)
+                aligned.recycle()
 
-            val (fused, report) = BurstFusionEngine.fuseBitmaps(
-                bitmaps = bitmaps,
-                applyStarlet = true
-            ) { pct ->
-                val mapped = 58 + (pct * 34 / 100)
-                val label = when {
-                    pct < 35 -> "锐度选帧与 4-DOF 配准…"
-                    pct < 75 -> "抗鬼影多帧融合…"
-                    else -> "Starlet 空洞小波精修…"
-                }
-                onProgress(mapped, label)
+                if (idx == 0) activeSession.setReference(px) else activeSession.addFrame(px)
             }
-            bitmaps.forEach { if (!it.isRecycled) it.recycle() }
-            bitmaps.clear()
+
+            val finalSession = session ?: throw IllegalStateException("未采集到有效帧")
+            onProgress(84, "Starlet 分条带空洞小波精修…")
+            val (fused, report) = finalSession.finishBitmap(applyStarlet = true)
 
             onProgress(94, "写入 EXIF 并保存…")
             if (baseExif["iso"].isNullOrBlank() && iso != "AUTO") baseExif["iso"] = iso
@@ -2971,8 +3001,9 @@ private suspend fun runHqBurstCapture(
             if (styled !== fused) fused.recycle()
 
             val uri = saveBitmap(ctx, styled, baseExif)
+            val mpText = String.format(java.util.Locale.US, "%.1fMP", (styled.width.toLong() * styled.height) / 1_000_000.0)
             val msg = if (uri != null) {
-                "HQ 多帧已保存 · 融合 ${report.usedFrames}/${report.totalFrames} 帧"
+                "HQ $mpText 已保存 · 融合 ${report.usedFrames}/${report.totalFrames} 帧"
             } else {
                 "HQ 保存失败"
             }
@@ -3030,7 +3061,8 @@ private suspend fun runNightArtCapture(
                         plan = NightPlan.plan(ev100, steady)
                         targetCount = plan.targetFrames.coerceIn(5, 8)
                     }
-                    val dec = ImageIo.decodeSampled(f.absolutePath, maxEdge = 2200)
+                    val nightEdge = if (Runtime.getRuntime().maxMemory() >= 384L * 1024L * 1024L) 4096 else 2560
+                    val dec = ImageIo.decodeSampled(f.absolutePath, maxEdge = nightEdge)
                     if (dec != null) {
                         val ori = fixOrientation(dec, f.absolutePath)
                         if (ori !== dec) dec.recycle()
@@ -3124,7 +3156,7 @@ private suspend fun runLivePhotoCapture(
 
         return withContext(Dispatchers.IO) {
             onProgress(60, "静态成片显影与写 EXIF…")
-            val decoded = ImageIo.decodeSampled(stillFile.absolutePath, maxEdge = 3200)
+            val decoded = ImageIo.decodeSampled(stillFile.absolutePath, maxEdge = 4096)
                 ?: throw IllegalStateException("静态图解码失败")
             val oriented = fixOrientation(decoded, stillFile.absolutePath)
             if (oriented !== decoded) decoded.recycle()

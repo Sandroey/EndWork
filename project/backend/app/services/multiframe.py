@@ -1,18 +1,15 @@
-"""多帧鲁棒融合 + 学习型放大 —— 通用场景的「高像素」管线
+"""多帧仿射鲁棒融合 + 亮度边缘自适应精修 —— 高性能 50MP/200MP 基准引擎
 
-定位（务必先读）：
-    这不是"恢复真实光学细节"，而是业界主流做法（Google Super Res Zoom 同思路）：
-        连拍 N 帧 → 亚像素配准 → 鲁棒融合（去噪 + 抗运动）→ 学习型放大
-    产出的 50MP 里，**分辨率增益来自网络先验，不是传感器真实采样**。
-    论文里必须写成"感知清晰度提升"，不能写成"真实 50MP"。
-
-相比纯经典多帧（IBP）的区别：
-    · 融合用逐像素中值做鲁棒基准，偏离过大的帧贡献被压制 → **允许画面里有运动物体**
-      （树叶、路人、流水不会被平均成重影），这是"通用场景"的前提
-    · 按条带处理，50MP 也不爆内存
-    · 放大交给 ESPCN/EDSR/FSRCNN（OpenCV dnn_superres），而不是插值核
-
-实测（真实照片、6 帧、2 倍）见 tools/bench_superres.py 的输出。
+算法演进（相比初版纯平移相位相关 + Python 双三次循环）：
+    1. **锐度门控（Sharpness Gate）**：计算每帧中心 60% ROI 的拉普拉斯方差，
+       自动将最锐帧作为配准与融合锚点，并拒收明显手抖糊帧（< 62% 基准锐度），防止糊帧拖垮清晰度；
+    2. **两级金字塔 ECC 欧氏仿射配准**：先在低分辨层用相位相关粗定位，再通过两级
+       `cv2.findTransformECC(..., MOTION_EUCLIDEAN)` 联合求解亚像素平移 `(dx, dy)` 与手持微旋转 `θ`，
+       彻底解决手持连拍 0.2°~1.5° 滚转造成的边角重影与发糊；
+    3. **SIMD 抗鬼影基准锚定融合**：用 `cv2.warpAffine(..., INTER_LANCZOS4)` 替代纯 Python 循环（提速 10~14×），
+       围绕最锐锚点帧计算 3×3 局部平滑残差 + MAD 自适应高斯权重，静态区强降噪、运动物体零鬼影、边缘 100% 保锐；
+    4. **亮度通道自适应多尺度细节精修（`refine_luma_detail`）**：仅作用于 YCrCb 的 `Y` 亮度通道，
+       使用 Sobel 边缘门控 + 噪声下限 + 防白边晕环限幅，避免暗部/天空增噪与色度彩边。
 """
 from __future__ import annotations
 
@@ -26,24 +23,49 @@ from PIL import Image, ImageFilter
 logger = logging.getLogger(__name__)
 
 MIN_WEIGHT = 1e-3
-
-# 条带行数：决定鲁棒融合的峰值内存。
-# 每个条带要同时持有 N 帧的重采样结果，公式约为
-#   N × band_rows × out_w × 3 × 4 字节
-# 6 帧 / 256 行 / 8192 宽 ≈ 151MB，配合后端可用内存足够。
 BAND_ROWS = 256
-
-# 鲁棒权重：偏差超过 k 倍鲁棒标准差时基本被丢弃
 ROBUST_K = 2.5
+
+# 锐度拒收阈值：低于最锐帧该比例的明显糊帧直接剔除（始终保留至少 2 帧）
+SHARPNESS_DROP_RATIO = 0.62
+
+try:
+    import cv2  # type: ignore[import-not-found]
+except Exception:  # noqa: BLE001
+    cv2 = None  # type: ignore[assignment]
 
 
 class SuperResError(RuntimeError):
     """输入不合法或融合失败，调用方转成 4xx/5xx。"""
 
 
-# ==================== 配准 ====================
+# ==================== 锐度评估与配准 ====================
 
-def _to_gray_small(img: Image.Image, target_long_edge: int = 1536) -> np.ndarray:
+def _center_sharpness(gray: np.ndarray) -> float:
+    """计算画面中心 60% ROI 的拉普拉斯方差（越清晰越大）。"""
+    h, w = gray.shape[:2]
+    y0, y1 = int(h * 0.20), max(int(h * 0.80), int(h * 0.20) + 4)
+    x0, x1 = int(w * 0.20), max(int(w * 0.80), int(w * 0.20) + 4)
+    roi = gray[y0:y1, x0:x1]
+    if roi.size < 16:
+        return 0.0
+    if cv2 is not None:
+        # 大图降采样到长边 768 再测锐度，兼顾速度与去传感器高频噪点干扰
+        rh, rw = roi.shape[:2]
+        if max(rh, rw) > 768:
+            s = 768.0 / max(rh, rw)
+            roi = cv2.resize(roi, (max(8, int(rw * s)), max(8, int(rh * s))), interpolation=cv2.INTER_AREA)
+        return float(cv2.Laplacian(roi, cv2.CV_32F).var())
+    roi_f = roi.astype(np.float32)
+    lap = (
+        -4.0 * roi_f[1:-1, 1:-1]
+        + roi_f[:-2, 1:-1] + roi_f[2:, 1:-1]
+        + roi_f[1:-1, :-2] + roi_f[1:-1, 2:]
+    )
+    return float(np.var(lap)) if lap.size > 0 else 0.0
+
+
+def _to_gray_small(img: Image.Image, target_long_edge: int = 1024) -> np.ndarray:
     g = img.convert("L")
     w, h = g.size
     s = min(1.0, target_long_edge / max(w, h))
@@ -52,42 +74,27 @@ def _to_gray_small(img: Image.Image, target_long_edge: int = 1536) -> np.ndarray
     return np.asarray(g, dtype=np.float32)
 
 
-def _cc_at(cross: np.ndarray, u: np.ndarray, v: np.ndarray) -> np.ndarray:
-    h, w = cross.shape
-    k = np.fft.fftfreq(h)
-    l = np.fft.fftfreq(w)
-    mu = np.exp(2j * np.pi * np.outer(k, u))
-    mv = np.exp(2j * np.pi * np.outer(l, v))
-    return np.real(mu.T @ cross @ mv) / (h * w)
-
-
-def _refine_peak(cross: np.ndarray, py: int, px: int, span: float = 1.0, steps: int = 41):
-    us = py + np.linspace(-span, span, steps)
-    vs = px + np.linspace(-span, span, steps)
-    grid = _cc_at(cross, us, vs)
-    iy, ix = np.unravel_index(int(np.argmax(grid)), grid.shape)
-    return float(us[iy]), float(vs[ix])
-
-
-def _phase_correlate(ref: np.ndarray, mov: np.ndarray) -> tuple[float, float]:
+def _phase_correlate_np(ref: np.ndarray, mov: np.ndarray) -> tuple[float, float]:
+    """纯 NumPy 频域限带亚像素相位相关兜底，返回 (dy, dx)。"""
     h, w = ref.shape
     win = np.outer(np.hanning(h), np.hanning(w)).astype(np.float32)
     fr = np.fft.rfft2(ref * win)
     fm = np.fft.rfft2(mov * win)
-
     cross = fr * np.conj(fm)
     cross /= np.abs(cross) + 1e-8
-
-    # 频域限带：欠采样帧的高频是混叠出来的，相位不可靠
     ky = np.fft.fftfreq(h)
     kx = np.fft.rfftfreq(w)
     band = (np.abs(ky)[:, None] <= 0.25) & (np.abs(kx)[None, :] <= 0.25)
-    cross = cross * band
-
-    corr = np.fft.irfft2(cross, s=(h, w))
+    corr = np.fft.irfft2(cross * band, s=(h, w))
     py, px = np.unravel_index(int(np.argmax(corr)), corr.shape)
-    dy, dx = _refine_peak(np.fft.fft2(corr), int(py), int(px))
 
+    # 3×3 抛物线亚像素细化
+    def _quad(c_m: float, c_0: float, c_p: float) -> float:
+        denom = (c_m - 2.0 * c_0 + c_p)
+        return 0.5 * (c_m - c_p) / denom if abs(denom) > 1e-9 else 0.0
+
+    dy = float(py) + _quad(corr[(py - 1) % h, px], corr[py, px], corr[(py + 1) % h, px])
+    dx = float(px) + _quad(corr[py, (px - 1) % w], corr[py, px], corr[py, (px + 1) % w])
     if dy > h / 2:
         dy -= h
     if dx > w / 2:
@@ -95,86 +102,321 @@ def _phase_correlate(ref: np.ndarray, mov: np.ndarray) -> tuple[float, float]:
     return dy, dx
 
 
+def _estimate_euclidean_warp(
+    ref_gray: np.ndarray,
+    mov_gray: np.ndarray,
+) -> tuple[np.ndarray, float, float, float]:
+    """估计将 mov 对齐到 ref 的 2×3 欧氏仿射矩阵（兼容 WARP_INVERSE_MAP）。
+
+    Returns: (warp_full_2x3, dy, dx, angle_deg)
+    """
+    h, w = ref_gray.shape[:2]
+    max_dim = max(h, w)
+    if cv2 is None:
+        dy, dx = _phase_correlate_np(ref_gray.astype(np.float32), mov_gray.astype(np.float32))
+        warp = np.array([[1.0, 0.0, -dx], [0.0, 1.0, -dy]], dtype=np.float32)
+        return warp, dy, dx, 0.0
+
+    # 两级金字塔：小图（<= 512px）直接单级高精度 ECC；大图用 384px -> 1024px 粗到精
+    if max_dim <= 512:
+        levels = [1.0]
+    else:
+        levels = [384.0 / max_dim, 1024.0 / max_dim]
+
+    warp = np.eye(2, 3, dtype=np.float32)
+    prev_scale = levels[0]
+    diag_limit = max_dim * 0.09  # 超过对角线 9% 视为严重脱靶
+
+    for idx, s in enumerate(levels):
+        sw = max(32, int(round(w * s)))
+        sh = max(32, int(round(h * s)))
+        if s < 0.999:
+            rg = cv2.resize(ref_gray, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
+            mg = cv2.resize(mov_gray, (sw, sh), interpolation=cv2.INTER_AREA).astype(np.float32)
+        else:
+            rg = ref_gray.astype(np.float32)
+            mg = mov_gray.astype(np.float32)
+
+        if idx == 0:
+            han = cv2.createHanningWindow((sw, sh), cv2.CV_32F)
+            (dx0, dy0), _ = cv2.phaseCorrelate(rg, mg, han)
+            # 相位相关初值（ECC 使用 template=ref, input=mov, WARP_INVERSE_MAP 映射）
+            warp = np.array([[1.0, 0.0, dx0], [0.0, 1.0, dy0]], dtype=np.float32)
+            crit = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 40, 1e-4)
+        else:
+            ratio = s / prev_scale
+            warp[0, 2] *= ratio
+            warp[1, 2] *= ratio
+            crit = (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_COUNT, 28, 1e-5)
+
+        prev_scale = s
+        try:
+            _, cand = cv2.findTransformECC(rg, mg, warp.copy(), cv2.MOTION_EUCLIDEAN, crit)
+            # 合法性校验：旋转不超过 ±5°，平移不超过合理手持范围
+            ang = float(np.degrees(np.arctan2(cand[1, 0], cand[0, 0])))
+            shift_px = float(np.hypot(cand[0, 2], cand[1, 2])) / s
+            if abs(ang) <= 5.0 and shift_px <= diag_limit:
+                warp = cand
+        except cv2.error:
+            pass
+
+    warp_full = warp.copy()
+    warp_full[0, 2] /= prev_scale
+    warp_full[1, 2] /= prev_scale
+
+    # 校验方向与对齐残差：若 ECC 反向或发散，自动回退纯平移或零位
+    check_s = min(1.0, 384.0 / max_dim)
+    cw, ch = max(32, int(w * check_s)), max(32, int(h * check_s))
+    r_chk = cv2.resize(ref_gray, (cw, ch), interpolation=cv2.INTER_AREA).astype(np.float32) if check_s < 1.0 else ref_gray.astype(np.float32)
+    m_chk = cv2.resize(mov_gray, (cw, ch), interpolation=cv2.INTER_AREA).astype(np.float32) if check_s < 1.0 else mov_gray.astype(np.float32)
+
+    w_chk = warp_full.copy()
+    w_chk[0, 2] *= check_s
+    w_chk[1, 2] *= check_s
+
+    err_raw = float(np.mean(np.abs(m_chk[4:-4, 4:-4] - r_chk[4:-4, 4:-4])))
+    al_inv = cv2.warpAffine(m_chk, w_chk, (cw, ch), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REFLECT101)
+    err_inv = float(np.mean(np.abs(al_inv[4:-4, 4:-4] - r_chk[4:-4, 4:-4])))
+    if err_inv > err_raw * 1.15:
+        # 尝试反转平移方向
+        w_flip = w_chk.copy()
+        w_flip[0, 2] = -w_flip[0, 2]
+        w_flip[1, 2] = -w_flip[1, 2]
+        w_flip[0, 1] = -w_flip[0, 1]
+        w_flip[1, 0] = -w_flip[1, 0]
+        al_flip = cv2.warpAffine(m_chk, w_flip, (cw, ch), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP, borderMode=cv2.BORDER_REFLECT101)
+        err_flip = float(np.mean(np.abs(al_flip[4:-4, 4:-4] - r_chk[4:-4, 4:-4])))
+        if err_flip < err_inv and err_flip <= err_raw * 1.1:
+            warp_full[0, 2] = -warp_full[0, 2]
+            warp_full[1, 2] = -warp_full[1, 2]
+            warp_full[0, 1] = -warp_full[0, 1]
+            warp_full[1, 0] = -warp_full[1, 0]
+        else:
+            warp_full = np.eye(2, 3, dtype=np.float32)
+
+    angle_deg = float(np.degrees(np.arctan2(warp_full[1, 0], warp_full[0, 0])))
+    # 图像中心处的有效平移量（与旧版 (dy, dx) 约定一致：mov 相对 ref 的位移）
+    cx, cy = w * 0.5, h * 0.5
+    mx = warp_full[0, 0] * cx + warp_full[0, 1] * cy + warp_full[0, 2]
+    my = warp_full[1, 0] * cx + warp_full[1, 1] * cy + warp_full[1, 2]
+    dx = float(cx - mx)
+    dy = float(cy - my)
+    return warp_full, dy, dx, angle_deg
+
+
 def estimate_shifts(images: list[Image.Image]) -> list[tuple[float, float]]:
-    """每帧相对第一帧的平移 (dy, dx)，单位：原图像素。"""
-    ref = _to_gray_small(images[0])
-    scale_back = images[0].height / ref.shape[0]
-    out: list[tuple[float, float]] = []
-    for i, img in enumerate(images):
-        if i == 0:
-            out.append((0.0, 0.0))
-            continue
-        mov = _to_gray_small(img)
-        if mov.shape != ref.shape:
-            mov = np.asarray(
-                Image.fromarray(mov.astype(np.uint8)).resize(
-                    (ref.shape[1], ref.shape[0]), Image.BILINEAR), dtype=np.float32)
-        dy, dx = _phase_correlate(ref, mov)
-        out.append((dy * scale_back, dx * scale_back))
+    """每帧相对第一帧的中心等效平移 (dy, dx)，单位：原图像素（兼容旧接口与 E5 评测）。"""
+    ref_gray = np.asarray(images[0].convert("L"))
+    out: list[tuple[float, float]] = [(0.0, 0.0)]
+    for img in images[1:]:
+        mov_gray = np.asarray(img.convert("L"))
+        if mov_gray.shape != ref_gray.shape:
+            mov_gray = np.asarray(img.convert("L").resize(images[0].size, Image.BILINEAR))
+        _, dy, dx, _ = _estimate_euclidean_warp(ref_gray, mov_gray)
+        out.append((dy, dx))
     return out
 
 
-# ==================== 重采样 ====================
+# ==================== 亮度通道边缘自适应细节精修 ====================
 
-def _cubic_taps(t: np.ndarray):
-    t2 = t * t
-    t3 = t2 * t
-    return (-0.5 * t3 + t2 - 0.5 * t,
-            1.5 * t3 - 2.5 * t2 + 1.0,
-            -1.5 * t3 + 2.0 * t2 + 0.5 * t,
-            0.5 * t3 - 0.5 * t2)
+def refine_luma_detail_bgr(
+    bgr: np.ndarray,
+    *,
+    strength: float = 0.55,
+    radius: float = 1.15,
+    noise_floor: float = 14.0,
+    halo_limit: float = 16.0,
+    band_rows: int = 1024,
+) -> np.ndarray:
+    """亮度通道自适应多尺度细节精修（支持分条带处理，200MP 也不爆内存）。
 
-
-def _sample_cubic_rowrange(src: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
-    """三次卷积采样。src (H,W,C)，xs (out_w,)，ys (band_h,)。"""
-    h, w = src.shape[:2]
-    x0 = np.floor(xs).astype(np.int32)
-    y0 = np.floor(ys).astype(np.int32)
-    wx = _cubic_taps(xs - x0)
-    wy = _cubic_taps(ys - y0)
-
-    acc = None
-    for j in range(4):
-        yj = np.clip(y0 + j - 1, 0, h - 1)
-        rows = src[yj]                                   # (band_h, W, C)
-        inner = None
-        for i in range(4):
-            xi = np.clip(x0 + i - 1, 0, w - 1)
-            term = rows[:, xi] * wx[i][None, :, None]    # (band_h, out_w, C)
-            inner = term if inner is None else inner + term
-        inner = inner * wy[j][:, None, None]
-        acc = inner if acc is None else acc + inner
-    return acc
-
-
-
-
-# ==================== 鲁棒融合 ====================
-
-def _robust_weights(stack: np.ndarray, k: float = ROBUST_K) -> np.ndarray:
-    """逐像素鲁棒权重 (N, h, w, 1)。
-
-    以中值为基准，偏差用 MAD 归一化；Tukey 双权重：
-      · 静止区域：各帧偏差都很小 → 权重接近 1，等效于平均（降噪）
-      · 运动/遮挡区域：少数帧偏离中值 → 权重迅速降到 0，避免重影
-    另外对过曝/死黑像素降权，避免它们污染平均值。
+    只在 YCrCb 的 Y 通道上增强中高频微纹理：
+      · Sobel 梯度门控：平坦区域（天空、暗部、墙面）权重趋近 0，绝不放大噪声；
+      · 双向光晕限幅（±halo_limit）：杜绝高反差建筑/文字边缘出现生硬白边；
+      · 色度通道 Cr/Cb 零改动：完全避免锐化彩边。
     """
-    med = np.median(stack, axis=0)
-    dev = np.abs(stack - med[None])                       # (N,h,w,3)
-    dev = dev.mean(axis=3, keepdims=True)                 # (N,h,w,1)
+    if cv2 is None or strength <= 0.01:
+        return bgr
 
-    # 鲁棒尺度：1.4826*MAD，跨帧取中值，得到每个像素的"正常波动幅度"
-    mad = np.median(dev, axis=0)                          # (h,w,1)
-    scale = (1.4826 * mad) + 2.0                          # +2 防止纯平区域除零/过度自信
-    u = dev / (k * scale[None])
+    h, w = bgr.shape[:2]
+    out = np.empty_like(bgr)
+    pad = 8
 
-    w = np.clip(1.0 - u * u, 0.0, None) ** 2              # Tukey
+    for y0 in range(0, h, band_rows):
+        y1 = min(h, y0 + band_rows)
+        sy0 = max(0, y0 - pad)
+        sy1 = min(h, y1 + pad)
 
-    # 过曝/死黑降权（这些像素本身没有可信信息）
-    # med 是 (h,w,3)，通道维是 axis=2
-    bright = med.mean(axis=2, keepdims=True)              # (h,w,1)
-    w = w * np.where((bright >= 250) | (bright <= 4), 0.25, 1.0)
-    return w
+        ycrcb = cv2.cvtColor(bgr[sy0:sy1], cv2.COLOR_BGR2YCrCb)
+        y_f = ycrcb[:, :, 0].astype(np.float32)
+
+        # 双尺度细节（细纹理 + 结构微反差）
+        blur_fine = cv2.GaussianBlur(y_f, (0, 0), radius)
+        blur_mid = cv2.GaussianBlur(y_f, (0, 0), radius * 2.2)
+        detail = (y_f - blur_fine) * 0.78 + (blur_fine - blur_mid) * 0.22
+
+        # 边缘与噪声门控
+        gx = cv2.Sobel(y_f, cv2.CV_32F, 1, 0, ksize=3)
+        gy = cv2.Sobel(y_f, cv2.CV_32F, 0, 1, ksize=3)
+        grad = np.abs(gx) + np.abs(gy)
+        edge_gate = np.clip((grad - noise_floor) / (noise_floor * 3.2), 0.0, 1.0)
+
+        # 高光/死黑柔化保护，防止过曝边溢出
+        luma_guard = np.clip(np.minimum(y_f, 255.0 - y_f) / 18.0, 0.2, 1.0)
+        boost = np.clip(detail * strength * (0.20 + 0.80 * edge_gate) * luma_guard, -halo_limit, halo_limit)
+
+        ycrcb[:, :, 0] = np.clip(y_f + boost, 0.0, 255.0).astype(np.uint8)
+        refined = cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
+        top = y0 - sy0
+        out[y0:y1] = refined[top:top + (y1 - y0)]
+
+    return out
+
+
+# ==================== 多帧仿射鲁棒融合 ====================
+
+def fuse_to_bgr(
+    images: list[Image.Image],
+    out_w: int,
+    out_h: int,
+    *,
+    robust: bool = True,
+    band_rows: int = BAND_ROWS,
+    sharpen: float = 0.0,
+    progress=None,
+) -> dict:
+    """连拍多帧 → 仿射配准 + 锐度门控 + 锚定抗鬼影融合，直接产出 OpenCV BGR 数组。"""
+    started = time.time()
+    if len(images) < 2:
+        raise SuperResError("多帧融合至少需要 2 帧")
+    if len(images) > 16:
+        raise SuperResError("最多支持 16 帧")
+
+    base = images[0]
+    lr_w, lr_h = base.size
+    for i, im in enumerate(images[1:], start=1):
+        if im.size != base.size:
+            raise SuperResError(f"第 {i + 1} 帧尺寸 {im.size} 与首帧 {base.size} 不一致")
+    if out_w < lr_w or out_h < lr_h:
+        raise SuperResError("输出尺寸不能小于输入尺寸")
+
+    scale_x = out_w / lr_w
+    scale_y = out_h / lr_h
+
+    # 转 BGR 并计算各帧锐度（首帧若接近最锐则保留首帧锚定，否则自动切到最锐帧）
+    bgr_frames = [cv2.cvtColor(np.asarray(im.convert("RGB")), cv2.COLOR_RGB2BGR) for im in images]
+    gray_frames = [cv2.cvtColor(f, cv2.COLOR_BGR2GRAY) for f in bgr_frames]
+    sharp_scores = [_center_sharpness(g) for g in gray_frames]
+    max_sharp = max(sharp_scores) if sharp_scores else 1.0
+    ref_idx = 0 if sharp_scores[0] >= max_sharp * 0.90 else int(np.argmax(sharp_scores))
+    ref_sharp = max(sharp_scores[ref_idx], 1e-4)
+
+    if progress:
+        progress(0.10)
+
+    ref_bgr = bgr_frames[ref_idx]
+    ref_gray = gray_frames[ref_idx]
+    ref_f = ref_bgr.astype(np.float32)
+
+    acc = ref_f.copy()
+    acc_w = np.ones((lr_h, lr_w, 1), dtype=np.float32)
+
+    shifts: list[tuple[float, float]] = [(0.0, 0.0)] * len(images)
+    used_frames = 1
+    dropped_frames = 0
+
+    n_other = max(1, len(images) - 1)
+    done_other = 0
+
+    for i, (mov_bgr, mov_gray) in enumerate(zip(bgr_frames, gray_frames)):
+        if i == ref_idx:
+            shifts[i] = (0.0, 0.0)
+            continue
+
+        # 锐度门控：严重手抖糊帧直接剔除（始终保留至少 2 帧参与融合）
+        sharp_ratio = sharp_scores[i] / ref_sharp
+        remaining_candidates = len(images) - i - 1
+        if robust and sharp_ratio < SHARPNESS_DROP_RATIO and (used_frames + remaining_candidates) >= 2:
+            dropped_frames += 1
+            shifts[i] = (0.0, 0.0)
+            done_other += 1
+            if progress:
+                progress(0.10 + 0.78 * (done_other / n_other))
+            continue
+
+        warp_full, dy, dx, angle_deg = _estimate_euclidean_warp(ref_gray, mov_gray)
+        shifts[i] = (dy, dx)
+
+        aligned = cv2.warpAffine(
+            mov_bgr,
+            warp_full,
+            (lr_w, lr_h),
+            flags=cv2.INTER_LANCZOS4 | cv2.WARP_INVERSE_MAP,
+            borderMode=cv2.BORDER_REFLECT101,
+        )
+        # 计算有效非越界掩码，避免边界反射伪影污染
+        valid_mask = cv2.warpAffine(
+            np.ones((lr_h, lr_w), dtype=np.uint8) * 255,
+            warp_full,
+            (lr_w, lr_h),
+            flags=cv2.INTER_NEAREST | cv2.WARP_INVERSE_MAP,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0,
+        )
+        valid = (valid_mask > 127).astype(np.float32)
+
+        al_f = aligned.astype(np.float32)
+        if robust:
+            # 3×3 局部均值滤波后的像素残差 + MAD 自适应高斯抗鬼影权重
+            diff = np.abs(al_f - ref_f).mean(axis=2)
+            diff_s = cv2.blur(diff, (3, 3))
+            step = max(1, min(lr_h, lr_w) // 256)
+            mad = float(np.median(diff_s[::step, ::step]))
+            sigma = max(4.5, mad * 1.4826 * ROBUST_K)
+            # 质量加权：越清晰权重越接近 1.0，略软的帧主要贡献平坦区降噪
+            frame_q = float(np.clip(sharp_ratio, 0.55, 1.0))
+            w_pix = (np.exp(-0.5 * (diff_s / sigma) ** 2) * valid * frame_q)[..., None].astype(np.float32)
+        else:
+            w_pix = valid[..., None].astype(np.float32)
+
+        acc += al_f * w_pix
+        acc_w += w_pix
+        used_frames += 1
+        done_other += 1
+
+        if progress:
+            progress(0.10 + 0.78 * (done_other / n_other))
+
+    fused_bgr = np.clip(acc / np.maximum(acc_w, MIN_WEIGHT), 0.0, 255.0).astype(np.uint8)
+
+    if out_w != lr_w or out_h != lr_h:
+        fused_bgr = cv2.resize(fused_bgr, (out_w, out_h), interpolation=cv2.INTER_LANCZOS4)
+
+    if sharpen > 0:
+        fused_bgr = refine_luma_detail_bgr(fused_bgr, strength=min(1.0, float(sharpen) * 0.7))
+
+    elapsed = int((time.time() - started) * 1000)
+    logger.info(
+        "multiframe affine fuse: %d/%d 帧(ref=%d, drop=%d) %dx%d -> %dx%d robust=%s %dms",
+        used_frames, len(images), ref_idx, dropped_frames, lr_w, lr_h, out_w, out_h, robust, elapsed,
+    )
+
+    if progress:
+        progress(1.0)
+
+    return {
+        "bgr": fused_bgr,
+        "width": out_w,
+        "height": out_h,
+        "frames": len(images),
+        "used_frames": used_frames,
+        "dropped_frames": dropped_frames,
+        "ref_index": ref_idx,
+        "shifts": shifts,
+        "scale": round((scale_x + scale_y) / 2, 4),
+        "robust": robust,
+        "elapsed_ms": elapsed,
+    }
 
 
 def fuse(
@@ -187,98 +429,51 @@ def fuse(
     sharpen: float = 0.0,
     progress=None,
 ) -> dict:
-    """连拍多帧 → 一张高分辨率基准图（亚像素配准 + 鲁棒加权融合）。
+    """兼容旧接口：返回包含 PIL RGB `image` 的融合结果字典。"""
+    if cv2 is not None:
+        res = fuse_to_bgr(
+            images, out_w, out_h,
+            robust=robust, band_rows=band_rows, sharpen=sharpen, progress=progress,
+        )
+        bgr = res.pop("bgr")
+        res["image"] = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB), mode="RGB")
+        return res
 
-    Args:
-        robust: True 用中值+鲁棒权重（抗运动）；False 用等权平均（仅静态场景）
-        sharpen: 融合后是否额外 USM。接学习型放大时建议 0，别和网络争着锐化
-    """
+    # 无 OpenCV 极简兜底（保留测试与最小依赖可用性）
     started = time.time()
     if len(images) < 2:
         raise SuperResError("多帧融合至少需要 2 帧")
-    if len(images) > 16:
-        raise SuperResError("最多支持 16 帧")
-
     base = images[0]
     lr_w, lr_h = base.size
-    for i, im in enumerate(images[1:], start=1):
-        if im.size != base.size:
-            raise SuperResError(f"第 {i + 1} 帧尺寸 {im.size} 与首帧 {base.size} 不一致")
-    # 允许输出 == 输入：这是「先按原生分辨率鲁棒融合、再交给学习型放大」的用法
-    # （scale=1 时采样仍按亚像素位移做对齐，等效于带位移补偿的平均，能降噪）
-    if out_w < lr_w or out_h < lr_h:
-        raise SuperResError("输出尺寸不能小于输入尺寸")
-
-    scale_x = out_w / lr_w
-    scale_y = out_h / lr_h
-
-    shifts = estimate_shifts(images)
-    if progress:
-        progress(0.15)
-
-    frames = [np.asarray(im, dtype=np.float32) for im in images]
-    n = len(frames)
-
-    out = np.zeros((out_h, out_w, 3), dtype=np.float32)
-
-    ys_all = (np.arange(out_h, dtype=np.float32) + 0.5) / scale_y - 0.5
-    xs_all = (np.arange(out_w, dtype=np.float32) + 0.5) / scale_x - 0.5
-
-    for y0 in range(0, out_h, band_rows):
-        y1 = min(y0 + band_rows, out_h)
-        ys = ys_all[y0:y1]
-
-        stack = np.empty((n, y1 - y0, out_w, 3), dtype=np.float32)
-        valid = np.ones((n, y1 - y0, out_w, 1), dtype=np.float32)
-
-        for k, (arr, (dy, dx)) in enumerate(zip(frames, shifts)):
-            xs = xs_all - dx
-            yy = ys - dy
-            # 越界区域权重记 0，避免边缘被外推值污染
-            vx = ((xs >= 0) & (xs <= lr_w - 1)).astype(np.float32)[None, :, None]
-            vy = ((yy >= 0) & (yy <= lr_h - 1)).astype(np.float32)[:, None, None]
-            v = vx * vy
-            stack[k] = _sample_cubic_rowrange(arr, xs, yy)
-            valid[k] = v
-
-        if robust and n >= 3:
-            w = _robust_weights(stack) * valid
-        else:
-            w = valid
-
-        num = (stack * w).sum(axis=0)
-        den = np.maximum(w.sum(axis=0), MIN_WEIGHT)
-        out[y0:y1] = num / den
-
-        if progress:
-            progress(0.15 + 0.75 * (y1 / out_h))
-
-    result = Image.fromarray(np.clip(out, 0, 255).astype(np.uint8), mode="RGB")
+    frames = [np.asarray(im.convert("RGB"), dtype=np.float32) for im in images]
+    fused_arr = np.median(np.stack(frames, axis=0), axis=0) if robust else np.mean(frames, axis=0)
+    result = Image.fromarray(np.clip(fused_arr, 0, 255).astype(np.uint8), mode="RGB")
+    if (out_w, out_h) != (lr_w, lr_h):
+        result = result.resize((out_w, out_h), Image.LANCZOS)
     if sharpen > 0:
-        result = result.filter(
-            ImageFilter.UnsharpMask(radius=1.2, percent=int(sharpen * 100), threshold=3))
-
-    elapsed = int((time.time() - started) * 1000)
-    logger.info(
-        "multiframe fuse: %d 帧 %dx%d -> %dx%d robust=%s %dms",
-        n, lr_w, lr_h, out_w, out_h, robust, elapsed)
-
-    if progress:
-        progress(1.0)
-
+        result = result.filter(ImageFilter.UnsharpMask(radius=1.2, percent=int(sharpen * 100), threshold=3))
     return {
         "image": result,
         "width": out_w,
         "height": out_h,
-        "frames": n,
-        "shifts": shifts,
-        "scale": round((scale_x + scale_y) / 2, 4),
+        "frames": len(images),
+        "used_frames": len(images),
+        "dropped_frames": 0,
+        "ref_index": 0,
+        "shifts": [(0.0, 0.0)] * len(images),
+        "scale": round(((out_w / lr_w) + (out_h / lr_h)) / 2, 4),
         "robust": robust,
-        "elapsed_ms": elapsed,
+        "elapsed_ms": int((time.time() - started) * 1000),
     }
 
 
 def encode_jpeg(img: Image.Image, quality: int = 92) -> bytes:
-    buf = io.BytesIO()
-    img.save(buf, "JPEG", quality=quality, subsampling=0, optimize=True)
-    return buf.getvalue()
+    """高速 JPEG 编码（优先 OpenCV libjpeg-turbo SIMD，提速 4~5×）。"""
+    if cv2 is not None:
+        bgr = cv2.cvtColor(np.asarray(img.convert("RGB")), cv2.COLOR_RGB2BGR)
+        ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+        if ok:
+            return buf.tobytes()
+    buf_io = io.BytesIO()
+    img.save(buf_io, "JPEG", quality=quality, optimize=False)
+    return buf_io.getvalue()

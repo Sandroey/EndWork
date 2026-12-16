@@ -145,6 +145,48 @@ def store_image(img: Image.Image, long_edge: int | None = None) -> StoredImage:
     )
 
 
+def store_bgr_fast(bgr, quality: int = 92) -> StoredImage:
+    """高像素超分成片直写盘（单次 libjpeg-turbo SIMD 编码 + INTER_AREA 缩略图）。
+
+    彻底消除原先 200MP 落盘时的「JPEG 编码 → 604MB 解码 → 604MB 拷贝 → 再次渐进重编」双重画质损耗与 ~25s 延迟。
+    """
+    import cv2  # noqa: PLC0415
+
+    h, w = bgr.shape[:2]
+    stem = uuid.uuid4().hex
+    full_name = f"{stem}.jpg"
+    thumb_name = f"{stem}_t.jpg"
+    full_path = UPLOAD_DIR / full_name
+    thumb_path = UPLOAD_DIR / thumb_name
+
+    # 直接编码写盘（避免 Windows 中文路径 cv2.imwrite 限制，先 imencode 再 write_bytes）
+    ok_full, buf_full = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), int(quality)])
+    if not ok_full:
+        raise ImageRejected("高像素成片编码失败")
+    full_path.write_bytes(buf_full.tobytes())
+
+    longest = max(w, h)
+    if longest > THUMB_LONG_EDGE:
+        scale = THUMB_LONG_EDGE / float(longest)
+        tw, th = max(1, round(w * scale)), max(1, round(h * scale))
+        thumb_bgr = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA)
+    else:
+        thumb_bgr = bgr
+    ok_thumb, buf_thumb = cv2.imencode(".jpg", thumb_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    if ok_thumb:
+        thumb_path.write_bytes(buf_thumb.tobytes())
+    else:
+        thumb_path.write_bytes(buf_full.tobytes())
+
+    return StoredImage(
+        url=_public_url(full_name),
+        thumbnail_url=_public_url(thumb_name),
+        width=int(w),
+        height=int(h),
+        size_bytes=full_path.stat().st_size,
+    )
+
+
 def save_bytes(
     raw: bytes,
     long_edge: int | None = None,

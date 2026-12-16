@@ -1,13 +1,14 @@
-"""火山方舟 AgentPlan · Seedream 5.0 —— 生图与修图
+"""火山方舟按量付费 · Seedream 5.5 —— 统一生图与修图客户端
 
-参数与接口取自官方 AgentPlan Seedream skill（byted-ark-seedream-skill 5.2.6）：
-    POST {ARK_PLAN_BASE}/images/generations
+接口地址：
+    POST {ARK_PLAN_BASE}/images/generations（默认 https://ark.cn-beijing.volces.com/api/v3/images/generations）
+    模型 ID：doubao-seedream-5-5-261028（生图 / 图生图修图统一使用）
     请求体：model / prompt / size / response_format=url / output_format / watermark
             image（参考图：单张传字符串、多张传数组；只要带图就自动走图生图）
             background / layer_decomposition / optimize_prompt_options
 
 和 llm.py 一样的原则：调用失败抛异常交给路由层转成 4xx/5xx，
-不静默返回假图，也不偷偷改写用户选择的模型。
+不静默返回假图。
 """
 from __future__ import annotations
 
@@ -50,13 +51,12 @@ def is_available() -> bool:
 
 
 def resolve_model(model: str | None) -> str:
-    """auto/flash/pro → 真实模型 ID。显式指定的一律尊重，不静默替换。"""
+    """auto/flash/pro 及旧版 5.0 别名统一路由至当前按量付费模型 doubao-seedream-5-5-261028。"""
     key = (model or "auto").strip().lower()
-    if key in ("", "auto", "flash"):
+    if key in ("", "auto", "flash", "doubao-seedream-5-0-flash", "doubao-seedream-5.0-flash"):
         return MODEL_FLASH
-    if key == "pro":
+    if key in ("pro", "doubao-seedream-5-0-pro", "doubao-seedream-5.0-pro"):
         return MODEL_PRO
-    # 已经是完整 ID（doubao-seedream-5-0-xxx）或用户自己填的 ID，原样使用
     return model.strip()
 
 
