@@ -129,6 +129,29 @@ object SettingsManager {
         get() = sp().getString("compositionMode", "thirds") ?: "thirds"
         set(value) = sp().edit().putString("compositionMode", value).apply()
 
+    /** 支持多选叠加的构图辅助线集合（逗号分隔存储，完全兼容旧版单选字符串） */
+    var compositionModes: Set<String>
+        get() {
+            if (!compositionEnabled) return emptySet()
+            val raw = sp().getString("compositionModes", null)
+            val parsed = (raw ?: compositionMode)
+                .split(',')
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .toSet()
+            return parsed
+        }
+        set(value) {
+            val clean = value.map { it.trim() }.filter { it.isNotEmpty() }.toSet()
+            sp().edit()
+                .putBoolean("compositionEnabled", clean.isNotEmpty())
+                .putString("compositionModes", clean.joinToString(","))
+                .apply {
+                    if (clean.isNotEmpty()) putString("compositionMode", clean.first())
+                }
+                .apply()
+        }
+
     // ==================== 外观 ====================
 
     /** 主题模式：light / dark / system。默认浅色（"留白" 本身就是浅色设计）。 */

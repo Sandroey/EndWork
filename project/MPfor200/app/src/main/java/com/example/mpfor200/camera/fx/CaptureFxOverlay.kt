@@ -21,6 +21,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -68,7 +69,11 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.mpfor200.camera.config.CaptureEngineMode
+import com.example.mpfor200.camera.pipeline.NightDurationMode
+import com.example.mpfor200.camera.pipeline.StabilityLevel
+import com.example.mpfor200.camera.pipeline.StabilitySnapshot
 import kotlinx.coroutines.delay
+import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -248,6 +253,7 @@ class CaptureFxController(
     }
 
     private fun defaultStageFor(mode: CaptureEngineMode): String = when (mode) {
+        CaptureEngineMode.HDR -> "包围曝光 HDR 采集…"
         CaptureEngineMode.HQ -> "采集多帧…"
         CaptureEngineMode.NIGHT_ART -> "流式夜景采集…"
         CaptureEngineMode.LIVE -> "录制动态照片…"
@@ -287,6 +293,7 @@ fun ViewfinderCaptureFxOverlay(
     LaunchedEffect(phase, mode, controller.startedAtMs) {
         if (phase == CaptureFxPhase.NEGATIVE_HOLD) {
             val timeout = when (mode) {
+                CaptureEngineMode.HDR,
                 CaptureEngineMode.HQ,
                 CaptureEngineMode.NIGHT_ART,
                 CaptureEngineMode.LIVE -> controller.config.multiFrameMaxMs
@@ -669,5 +676,320 @@ fun SaveFlyToThumbOverlay(
                 .border(1.2.dp, Color.White.copy(alpha = 0.55f * (1f - t * 0.4f)), RoundedCornerShape(cornerDp))
                 .alpha((1f - t * 0.25f).coerceIn(0f, 1f))
         )
+    }
+}
+
+// ==================== Apple / Pixel 风格夜景 & 多帧 HDR 实时取景 HUD ====================
+
+/** 夜景 / HDR 多帧采集期实时状态（保持活体取景不冻结，方便稳手构图与提前出片） */
+data class LiveBracketCaptureState(
+    val active: Boolean = false,
+    val mode: CaptureEngineMode = CaptureEngineMode.NIGHT_ART,
+    val profileLabel: String = "",
+    val totalFrames: Int = 0,
+    val capturedFrames: Int = 0,
+    val remainingSeconds: Float = 0f,
+    val totalSeconds: Float = 0f,
+    val progress: Float = 0f,
+    val currentRoleLabel: String = "",
+    val shakeShortened: Boolean = false,
+    val canStopEarly: Boolean = false
+)
+
+/** 采集完成恢复取景后，后台继续线性融合 + 局部色调映射的非阻塞进度胶囊状态 */
+data class BackgroundFusionState(
+    val active: Boolean = false,
+    val label: String = "",
+    val progress: Int = 0
+)
+
+/**
+ * 夜景 ART / 多帧 HDR+ 实时取景覆层：
+ *  1. 拍前预告胶囊：显示预计拍摄秒数 / 帧数 / 稳定度，夜景支持一键切换「自动 / 延长」；
+ *  2. 采集中活体 HUD：Apple 风格双十字稳手瞄准器（绿=稳定、琥珀=微漂、红=抖动）+ 环形倒计时 + 曝光分层提示；
+ *  3. 后台融合胶囊：采集完成即刻释放取景，后台不阻塞融合并实时汇报进度。
+ */
+@Composable
+fun NightAndHdrLiveOverlay(
+    engineMode: CaptureEngineMode,
+    stability: StabilitySnapshot,
+    nightDurationMode: NightDurationMode,
+    previewNightSeconds: Float,
+    previewNightProfile: String,
+    hwHdrExtensionActive: Boolean = false,
+    hwNightExtensionActive: Boolean = false,
+    ultraHdrActive: Boolean = false,
+    rawDualCaptureActive: Boolean = false,
+    liveCapture: LiveBracketCaptureState,
+    backgroundFusion: BackgroundFusionState,
+    onToggleNightDuration: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val gold = Color(0xFFFFD60A)
+    val warmAmber = Color(0xFFFF9F43)
+    val coolCyan = Color(0xFF64D2FF)
+    val emerald = Color(0xFF34D399)
+    val coral = Color(0xFFFF6B6B)
+
+    Box(modifier = modifier.fillMaxSize()) {
+        // 1. 采集中：活体稳手双十字线 + 顶部倒计时与曝光角色胶囊
+        if (liveCapture.active) {
+            val driftMag = hypot(stability.driftX, stability.driftY)
+            val aligned = driftMag < 0.24f && stability.level != StabilityLevel.SHAKY
+            val crossColor = when {
+                stability.level == StabilityLevel.SHAKY -> coral
+                aligned -> emerald
+                else -> gold
+            }
+            val smoothDx by animateFloatAsState(stability.driftX, tween(70), label = "nightDriftX")
+            val smoothDy by animateFloatAsState(stability.driftY, tween(70), label = "nightDriftY")
+
+            // 居中 Apple 风格稳定辅助双十字线（固定白十字 + 随陀螺仪漂移的彩色十字）
+            Canvas(Modifier.fillMaxSize()) {
+                val cx = size.width * 0.5f
+                val cy = size.height * 0.5f
+                val arm = 15.dp.toPx()
+                val gap = 4.dp.toPx()
+                val maxShift = 28.dp.toPx()
+                val strokeBase = 1.6.dp.toPx()
+                val strokeLive = 2.1.dp.toPx()
+
+                // 固定目标白十字
+                val baseColor = Color.White.copy(alpha = 0.72f)
+                drawLine(baseColor, Offset(cx - arm, cy), Offset(cx - gap, cy), strokeBase)
+                drawLine(baseColor, Offset(cx + gap, cy), Offset(cx + arm, cy), strokeBase)
+                drawLine(baseColor, Offset(cx, cy - arm), Offset(cx, cy - gap), strokeBase)
+                drawLine(baseColor, Offset(cx, cy + gap), Offset(cx, cy + arm), strokeBase)
+                drawCircle(
+                    color = baseColor.copy(alpha = 0.35f),
+                    radius = 22.dp.toPx(),
+                    center = Offset(cx, cy),
+                    style = Stroke(width = 1.dp.toPx())
+                )
+
+                // 实时漂移十字
+                val lx = cx + smoothDx * maxShift
+                val ly = cy + smoothDy * maxShift
+                drawLine(crossColor, Offset(lx - arm * 0.88f, ly), Offset(lx - gap, ly), strokeLive)
+                drawLine(crossColor, Offset(lx + gap, ly), Offset(lx + arm * 0.88f, ly), strokeLive)
+                drawLine(crossColor, Offset(lx, ly - arm * 0.88f), Offset(lx, ly - gap), strokeLive)
+                drawLine(crossColor, Offset(lx, ly + gap), Offset(lx, ly + arm * 0.88f), strokeLive)
+                drawCircle(crossColor, radius = 2.4.dp.toPx(), center = Offset(lx, ly))
+            }
+
+            // 顶部倒计时环形胶囊
+            val sweep by animateFloatAsState(
+                targetValue = (liveCapture.progress.coerceIn(0f, 1f) * 360f),
+                animationSpec = tween(120),
+                label = "liveBracketSweep"
+            )
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.68f))
+                        .border(0.9.dp, gold.copy(alpha = 0.52f), CircleShape)
+                        .padding(horizontal = 13.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(9.dp)
+                ) {
+                    Box(Modifier.size(22.dp), contentAlignment = Alignment.Center) {
+                        Canvas(Modifier.fillMaxSize()) {
+                            val stroke = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round)
+                            drawArc(
+                                color = Color.White.copy(alpha = 0.18f),
+                                startAngle = -90f,
+                                sweepAngle = 360f,
+                                useCenter = false,
+                                style = stroke
+                            )
+                            drawArc(
+                                brush = Brush.sweepGradient(listOf(warmAmber, gold, coolCyan, warmAmber)),
+                                startAngle = -90f,
+                                sweepAngle = sweep.coerceAtLeast(18f),
+                                useCenter = false,
+                                style = stroke
+                            )
+                        }
+                    }
+                    val remText = String.format(java.util.Locale.US, "%.1fs", liveCapture.remainingSeconds.coerceAtLeast(0f))
+                    Text(
+                        text = if (liveCapture.mode == CaptureEngineMode.NIGHT_ART) "夜景 $remText" else "HDR $remText",
+                        color = gold,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "${liveCapture.currentRoleLabel} ${liveCapture.capturedFrames}/${liveCapture.totalFrames}",
+                        color = Color.White.copy(alpha = 0.90f),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                // 实时稳定度/抖动降速提示
+                val stabilityMsg = when {
+                    liveCapture.shakeShortened -> "检测到抖动 · 已自动缩短单帧曝光"
+                    stability.level == StabilityLevel.TRIPOD -> "三脚架静置 · 长曝光子积累中"
+                    aligned -> "十字已对齐 · 请保持稳定"
+                    else -> "轻移手机使双十字重合"
+                }
+                Text(
+                    text = stabilityMsg,
+                    color = if (liveCapture.shakeShortened) coral else if (aligned) emerald else Color.White.copy(alpha = 0.88f),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.56f))
+                        .padding(horizontal = 11.dp, vertical = 4.dp)
+                )
+            }
+
+            // 底部提前结束提示（至少采集 2 帧后出现）
+            if (liveCapture.canStopEarly && liveCapture.mode == CaptureEngineMode.NIGHT_ART) {
+                Text(
+                    text = "再点快门可提前结束并用已采帧出片",
+                    color = Color.White.copy(alpha = 0.86f),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 18.dp)
+                        .clip(CircleShape)
+                        .background(Color.Black.copy(alpha = 0.58f))
+                        .border(0.7.dp, Color.White.copy(alpha = 0.18f), CircleShape)
+                        .padding(horizontal = 12.dp, vertical = 5.dp)
+                )
+            }
+            return@Box
+        }
+
+        // 2. 采集完毕已恢复取景，后台仍在线性融合时的非阻塞进度胶囊
+        AnimatedVisibility(
+            visible = backgroundFusion.active,
+            enter = fadeIn(tween(140)),
+            exit = fadeOut(tween(220)),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 12.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.66f))
+                    .border(0.8.dp, coolCyan.copy(alpha = 0.50f), CircleShape)
+                    .padding(horizontal = 13.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Box(
+                    Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(coolCyan)
+                )
+                Text(
+                    text = backgroundFusion.label.ifBlank { "后台融合中…" },
+                    color = Color.White,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "${backgroundFusion.progress.coerceIn(0, 100)}%",
+                    color = coolCyan,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+
+        // 3. 拍前预告胶囊（夜景显示预计秒数 + 自动/延长切换；HDR 显示包围帧数与动态范围跨度）
+        if (!backgroundFusion.active && (engineMode == CaptureEngineMode.NIGHT_ART || engineMode == CaptureEngineMode.HDR)) {
+            val stableDot = when (stability.level) {
+                StabilityLevel.TRIPOD, StabilityLevel.STEADY -> emerald
+                StabilityLevel.HANDHELD -> gold
+                StabilityLevel.SHAKY -> coral
+            }
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 12.dp)
+                    .clip(CircleShape)
+                    .background(Color.Black.copy(alpha = 0.56f))
+                    .border(
+                        0.8.dp,
+                        if (engineMode == CaptureEngineMode.NIGHT_ART) gold.copy(alpha = 0.45f)
+                        else coolCyan.copy(alpha = 0.45f),
+                        CircleShape
+                    )
+                    .padding(start = 11.dp, end = if (engineMode == CaptureEngineMode.NIGHT_ART) 5.dp else 11.dp, top = 4.dp, bottom = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
+            ) {
+                Box(
+                    Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(stableDot)
+                )
+                if (engineMode == CaptureEngineMode.NIGHT_ART) {
+                    val nightLabel = when {
+                        hwNightExtensionActive -> "夜景 · 硬件夜视"
+                        rawDualCaptureActive -> "$previewNightProfile · 16-bit RAW · ${stability.level.shortLabel}"
+                        else -> {
+                            val secStr = String.format(java.util.Locale.US, "%.1fs", previewNightSeconds.coerceIn(0.8f, 15f))
+                            "$previewNightProfile · 约 $secStr · ${stability.level.shortLabel}"
+                        }
+                    }
+                    Text(
+                        text = nightLabel,
+                        color = Color.White.copy(alpha = 0.92f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(
+                                if (nightDurationMode == NightDurationMode.MAX) gold.copy(alpha = 0.28f)
+                                else Color.White.copy(alpha = 0.14f)
+                            )
+                            .border(
+                                0.7.dp,
+                                if (nightDurationMode == NightDurationMode.MAX) gold else Color.White.copy(alpha = 0.25f),
+                                CircleShape
+                            )
+                            .clickable(onClick = onToggleNightDuration)
+                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = nightDurationMode.label,
+                            color = if (nightDurationMode == NightDurationMode.MAX) gold else Color.White,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                } else {
+                    Text(
+                        text = when {
+                            ultraHdrActive -> "Ultra HDR · 10-bit 硬件直出"
+                            hwHdrExtensionActive -> "HDR · 硬件瞬时直出"
+                            rawDualCaptureActive -> "HDR · 16-bit RAW 宽容度"
+                            else -> "HDR · 瞬时宽容度增强"
+                        },
+                        color = Color.White.copy(alpha = 0.92f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+            }
+        }
     }
 }

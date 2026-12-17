@@ -662,6 +662,18 @@ interface ApiService {
         @Path("job_id") jobId: String,
         @Header("Authorization") token: String? = null
     ): AiSuperResJobStatus
+
+    /** 端云协同 16-bit 线性 RAW 夜景 / HDR 增强（上传无损 16-bit PNG，服务端跑 C++ Mertens + 暗部 NLM） */
+    @Multipart
+    @POST("api/ai/night")
+    suspend fun aiNightRaw(
+        @Header("Authorization") token: String? = null,
+        @Part file: MultipartBody.Part,
+        @Part("mode") mode: okhttp3.RequestBody,
+        @Part("max_val") maxVal: okhttp3.RequestBody,
+        @Part("frames_merged") framesMerged: okhttp3.RequestBody,
+        @Part("boost") boost: okhttp3.RequestBody
+    ): AiNightRawResponse
 }
 
 /**
@@ -702,6 +714,21 @@ data class AiSuperResJobStatus(
     val message: String = "",
     val result: AiSuperResResponse? = null,
     val error: String = ""
+)
+
+data class AiNightRawResponse(
+    val output_url: String = "",
+    val thumbnail_url: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val bit_depth: Int = 16,
+    val frames_merged: Int = 1,
+    val ev_stops: List<Float> = emptyList(),
+    val dynamic_range_stops: Float = 0f,
+    val duration_ms: Int = 0,
+    val process_id: Int = 0,
+    val provider: String = "",
+    val notes: List<String> = emptyList()
 )
 
 /** 自然语言编辑请求：image_url 必须是 /api/upload 返回的服务端地址 */

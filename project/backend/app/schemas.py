@@ -467,6 +467,23 @@ class AiSuperResJobStatus(BaseModel):
     error: str = ""
 
 
+class AiNightRawResult(BaseModel):
+    """端云协同 16-bit 线性 RAW 夜景 / HDR 增强结果。"""
+
+    output_url: str = ""
+    thumbnail_url: str = ""
+    width: int = 0
+    height: int = 0
+    bit_depth: int = 16
+    frames_merged: int = 1
+    ev_stops: list[float] = Field(default_factory=list)
+    dynamic_range_stops: float = 0.0
+    duration_ms: int = 0
+    process_id: int = 0
+    provider: str = ""
+    notes: list[str] = Field(default_factory=list)
+
+
 # ==================== 搜索 ====================
 
 class SearchSuggestItem(BaseModel):

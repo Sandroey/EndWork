@@ -20,8 +20,10 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.FocusMeteringAction
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.resolutionselector.ResolutionSelector
@@ -30,6 +32,8 @@ import com.example.mpfor200.imaging.Upscaler
 import com.example.mpfor200.tools.CameraHardware
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.Preview
+import androidx.camera.extensions.ExtensionMode
+import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.Crossfade
@@ -38,8 +42,10 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -74,18 +80,37 @@ import androidx.core.content.ContextCompat
 import com.example.mpfor200.camera.config.AspectRatioSpec
 import com.example.mpfor200.camera.config.CaptureEngineMode
 import com.example.mpfor200.camera.config.DeviceBlacklistStore
+import com.example.mpfor200.camera.fx.BackgroundFusionState
 import com.example.mpfor200.camera.fx.CaptureFxController
+import com.example.mpfor200.camera.fx.LiveBracketCaptureState
+import com.example.mpfor200.camera.fx.NightAndHdrLiveOverlay
 import com.example.mpfor200.camera.fx.SaveFlyToThumbOverlay
 import com.example.mpfor200.camera.fx.ViewfinderCaptureFxOverlay
+import com.example.mpfor200.camera.pipeline.BracketShotSpec
 import com.example.mpfor200.camera.pipeline.BurstFusionEngine
+import com.example.mpfor200.camera.pipeline.CameraExposureTelemetry
 import com.example.mpfor200.camera.pipeline.CdfColorSync
+import com.example.mpfor200.camera.pipeline.DngRawDecoder
+import com.example.mpfor200.camera.pipeline.ExposureFrameRole
+import com.example.mpfor200.camera.pipeline.ExposureFusionSession
+import com.example.mpfor200.camera.pipeline.HdrBracketPlanner
+import com.example.mpfor200.camera.pipeline.HdrBracketingEngine
+import com.example.mpfor200.camera.pipeline.LinearRawImage
 import com.example.mpfor200.camera.pipeline.LiveFrameRingBuffer
+import com.example.mpfor200.camera.pipeline.MertensPyramidFusion
 import com.example.mpfor200.camera.pipeline.MotionPhotoMuxer
+import com.example.mpfor200.camera.pipeline.NightDurationMode
+import com.example.mpfor200.camera.pipeline.NightExposurePlanner
 import com.example.mpfor200.camera.pipeline.NightPlan
 import com.example.mpfor200.camera.pipeline.NightStreamSession
+import com.example.mpfor200.camera.pipeline.RadianceToneProfile
 import com.example.mpfor200.camera.pipeline.RawDngPipeline
 import com.example.mpfor200.camera.pipeline.RawLocalHdr
 import com.example.mpfor200.camera.pipeline.SceneAnalyzer
+import com.example.mpfor200.camera.pipeline.StabilityLevel
+import com.example.mpfor200.camera.pipeline.StabilitySnapshot
+import com.example.mpfor200.camera.pipeline.StabilityTracker
+import com.example.mpfor200.camera.pipeline.UltraHdrPipeline
 import com.example.mpfor200.imaging.FilterProcessor
 import com.example.mpfor200.GalleryActivity
 import com.example.mpfor200.imaging.pose.PoseLibrary
@@ -250,8 +275,17 @@ private fun CameraContent(
     var previewView by remember { mutableStateOf<PreviewView?>(null) }
     val view = LocalView.current
     var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
+    var extensionsManager by remember { mutableStateOf<ExtensionsManager?>(null) }
+    var hwHdrExtensionActive by remember { mutableStateOf(false) }
+    var hwNightExtensionActive by remember { mutableStateOf(false) }
+    var ultraHdrImageCapture by remember { mutableStateOf<ImageCapture?>(null) }
+    var rawJpegImageCapture by remember { mutableStateOf<ImageCapture?>(null) }
     var camera by remember { mutableStateOf<androidx.camera.core.Camera?>(null) }
-    var flashOn by remember { mutableStateOf(false) }
+    var flashModeId by rememberSaveable { mutableStateOf(CameraFlashMode.OFF.id) }
+    val flashMode = CameraFlashMode.fromId(flashModeId)
+    var focusUiState by remember { mutableStateOf<CameraFocusUiState?>(null) }
+    var focusToken by remember { mutableIntStateOf(0) }
+    var focusResetJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     // 默认「原图」：-1 表示不套滤镜（和发布页、编辑器一致）
     var selectedStyle by rememberSaveable { mutableIntStateOf(-1) }
     var selectedZoom by rememberSaveable { mutableFloatStateOf(1f) }
@@ -285,6 +319,16 @@ private fun CameraContent(
     var viewfinderBounds by remember { mutableStateOf<ComposeRect?>(null) }
     var thumbBounds by remember { mutableStateOf<ComposeRect?>(null) }
     var gyroSteady by remember { mutableStateOf(true) }
+    // 自适应夜景 & 多帧 HDR+ 遥测、稳手追踪、活体采集与后台融合状态
+    var exposureTelemetry by remember { mutableStateOf(CameraExposureTelemetry()) }
+    val stabilityTracker = remember { StabilityTracker() }
+    var stabilitySnapshot by remember { mutableStateOf(StabilitySnapshot()) }
+    var nightDurationMode by rememberSaveable { mutableStateOf(NightDurationMode.AUTO) }
+    var liveBracketCapture by remember { mutableStateOf(LiveBracketCaptureState()) }
+    var bgFusionState by remember { mutableStateOf(BackgroundFusionState()) }
+    val earlyStopBracket = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val bracketingActiveRef = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    var bracketingActive by remember { mutableStateOf(false) }
 
     // ===== Agent 相关状态 =====
     val agentOrchestrator = remember { AgentOrchestrator() }
@@ -317,8 +361,7 @@ private fun CameraContent(
     var nextPortraitReviewAt by remember { mutableLongStateOf(0L) }
     val voiceCoach = remember { VoiceCoach() }
 
-    val compositionEnabled = remember { mutableStateOf(SettingsManager.compositionEnabled) }
-    val compositionMode = remember { mutableStateOf(SettingsManager.compositionMode) }
+    var activeGuides by remember { mutableStateOf(SettingsManager.compositionModes) }
     val pipelineScope = rememberCoroutineScope()
     var flashAnimating by remember { mutableStateOf(false) }
     val flashAlpha by animateFloatAsState(
@@ -482,7 +525,18 @@ private fun CameraContent(
         val future = ProcessCameraProvider.getInstance(ctx)
         future.addListener(
             {
-                cameraProvider = future.get()
+                val provider = future.get()
+                cameraProvider = provider
+                runCatching {
+                    val extFuture = ExtensionsManager.getInstanceAsync(ctx, provider)
+                    extFuture.addListener(
+                        {
+                            runCatching { extensionsManager = extFuture.get() }
+                                .onFailure { Log.w("CameraExt", "获取 ExtensionsManager 失败: ${it.message}") }
+                        },
+                        ContextCompat.getMainExecutor(ctx)
+                    )
+                }
             },
             ContextCompat.getMainExecutor(ctx)
         )
@@ -496,12 +550,45 @@ private fun CameraContent(
             camera = null
         }
     }
-    LaunchedEffect(previewView, cameraProvider, lensId) {
+    val tiers = listOf(0, 32, 50, 200)
+    var currentTier by remember {
+        mutableIntStateOf(when {
+            SettingsManager.multiFrameSuperRes -> SettingsManager.superResolutionTargetMp
+            SettingsManager.superResolution32 -> 32
+            else -> 0
+        })
+    }
+    // 三层自适应 HDR 路由（零机型硬编码）：
+    //   Tier 1: 硬件原生 Ultra HDR (OUTPUT_FORMAT_JPEG_ULTRA_HDR, 12.6MP + 10-bit Gain Map)
+    //   Tier 2: 16-bit RAW+JPEG 满血高宽容度显影 (+ Android 14+ 软件 Gain Map)
+    //   Tier 3: 厂商 ExtensionMode.HDR / 端侧线性 Guided HDR
+    val wantUltraHdr = engineMode == CaptureEngineMode.HDR &&
+        currentTier != 50 && currentTier != 200 &&
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+        !DeviceBlacklistStore.isBroken(ctx, "ultra_hdr_capture", lensId)
+
+    val desiredExtensionMode = when {
+        engineMode == CaptureEngineMode.HDR && !wantUltraHdr && !DeviceBlacklistStore.isBroken(ctx, "ext_hdr", lensId) ->
+            ExtensionMode.HDR
+        engineMode == CaptureEngineMode.NIGHT_ART &&
+            nightDurationMode == NightDurationMode.AUTO &&
+            !DeviceBlacklistStore.isBroken(ctx, "ext_night", lensId) ->
+            ExtensionMode.NIGHT
+        else -> ExtensionMode.NONE
+    }
+    // 夜景 ART（延长档/无硬件夜视）& HQ RAW & Tier 2 HDR：启用 CameraX 1.5.3 同步 16-bit RAW+JPEG 双流
+    val wantRawDualCapture = (engineMode == CaptureEngineMode.HDR ||
+        engineMode == CaptureEngineMode.NIGHT_ART ||
+        engineMode == CaptureEngineMode.HQ_RAW) &&
+        currentTier != 50 && currentTier != 200 &&
+        !DeviceBlacklistStore.isBroken(ctx, "raw_jpeg_capture", lensId)
+
+    LaunchedEffect(previewView, cameraProvider, extensionsManager, lensId, desiredExtensionMode, wantUltraHdr, wantRawDualCapture) {
         val provider = cameraProvider ?: return@LaunchedEffect
         val view = previewView ?: return@LaunchedEffect
         resetCoach()
         // 按 id 选具体物理镜头（主摄 / 超广角）；该 id 不存在时退回默认后摄
-        val lensSelector = runCatching {
+        val baseLensSelector = runCatching {
             CameraSelector.Builder()
                 .addCameraFilter { infos ->
                     val hit = infos.filter { Camera2CameraInfo.from(it).cameraId == lensId }
@@ -509,7 +596,109 @@ private fun CameraContent(
                 }
                 .build()
         }.getOrDefault(CameraSelector.DEFAULT_BACK_CAMERA)
-        val preview = Preview.Builder()
+
+        // 先探测 Tier 1 原生硬件 Ultra HDR (JPEG_R) 能力（CameraX 1.5 标准接口，跨所有品牌设备自适应）
+        val ultraHdrCandidate: ImageCapture? = if (wantUltraHdr) {
+            val supportsUltraHdr = runCatching {
+                val info = provider.getCameraInfo(baseLensSelector)
+                ImageCapture.getImageCaptureCapabilities(info)
+                    .supportedOutputFormats
+                    .contains(ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR)
+            }.getOrDefault(false)
+            Log.i("UltraHdr", "镜头 id=$lensId OUTPUT_FORMAT_JPEG_ULTRA_HDR supported=$supportsUltraHdr")
+            if (supportsUltraHdr) {
+                runCatching {
+                    val uhdrBuilder = ImageCapture.Builder()
+                        // 必须用 MAXIMIZE_QUALITY：触发硬件 AF 对焦收敛 + 高通 MFNR 多帧对齐降噪与锐化，
+                        // 避免 MINIMIZE_LATENCY 跳过对焦/多帧防抖导致画面发糊、发噪和轻微重影！
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                        .setOutputFormat(ImageCapture.OUTPUT_FORMAT_JPEG_ULTRA_HDR)
+                        .setResolutionSelector(
+                            ResolutionSelector.Builder()
+                                .setResolutionStrategy(
+                                    ResolutionStrategy(
+                                        android.util.Size(4096, 3072),
+                                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
+                                    )
+                                )
+                                .build()
+                        )
+                    Camera2Interop.Extender(uhdrBuilder)
+                        .setCaptureRequestOption(
+                            android.hardware.camera2.CaptureRequest.NOISE_REDUCTION_MODE,
+                            android.hardware.camera2.CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                        )
+                        .setCaptureRequestOption(
+                            android.hardware.camera2.CaptureRequest.EDGE_MODE,
+                            android.hardware.camera2.CaptureRequest.EDGE_MODE_HIGH_QUALITY
+                        )
+                    uhdrBuilder.build()
+                }.onFailure {
+                    Log.w("UltraHdr", "创建 Ultra HDR ImageCapture 失败: ${it.message}")
+                }.getOrNull()
+            } else null
+        } else null
+
+        // 若未命中 Tier 1 Ultra HDR，再查询硬件 CameraX Extensions（HDR / NIGHT）
+        val extMgr = extensionsManager
+        var activeExt = ExtensionMode.NONE
+        val effectiveDesiredExt = if (ultraHdrCandidate != null) ExtensionMode.NONE else desiredExtensionMode
+        val lensSelector = if (extMgr != null && effectiveDesiredExt != ExtensionMode.NONE) {
+            val available = runCatching {
+                extMgr.isExtensionAvailable(baseLensSelector, effectiveDesiredExt)
+            }.getOrDefault(false)
+            Log.i("CameraExt", "镜头 id=$lensId 硬件扩展 mode=$effectiveDesiredExt available=$available")
+            if (available) {
+                runCatching {
+                    val sel = extMgr.getExtensionEnabledCameraSelector(baseLensSelector, effectiveDesiredExt)
+                    activeExt = effectiveDesiredExt
+                    sel
+                }.onFailure {
+                    Log.w("CameraExt", "启用硬件扩展 mode=$effectiveDesiredExt 失败，自动降级: ${it.message}")
+                    val key = if (effectiveDesiredExt == ExtensionMode.HDR) "ext_hdr" else "ext_night"
+                    DeviceBlacklistStore.markBroken(ctx, key, lensId)
+                }.getOrDefault(baseLensSelector)
+            } else {
+                baseLensSelector
+            }
+        } else {
+            baseLensSelector
+        }
+        hwHdrExtensionActive = activeExt == ExtensionMode.HDR
+        hwNightExtensionActive = activeExt == ExtensionMode.NIGHT
+        // 读取当前镜头 Camera2 曝光/ISO/手动传感能力，供自适应夜景 & HDR 包围曝光规划器使用
+        exposureTelemetry = queryCameraExposureCapabilities(ctx, lensId, exposureTelemetry)
+        val lastTelemetryUpdateMs = java.util.concurrent.atomic.AtomicLong(0L)
+        val previewBuilder = Preview.Builder()
+        Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(
+            object : android.hardware.camera2.CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: android.hardware.camera2.CameraCaptureSession,
+                    request: android.hardware.camera2.CaptureRequest,
+                    result: android.hardware.camera2.TotalCaptureResult
+                ) {
+                    if (bracketingActiveRef.get()) return
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    val prev = lastTelemetryUpdateMs.get()
+                    if (now - prev < 240L || !lastTelemetryUpdateMs.compareAndSet(prev, now)) return
+                    val expNs = result.get(android.hardware.camera2.CaptureResult.SENSOR_EXPOSURE_TIME) ?: return
+                    val isoVal = result.get(android.hardware.camera2.CaptureResult.SENSOR_SENSITIVITY) ?: return
+                    val apVal = result.get(android.hardware.camera2.CaptureResult.LENS_APERTURE)
+                        ?: exposureTelemetry.aperture
+                    view.post {
+                        if (!bracketingActiveRef.get()) {
+                            exposureTelemetry = CameraExposureTelemetry.fromLiveResult(
+                                previous = exposureTelemetry,
+                                exposureNs = expNs,
+                                iso = isoVal,
+                                aperture = apVal
+                            )
+                        }
+                    }
+                }
+            }
+        )
+        val preview = previewBuilder
             .build()
             .also {
                 it.surfaceProvider = view.surfaceProvider
@@ -531,19 +720,113 @@ private fun CameraContent(
                 .build()
                 .also { it.setAnalyzer(analysisExecutor, frameAnalyzer) }
 
+            // Tier 2 / 夜景 / HQ RAW：若未启用 Ultra HDR 且未启用硬件扩展，探测 CameraX 1.5.3 OUTPUT_FORMAT_RAW_JPEG
+            val rawCapCandidate: ImageCapture? = if (ultraHdrCandidate == null && wantRawDualCapture && activeExt == ExtensionMode.NONE) {
+                val supportsRawJpeg = runCatching {
+                    val info = provider.getCameraInfo(baseLensSelector)
+                    ImageCapture.getImageCaptureCapabilities(info)
+                        .supportedOutputFormats
+                        .contains(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
+                }.getOrDefault(false)
+                Log.i("CameraRaw", "镜头 id=$lensId OUTPUT_FORMAT_RAW_JPEG supported=$supportsRawJpeg")
+                if (supportsRawJpeg) {
+                    runCatching {
+                        ImageCapture.Builder()
+                            .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                            .setOutputFormat(ImageCapture.OUTPUT_FORMAT_RAW_JPEG)
+                            .build()
+                    }.onFailure {
+                        Log.w("CameraRaw", "创建 RAW+JPEG ImageCapture 失败: ${it.message}")
+                    }.getOrNull()
+                } else null
+            } else null
+
             provider.unbindAll()
-            val boundCamera = provider.bindToLifecycle(
-                lifecycleOwner,
-                lensSelector,
-                preview,
-                imageCapture,
-                analysis
-            )
-            camera = boundCamera
-            imageCapture.flashMode = if (flashOn) {
-                ImageCapture.FLASH_MODE_ON
+            var activeUltraHdrCap: ImageCapture? = null
+            var activeRawCap: ImageCapture? = null
+            val boundCamera = if (ultraHdrCandidate != null) {
+                // Tier 1: 原生 12.6MP Ultra HDR (JPEG_R) 三流优先 → 双流降级 → 回退普通管线
+                runCatching {
+                    provider.bindToLifecycle(lifecycleOwner, baseLensSelector, preview, ultraHdrCandidate, analysis).also {
+                        activeUltraHdrCap = ultraHdrCandidate
+                        Log.i("UltraHdr", "镜头 id=$lensId 已启用 12.6MP Ultra HDR (JPEG_R) 三流管线")
+                    }
+                }.getOrElse {
+                    Log.i("UltraHdr", "Ultra HDR 三流受限，切双流绑定 (Preview + Ultra HDR): ${it.message}")
+                    provider.unbindAll()
+                    runCatching {
+                        provider.bindToLifecycle(lifecycleOwner, baseLensSelector, preview, ultraHdrCandidate).also {
+                            activeUltraHdrCap = ultraHdrCandidate
+                            Log.i("UltraHdr", "镜头 id=$lensId 已启用 12.6MP Ultra HDR (JPEG_R) 双流管线")
+                        }
+                    }.getOrElse { uhdrErr ->
+                        Log.w("UltraHdr", "Ultra HDR 绑定失败，记录黑名单并自动降级: ${uhdrErr.message}")
+                        DeviceBlacklistStore.markBroken(ctx, "ultra_hdr_capture", lensId)
+                        provider.unbindAll()
+                        provider.bindToLifecycle(lifecycleOwner, baseLensSelector, preview, imageCapture, analysis)
+                    }
+                }
+            } else if (activeExt != ExtensionMode.NONE) {
+                // 部分厂商硬件扩展不支持 Preview + ImageCapture + ImageAnalysis 三流并发，自动回退双流防绑死
+                runCatching {
+                    provider.bindToLifecycle(lifecycleOwner, lensSelector, preview, imageCapture, analysis)
+                }.getOrElse {
+                    Log.i("CameraExt", "扩展三流受限，切双流绑定 (Preview + ImageCapture)")
+                    provider.unbindAll()
+                    runCatching {
+                        provider.bindToLifecycle(lifecycleOwner, lensSelector, preview, imageCapture)
+                    }.getOrElse { extErr ->
+                        Log.w("CameraExt", "硬件扩展绑定失败，记录黑名单并回退普通管线: ${extErr.message}")
+                        val key = if (activeExt == ExtensionMode.HDR) "ext_hdr" else "ext_night"
+                        DeviceBlacklistStore.markBroken(ctx, key, lensId)
+                        hwHdrExtensionActive = false
+                        hwNightExtensionActive = false
+                        provider.unbindAll()
+                        provider.bindToLifecycle(lifecycleOwner, baseLensSelector, preview, imageCapture, analysis)
+                    }
+                }
+            } else if (rawCapCandidate != null) {
+                // 优先绑定 Preview + RAW_JPEG + Analysis 三流；若部分 HAL 受限于流数量则回退 Preview + RAW_JPEG 双流
+                runCatching {
+                    provider.bindToLifecycle(lifecycleOwner, baseLensSelector, preview, rawCapCandidate, analysis).also {
+                        activeRawCap = rawCapCandidate
+                        Log.i("CameraRaw", "镜头 id=$lensId 已启用 16-bit RAW+JPEG 三流管线")
+                    }
+                }.getOrElse {
+                    Log.i("CameraRaw", "RAW+JPEG 三流受限，切双流绑定 (Preview + RAW_JPEG): ${it.message}")
+                    provider.unbindAll()
+                    runCatching {
+                        provider.bindToLifecycle(lifecycleOwner, baseLensSelector, preview, rawCapCandidate).also {
+                            activeRawCap = rawCapCandidate
+                            Log.i("CameraRaw", "镜头 id=$lensId 已启用 16-bit RAW+JPEG 双流管线")
+                        }
+                    }.getOrElse { rawErr ->
+                        Log.w("CameraRaw", "RAW+JPEG 绑定失败，记录黑名单并回退 JPEG 管线: ${rawErr.message}")
+                        DeviceBlacklistStore.markBroken(ctx, "raw_jpeg_capture", lensId)
+                        provider.unbindAll()
+                        provider.bindToLifecycle(lifecycleOwner, baseLensSelector, preview, imageCapture, analysis)
+                    }
+                }
             } else {
-                ImageCapture.FLASH_MODE_OFF
+                provider.bindToLifecycle(
+                    lifecycleOwner,
+                    lensSelector,
+                    preview,
+                    imageCapture,
+                    analysis
+                )
+            }
+            ultraHdrImageCapture = activeUltraHdrCap
+            rawJpegImageCapture = activeRawCap
+            camera = boundCamera
+            val activeCapture = activeUltraHdrCap ?: activeRawCap ?: imageCapture
+            activeCapture.flashMode = when (flashMode) {
+                CameraFlashMode.ON -> ImageCapture.FLASH_MODE_ON
+                CameraFlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
+                else -> ImageCapture.FLASH_MODE_OFF
+            }
+            if (boundCamera.cameraInfo.hasFlashUnit()) {
+                boundCamera.cameraControl.enableTorch(flashMode == CameraFlashMode.TORCH)
             }
             val maxZoom = boundCamera.cameraInfo.zoomState.value?.maxZoomRatio ?: 1f
             maxHardwareZoom = maxZoom.coerceAtLeast(1f)
@@ -551,17 +834,34 @@ private fun CameraContent(
             boundCamera.cameraControl.setZoomRatio(actualZoom)
             Log.d(
                 "CameraZoom",
-                "相机绑定成功，设备最大倍率=$maxHardwareZoom，选择倍率=$selectedZoom，硬件倍率=$actualZoom，数字倍率=${selectedZoom / actualZoom}"
+                "相机绑定成功，设备最大倍率=$maxHardwareZoom，选择倍率=$selectedZoom，硬件倍率=$actualZoom，数字倍率=${selectedZoom / actualZoom}，UltraHDR=${activeUltraHdrCap != null}，RAW双流=${activeRawCap != null}"
             )
         } catch (e: Exception) {
+            ultraHdrImageCapture = null
+            rawJpegImageCapture = null
             Log.e("CameraX", "绑定失败", e)
         }
     }
-    LaunchedEffect(flashOn) {
-        imageCapture.flashMode = if (flashOn) {
-            ImageCapture.FLASH_MODE_ON
-        } else {
-            ImageCapture.FLASH_MODE_OFF
+    LaunchedEffect(flashMode, camera, foreground, ultraHdrImageCapture, rawJpegImageCapture) {
+        val cam = camera
+        (ultraHdrImageCapture ?: rawJpegImageCapture ?: imageCapture).flashMode = when (flashMode) {
+            CameraFlashMode.ON -> ImageCapture.FLASH_MODE_ON
+            CameraFlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
+            else -> ImageCapture.FLASH_MODE_OFF
+        }
+        if (cam != null && cam.cameraInfo.hasFlashUnit()) {
+            runCatching {
+                cam.cameraControl.enableTorch(foreground && flashMode == CameraFlashMode.TORCH)
+            }
+        }
+    }
+    DisposableEffect(camera) {
+        onDispose {
+            runCatching {
+                if (camera?.cameraInfo?.hasFlashUnit() == true) {
+                    camera?.cameraControl?.enableTorch(false)
+                }
+            }
         }
     }
     val safeMaxHardwareZoom = maxHardwareZoom.coerceAtLeast(1f)
@@ -622,14 +922,6 @@ private fun CameraContent(
     )
     val shutterOptions = listOf("AUTO","1/1000","1/500","1/250","1/125","1/60","1/30","1/15","1/8","1/4","1/2","1s")
     val isoOptions = listOf("AUTO","100","200","400","800","1600","3200","6400")
-    val tiers = listOf(0, 32, 50, 200)
-    var currentTier by remember {
-        mutableIntStateOf(when {
-            SettingsManager.multiFrameSuperRes -> SettingsManager.superResolutionTargetMp
-            SettingsManager.superResolution32 -> 32
-            else -> 0
-        })
-    }
     val mode = when {
         !coachEnabled.value -> CameraMode.PHOTO
         poseCoachEnabled -> CameraMode.PORTRAIT
@@ -683,6 +975,8 @@ private fun CameraContent(
     androidx.activity.compose.BackHandler(panel != null && !poseSheetOpen) { panel = null }
     fun applyCameraControls() {
         val currentCamera = camera ?: return
+        // 包围曝光采集中由 bracketing 协程独占 Camera2 曝光控制，采集结束立即恢复
+        if (bracketingActiveRef.get()) return
         try {
             // 曝光补偿必须按"补偿步长"换算成 Index，
             // 旧实现直接把 0..12 的下标当档位下发，实际范围变成 0~+4EV。
@@ -699,10 +993,13 @@ private fun CameraContent(
             val builder = CaptureRequestOptions.Builder()
 
             // 手动曝光必须同时锁 ISO 和快门，只锁一个会让 AE 停摆、取景发黑。
-            // 所以：任一参数为手动，就整体切 AE_OFF，另一项用安全默认值补齐。
+            // 关键修复：自动曝光下绝不能覆写 CONTROL_AE_MODE=ON，否则会直接屏蔽 CameraX 的
+            // FLASH_MODE_ON / FLASH_MODE_AUTO 硬件闪光灯（Camera2 中 AE_MODE_ON 等价于禁用闪光）！
             val isoManual = isoValue != "AUTO"
             val shutterManual = shutterValue != "AUTO"
+            var hasOverrides = false
             if (isoManual || shutterManual) {
+                hasOverrides = true
                 builder.setCaptureRequestOption(
                     android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE,
                     android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE_OFF
@@ -717,16 +1014,11 @@ private fun CameraContent(
                     android.hardware.camera2.CaptureRequest.SENSOR_EXPOSURE_TIME,
                     nanos.coerceAtLeast(1_000L)
                 )
-            } else {
-                builder.setCaptureRequestOption(
-                    android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE,
-                    android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE_ON
-                )
             }
 
             // 连拍期间锁 AE/AWB：冻结当前已收敛的曝光与白平衡，保证多帧参数一致。
-            // 手动曝光时 AE_LOCK 无意义（AE 已经 OFF），所以只在 AUTO 下加锁。
             if (burstLockAeAwb && !isoManual && !shutterManual) {
+                hasOverrides = true
                 builder.setCaptureRequestOption(
                     android.hardware.camera2.CaptureRequest.CONTROL_AE_LOCK,
                     true
@@ -739,6 +1031,7 @@ private fun CameraContent(
             // HQ 多帧采样阶段关闭 HAL 层硬件降噪/涂抹与锐化（遵守硬件黑名单降级）
             if (disableHalAnr && !DeviceBlacklistStore.isBroken(ctx, "anr_off", lensId)) {
                 runCatching {
+                    hasOverrides = true
                     builder.setCaptureRequestOption(
                         android.hardware.camera2.CaptureRequest.NOISE_REDUCTION_MODE,
                         android.hardware.camera2.CaptureRequest.NOISE_REDUCTION_MODE_OFF
@@ -752,13 +1045,18 @@ private fun CameraContent(
                 }
             }
 
-            camera2Control.setCaptureRequestOptions(builder.build())
+            if (hasOverrides) {
+                camera2Control.setCaptureRequestOptions(builder.build())
+            } else {
+                // 清空 Camera2 覆盖项，把 AE / 闪光灯控制权完整交还给 CameraX
+                camera2Control.clearCaptureRequestOptions()
+            }
         } catch (e: Exception) {
             Log.e("CameraPro", "专业参数设置失败", e)
         }
     }
-    LaunchedEffect(shutterValue, isoValue, evIndex, camera, burstLockAeAwb, disableHalAnr) {
-        applyCameraControls()
+    LaunchedEffect(shutterValue, isoValue, evIndex, camera, burstLockAeAwb, disableHalAnr, bracketingActive) {
+        if (!bracketingActive) applyCameraControls()
     }
 
     /** 启动一次 Agent 流水线：分析 → 处理 → 文案 → 上传 → 等待确认 */
@@ -868,33 +1166,68 @@ private fun CameraContent(
         }
     }
 
-    // 夜景 ART 陀螺仪稳定度监测（仅在夜景模式 + 前台注册，退出即注销零耗电）
-    DisposableEffect(engineMode, foreground) {
-        if (engineMode != CaptureEngineMode.NIGHT_ART || !foreground) {
+    // 夜景 ART / 多帧 HDR+ 陀螺仪 + 加速度计联合稳定度追踪（同时驱动 Apple 风格稳手双十字线）
+    val needStabilitySensor = foreground && (
+        engineMode == CaptureEngineMode.NIGHT_ART ||
+            engineMode == CaptureEngineMode.HDR ||
+            liveBracketCapture.active
+        )
+    DisposableEffect(needStabilitySensor, liveBracketCapture.active) {
+        if (!needStabilitySensor) {
+            stabilityTracker.reset()
+            stabilitySnapshot = StabilitySnapshot()
             gyroSteady = true
             return@DisposableEffect onDispose {}
         }
         val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as? android.hardware.SensorManager
         val gyro = sm?.getDefaultSensor(android.hardware.Sensor.TYPE_GYROSCOPE)
+        val accel = sm?.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER)
         if (sm == null || gyro == null) {
             gyroSteady = true
             return@DisposableEffect onDispose {}
         }
-        var ema = 0f
+        val highRate = liveBracketCapture.active
+        val minIntervalMs = if (highRate) 28L else 95L
+        var lastPublishMs = 0L
         val listener = object : android.hardware.SensorEventListener {
             override fun onSensorChanged(event: android.hardware.SensorEvent) {
-                val mag = kotlin.math.sqrt(
-                    event.values[0] * event.values[0] +
-                        event.values[1] * event.values[1] +
-                        event.values[2] * event.values[2]
-                )
-                ema = ema * 0.8f + mag * 0.2f
-                gyroSteady = ema < 0.22f
+                val nowMs = android.os.SystemClock.elapsedRealtime()
+                val snap = when (event.sensor.type) {
+                    android.hardware.Sensor.TYPE_GYROSCOPE ->
+                        stabilityTracker.onGyroscope(event.values[0], event.values[1], event.values[2], event.timestamp, nowMs)
+                    android.hardware.Sensor.TYPE_ACCELEROMETER ->
+                        stabilityTracker.onAccelerometer(event.values[0], event.values[1], event.values[2], nowMs)
+                    else -> return
+                }
+                if (nowMs - lastPublishMs >= minIntervalMs) {
+                    lastPublishMs = nowMs
+                    stabilitySnapshot = snap
+                    gyroSteady = snap.isSteadyForLongExp
+                }
             }
             override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) = Unit
         }
-        sm.registerListener(listener, gyro, android.hardware.SensorManager.SENSOR_DELAY_UI)
+        val rate = if (highRate) android.hardware.SensorManager.SENSOR_DELAY_GAME
+            else android.hardware.SensorManager.SENSOR_DELAY_UI
+        sm.registerListener(listener, gyro, rate)
+        if (accel != null) sm.registerListener(listener, accel, rate)
         onDispose { sm.unregisterListener(listener) }
+    }
+
+    // 拍前实时规划（供取景器顶部胶囊实时显示预计夜景秒数与 HDR 包围帧数）
+    val previewNightPlan = remember(exposureTelemetry, stabilitySnapshot.level, poseCoachEnabled, nightDurationMode) {
+        NightExposurePlanner.plan(
+            telemetry = exposureTelemetry,
+            stability = stabilitySnapshot.level,
+            portraitMode = poseCoachEnabled,
+            durationMode = nightDurationMode
+        )
+    }
+    val previewHdrPlan = remember(exposureTelemetry, stabilitySnapshot.level) {
+        HdrBracketPlanner.plan(
+            telemetry = exposureTelemetry,
+            stability = stabilitySnapshot.level
+        )
     }
 
     LaunchedEffect(photoRefreshTick) {
@@ -921,25 +1254,112 @@ private fun CameraContent(
         }
     }
 
+    fun selectFlashMode(next: CameraFlashMode) {
+        if (capturing) return
+        if (next != CameraFlashMode.OFF && camera?.cameraInfo?.hasFlashUnit() == false) {
+            statusText = "当前镜头无闪光灯（请切回 1× 主摄）"
+            return
+        }
+        flashModeId = next.id
+        statusText = "闪光灯：${next.label}"
+    }
+
+    fun triggerManualFocus(offset: Offset, lock: Boolean) {
+        val cam = camera ?: return
+        val pv = previewView ?: return
+        val point = pv.meteringPointFactory.createPoint(offset.x, offset.y)
+        val builder = FocusMeteringAction.Builder(
+            point,
+            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+        )
+        if (lock) {
+            builder.disableAutoCancel()
+        } else {
+            builder.setAutoCancelDuration(5L, java.util.concurrent.TimeUnit.SECONDS)
+        }
+        val token = ++focusToken
+        focusUiState = CameraFocusUiState(
+            point = offset,
+            locked = lock,
+            status = FocusStatus.FOCUSING,
+            token = token
+        )
+        if (lock) AppHaptics.confirm(view) else AppHaptics.lightTap(view)
+
+        focusResetJob?.cancel()
+        runCatching {
+            val future = cam.cameraControl.startFocusAndMetering(builder.build())
+            future.addListener(
+                {
+                    val ok = runCatching { future.get().isFocusSuccessful }.getOrDefault(false)
+                    if (focusUiState?.token == token) {
+                        focusUiState = focusUiState?.copy(
+                            status = if (ok) FocusStatus.FOCUSED else FocusStatus.FAILED
+                        )
+                        if (ok) AppHaptics.detent(view)
+                    }
+                },
+                ContextCompat.getMainExecutor(ctx)
+            )
+        }
+        if (!lock) {
+            // 与 setAutoCancelDuration(5s) 同步，5 秒后静默切回连续自动对焦指示
+            focusResetJob = pipelineScope.launch {
+                delay(5000L)
+                if (focusUiState?.token == token && focusUiState?.locked == false) {
+                    focusUiState = null
+                }
+            }
+        }
+    }
+
+    fun resetToAutoFocus() {
+        focusResetJob?.cancel()
+        runCatching { camera?.cameraControl?.cancelFocusAndMetering() }
+        focusUiState = null
+        statusText = "已恢复连续自动对焦"
+    }
+
     val gridChoices = remember {
         listOf(
-            Triple("", "关闭", "不显示构图辅助线"),
-            Triple("thirds", "三分", "三分法井字构图线，主体落在交叉点更稳"),
-            Triple("golden", "黄金", "黄金分割比例线（0.618），视觉更柔和"),
-            Triple("diagonal", "对角", "对角线引导，强化纵深与动感"),
-            Triple("center", "中心", "中心十字定位，适合对称构图"),
-            Triple("level", "水平仪", "实时姿态水平仪，保持地平线端正")
+            Triple("", "关闭", "关闭全部构图辅助线"),
+            Triple("thirds", "三分", "三分法井字构图线（支持多选叠加）"),
+            Triple("golden", "黄金", "黄金分割比例线与螺旋（支持多选叠加）"),
+            Triple("diagonal", "对角", "对角线引导（支持多选叠加）"),
+            Triple("center", "中心", "中心十字与对称框（支持多选叠加）"),
+            Triple("level", "水平仪", "实时姿态水平仪，可与任意构图线叠加")
         )
     }
-    val currentGridIndex = if (!compositionEnabled.value) 0
-    else gridChoices.indexOfFirst { it.first == compositionMode.value }.coerceAtLeast(1)
-    val currentGridShort = gridChoices.getOrNull(currentGridIndex)?.second ?: "网格"
+    val gridEnabled = activeGuides.isNotEmpty()
+    val activeGridLabels = remember(activeGuides) {
+        gridChoices.filter { it.first.isNotEmpty() && it.first in activeGuides }.map { it.second }
+    }
+    val currentGridIndex = if (!gridEnabled) 0
+    else gridChoices.indexOfFirst { it.first in activeGuides }.coerceAtLeast(1)
+    val multiSelectedGridIndices = remember(activeGuides) {
+        if (activeGuides.isEmpty()) setOf(0)
+        else gridChoices.mapIndexedNotNull { idx, item ->
+            if (item.first.isNotEmpty() && item.first in activeGuides) idx else null
+        }.toSet().ifEmpty { setOf(0) }
+    }
+    val currentGridShort = when (activeGridLabels.size) {
+        0 -> "关"
+        1 -> activeGridLabels.first()
+        2 -> activeGridLabels.joinToString("+") { it.replace("水平仪", "水平") }
+        else -> "构图×${activeGridLabels.size}"
+    }
+    val gridMultiTitle = when (activeGridLabels.size) {
+        0 -> "辅助线关闭"
+        1 -> "${activeGridLabels.first()}构图"
+        2 -> activeGridLabels.joinToString(" + ")
+        else -> "已叠加 ${activeGridLabels.size} 项辅助线"
+    }
 
     val evText = EV_OPTIONS.getOrNull(evIndex) ?: "0.0"
     val manual = isoValue != "AUTO" || shutterValue != "AUTO" || evIndex != EV_DEFAULT_INDEX
     val hasNonDefaultParams = manual || currentTier != 0 || selectedStyle != -1 ||
-        compositionEnabled.value || aspectSpec != AspectRatioSpec.RATIO_4_3 ||
-        engineMode != CaptureEngineMode.STANDARD
+        gridEnabled || aspectSpec != AspectRatioSpec.RATIO_4_3 ||
+        engineMode != CaptureEngineMode.STANDARD || flashMode != CameraFlashMode.OFF
 
     fun openOptionSheet(kind: CameraOptionKind) {
         if (capturing) return
@@ -949,6 +1369,12 @@ private fun CameraContent(
     }
 
     fun buildOptionItems(kind: CameraOptionKind): Pair<List<CameraOptionItem>, Int> = when (kind) {
+        CameraOptionKind.FLASH -> {
+            val items = CameraFlashMode.entries.map { m ->
+                CameraOptionItem(m.shortLabel, m.label, m.desc)
+            }
+            items to CameraFlashMode.entries.indexOf(flashMode).coerceAtLeast(0)
+        }
         CameraOptionKind.RESOLUTION -> {
             val items = listOf(
                 CameraOptionItem("12 MP", "12 MP", "主摄原生 12.6MP 单张直出，极速响应。"),
@@ -1014,6 +1440,10 @@ private fun CameraContent(
     fun onSelectOptionItem(kind: CameraOptionKind, index: Int) {
         if (capturing) return
         when (kind) {
+            CameraOptionKind.FLASH -> {
+                val chosen = CameraFlashMode.entries.getOrElse(index) { CameraFlashMode.OFF }
+                selectFlashMode(chosen)
+            }
             CameraOptionKind.RESOLUTION -> {
                 val tier = tiers.getOrElse(index) { 0 }
                 currentTier = tier
@@ -1053,14 +1483,21 @@ private fun CameraContent(
             CameraOptionKind.ISO -> isoValue = isoOptions.getOrElse(index) { "AUTO" }
             CameraOptionKind.GRID -> {
                 val (key, label, _) = gridChoices.getOrElse(index) { gridChoices.first() }
-                val on = key.isNotEmpty()
-                compositionEnabled.value = on
-                SettingsManager.compositionEnabled = on
-                if (on) {
-                    compositionMode.value = key
-                    SettingsManager.compositionMode = key
+                if (key.isEmpty()) {
+                    activeGuides = emptySet()
+                    SettingsManager.compositionModes = emptySet()
+                    statusText = "构图线已全部关闭"
+                } else {
+                    val next = if (key in activeGuides) activeGuides - key else activeGuides + key
+                    activeGuides = next
+                    SettingsManager.compositionModes = next
+                    statusText = if (next.isEmpty()) {
+                        "构图线已关闭"
+                    } else {
+                        val names = gridChoices.filter { it.first in next }.map { it.second }
+                        "构图线：${names.joinToString(" + ")}"
+                    }
                 }
-                statusText = if (on) "构图线：$label" else "构图线已关闭"
             }
         }
     }
@@ -1085,7 +1522,7 @@ private fun CameraContent(
             // ==================== 1. 顶部栏（闪光 | 可变选项胶囊 | AI） ====================
             CameraTopBarV2(
                 backdrop = cameraGlass,
-                flashOn = flashOn,
+                flashMode = flashMode,
                 aiEnabled = aiEnabled,
                 resolutionTier = currentTier,
                 filterLabel = if (selectedStyle == -1) null else PhotoStyle.fromIndex(selectedStyle).label,
@@ -1094,10 +1531,10 @@ private fun CameraContent(
                 evText = evText,
                 isoValue = isoValue,
                 shutterValue = shutterValue,
-                gridEnabled = compositionEnabled.value,
+                gridEnabled = gridEnabled,
                 gridShortLabel = currentGridShort,
                 activeOption = activeOption,
-                onToggleFlash = { if (!capturing) flashOn = !flashOn },
+                onCycleFlash = { selectFlashMode(flashMode.next()) },
                 onToggleAi = {
                     if (!capturing) {
                         aiEnabled = !aiEnabled
@@ -1125,14 +1562,27 @@ private fun CameraContent(
                         .clip(RoundedCornerShape(24.dp))
                         .background(Color.Black)
                         .border(0.8.dp, AppColor.stroke.copy(alpha = 0.65f), RoundedCornerShape(24.dp))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null
-                        ) {
-                            // 轻点取景画面收起已展开的参数/选项/弧形刻度盘
-                            if (activeOption != null) activeOption = null
-                            if (paramsDrawerOpen) paramsDrawerOpen = false
-                            if (zoomDialExpanded) zoomDialExpanded = false
+                        .pointerInput(camera, previewView, activeOption, paramsDrawerOpen, zoomDialExpanded, capturing) {
+                            detectTapGestures(
+                                onTap = { offset ->
+                                    if (activeOption != null || paramsDrawerOpen || zoomDialExpanded) {
+                                        // 有抽屉/选项框/变焦盘展开时，首次点击先收起不误触对焦
+                                        activeOption = null
+                                        paramsDrawerOpen = false
+                                        zoomDialExpanded = false
+                                    } else if (!capturing) {
+                                        triggerManualFocus(offset, lock = false)
+                                    }
+                                },
+                                onLongPress = { offset ->
+                                    if (!capturing) {
+                                        activeOption = null
+                                        paramsDrawerOpen = false
+                                        zoomDialExpanded = false
+                                        triggerManualFocus(offset, lock = true)
+                                    }
+                                }
+                            )
                         }
                 ) {
                     AndroidView(
@@ -1153,11 +1603,50 @@ private fun CameraContent(
                             }
                             .background(Color.Black)
                     )
-                    if (!poseCoachEnabled) CompositionGuides(enabled = compositionEnabled.value, mode = compositionMode.value)
+                    if (!poseCoachEnabled) CompositionGuides(activeModes = activeGuides)
                     // 暗房负片显影动效 + FAST 瞬时快门帘 + HQ/夜景多帧 HUD（位于画幅遮罩之下，1:1 像素对齐零跳变）
                     ViewfinderCaptureFxOverlay(controller = captureFx)
                     // 实时画幅裁切遮罩（XPAN 65:24 / 1:1 / 16:9 / 3:2）
                     AspectRatioMaskOverlay(aspectSpec = aspectSpec)
+                    // 夜景 ART / 瞬时 HDR 拍前预告、Apple 风格双十字稳手瞄准器、环形倒计时与非阻塞后台融合进度胶囊
+                    NightAndHdrLiveOverlay(
+                        engineMode = engineMode,
+                        stability = stabilitySnapshot,
+                        nightDurationMode = nightDurationMode,
+                        previewNightSeconds = if (rawJpegImageCapture != null) {
+                            if (nightDurationMode == NightDurationMode.MAX) 3.0f else 1.8f
+                        } else {
+                            previewNightPlan.estimatedCaptureSec
+                        },
+                        previewNightProfile = previewNightPlan.profile.label,
+                        hwHdrExtensionActive = hwHdrExtensionActive,
+                        hwNightExtensionActive = hwNightExtensionActive,
+                        ultraHdrActive = ultraHdrImageCapture != null,
+                        rawDualCaptureActive = rawJpegImageCapture != null,
+                        liveCapture = liveBracketCapture,
+                        backgroundFusion = bgFusionState,
+                        onToggleNightDuration = {
+                            if (!capturing) {
+                                nightDurationMode = if (nightDurationMode == NightDurationMode.AUTO) {
+                                    NightDurationMode.MAX
+                                } else {
+                                    NightDurationMode.AUTO
+                                }
+                                statusText = if (nightDurationMode == NightDurationMode.MAX) {
+                                    "夜景时长：延长曝光（自研多帧大进光）"
+                                } else {
+                                    "夜景时长：自适应自动规划"
+                                }
+                            }
+                        }
+                    )
+                    // 手动对焦框 / 长按 AE·AF 锁定指示与一键恢复自动对焦胶囊
+                    if (!capturing) {
+                        FocusReticleOverlay(
+                            focusState = focusUiState,
+                            onResetAutoFocus = ::resetToAutoFocus
+                        )
+                    }
                     if (coachEnabled.value && !capturing) {
                         if (poseCoachEnabled) {
                             if (advice != null) {
@@ -1269,6 +1758,8 @@ private fun CameraContent(
                     capturing = capturing,
                     paramsExpanded = paramsDrawerOpen,
                     hasActiveParams = hasNonDefaultParams,
+                    countdownProgress = if (liveBracketCapture.active) liveBracketCapture.progress else null,
+                    canStopEarly = liveBracketCapture.active && liveBracketCapture.canStopEarly,
                     onThumbBoundsChanged = { thumbBounds = it },
                     onOpenGallery = { ctx.startActivity(Intent(ctx, GalleryActivity::class.java)) },
                     onToggleParams = {
@@ -1279,8 +1770,22 @@ private fun CameraContent(
                         }
                     },
                     onShutter = {
-                        val isFastMode = engineMode == CaptureEngineMode.FAST && currentTier != 50 && currentTier != 200
+                        // 夜景采集中再按快门：允许用户提前结束，立即用已采集的有效帧融合出片
+                        if (liveBracketCapture.active) {
+                            if (liveBracketCapture.canStopEarly) {
+                                earlyStopBracket.set(true)
+                                AppHaptics.confirm(view)
+                                statusText = "提前结束采集，正在用已采集帧融合…"
+                            }
+                            return@CameraShutterRowV2
+                        }
+                        val isFastMode = (engineMode == CaptureEngineMode.FAST || engineMode == CaptureEngineMode.HDR) &&
+                            currentTier != 50 && currentTier != 200
                         if (camera == null || (!isFastMode && capturing)) return@CameraShutterRowV2
+                        if (!isFastMode && bgFusionState.active) {
+                            statusText = "上一张多帧融合即将完成，请稍候…"
+                            return@CameraShutterRowV2
+                        }
                         panel = null
                         activeOption = null
                         paramsDrawerOpen = false
@@ -1305,6 +1810,8 @@ private fun CameraContent(
                         val runAgent = aiEnabled
                         val rot = previewView?.display?.rotation ?: android.view.Surface.ROTATION_0
                         imageCapture.targetRotation = rot
+                        ultraHdrImageCapture?.targetRotation = rot
+                        rawJpegImageCapture?.targetRotation = rot
                         resetCoach()
 
                         // ===== 1. 50MP / 200MP 服务端异步多帧超分（含锐度优选首帧重排） =====
@@ -1371,6 +1878,331 @@ private fun CameraContent(
                             return@CameraShutterRowV2
                         }
 
+                        // ===== 2b. 三层自适应瞬时 HDR（Tier 1 硬件 12.6MP Ultra HDR JPEG_R → Tier 2 满血 16-bit RAW + 软件 GainMap → Tier 3 硬件扩展/线性 HDR）=====
+                        if (snapEngine == CaptureEngineMode.HDR) {
+                            val activeUltraHdrCap = ultraHdrImageCapture
+                            val usingHwExt = hwHdrExtensionActive
+                            val activeRawCap = rawJpegImageCapture
+                            captureFx.triggerFastCurtain()
+
+                            // Tier 1：硬件原生 Ultra HDR（JPEG_R，4096×3072 满血 + 10-bit OLED 高光增益图，0.3s 极速直出！）
+                            if (activeUltraHdrCap != null) {
+                                val tShot = android.os.SystemClock.elapsedRealtime()
+                                val tempFile = File(ctx.cacheDir, "uhdr_shot_${System.currentTimeMillis()}.jpg")
+                                val outputOptions = ImageCapture.OutputFileOptions.Builder(tempFile).build()
+                                activeUltraHdrCap.takePicture(
+                                    outputOptions,
+                                    ContextCompat.getMainExecutor(ctx),
+                                    object : ImageCapture.OnImageSavedCallback {
+                                        override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                                            pipelineScope.launch {
+                                                var processed: Bitmap? = null
+                                                val msg = withContext(Dispatchers.IO) {
+                                                    try {
+                                                        val directPass = snapZoom <= 1.001f &&
+                                                            snapAspect == AspectRatioSpec.RATIO_4_3 &&
+                                                            snapStyleIndex == -1
+                                                        if (directPass) {
+                                                            // 零损直出：直接保留 4096×3072 原始字节、硬件 3A EXIF 与 hdrgm 增益图！
+                                                            val uri = UltraHdrPipeline.saveUltraHdrFileDirect(ctx, tempFile, "IMG_HDR")
+                                                            val elapsed = android.os.SystemClock.elapsedRealtime() - tShot
+                                                            Log.i(
+                                                                "UltraHdr",
+                                                                "Tier1 12.6MP Ultra HDR 零损直出完成: bytes=${tempFile.length()} cost=${elapsed}ms uri=$uri"
+                                                            )
+                                                            if (runAgent && uri != null) {
+                                                                val dec = ImageIo.decodeSampled(tempFile.absolutePath, maxEdge = 2560)
+                                                                if (dec != null) {
+                                                                    val ori = fixOrientation(dec, tempFile.absolutePath)
+                                                                    if (ori !== dec) dec.recycle()
+                                                                    processed = ori
+                                                                }
+                                                            }
+                                                            return@withContext if (uri != null) "Ultra HDR 已保存" else "Ultra HDR 保存失败"
+                                                        }
+
+                                                        // 有画幅裁切 / 数字变焦 / 滤镜：同步变换 Gainmap 并无损重封装为 Ultra HDR JPEG！
+                                                        val decoded = android.graphics.BitmapFactory.decodeFile(tempFile.absolutePath)
+                                                            ?: return@withContext "Ultra HDR 解码失败"
+                                                        val origGainmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                                            decoded.gainmap
+                                                        } else null
+                                                        val ori = fixOrientation(decoded, tempFile.absolutePath)
+                                                        if (ori !== decoded) decoded.recycle()
+                                                        val zoomed = cropBitmap(ori, snapZoom)
+                                                        if (zoomed !== ori) ori.recycle()
+                                                        val shotExif = readShootingExif(tempFile.absolutePath)
+                                                        val cropped = snapAspect.cropBitmap(zoomed)
+                                                        if (snapKeepOrig && cropped !== zoomed) {
+                                                            UltraHdrPipeline.saveUltraHdrFileDirect(ctx, tempFile, "IMG_HDR_ORIG")
+                                                        }
+                                                        if (cropped !== zoomed) zoomed.recycle()
+                                                        val styled = FilterProcessor.apply(cropped, snapStyle)
+                                                        if (styled !== cropped) cropped.recycle()
+
+                                                        var keptGainmap = false
+                                                        if (origGainmap != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                                                            val alignedGm = UltraHdrPipeline.transformGainmapToMatch(
+                                                                source = origGainmap,
+                                                                exifPath = tempFile.absolutePath,
+                                                                digitalZoom = snapZoom,
+                                                                aspectSpec = snapAspect
+                                                            )
+                                                            if (alignedGm != null) {
+                                                                styled.gainmap = alignedGm
+                                                                keptGainmap = true
+                                                            }
+                                                        }
+                                                        processed = styled
+                                                        val uri = if (keptGainmap) {
+                                                            UltraHdrPipeline.saveBitmapPreservingGainmap(ctx, styled, "IMG_HDR")
+                                                        } else {
+                                                            saveBitmap(ctx, styled, shotExif)
+                                                        }
+                                                        val elapsed = android.os.SystemClock.elapsedRealtime() - tShot
+                                                        Log.i(
+                                                            "UltraHdr",
+                                                            "Tier1 Ultra HDR 裁切/滤镜保存完成: ${styled.width}x${styled.height} gainmap=$keptGainmap cost=${elapsed}ms"
+                                                        )
+                                                        if (uri != null) {
+                                                            if (keptGainmap) "Ultra HDR 已保存" else "HDR 已保存"
+                                                        } else "HDR 保存失败"
+                                                    } catch (e: Exception) {
+                                                        Log.e("UltraHdr", "Ultra HDR 处理异常", e)
+                                                        "Ultra HDR 处理失败"
+                                                    } finally {
+                                                        runCatching { if (tempFile.exists()) tempFile.delete() }
+                                                    }
+                                                }
+                                                statusText = msg
+                                                photoRefreshTick++
+                                                val base = processed
+                                                if (runAgent && base != null && !base.isRecycled) {
+                                                    val options = AgentOptions(
+                                                        style = PhotoStyle.fromIndex(snapStyleIndex),
+                                                        upscale = SettingsManager.resolutionUpscale,
+                                                        caption = SettingsManager.autoCaption,
+                                                        upload = true,
+                                                        autoPublish = SettingsManager.autoPublish,
+                                                        maxEdge = 2560,
+                                                        watermark = SettingsManager.watermarkEnabled,
+                                                        watermarkText = UserManager.username,
+                                                        userIntent = "把这张 Ultra HDR 照片处理到最好并配文案"
+                                                    )
+                                                    launchAgent(base, options, snapShutter, snapIso, snapEv)
+                                                }
+                                            }
+                                        }
+
+                                        override fun onError(exception: ImageCaptureException) {
+                                            runCatching { if (tempFile.exists()) tempFile.delete() }
+                                            Log.e("UltraHdr", "Ultra HDR 拍摄失败，记录黑名单以便降级 Tier 2 RAW", exception)
+                                            DeviceBlacklistStore.markBroken(ctx, "ultra_hdr_capture", snapLensId)
+                                            ultraHdrImageCapture = null
+                                            statusText = "Ultra HDR 异常，已自动切换 RAW HDR"
+                                        }
+                                    }
+                                )
+                                return@CameraShutterRowV2
+                            }
+
+                            // Tier 2：16-bit RAW+JPEG 满血 12.6MP 自然反差显影 + Android 14+ 软件 Gain Map 合成
+                            if (activeRawCap != null && !usingHwExt) {
+                                val ts = System.currentTimeMillis()
+                                val dngFile = File(ctx.cacheDir, "hdr_raw_$ts.dng")
+                                val jpegFile = File(ctx.cacheDir, "hdr_ref_$ts.jpg")
+                                pipelineScope.launch {
+                                    var processed: Bitmap? = null
+                                    val ok = captureRawJpegOnce(ctx, activeRawCap, dngFile, jpegFile)
+                                    if (!ok) {
+                                        runCatching { if (dngFile.exists()) dngFile.delete() }
+                                        runCatching { if (jpegFile.exists()) jpegFile.delete() }
+                                        statusText = "HDR 拍摄失败"
+                                        return@launch
+                                    }
+                                    val msg = withContext(Dispatchers.Default) {
+                                        try {
+                                            val t0 = android.os.SystemClock.elapsedRealtime()
+                                            val decRef = ImageIo.decodeSampled(jpegFile.absolutePath, maxEdge = 4096)
+                                                ?: return@withContext "HDR 参考帧解码失败"
+                                            val refOri = fixOrientation(decRef, jpegFile.absolutePath)
+                                            if (refOri !== decRef) decRef.recycle()
+                                            val shotExif = readShootingExif(jpegFile.absolutePath).toMutableMap().apply {
+                                                if (get("iso").isNullOrBlank() && snapIso != "AUTO") put("iso", snapIso)
+                                                if (get("shutterSeconds").isNullOrBlank() && snapShutter != "AUTO") {
+                                                    shutterNanos(snapShutter).takeIf { it > 0L }?.let {
+                                                        put("shutterSeconds", (it / 1_000_000_000.0).toString())
+                                                    }
+                                                }
+                                            }
+                                            val rawDecoded = DngRawDecoder.decodeFile(dngFile)
+                                            val tDec = android.os.SystemClock.elapsedRealtime()
+                                            val fullHdr: Bitmap
+                                            val usedRealRaw: Boolean
+                                            var rawForGainmap: LinearRawImage? = null
+                                            if (rawDecoded != null) {
+                                                val rawOri = alignRawToReference(rawDecoded, jpegFile.absolutePath, refOri)
+                                                DngRawDecoder.calibrateToReferenceBitmap(rawOri, refOri)
+                                                rawForGainmap = rawOri
+                                                fullHdr = MertensPyramidFusion.developRawToBitmap(
+                                                    raw = rawOri,
+                                                    refFullRes = refOri,
+                                                    isNight = false
+                                                )
+                                                refOri.recycle()
+                                                usedRealRaw = true
+                                                val nowMs = android.os.SystemClock.elapsedRealtime()
+                                                Log.i(
+                                                    "CameraRaw",
+                                                    "Tier2 满血 16-bit RAW HDR 完成: raw=${rawOri.width}x${rawOri.height} " +
+                                                        "out=${fullHdr.width}x${fullHdr.height} " +
+                                                        "bits=${"%.1f".format(rawOri.effectiveBitDepth)} " +
+                                                        "decode=${tDec - t0}ms fuse=${nowMs - tDec}ms total=${nowMs - t0}ms"
+                                                )
+                                            } else {
+                                                Log.w("CameraRaw", "DNG 解码返回空，降级单帧 Guided HDR")
+                                                fullHdr = HdrBracketingEngine.enhanceSingleFrameHdr(refOri).also {
+                                                    if (it !== refOri) refOri.recycle()
+                                                }
+                                                usedRealRaw = false
+                                            }
+                                            val zoomed = cropBitmap(fullHdr, snapZoom)
+                                            if (zoomed !== fullHdr) fullHdr.recycle()
+                                            val cropped = snapAspect.cropBitmap(zoomed)
+                                            if (snapKeepOrig && cropped !== zoomed) {
+                                                saveBitmap(ctx, zoomed, shotExif)
+                                            }
+                                            if (cropped !== zoomed) zoomed.recycle()
+                                            val styled = FilterProcessor.apply(cropped, snapStyle)
+                                            if (styled !== cropped) cropped.recycle()
+
+                                            // Android 14+ 且未做裁切时，由 16-bit 线性 RAW 合成标准 Ultra HDR Gain Map 写入 JPEG！
+                                            val attachedGainmap = if (rawForGainmap != null && snapZoom <= 1.001f && snapAspect == AspectRatioSpec.RATIO_4_3) {
+                                                UltraHdrPipeline.attachRawSoftwareGainmapIfSupported(styled, rawForGainmap)
+                                            } else false
+                                            processed = styled
+                                            val uri = if (attachedGainmap) {
+                                                UltraHdrPipeline.saveBitmapPreservingGainmap(ctx, styled, "IMG_HDR")
+                                            } else {
+                                                saveBitmap(ctx, styled, shotExif)
+                                            }
+                                            if (uri != null) {
+                                                when {
+                                                    attachedGainmap -> "Ultra HDR (16-bit RAW) 已保存"
+                                                    usedRealRaw -> "HDR 16-bit RAW 已保存"
+                                                    else -> "HDR 已保存"
+                                                }
+                                            } else "HDR 保存失败"
+                                        } catch (e: Exception) {
+                                            Log.e("CameraRaw", "16-bit RAW 瞬时 HDR 失败", e)
+                                            "HDR 处理失败"
+                                        } finally {
+                                            runCatching { if (dngFile.exists()) dngFile.delete() }
+                                            runCatching { if (jpegFile.exists()) jpegFile.delete() }
+                                        }
+                                    }
+                                    statusText = msg
+                                    photoRefreshTick++
+                                    val base = processed
+                                    if (runAgent && base != null && !base.isRecycled) {
+                                        val options = AgentOptions(
+                                            style = PhotoStyle.fromIndex(snapStyleIndex),
+                                            upscale = SettingsManager.resolutionUpscale,
+                                            caption = SettingsManager.autoCaption,
+                                            upload = true,
+                                            autoPublish = SettingsManager.autoPublish,
+                                            maxEdge = 2560,
+                                            watermark = SettingsManager.watermarkEnabled,
+                                            watermarkText = UserManager.username,
+                                            userIntent = "把这张 16-bit RAW HDR 照片处理到最好并配文案"
+                                        )
+                                        launchAgent(base, options, snapShutter, snapIso, snapEv)
+                                    }
+                                }
+                                return@CameraShutterRowV2
+                            }
+                            val tempFile = File(ctx.cacheDir, "hdr_instant_${System.currentTimeMillis()}.jpg")
+                            val outputOptions = ImageCapture.OutputFileOptions.Builder(tempFile).build()
+                            imageCapture.takePicture(
+                                outputOptions,
+                                ContextCompat.getMainExecutor(ctx),
+                                object : ImageCapture.OnImageSavedCallback {
+                                    override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                                        pipelineScope.launch {
+                                            var processed: Bitmap? = null
+                                            val msg = withContext(Dispatchers.Default) {
+                                                try {
+                                                    val decoded = ImageIo.decodeSampled(tempFile.absolutePath, maxEdge = 4096)
+                                                        ?: return@withContext "HDR 解码失败"
+                                                    val ori = fixOrientation(decoded, tempFile.absolutePath)
+                                                    if (ori !== decoded) decoded.recycle()
+                                                    val zoomed = cropBitmap(ori, snapZoom)
+                                                    if (zoomed !== ori) ori.recycle()
+                                                    val shotExif = readShootingExif(tempFile.absolutePath).toMutableMap().apply {
+                                                        if (get("iso").isNullOrBlank() && snapIso != "AUTO") put("iso", snapIso)
+                                                        if (get("shutterSeconds").isNullOrBlank() && snapShutter != "AUTO") {
+                                                            shutterNanos(snapShutter).takeIf { it > 0L }?.let {
+                                                                put("shutterSeconds", (it / 1_000_000_000.0).toString())
+                                                            }
+                                                        }
+                                                    }
+                                                    val cropped = snapAspect.cropBitmap(zoomed)
+                                                    if (snapKeepOrig && cropped !== zoomed) {
+                                                        saveBitmap(ctx, zoomed, shotExif)
+                                                    }
+                                                    if (cropped !== zoomed) zoomed.recycle()
+
+                                                    // 若硬件扩展已生效直接走 ISP 成片；否则用 4 核线性 Guided HDR 瞬时提暗压亮（零鬼影）
+                                                    val hdrBmp = if (usingHwExt) {
+                                                        cropped
+                                                    } else {
+                                                        HdrBracketingEngine.enhanceSingleFrameHdr(cropped).also {
+                                                            if (it !== cropped) cropped.recycle()
+                                                        }
+                                                    }
+                                                    val styled = FilterProcessor.apply(hdrBmp, snapStyle)
+                                                    if (styled !== hdrBmp) hdrBmp.recycle()
+                                                    processed = styled
+                                                    val uri = saveBitmap(ctx, styled, shotExif)
+                                                    if (uri != null) {
+                                                        if (usingHwExt) "HDR 硬件直出已保存" else "HDR 已保存"
+                                                    } else "HDR 保存失败"
+                                                } catch (e: Exception) {
+                                                    Log.e("CameraHDR", "瞬时 HDR 失败", e)
+                                                    "HDR 处理失败"
+                                                } finally {
+                                                    runCatching { if (tempFile.exists()) tempFile.delete() }
+                                                }
+                                            }
+                                            statusText = msg
+                                            photoRefreshTick++
+                                            val base = processed
+                                            if (runAgent && base != null && !base.isRecycled) {
+                                                val options = AgentOptions(
+                                                    style = PhotoStyle.fromIndex(snapStyleIndex),
+                                                    upscale = SettingsManager.resolutionUpscale,
+                                                    caption = SettingsManager.autoCaption,
+                                                    upload = true,
+                                                    autoPublish = SettingsManager.autoPublish,
+                                                    maxEdge = 2560,
+                                                    watermark = SettingsManager.watermarkEnabled,
+                                                    watermarkText = UserManager.username,
+                                                    userIntent = "把这张 HDR 照片处理到最好并配文案"
+                                                )
+                                                launchAgent(base, options, snapShutter, snapIso, snapEv)
+                                            }
+                                        }
+                                    }
+                                    override fun onError(exception: ImageCaptureException) {
+                                        runCatching { if (tempFile.exists()) tempFile.delete() }
+                                        statusText = "HDR 拍摄失败"
+                                        Log.e("CameraHDR", "瞬时 HDR 拍摄失败", exception)
+                                    }
+                                }
+                            )
+                            return@CameraShutterRowV2
+                        }
+
                         // ===== 抓取暗房负片显影冻帧（保持与取景器 1:1 像素对齐，由上层画幅遮罩自然框定） =====
                         fun startDarkroomFx(mode: CaptureEngineMode, stage: String) {
                             val raw = previewView?.bitmap
@@ -1430,35 +2262,267 @@ private fun CameraContent(
                             return@CameraShutterRowV2
                         }
 
-                        // ===== 4. 夜景 ART：流式线性光累加 + Reinhard-Knee 暗调映射 =====
+                        // ===== 4. 夜景 ART（优先硬件 ExtensionMode.NIGHT；无扩展或延长档走自研自适应长短曝光）=====
                         if (snapEngine == CaptureEngineMode.NIGHT_ART) {
-                            startDarkroomFx(CaptureEngineMode.NIGHT_ART, "准备流式夜景采集…")
+                            // 4a. 若硬件 ExtensionMode.NIGHT 已激活：单次快门由芯片级夜视引擎直接出片
+                            if (hwNightExtensionActive) {
+                                liveBracketCapture = LiveBracketCaptureState(
+                                    active = true,
+                                    mode = CaptureEngineMode.NIGHT_ART,
+                                    profileLabel = "硬件夜视",
+                                    totalFrames = 1,
+                                    capturedFrames = 0,
+                                    remainingSeconds = 1.8f,
+                                    totalSeconds = 1.8f,
+                                    progress = 0.35f,
+                                    currentRoleLabel = "硬件夜视采集中",
+                                    canStopEarly = false
+                                )
+                                val tempFile = File(ctx.cacheDir, "night_ext_${System.currentTimeMillis()}.jpg")
+                                imageCapture.takePicture(
+                                    ImageCapture.OutputFileOptions.Builder(tempFile).build(),
+                                    ContextCompat.getMainExecutor(ctx),
+                                    object : ImageCapture.OnImageSavedCallback {
+                                        override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                                            liveBracketCapture = LiveBracketCaptureState()
+                                            capturing = false
+                                            pipelineScope.launch {
+                                                val msg = withContext(Dispatchers.Default) {
+                                                    try {
+                                                        val dec = ImageIo.decodeSampled(tempFile.absolutePath, maxEdge = 4096)
+                                                            ?: return@withContext "夜景解码失败"
+                                                        val ori = fixOrientation(dec, tempFile.absolutePath)
+                                                        if (ori !== dec) dec.recycle()
+                                                        val z = cropBitmap(ori, snapZoom)
+                                                        if (z !== ori) ori.recycle()
+                                                        val exif = readShootingExif(tempFile.absolutePath)
+                                                        val cropped = snapAspect.cropBitmap(z)
+                                                        if (cropped !== z) z.recycle()
+                                                        val styled = FilterProcessor.apply(cropped, snapStyle)
+                                                        if (styled !== cropped) cropped.recycle()
+                                                        val uri = saveBitmap(ctx, styled, exif)
+                                                        styled.recycle()
+                                                        if (uri != null) "硬件夜景已保存" else "夜景保存失败"
+                                                    } catch (e: Exception) {
+                                                        Log.e("CameraNight", "硬件夜景处理失败", e)
+                                                        "夜景处理失败"
+                                                    } finally {
+                                                        runCatching { if (tempFile.exists()) tempFile.delete() }
+                                                    }
+                                                }
+                                                statusText = msg
+                                                photoRefreshTick++
+                                            }
+                                        }
+                                        override fun onError(exception: ImageCaptureException) {
+                                            liveBracketCapture = LiveBracketCaptureState()
+                                            capturing = false
+                                            runCatching { if (tempFile.exists()) tempFile.delete() }
+                                            DeviceBlacklistStore.markBroken(ctx, "ext_night", snapLensId)
+                                            hwNightExtensionActive = false
+                                            statusText = "硬件夜景异常，已切换自研夜景"
+                                        }
+                                    }
+                                )
+                                return@CameraShutterRowV2
+                            }
+
+                            // 4b. 线路 B：16-bit RAW 多帧端云协同夜景（3~5 帧真 RAW 线性对齐 → 优先上传云端 16-bit PNG 跑 C++ Mertens+NLM，离线无缝回退端侧 Mertens）
+                            val activeRawCap = rawJpegImageCapture
+                            if (activeRawCap != null) {
+                                val snapStability = stabilityTracker.snapshot.level
+                                val frameCount = when {
+                                    nightDurationMode == NightDurationMode.MAX -> 5
+                                    snapStability == StabilityLevel.TRIPOD -> 4
+                                    else -> 3
+                                }
+                                val estSec = (frameCount * 0.55f).coerceIn(1.5f, 3.6f)
+                                val profileLabel = if (nightDurationMode == NightDurationMode.MAX) "延长 RAW 夜景" else "16-bit RAW 夜景"
+                                val toneBoost = if (nightDurationMode == NightDurationMode.MAX) 1.15f else 1.0f
+
+                                earlyStopBracket.set(false)
+                                stabilityTracker.setCaptureTracking(true)
+                                liveBracketCapture = LiveBracketCaptureState(
+                                    active = true,
+                                    mode = snapEngine,
+                                    profileLabel = profileLabel,
+                                    totalFrames = frameCount,
+                                    capturedFrames = 0,
+                                    remainingSeconds = estSec,
+                                    totalSeconds = estSec,
+                                    progress = 0.06f,
+                                    currentRoleLabel = "16-bit RAW 采集",
+                                    shakeShortened = false,
+                                    canStopEarly = false
+                                )
+
+                                pipelineScope.launch {
+                                    var processed: Bitmap? = null
+                                    var acquisitionReleased = false
+                                    fun releaseViewfinder() {
+                                        if (acquisitionReleased) return
+                                        acquisitionReleased = true
+                                        stabilityTracker.setCaptureTracking(false)
+                                        liveBracketCapture = LiveBracketCaptureState()
+                                        capturing = false
+                                    }
+                                    try {
+                                        val (bmp, msg) = runRouteBRawNightCapture(
+                                            ctx = ctx,
+                                            rawCapture = activeRawCap,
+                                            frameCount = frameCount,
+                                            profileLabel = profileLabel,
+                                            estimatedSec = estSec,
+                                            toneBoost = toneBoost,
+                                            earlyStopFlag = earlyStopBracket,
+                                            snapZoom = snapZoom,
+                                            aspectSpec = snapAspect,
+                                            keepOriginal = snapKeepOrig,
+                                            style = snapStyle,
+                                            iso = snapIso,
+                                            shutter = snapShutter,
+                                            onLiveCaptureUpdate = { state -> liveBracketCapture = state },
+                                            onAcquisitionComplete = {
+                                                releaseViewfinder()
+                                                bgFusionState = BackgroundFusionState(
+                                                    active = true,
+                                                    label = "16-bit RAW 夜景融合中 · 可移动手机",
+                                                    progress = 42
+                                                )
+                                            },
+                                            onBackgroundProgress = { pct, label ->
+                                                bgFusionState = BackgroundFusionState(
+                                                    active = true,
+                                                    label = label,
+                                                    progress = pct
+                                                )
+                                            }
+                                        )
+                                        processed = bmp
+                                        statusText = msg
+                                        photoRefreshTick++
+                                    } catch (e: Exception) {
+                                        Log.e("CameraRaw", "16-bit RAW 夜景失败", e)
+                                        statusText = "夜景处理失败：${e.message}"
+                                    } finally {
+                                        releaseViewfinder()
+                                        bgFusionState = BackgroundFusionState()
+                                    }
+                                    val base = processed
+                                    if (runAgent && base != null && !base.isRecycled) {
+                                        val options = AgentOptions(
+                                            style = PhotoStyle.fromIndex(snapStyleIndex),
+                                            upscale = SettingsManager.resolutionUpscale,
+                                            caption = SettingsManager.autoCaption,
+                                            upload = true,
+                                            autoPublish = SettingsManager.autoPublish,
+                                            maxEdge = 2560,
+                                            watermark = SettingsManager.watermarkEnabled,
+                                            watermarkText = UserManager.username,
+                                            userIntent = "把这张 16-bit RAW 夜景照片处理到最好并配文案"
+                                        )
+                                        launchAgent(base, options, snapShutter, snapIso, snapEv)
+                                    }
+                                }
+                                return@CameraShutterRowV2
+                            }
+
+                            // 4c. 降级路径（无 RAW 能力机型）：自研自适应长短曝光夜景
+                            val activeCamera = camera ?: run {
+                                capturing = false
+                                return@CameraShutterRowV2
+                            }
+                            val snapTelemetry = exposureTelemetry
+                            val snapStability = stabilityTracker.snapshot.level
+                            val nightPlanSnap = NightExposurePlanner.plan(
+                                telemetry = snapTelemetry,
+                                stability = snapStability,
+                                portraitMode = poseCoachEnabled,
+                                durationMode = nightDurationMode
+                            )
+                            val shots = nightPlanSnap.shots
+                            val profileLabel = nightPlanSnap.profile.label
+                            val estSec = nightPlanSnap.estimatedCaptureSec
+                            val toneBoost = nightPlanSnap.toneBoost
+
+                            earlyStopBracket.set(false)
+                            bracketingActiveRef.set(true)
+                            bracketingActive = true
+                            stabilityTracker.setCaptureTracking(true)
+                            liveBracketCapture = LiveBracketCaptureState(
+                                active = true,
+                                mode = snapEngine,
+                                profileLabel = profileLabel,
+                                totalFrames = shots.size,
+                                capturedFrames = 0,
+                                remainingSeconds = estSec,
+                                totalSeconds = estSec,
+                                progress = 0.04f,
+                                currentRoleLabel = shots.firstOrNull()?.role?.label ?: "准备中",
+                                shakeShortened = false,
+                                canStopEarly = false
+                            )
+
                             pipelineScope.launch {
                                 var processed: Bitmap? = null
+                                var acquisitionReleased = false
+                                fun releaseViewfinder() {
+                                    if (acquisitionReleased) return
+                                    acquisitionReleased = true
+                                    stabilityTracker.setCaptureTracking(false)
+                                    liveBracketCapture = LiveBracketCaptureState()
+                                    bracketingActiveRef.set(false)
+                                    bracketingActive = false
+                                    capturing = false
+                                }
                                 try {
-                                    val (bmp, msg) = runNightArtCapture(
+                                    val (bmp, msg) = runAdaptiveBracketCapture(
                                         ctx = ctx,
+                                        camera = activeCamera,
                                         imageCapture = imageCapture,
-                                        steady = gyroSteady,
+                                        lensId = snapLensId,
+                                        mode = snapEngine,
+                                        telemetry = snapTelemetry,
+                                        plannedShots = shots,
+                                        profileLabel = profileLabel,
+                                        estimatedSec = estSec,
+                                        toneBoost = toneBoost,
+                                        stabilityProvider = { stabilityTracker.snapshot.level },
+                                        earlyStopFlag = earlyStopBracket,
                                         snapZoom = snapZoom,
                                         aspectSpec = snapAspect,
                                         keepOriginal = snapKeepOrig,
                                         style = snapStyle,
                                         iso = snapIso,
                                         shutter = snapShutter,
-                                        onAeAwbLock = { burstLockAeAwb = it },
-                                        onProgress = { pct, label -> captureFx.updateProgress(pct, label) }
+                                        onLiveCaptureUpdate = { state -> liveBracketCapture = state },
+                                        onAcquisitionComplete = {
+                                            releaseViewfinder()
+                                            applyCameraControls()
+                                            bgFusionState = BackgroundFusionState(
+                                                active = true,
+                                                label = "夜景融合中 · 可移动手机",
+                                                progress = 72
+                                            )
+                                        },
+                                        onBackgroundProgress = { pct, label ->
+                                            bgFusionState = BackgroundFusionState(
+                                                active = true,
+                                                label = label,
+                                                progress = pct
+                                            )
+                                        }
                                     )
                                     processed = bmp
                                     statusText = msg
                                     photoRefreshTick++
-                                    captureFx.completeCapture(bmp)
                                 } catch (e: Exception) {
-                                    Log.e("CameraNight", "夜景 ART 失败", e)
+                                    Log.e("CameraBracket", "夜景 ART 失败", e)
                                     statusText = "夜景 ART 失败：${e.message}"
-                                    captureFx.cancel()
                                 } finally {
-                                    capturing = false
+                                    releaseViewfinder()
+                                    applyCameraControls()
+                                    bgFusionState = BackgroundFusionState()
                                 }
                                 val base = processed
                                 if (runAgent && base != null && !base.isRecycled) {
@@ -1511,11 +2575,104 @@ private fun CameraContent(
                             return@CameraShutterRowV2
                         }
 
-                        // ===== 6. HQ RAW / 标准显影：均走暗房 AGSL 负片显影 → 中性灰 → 弹簧飞入相册 =====
+                        // ===== 6. HQ RAW（真 16-bit DNG 落盘 + RAW Mertens 显影）/ 标准显影 =====
+                        if (snapEngine == CaptureEngineMode.HQ_RAW && rawJpegImageCapture != null) {
+                            val activeRawCap = rawJpegImageCapture!!
+                            startDarkroomFx(CaptureEngineMode.HQ_RAW, "采集 16-bit DNG + 线性显影…")
+                            val ts = System.currentTimeMillis()
+                            val dngFile = File(ctx.cacheDir, "hq_raw_$ts.dng")
+                            val jpegFile = File(ctx.cacheDir, "hq_ref_$ts.jpg")
+                            pipelineScope.launch {
+                                var processed: Bitmap? = null
+                                val ok = captureRawJpegOnce(ctx, activeRawCap, dngFile, jpegFile)
+                                capturing = false
+                                if (!ok) {
+                                    runCatching { if (dngFile.exists()) dngFile.delete() }
+                                    runCatching { if (jpegFile.exists()) jpegFile.delete() }
+                                    captureFx.cancel()
+                                    statusText = "HQ RAW 拍摄失败"
+                                    return@launch
+                                }
+                                val shootFix = runCatching {
+                                    com.example.mpfor200.tools.LocationHelper.locateDetailed(ctx, timeoutMs = 1500L)
+                                }.getOrNull()
+                                val result = withContext(Dispatchers.IO) {
+                                    try {
+                                        captureFx.updateProgress(28, "保存 16-bit Adobe DNG 负片…")
+                                        val dngUri = RawDngPipeline.saveDngFileToMediaStore(ctx, dngFile)
+
+                                        captureFx.updateProgress(48, "16-bit 线性 RAW Mertens 显影…")
+                                        val decRef = ImageIo.decodeSampled(jpegFile.absolutePath, maxEdge = 4096)
+                                            ?: throw IllegalStateException("无法读取参考图")
+                                        val refOri = fixOrientation(decRef, jpegFile.absolutePath)
+                                        if (refOri !== decRef) decRef.recycle()
+                                        val shotExif = readShootingExif(jpegFile.absolutePath).toMutableMap().apply {
+                                            shootFix?.let {
+                                                put("lat", it.latitude.toString())
+                                                put("lon", it.longitude.toString())
+                                            }
+                                            if (get("iso").isNullOrBlank() && snapIso != "AUTO") put("iso", snapIso)
+                                            if (get("shutterSeconds").isNullOrBlank() && snapShutter != "AUTO") {
+                                                shutterNanos(snapShutter).takeIf { it > 0L }?.let {
+                                                    put("shutterSeconds", (it / 1_000_000_000.0).toString())
+                                                }
+                                            }
+                                        }
+                                        val rawDecoded = DngRawDecoder.decodeFile(dngFile)
+                                        val developed = if (rawDecoded != null) {
+                                            val rawOri = alignRawToReference(rawDecoded, jpegFile.absolutePath, refOri)
+                                            DngRawDecoder.calibrateToReferenceBitmap(rawOri, refOri)
+                                            MertensPyramidFusion.developRawToBitmap(
+                                                raw = rawOri,
+                                                refFullRes = refOri,
+                                                isNight = false
+                                            ).also { refOri.recycle() }
+                                        } else {
+                                            RawLocalHdr.applyLocalHdrBitmap(refOri).also {
+                                                if (it !== refOri) refOri.recycle()
+                                            }
+                                        }
+                                        val zoomed = cropBitmap(developed, snapZoom)
+                                        if (zoomed !== developed) developed.recycle()
+                                        val cropped = snapAspect.cropBitmap(zoomed)
+                                        if (snapKeepOrig && cropped !== zoomed) saveBitmap(ctx, zoomed, shotExif)
+                                        if (cropped !== zoomed) zoomed.recycle()
+                                        captureFx.updateProgress(80, "影调显影与保存…")
+                                        val styled = FilterProcessor.apply(cropped, snapStyle)
+                                        if (styled !== cropped) cropped.recycle()
+                                        processed = styled
+                                        val savedUri = saveBitmap(ctx, styled, shotExif)
+                                        if (savedUri == null) "保存失败"
+                                        else {
+                                            val dngTag = if (dngUri != null) " · 16-bit DNG+HDR" else " · RAW HDR"
+                                            "${formatCameraZoomLabel(snapSelectedZoom)} 已保存$dngTag"
+                                        }
+                                    } catch (e: Exception) {
+                                        Log.e("CameraRaw", "HQ RAW 显影失败", e)
+                                        "HQ RAW 处理失败"
+                                    } finally {
+                                        runCatching { if (dngFile.exists()) dngFile.delete() }
+                                        runCatching { if (jpegFile.exists()) jpegFile.delete() }
+                                    }
+                                }
+                                statusText = result
+                                photoRefreshTick++
+                                captureFx.completeCapture(processed)
+                            }
+                            return@CameraShutterRowV2
+                        }
+
                         startDarkroomFx(
                             snapEngine,
                             if (snapEngine == CaptureEngineMode.HQ_RAW) "线性 RAW 局部 HDR 显影…" else "暗房显影中…"
                         )
+                        // 手动曝光（AE=OFF）下若用户开了「强制闪光」，通过瞬时开启补光灯实现可靠硬件闪光
+                        val manualTorchPulse = flashMode == CameraFlashMode.ON &&
+                            (isoValue != "AUTO" || shutterValue != "AUTO") &&
+                            camera?.cameraInfo?.hasFlashUnit() == true
+                        if (manualTorchPulse) {
+                            runCatching { camera?.cameraControl?.enableTorch(true) }
+                        }
                         val tempFile = File(ctx.cacheDir, "negative_space_${System.currentTimeMillis()}.jpg")
                         val outputOptions = ImageCapture.OutputFileOptions.Builder(tempFile).build()
                         imageCapture.takePicture(
@@ -1523,6 +2680,9 @@ private fun CameraContent(
                             ContextCompat.getMainExecutor(ctx),
                             object : ImageCapture.OnImageSavedCallback {
                                 override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                                    if (manualTorchPulse) {
+                                        runCatching { camera?.cameraControl?.enableTorch(false) }
+                                    }
                                     capturing = false
                                     pipelineScope.launch {
                                         var processed: Bitmap? = null
@@ -1658,6 +2818,9 @@ private fun CameraContent(
                                     }
                                 }
                                 override fun onError(exception: ImageCaptureException) {
+                                    if (manualTorchPulse) {
+                                        runCatching { camera?.cameraControl?.enableTorch(false) }
+                                    }
                                     capturing = false
                                     captureFx.cancel()
                                     if (tempFile.exists()) tempFile.delete()
@@ -1685,7 +2848,7 @@ private fun CameraContent(
         }
         CameraParamsGridSheet(
             visible = paramsDrawerOpen,
-            flashOn = flashOn,
+            flashMode = flashMode,
             aiEnabled = aiEnabled,
             resolutionTier = currentTier,
             filterLabel = if (selectedStyle == -1) null else PhotoStyle.fromIndex(selectedStyle).label,
@@ -1695,10 +2858,9 @@ private fun CameraContent(
             evText = evText,
             shutterValue = shutterValue,
             isoValue = isoValue,
-            gridEnabled = compositionEnabled.value,
+            gridEnabled = gridEnabled,
             gridShortLabel = currentGridShort,
             watermarkEnabled = watermarkEnabled,
-            onToggleFlash = { if (!capturing) flashOn = !flashOn },
             onToggleAi = {
                 if (!capturing) {
                     aiEnabled = !aiEnabled
@@ -1735,6 +2897,8 @@ private fun CameraContent(
             kind = optKind,
             items = optItems,
             selectedIndex = optIndex,
+            multiSelectedIndices = if (optKind == CameraOptionKind.GRID) multiSelectedGridIndices else null,
+            multiDisplayTitle = if (optKind == CameraOptionKind.GRID) gridMultiTitle else null,
             onSelect = { idx -> optKind?.let { onSelectOptionItem(it, idx) } },
             onClose = { activeOption = null },
             modifier = Modifier
@@ -2445,14 +3609,17 @@ private fun reverseGeocode(ctx: android.content.Context, lat: Double, lon: Doubl
     }
 }
 @Composable
-private fun CompositionGuides(enabled: Boolean, mode: String) {
+private fun CompositionGuides(activeModes: Set<String>) {
+    val enabled = activeModes.isNotEmpty()
     val overlay = rememberPalette(dark = true)
     val cornerColor = overlay.textSecondary.copy(0.35f)
-    val guideColor = if (enabled) Color.White.copy(0.55f) else Color.White.copy(0.10f)
-    val accentColor = if (enabled) overlay.accent.copy(0.7f) else Color.White.copy(0.08f)
-    // 水平仪传感器数据
+    // 叠加多层构图线时略微降低线条透明度，保证画面通透不杂乱
+    val layerFactor = if (activeModes.size >= 2) 0.80f else 1.0f
+    val guideColor = if (enabled) Color.White.copy(0.55f * layerFactor) else Color.White.copy(0.10f)
+    val accentColor = if (enabled) overlay.accent.copy(0.72f * layerFactor) else Color.White.copy(0.08f)
+    // 水平仪传感器数据（仅当叠加集合包含 "level" 时注册传感器）
     val pitchRoll = remember { mutableStateOf(Pair(0f, 0f)) }
-    if (enabled && mode == "level") {
+    if ("level" in activeModes) {
         LevelSensorEffect(pitchRoll)
     }
     Canvas(
@@ -2474,93 +3641,88 @@ private fun CompositionGuides(enabled: Boolean, mode: String) {
 
         if (!enabled) return@Canvas
 
-        when (mode) {
-            "thirds" -> {
-                val g = guideColor
-                val gw = 1.2f
-                drawLine(g, Offset(size.width / 3, 0f), Offset(size.width / 3, size.height), gw)
-                drawLine(g, Offset(size.width * 2 / 3, 0f), Offset(size.width * 2 / 3, size.height), gw)
-                drawLine(g, Offset(0f, size.height / 3), Offset(size.width, size.height / 3), gw)
-                drawLine(g, Offset(0f, size.height * 2 / 3), Offset(size.width, size.height * 2 / 3), gw)
-                val r = 8f
-                listOf(
-                    Offset(size.width / 3, size.height / 3),
-                    Offset(size.width * 2 / 3, size.height / 3),
-                    Offset(size.width / 3, size.height * 2 / 3),
-                    Offset(size.width * 2 / 3, size.height * 2 / 3)
-                ).forEach { pt ->
-                    drawCircle(accentColor, r, pt)
-                    drawCircle(Color.White.copy(0.8f), 3f, pt)
-                }
+        if ("thirds" in activeModes) {
+            val g = guideColor
+            val gw = 1.2f
+            drawLine(g, Offset(size.width / 3, 0f), Offset(size.width / 3, size.height), gw)
+            drawLine(g, Offset(size.width * 2 / 3, 0f), Offset(size.width * 2 / 3, size.height), gw)
+            drawLine(g, Offset(0f, size.height / 3), Offset(size.width, size.height / 3), gw)
+            drawLine(g, Offset(0f, size.height * 2 / 3), Offset(size.width, size.height * 2 / 3), gw)
+            val r = 7f
+            listOf(
+                Offset(size.width / 3, size.height / 3),
+                Offset(size.width * 2 / 3, size.height / 3),
+                Offset(size.width / 3, size.height * 2 / 3),
+                Offset(size.width * 2 / 3, size.height * 2 / 3)
+            ).forEach { pt ->
+                drawCircle(accentColor, r, pt)
+                drawCircle(Color.White.copy(0.8f), 2.8f, pt)
             }
-            "golden" -> {
-                val g = guideColor
-                val gw = 1.2f
-                drawLine(g, Offset(size.width * 0.382f, 0f), Offset(size.width * 0.382f, size.height), gw)
-                drawLine(g, Offset(size.width * 0.618f, 0f), Offset(size.width * 0.618f, size.height), gw)
-                drawLine(g, Offset(0f, size.height * 0.382f), Offset(size.width, size.height * 0.382f), gw)
-                drawLine(g, Offset(0f, size.height * 0.618f), Offset(size.width, size.height * 0.618f), gw)
-                drawArc(
-                    color = accentColor, startAngle = 180f, sweepAngle = 90f, useCenter = false,
-                    topLeft = Offset(size.width * 0.618f - size.height * 0.382f, 0f),
-                    size = androidx.compose.ui.geometry.Size(size.height * 0.382f * 2, size.height * 0.382f * 2),
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(2f)
-                )
-                drawArc(
-                    color = accentColor, startAngle = 90f, sweepAngle = 90f, useCenter = false,
-                    topLeft = Offset(size.width * 0.382f, size.height * 0.382f),
-                    size = androidx.compose.ui.geometry.Size(size.height * 0.236f * 2, size.height * 0.236f * 2),
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(2f)
-                )
-                drawCircle(accentColor, 10f, Offset(size.width * 0.618f, size.height * 0.382f))
-                drawCircle(Color.White.copy(0.9f), 4f, Offset(size.width * 0.618f, size.height * 0.382f))
+        }
+        if ("golden" in activeModes) {
+            val g = guideColor
+            val gw = 1.2f
+            drawLine(g, Offset(size.width * 0.382f, 0f), Offset(size.width * 0.382f, size.height), gw)
+            drawLine(g, Offset(size.width * 0.618f, 0f), Offset(size.width * 0.618f, size.height), gw)
+            drawLine(g, Offset(0f, size.height * 0.382f), Offset(size.width, size.height * 0.382f), gw)
+            drawLine(g, Offset(0f, size.height * 0.618f), Offset(size.width, size.height * 0.618f), gw)
+            drawArc(
+                color = accentColor, startAngle = 180f, sweepAngle = 90f, useCenter = false,
+                topLeft = Offset(size.width * 0.618f - size.height * 0.382f, 0f),
+                size = androidx.compose.ui.geometry.Size(size.height * 0.382f * 2, size.height * 0.382f * 2),
+                style = androidx.compose.ui.graphics.drawscope.Stroke(2f)
+            )
+            drawArc(
+                color = accentColor, startAngle = 90f, sweepAngle = 90f, useCenter = false,
+                topLeft = Offset(size.width * 0.382f, size.height * 0.382f),
+                size = androidx.compose.ui.geometry.Size(size.height * 0.236f * 2, size.height * 0.236f * 2),
+                style = androidx.compose.ui.graphics.drawscope.Stroke(2f)
+            )
+            drawCircle(accentColor, 9f, Offset(size.width * 0.618f, size.height * 0.382f))
+            drawCircle(Color.White.copy(0.9f), 3.6f, Offset(size.width * 0.618f, size.height * 0.382f))
+        }
+        if ("diagonal" in activeModes) {
+            val g = guideColor
+            drawLine(g, Offset(0f, 0f), Offset(size.width, size.height), 1.4f)
+            drawLine(g, Offset(size.width, 0f), Offset(0f, size.height), 1.4f)
+            val tri = accentColor
+            drawLine(tri, Offset(0f, 0f), Offset(size.width * 0.28f, 0f), 2.5f)
+            drawLine(tri, Offset(0f, 0f), Offset(0f, size.height * 0.28f), 2.5f)
+            drawLine(tri, Offset(size.width, size.height), Offset(size.width * 0.72f, size.height), 2.5f)
+            drawLine(tri, Offset(size.width, size.height), Offset(size.width, size.height * 0.72f), 2.5f)
+        }
+        if ("center" in activeModes) {
+            val g = guideColor
+            drawLine(g, Offset(size.width / 2, 0f), Offset(size.width / 2, size.height), 1.2f)
+            drawLine(g, Offset(0f, size.height / 2), Offset(size.width, size.height / 2), 1.2f)
+            drawCircle(accentColor, 22f, Offset(size.width / 2, size.height / 2), style = androidx.compose.ui.graphics.drawscope.Stroke(1.6f))
+            drawCircle(accentColor, 4.5f, Offset(size.width / 2, size.height / 2))
+            val rw = size.width * 0.6f
+            val rh = size.height * 0.6f
+            drawRect(accentColor, topLeft = Offset((size.width - rw) / 2, (size.height - rh) / 2),
+                size = androidx.compose.ui.geometry.Size(rw, rh), style = androidx.compose.ui.graphics.drawscope.Stroke(1.4f))
+        }
+        if ("level" in activeModes) {
+            // 竖屏手持校准后的真实姿态水平仪（roll=左右地平线倾角，pitch=前后俯仰角，竖直拿稳时趋近 0°）
+            val (pitch, roll) = pitchRoll.value
+            val levelY = size.height / 2 + (pitch * 3f).coerceIn(-size.height * 0.28f, size.height * 0.28f)
+            val levelX = size.width / 2 + (roll * 3f).coerceIn(-size.width * 0.28f, size.width * 0.28f)
+            val isLevel = abs(roll) < 1.8f
+            val lineColor = if (isLevel) overlay.success.copy(0.90f) else Color(0xFFFFD60A).copy(0.88f)
+            val tiltDy = (kotlin.math.tan(Math.toRadians(roll.coerceIn(-35f, 35f).toDouble())).toFloat() * size.width * 0.36f)
+                .coerceIn(-size.height * 0.35f, size.height * 0.35f)
+            drawLine(lineColor, Offset(size.width * 0.14f, levelY - tiltDy), Offset(size.width * 0.86f, levelY + tiltDy), 2.4f)
+            for (i in 1..7) {
+                val x = size.width * 0.14f + (size.width * 0.72f) * i / 8
+                val tickH = if (i == 4) 16f else 9f
+                drawLine(guideColor, Offset(x, size.height / 2 - tickH), Offset(x, size.height / 2 + tickH), 1.2f)
             }
-            "diagonal" -> {
-                val g = guideColor
-                drawLine(g, Offset(0f, 0f), Offset(size.width, size.height), 1.5f)
-                drawLine(g, Offset(size.width, 0f), Offset(0f, size.height), 1.5f)
-                val tri = accentColor
-                drawLine(tri, Offset(0f, 0f), Offset(size.width * 0.3f, 0f), 3f)
-                drawLine(tri, Offset(0f, 0f), Offset(0f, size.height * 0.3f), 3f)
-                drawLine(tri, Offset(size.width, size.height), Offset(size.width * 0.7f, size.height), 3f)
-                drawLine(tri, Offset(size.width, size.height), Offset(size.width, size.height * 0.7f), 3f)
-            }
-            "center" -> {
-                val g = guideColor
-                drawLine(g, Offset(size.width / 2, 0f), Offset(size.width / 2, size.height), 1.2f)
-                drawLine(g, Offset(0f, size.height / 2), Offset(size.width, size.height / 2), 1.2f)
-                drawCircle(accentColor, 24f, Offset(size.width / 2, size.height / 2), style = androidx.compose.ui.graphics.drawscope.Stroke(1.8f))
-                drawCircle(accentColor, 5f, Offset(size.width / 2, size.height / 2))
-                val rw = size.width * 0.6f
-                val rh = size.height * 0.6f
-                drawRect(accentColor, topLeft = Offset((size.width - rw) / 2, (size.height - rh) / 2),
-                    size = androidx.compose.ui.geometry.Size(rw, rh), style = androidx.compose.ui.graphics.drawscope.Stroke(1.5f))
-            }
-            "level" -> {
-                // 真实传感器水平仪
-                val (pitch, roll) = pitchRoll.value
-                val levelY = size.height / 2 + (pitch * 3f).coerceIn(-size.height * 0.3f, size.height * 0.3f)
-                val levelX = size.width / 2 + (roll * 3f).coerceIn(-size.width * 0.3f, size.width * 0.3f)
-                val isLevel = abs(pitch) < 2f && abs(roll) < 2f
-                val lineColor = if (isLevel) overlay.success.copy(0.8f) else accentColor
-                // 倾斜的水平线（跟随设备姿态）
-                drawLine(lineColor, Offset(size.width * 0.1f, levelY - roll * 2f), Offset(size.width * 0.9f, levelY + roll * 2f), 2.5f)
-                // 刻度
-                for (i in 1..7) {
-                    val x = size.width * 0.1f + (size.width * 0.8f) * i / 8
-                    val tickH = if (i == 4) 18f else 10f
-                    drawLine(guideColor, Offset(x, size.height / 2 - tickH), Offset(x, size.height / 2 + tickH), 1.2f)
-                }
-                // 中心十字（固定参考点）
-                drawLine(lineColor, Offset(size.width / 2 - 16, size.height / 2), Offset(size.width / 2 + 16, size.height / 2), 2.5f)
-                drawLine(lineColor, Offset(size.width / 2, size.height / 2 - 16), Offset(size.width / 2, size.height / 2 + 16), 2.5f)
-                // 倾斜角指示圆
-                drawCircle(lineColor, 8f, Offset(levelX, levelY))
-                drawCircle(Color.White.copy(0.9f), 3f, Offset(levelX, levelY))
-                // 水平/倾斜状态提示
-                if (isLevel) {
-                    drawCircle(overlay.success.copy(0.15f), 40f, Offset(size.width / 2, size.height / 2))
-                }
+            drawLine(lineColor, Offset(size.width / 2 - 14, size.height / 2), Offset(size.width / 2 + 14, size.height / 2), 2.2f)
+            drawLine(lineColor, Offset(size.width / 2, size.height / 2 - 14), Offset(size.width / 2, size.height / 2 + 14), 2.2f)
+            drawCircle(lineColor, 7f, Offset(levelX, levelY))
+            drawCircle(Color.White.copy(0.9f), 2.8f, Offset(levelX, levelY))
+            if (isLevel) {
+                drawCircle(overlay.success.copy(0.16f), 34f, Offset(size.width / 2, size.height / 2))
             }
         }
     }
@@ -2572,14 +3734,19 @@ private fun LevelSensorEffect(pitchRoll: androidx.compose.runtime.MutableState<P
     DisposableEffect(Unit) {
         val sensorManager = ctx.getSystemService(Context.SENSOR_SERVICE) as android.hardware.SensorManager
         val sensor = sensorManager.getDefaultSensor(android.hardware.Sensor.TYPE_ACCELEROMETER)
+        var emaPitch = 0f
+        var emaRoll = 0f
         val listener = object : android.hardware.SensorEventListener {
             override fun onSensorChanged(event: android.hardware.SensorEvent) {
-                val x = event.values[0]
-                val y = event.values[1]
-                val z = event.values[2]
-                val pitch = Math.toDegrees(Math.atan2(y.toDouble(), Math.sqrt((x * x + z * z).toDouble()))).toFloat()
-                val roll = Math.toDegrees(Math.atan2(x.toDouble(), z.toDouble())).toFloat()
-                pitchRoll.value = Pair(pitch, roll)
+                val x = event.values[0].toDouble()
+                val y = event.values[1].toDouble()
+                val z = event.values[2].toDouble()
+                // 竖屏拍照姿态：重力主要沿 +Y，roll = 左右歪斜角，pitch = 前后俯仰角（拿正时均趋近 0°）
+                val roll = Math.toDegrees(kotlin.math.atan2(x, kotlin.math.hypot(y, 0.001))).toFloat()
+                val pitch = Math.toDegrees(kotlin.math.atan2(z, kotlin.math.hypot(x, y))).toFloat()
+                emaRoll = emaRoll * 0.78f + roll * 0.22f
+                emaPitch = emaPitch * 0.78f + pitch * 0.22f
+                pitchRoll.value = Pair(emaPitch, emaRoll)
             }
             override fun onAccuracyChanged(sensor: android.hardware.Sensor?, accuracy: Int) {}
         }
@@ -3016,110 +4183,408 @@ private suspend fun runHqBurstCapture(
 }
 
 /**
- * 夜景 ART 流式管线：
- * 逐帧采集 → 逐帧解码进入 [NightStreamSession] 线性光累加后立即回收，保持峰值内存恒定低位，
- * 最后执行 Reinhard-Knee 高光滚降与克制暖色白平衡映射。
+ * 查询当前物理镜头的 Camera2 硬件曝光能力（是否开放 MANUAL_SENSOR、快门范围、ISO 范围、AE 补偿步长与光圈）。
  */
-private suspend fun runNightArtCapture(
+private fun queryCameraExposureCapabilities(
     ctx: Context,
+    lensId: String,
+    previous: CameraExposureTelemetry
+): CameraExposureTelemetry {
+    return runCatching {
+        val cm = ctx.getSystemService(Context.CAMERA_SERVICE) as? android.hardware.camera2.CameraManager
+            ?: return previous
+        val chars = cm.getCameraCharacteristics(lensId)
+        val caps = chars.get(android.hardware.camera2.CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+            ?: IntArray(0)
+        val manualSensor = android.hardware.camera2.CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR in caps
+        val expRange = chars.get(android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val isoRange = chars.get(android.hardware.camera2.CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val ap = chars.get(android.hardware.camera2.CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)
+            ?.firstOrNull() ?: previous.aperture
+        val aeRange = chars.get(android.hardware.camera2.CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        val aeStep = chars.get(android.hardware.camera2.CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)
+            ?.toFloat()?.takeIf { it > 0f } ?: previous.aeCompStep
+
+        previous.copy(
+            aperture = ap.coerceIn(0.95f, 22f),
+            supportsManualSensor = manualSensor && !DeviceBlacklistStore.isBroken(ctx, "manual_bracket", lensId),
+            minExposureNs = (expRange?.lower ?: 100_000L).coerceAtLeast(10_000L),
+            // 移动端安全单帧上限 1.2s，防止极端长曝拖垮驱动超时
+            maxExposureNs = (expRange?.upper ?: 1_000_000_000L).coerceIn(100_000_000L, 1_200_000_000L),
+            minIso = (isoRange?.lower ?: 50).coerceAtLeast(25),
+            maxIso = (isoRange?.upper ?: 6400).coerceIn(400, 25600),
+            aeCompMin = aeRange?.lower ?: -12,
+            aeCompMax = aeRange?.upper ?: 12,
+            aeCompStep = aeStep
+        )
+    }.onFailure { e ->
+        Log.w("CameraBracket", "查询镜头曝光能力失败 id=$lensId: ${e.message}")
+    }.getOrDefault(previous)
+}
+
+/** 轻量挂起等待 CameraX / Guava ListenableFuture，带超时防止 HAL 卡死 */
+private suspend fun <T> awaitFutureSafe(
+    ctx: Context,
+    future: com.google.common.util.concurrent.ListenableFuture<T>,
+    timeoutMs: Long = 800L
+): Boolean {
+    return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+        suspendCancellableCoroutine { cont ->
+            future.addListener(
+                {
+                    if (cont.isActive) {
+                        val ok = runCatching { future.get(); true }.getOrDefault(false)
+                        cont.resume(ok)
+                    }
+                },
+                ContextCompat.getMainExecutor(ctx)
+            )
+        }
+    } ?: false
+}
+
+/**
+ * 下发单档包围曝光参数：
+ *  - 优先使用 Camera2 手动传感（`CONTROL_AE_MODE_OFF + SENSOR_EXPOSURE_TIME + SENSOR_SENSITIVITY + AWB_LOCK`），
+ *    精确实现长曝低 ISO / 短曝保高光，且同档连续连拍零切换延迟；
+ *  - 若设备不支持手动传感或被黑名单标记，平滑回退到 `CONTROL_AWB_LOCK + setExposureCompensationIndex`。
+ */
+@OptIn(ExperimentalCamera2Interop::class)
+private suspend fun applyBracketExposure(
+    ctx: Context,
+    camera: androidx.camera.core.Camera,
+    telemetry: CameraExposureTelemetry,
+    spec: BracketShotSpec,
+    lensId: String
+) {
+    val c2 = Camera2CameraControl.from(camera.cameraControl)
+    val useManual = spec.useManualSensor && !DeviceBlacklistStore.isBroken(ctx, "manual_bracket", lensId)
+    if (useManual) {
+        val ok = runCatching {
+            val opts = CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(
+                    android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE,
+                    android.hardware.camera2.CaptureRequest.CONTROL_AE_MODE_OFF
+                )
+                .setCaptureRequestOption(
+                    android.hardware.camera2.CaptureRequest.CONTROL_AWB_LOCK,
+                    true
+                )
+                .setCaptureRequestOption(
+                    android.hardware.camera2.CaptureRequest.SENSOR_EXPOSURE_TIME,
+                    telemetry.clampExposureNs(spec.targetExposureNs)
+                )
+                .setCaptureRequestOption(
+                    android.hardware.camera2.CaptureRequest.SENSOR_SENSITIVITY,
+                    telemetry.clampIso(spec.targetIso)
+                )
+                .build()
+            awaitFutureSafe(ctx, c2.setCaptureRequestOptions(opts), timeoutMs = 800L)
+        }.onFailure {
+            DeviceBlacklistStore.markBroken(ctx, "manual_bracket", lensId)
+        }.getOrDefault(false)
+        if (ok) {
+            // 等待 2 帧传感流水线生效，避免首帧读到上一档曝光
+            delay(110L)
+            return
+        }
+    }
+
+    // 降级路径：锁定白平衡 + 步进硬件 AE 曝光补偿
+    runCatching {
+        val opts = CaptureRequestOptions.Builder()
+            .setCaptureRequestOption(android.hardware.camera2.CaptureRequest.CONTROL_AWB_LOCK, true)
+            .build()
+        awaitFutureSafe(ctx, c2.setCaptureRequestOptions(opts), timeoutMs = 600L)
+        val idx = telemetry.evOffsetToAeCompIndex(spec.evOffset)
+        awaitFutureSafe(ctx, camera.cameraControl.setExposureCompensationIndex(idx), timeoutMs = 700L)
+        delay(210L)
+    }
+}
+
+private data class BracketCapturedPayload(
+    val file: File,
+    val spec: BracketShotSpec,
+    val frameIndex: Int
+)
+
+/**
+ * 自适应多帧长短曝光夜景 ART & 多帧包围曝光 HDR+ 统一管线：
+ *
+ * 工程亮点：
+ *  1. **生产者-消费者并发重叠（Channel capacity = 2）**：
+ *     传感器曝光第 `k+1` 帧的同时，后台线程已在解码、4-DOF 对齐并累加第 `k` 帧到线性辐照度缓冲，
+ *     把用户手持等待的每一秒都真正用于采集光线，而不是浪费在串行编解码等待上！
+ *  2. **真实物理包围曝光 + EXIF 实测曝光比**：
+ *     同档曝光连续拍摄零切换开销；每帧解码时读取真实 EXIF `(shutter × ISO)` 计算精确 `relExp`，
+ *     并由 `ExposureFusionSession` 做经验中灰比微校准，彻底杜绝接缝；
+ *  3. **途中防抖动态降速 + 允许提前结束**：
+ *     夜景长曝中途检测到剧烈抖动自动压短剩余快门；采集 ≥ 2 帧后点快门可随时提前出片；
+ *  4. **采集完毕立即恢复活体取景**：
+ *     最后一帧快门落盘即刻调用 [onAcquisitionComplete] 解锁相机预览，用户立刻可以放下手机，
+ *     剩余 1~2 帧累加与 Fast Guided Filter 局部色调映射在后台无阻塞完成。
+ */
+@OptIn(ExperimentalCamera2Interop::class)
+private suspend fun runAdaptiveBracketCapture(
+    ctx: Context,
+    camera: androidx.camera.core.Camera,
     imageCapture: ImageCapture,
-    steady: Boolean,
+    lensId: String,
+    mode: CaptureEngineMode,
+    telemetry: CameraExposureTelemetry,
+    plannedShots: List<BracketShotSpec>,
+    profileLabel: String,
+    estimatedSec: Float,
+    toneBoost: Float,
+    stabilityProvider: () -> StabilityLevel,
+    earlyStopFlag: java.util.concurrent.atomic.AtomicBoolean,
     snapZoom: Float,
     aspectSpec: AspectRatioSpec,
     keepOriginal: Boolean,
     style: PhotoStyle,
     iso: String,
     shutter: String,
-    onAeAwbLock: (Boolean) -> Unit,
-    onProgress: (Int, String) -> Unit
+    onLiveCaptureUpdate: (LiveBracketCaptureState) -> Unit,
+    onAcquisitionComplete: () -> Unit,
+    onBackgroundProgress: (Int, String) -> Unit
 ): Pair<Bitmap?, String> {
-    var session: NightStreamSession? = null
+    val isNight = mode == CaptureEngineMode.NIGHT_ART
+    val frameChannel = Channel<BracketCapturedPayload>(capacity = 2)
+    var session: ExposureFusionSession? = null
     var baseExif = mutableMapOf<String, String>()
-    var plan = NightPlan.plan(ev100 = 1.5f, steady = steady)
-    val maxFrames = plan.targetFrames.coerceIn(5, 8)
-    onAeAwbLock(true)
-    try {
-        delay(200L)
-        var i = 0
-        var targetCount = maxFrames
-        while (i < targetCount) {
-            val f = File(ctx.cacheDir, "night_${System.currentTimeMillis()}_$i.jpg")
-            onProgress(12 + (i * 68 / targetCount.coerceAtLeast(1)), "夜景采集 ${i + 1}/$targetCount…")
-            val ok = captureOnce(ctx, imageCapture, f)
-            if (ok && f.exists() && f.length() > 0L) {
-                withContext(Dispatchers.Default) {
-                    if (i == 0) {
-                        baseExif = readShootingExif(f.absolutePath).toMutableMap()
-                        val ap = baseExif["aperture"]?.removePrefix("f/")?.toFloatOrNull() ?: 1.8f
-                        val expS = baseExif["shutterSeconds"]?.toFloatOrNull() ?: 0.033f
-                        val isoVal = baseExif["iso"]?.toIntOrNull() ?: 800
-                        val ev100 = SceneAnalyzer.computeEv100(
-                            exposureNs = (expS * 1_000_000_000f).toLong(),
-                            iso = isoVal,
-                            aperture = ap
-                        )
-                        plan = NightPlan.plan(ev100, steady)
-                        targetCount = plan.targetFrames.coerceIn(5, 8)
-                    }
-                    val nightEdge = if (Runtime.getRuntime().maxMemory() >= 384L * 1024L * 1024L) 4096 else 2560
-                    val dec = ImageIo.decodeSampled(f.absolutePath, maxEdge = nightEdge)
-                    if (dec != null) {
-                        val ori = fixOrientation(dec, f.absolutePath)
-                        if (ori !== dec) dec.recycle()
-                        val z = cropBitmap(ori, snapZoom)
-                        if (z !== ori) ori.recycle()
-                        val asp = aspectSpec.cropBitmap(z)
-                        if (i == 0 && keepOriginal && asp !== z) {
+    var refExpProduct = 0.0
+    var cumulativeExpSec = 0.0
+    val acquiredFiles = java.util.concurrent.ConcurrentLinkedQueue<File>()
+
+    // 按堆内存自适应工作分辨率：参考 LunaNight 9MP 上限（3456px 长边），兼顾高像素锐度、低内存峰值与 ~1.5s 极速后台出片
+    val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
+    val workMaxEdge = when {
+        maxHeapMb >= 480L -> 3456
+        maxHeapMb >= 320L -> 2880
+        else -> 2304
+    }
+
+    return coroutineScope {
+        // ===== 消费者：边拍边解码 + 曝光无关 4-DOF 对齐 + 3×3 去鬼影 + 泊松 MLE 累加 =====
+        val consumerJob = async(Dispatchers.Default) {
+            var reusablePx: IntArray? = null
+            var processedCount = 0
+            for (payload in frameChannel) {
+                val f = payload.file
+                try {
+                    if (!f.exists() || f.length() <= 0L) continue
+                    val frameExif = readShootingExif(f.absolutePath)
+                    val expSec = frameExif["shutterSeconds"]?.toDoubleOrNull()
+                        ?: (payload.spec.targetExposureNs / 1_000_000_000.0)
+                    val isoVal = frameExif["iso"]?.toIntOrNull() ?: payload.spec.targetIso
+                    val prod = (expSec.coerceAtLeast(1e-5) * isoVal.coerceAtLeast(25))
+
+                    val dec = ImageIo.decodeSampled(f.absolutePath, maxEdge = workMaxEdge) ?: continue
+                    val ori = fixOrientation(dec, f.absolutePath)
+                    if (ori !== dec) dec.recycle()
+                    val z = cropBitmap(ori, snapZoom)
+                    if (z !== ori) ori.recycle()
+                    val asp = aspectSpec.cropBitmap(z)
+                    if (processedCount == 0) {
+                        baseExif = frameExif.toMutableMap()
+                        refExpProduct = prod
+                        if (keepOriginal && asp !== z) {
                             saveBitmap(ctx, z, baseExif)
                         }
-                        if (asp !== z) z.recycle()
+                    }
+                    if (asp !== z) z.recycle()
 
-                        val curSession = session ?: NightStreamSession(asp.width, asp.height).also {
-                            session = it
+                    val curSession = session ?: ExposureFusionSession(asp.width, asp.height).also {
+                        session = it
+                    }
+                    val alignedBmp = if (asp.width == curSession.width && asp.height == curSession.height) {
+                        asp
+                    } else {
+                        Bitmap.createScaledBitmap(asp, curSession.width, curSession.height, true).also {
+                            asp.recycle()
                         }
-                        val aligned = if (asp.width == curSession.width && asp.height == curSession.height) {
-                            asp
+                    }
+                    val needLen = curSession.width * curSession.height
+                    val px = reusablePx?.takeIf { it.size == needLen }
+                        ?: IntArray(needLen).also { reusablePx = it }
+                    alignedBmp.getPixels(px, 0, curSession.width, 0, 0, curSession.width, curSession.height)
+                    alignedBmp.recycle()
+
+                    val relExp = if (processedCount == 0 || refExpProduct <= 0.0) {
+                        1.0f
+                    } else {
+                        val exifRatio = (prod / refExpProduct).toFloat()
+                        val theoretical = payload.spec.relativeExposure()
+                        // 若 HAL 未真实回写手动 EXIF（全部显示相同值），自动回落理论包围比并开启经验自校准
+                        if (abs(exifRatio - 1f) < 0.04f && abs(theoretical - 1f) > 0.20f) {
+                            theoretical
                         } else {
-                            Bitmap.createScaledBitmap(asp, curSession.width, curSession.height, true).also {
-                                asp.recycle()
-                            }
+                            exifRatio.coerceIn(0.08f, 16.0f)
                         }
-                        val px = IntArray(curSession.width * curSession.height)
-                        aligned.getPixels(px, 0, curSession.width, 0, 0, curSession.width, curSession.height)
-                        aligned.recycle()
-                        curSession.addFrame(px)
+                    }
+
+                    val ok = curSession.addFrame(
+                        pixels = px,
+                        relativeExposure = relExp,
+                        role = payload.spec.role,
+                        calibrateExposureRatio = processedCount > 0
+                    )
+                    Log.i(
+                        "CameraBracket",
+                        "帧#${payload.frameIndex} role=${payload.spec.role.name} exp=${"%.4f".format(expSec)}s iso=$isoVal " +
+                            "relExp=${"%.2f".format(relExp)} ok=$ok ${if (!ok) curSession.lastRejectReason else ""}"
+                    )
+                    if (ok) {
+                        cumulativeExpSec += expSec
+                    }
+                    processedCount++
+                } catch (e: Exception) {
+                    Log.w("CameraBracket", "消费第 ${payload.frameIndex} 帧异常: ${e.message}")
+                } finally {
+                    runCatching { if (f.exists()) f.delete() }
+                }
+            }
+            reusablePx = null
+        }
+
+        // ===== 生产者：按自适应长短曝光计划高速连续采集 =====
+        var lastAppliedKey: Triple<Long, Int, Float>? = null
+        var captured = 0
+        var shakeShortenedAny = false
+        val startMs = android.os.SystemClock.elapsedRealtime()
+
+        try {
+            for (idx in plannedShots.indices) {
+                if (isNight && earlyStopFlag.get() && captured >= 2) {
+                    Log.i("CameraBracket", "用户主动提前结束夜景采集，已采 $captured 帧")
+                    break
+                }
+
+                val curStability = stabilityProvider()
+                val rawSpec = plannedShots[idx]
+                val shotSpec = if (isNight) {
+                    NightExposurePlanner.adaptShotForShake(rawSpec, telemetry, curStability).also { adapted ->
+                        if (adapted.targetExposureNs < rawSpec.targetExposureNs) {
+                            shakeShortenedAny = true
+                        }
+                    }
+                } else {
+                    rawSpec
+                }
+
+                val elapsedSec = (android.os.SystemClock.elapsedRealtime() - startMs) / 1000f
+                val remSec = (estimatedSec - elapsedSec).coerceAtLeast(0.1f)
+                onLiveCaptureUpdate(
+                    LiveBracketCaptureState(
+                        active = true,
+                        mode = mode,
+                        profileLabel = profileLabel,
+                        totalFrames = plannedShots.size,
+                        capturedFrames = captured,
+                        remainingSeconds = remSec,
+                        totalSeconds = estimatedSec,
+                        progress = ((idx.toFloat() / plannedShots.size.coerceAtLeast(1)) * 0.92f + 0.05f)
+                            .coerceIn(0.05f, 0.98f),
+                        currentRoleLabel = shotSpec.role.label,
+                        shakeShortened = shakeShortenedAny || curStability == StabilityLevel.SHAKY,
+                        canStopEarly = isNight && captured >= 2
+                    )
+                )
+
+                // 帧#0（基准锚点）直接使用当前已收敛 AE 瞬拍，省去 ~1.8s 首次手动传感流水线刷新等待；
+                // 仅在后续切换到短曝/长曝档位时下发 Camera2 请求，同档连拍零切换等待！
+                val key = Triple(shotSpec.targetExposureNs, shotSpec.targetIso, shotSpec.evOffset)
+                if (idx > 0 && key != lastAppliedKey) {
+                    applyBracketExposure(ctx, camera, telemetry, shotSpec, lensId)
+                    lastAppliedKey = key
+                } else if (idx == 0) {
+                    lastAppliedKey = key
+                }
+
+                val tempFile = File(ctx.cacheDir, "bracket_${mode.id}_${System.currentTimeMillis()}_$idx.jpg")
+                acquiredFiles.add(tempFile)
+                val ok = captureOnce(ctx, imageCapture, tempFile)
+                if (ok && tempFile.exists() && tempFile.length() > 0L) {
+                    captured++
+                    frameChannel.send(BracketCapturedPayload(tempFile, shotSpec, idx))
+                } else {
+                    runCatching { if (tempFile.exists()) tempFile.delete() }
+                    if (captured == 0 && idx >= 1) {
+                        throw IllegalStateException("连续采集失败，请重试")
                     }
                 }
             }
-            runCatching { if (f.exists()) f.delete() }
-            i++
-        }
-    } finally {
-        onAeAwbLock(false)
-    }
-
-    val activeSession = session ?: throw IllegalStateException("未能采集到有效夜景帧")
-    return withContext(Dispatchers.Default) {
-        onProgress(86, "线性暗调与高光滚降映射…")
-        val (nightBmp, stats) = activeSession.finishBitmap(boost = plan.exposureBoost)
-        onProgress(95, "保存夜景成片…")
-        if (baseExif["iso"].isNullOrBlank() && iso != "AUTO") baseExif["iso"] = iso
-        if (baseExif["shutterSeconds"].isNullOrBlank() && shutter != "AUTO") {
-            shutterNanos(shutter).takeIf { it > 0L }?.let {
-                baseExif["shutterSeconds"] = (it / 1_000_000_000.0).toString()
+        } finally {
+            frameChannel.close()
+            // 立即恢复 Camera2 自动曝光与白平衡，并解除取景锁定，用户即刻可放下手机！
+            runCatching {
+                val c2 = Camera2CameraControl.from(camera.cameraControl)
+                awaitFutureSafe(ctx, c2.clearCaptureRequestOptions(), timeoutMs = 500L)
             }
+            onAcquisitionComplete()
         }
-        val styled = FilterProcessor.apply(nightBmp, style)
-        if (styled !== nightBmp) nightBmp.recycle()
 
-        val uri = saveBitmap(ctx, styled, baseExif)
-        val msg = if (uri != null) {
-            "夜景 ART 已保存 · 累加 ${stats.acceptedFrames} 帧" +
-                if (stats.droppedFrames > 0) "（滤除 ${stats.droppedFrames} 糊帧）" else ""
-        } else {
-            "夜景保存失败"
+        // ===== 后台收尾：等待剩余 1~2 帧入栈 → 局部色调映射 → 写 EXIF 落盘 =====
+        onBackgroundProgress(78, if (isNight) "夜景线性光对齐收尾…" else "HDR 曝光融合收尾…")
+        consumerJob.await()
+        // 清理任何残留临时文件
+        while (true) {
+            val f = acquiredFiles.poll() ?: break
+            runCatching { if (f.exists()) f.delete() }
         }
-        styled to msg
+
+        val activeSession = session ?: throw IllegalStateException("未能采集到有效帧")
+        withContext(Dispatchers.Default) {
+            val toneProfile = if (isNight) RadianceToneProfile.NIGHT_ART else RadianceToneProfile.HDR_NATURAL
+            onBackgroundProgress(
+                88,
+                if (isNight) "夜景高光滚降与局部暗部映射…" else "HDR Fast Guided 局部色调映射…"
+            )
+            val (fusedBmp, stats) = activeSession.finishBitmap(
+                profile = toneProfile,
+                boost = toneBoost,
+                applyStarlet = true
+            )
+
+            onBackgroundProgress(96, "保存成片并写入 EXIF…")
+            if (baseExif["iso"].isNullOrBlank() && iso != "AUTO") baseExif["iso"] = iso
+            if (baseExif["shutterSeconds"].isNullOrBlank() && shutter != "AUTO") {
+                shutterNanos(shutter).takeIf { it > 0L }?.let {
+                    baseExif["shutterSeconds"] = (it / 1_000_000_000.0).toString()
+                }
+            }
+            val styled = FilterProcessor.apply(fusedBmp, style)
+            if (styled !== fusedBmp) fusedBmp.recycle()
+
+            val uri = saveBitmap(ctx, styled, baseExif)
+            val msg = if (uri != null) {
+                if (isNight) {
+                    val expText = String.format(java.util.Locale.US, "%.1fs", cumulativeExpSec.coerceAtLeast(0.1))
+                    val detail = buildString {
+                        append("累加 ${stats.acceptedFrames} 帧")
+                        if (stats.shortFramesUsed > 0 || stats.longFramesUsed > 0) {
+                            append("（短${stats.shortFramesUsed}+长${stats.longFramesUsed} · 累计 $expText）")
+                        }
+                        if (stats.droppedFrames > 0) append(" · 滤除 ${stats.droppedFrames} 糊帧")
+                    }
+                    "夜景 ART 已保存 · $detail"
+                } else {
+                    val radNote = if (stats.maxRecoveredRadiance > 1.15f) {
+                        String.format(java.util.Locale.US, " · 扩展高光 %.1f×", stats.maxRecoveredRadiance)
+                    } else ""
+                    "多帧 HDR 已保存 · 融合 ${stats.acceptedFrames} 帧$radNote"
+                }
+            } else {
+                "${mode.label} 保存失败"
+            }
+            Log.i(
+                "CameraBracket",
+                "完成 mode=${mode.id} accepted=${stats.acceptedFrames} dropped=${stats.droppedFrames} " +
+                    "short=${stats.shortFramesUsed} anchor=${stats.anchorFramesUsed} long=${stats.longFramesUsed} " +
+                    "cumExp=${"%.2f".format(cumulativeExpSec)}s maxRad=${"%.2f".format(stats.maxRecoveredRadiance)}"
+            )
+            styled to msg
+        }
     }
 }
 
@@ -3213,5 +4678,278 @@ private suspend fun runLivePhotoCapture(
         runCatching { if (stillFile.exists()) stillFile.delete() }
         runCatching { if (exifTmp.exists()) exifTmp.delete() }
         runCatching { if (mp4Tmp.exists()) mp4Tmp.delete() }
+    }
+}
+
+/**
+ * CameraX 1.5.3 `OUTPUT_FORMAT_RAW_JPEG` 单次同步双流拍摄辅助：
+ * 注意 CameraX 会对同一拍调用 **2 次** `onImageSaved`（一次为 `.dng`、一次为 `.jpg`），
+ * 必须等两次都落盘后才恢复协程。
+ */
+private suspend fun captureRawJpegOnce(
+    ctx: Context,
+    rawCapture: ImageCapture,
+    dngFile: File,
+    jpegFile: File,
+    timeoutMs: Long = 10_000L
+): Boolean {
+    return kotlinx.coroutines.withTimeoutOrNull(timeoutMs) {
+        suspendCancellableCoroutine { cont ->
+            val rawOpts = ImageCapture.OutputFileOptions.Builder(dngFile).build()
+            val jpegOpts = ImageCapture.OutputFileOptions.Builder(jpegFile).build()
+            val savedCount = java.util.concurrent.atomic.AtomicInteger(0)
+            val finished = java.util.concurrent.atomic.AtomicBoolean(false)
+            runCatching {
+                rawCapture.takePicture(
+                    rawOpts,
+                    jpegOpts,
+                    ContextCompat.getMainExecutor(ctx),
+                    object : ImageCapture.OnImageSavedCallback {
+                        override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                            if (savedCount.incrementAndGet() >= 2 && finished.compareAndSet(false, true)) {
+                                if (cont.isActive) cont.resume(true)
+                            }
+                        }
+
+                        override fun onError(exception: ImageCaptureException) {
+                            Log.e("CameraRaw", "RAW+JPEG 双流拍摄失败: ${exception.message}", exception)
+                            if (finished.compareAndSet(false, true) && cont.isActive) {
+                                cont.resume(false)
+                            }
+                        }
+                    }
+                )
+            }.onFailure { err ->
+                Log.e("CameraRaw", "调用 takePicture(RAW+JPEG) 异常: ${err.message}", err)
+                if (finished.compareAndSet(false, true) && cont.isActive) {
+                    cont.resume(false)
+                }
+            }
+        }
+    } ?: false
+}
+
+/** 读取 JPEG EXIF 旋转角度（0/90/180/270） */
+private fun exifRotationDegrees(jpegPath: String): Int = runCatching {
+    when (ExifInterface(jpegPath).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> 90
+        ExifInterface.ORIENTATION_ROTATE_180 -> 180
+        ExifInterface.ORIENTATION_ROTATE_270 -> 270
+        else -> 0
+    }
+}.getOrDefault(0)
+
+/**
+ * 将解码后的线性 RAW 旋正到与旋正后参考 JPEG 完全一致的宽高朝向：
+ * 部分 Android HAL 在 DNG TIFF Orientation 中写 1（未旋转），但实际传感方向需按 JPEG EXIF 旋正。
+ */
+private fun alignRawToReference(raw: LinearRawImage, jpegPath: String, refOriented: Bitmap): LinearRawImage {
+    val rotated = DngRawDecoder.rotateIfNeeded(raw)
+    val rawLandscape = rotated.width >= rotated.height
+    val refLandscape = refOriented.width >= refOriented.height
+    if (rawLandscape == refLandscape) return rotated
+    val jpegDeg = exifRotationDegrees(jpegPath)
+    return if (jpegDeg != 0) DngRawDecoder.rotateByDegrees(rotated, jpegDeg) else rotated
+}
+
+/**
+ * 线路 B 端云协同 16-bit RAW 夜景管线（离线无缝降级端侧 5 级 Mertens 金字塔）：
+ *  1. 使用 CameraX 1.5.3 `OUTPUT_FORMAT_RAW_JPEG` 高速连拍 3~5 帧 16-bit DNG（零手动曝光切换延迟，约 1.5~2.8s）；
+ *  2. 拍完立刻调用 [onAcquisitionComplete] 解锁取景器，后台解码并在线性光空间对齐合并（`mergeLinearRawStack`）；
+ *  3. 用首帧参考 JPEG 锚定原厂色彩与白平衡，同时完整保留 10/12-bit RAW 多出 4 档的暗部与高光宽容度；
+ *  4. **在线且已登录**：编码为无损 16-bit RGB PNG 上传 `POST /api/ai/night`，由 FastAPI + OpenCV 4.11 C++
+ *     `MergeMertens` + 暗部 `fastNlMeansDenoisingColored` 精修并写入 `ai_process_records` 遥测审计表；
+ *  5. **离线 / 未登录 / 网络超时**：零报错无缝降级至端侧 `MertensPyramidFusion.developRawNightOffline` 出片！
+ */
+private suspend fun runRouteBRawNightCapture(
+    ctx: Context,
+    rawCapture: ImageCapture,
+    frameCount: Int,
+    profileLabel: String,
+    estimatedSec: Float,
+    toneBoost: Float,
+    earlyStopFlag: java.util.concurrent.atomic.AtomicBoolean,
+    snapZoom: Float,
+    aspectSpec: AspectRatioSpec,
+    keepOriginal: Boolean,
+    style: PhotoStyle,
+    iso: String,
+    shutter: String,
+    onLiveCaptureUpdate: (LiveBracketCaptureState) -> Unit,
+    onAcquisitionComplete: () -> Unit,
+    onBackgroundProgress: (Int, String) -> Unit
+): Pair<Bitmap?, String> {
+    val ts = System.currentTimeMillis()
+    val dngFiles = ArrayList<File>(frameCount)
+    val jpegFiles = ArrayList<File>(frameCount)
+    val startMs = android.os.SystemClock.elapsedRealtime()
+    var captured = 0
+
+    try {
+        // 1. 高速连拍 3~5 帧真 16-bit RAW DNG（保留帧 0 参考 JPEG，其余帧 JPEG 随拍随删省空间）
+        try {
+            for (idx in 0 until frameCount) {
+                if (earlyStopFlag.get() && captured >= 2) {
+                    Log.i("CameraRaw", "用户提前结束 RAW 夜景采集，已采 $captured 帧")
+                    break
+                }
+                val elapsedSec = (android.os.SystemClock.elapsedRealtime() - startMs) / 1000f
+                val remSec = (estimatedSec - elapsedSec).coerceAtLeast(0.1f)
+                onLiveCaptureUpdate(
+                    LiveBracketCaptureState(
+                        active = true,
+                        mode = CaptureEngineMode.NIGHT_ART,
+                        profileLabel = profileLabel,
+                        totalFrames = frameCount,
+                        capturedFrames = captured,
+                        remainingSeconds = remSec,
+                        totalSeconds = estimatedSec,
+                        progress = ((idx.toFloat() / frameCount.coerceAtLeast(1)) * 0.90f + 0.06f)
+                            .coerceIn(0.06f, 0.96f),
+                        currentRoleLabel = "16-bit RAW #${idx + 1}/$frameCount",
+                        shakeShortened = false,
+                        canStopEarly = captured >= 2
+                    )
+                )
+                val dng = File(ctx.cacheDir, "night_raw_${ts}_$idx.dng")
+                val jpg = File(ctx.cacheDir, "night_ref_${ts}_$idx.jpg")
+                dngFiles.add(dng)
+                jpegFiles.add(jpg)
+                val ok = captureRawJpegOnce(ctx, rawCapture, dng, jpg)
+                if (ok && dng.exists() && dng.length() > 1024L) {
+                    captured++
+                    if (idx > 0) runCatching { if (jpg.exists()) jpg.delete() }
+                } else {
+                    runCatching { if (dng.exists()) dng.delete() }
+                    runCatching { if (jpg.exists()) jpg.delete() }
+                    if (captured == 0 && idx >= 1) {
+                        throw IllegalStateException("RAW 夜景连拍失败")
+                    }
+                }
+            }
+        } finally {
+            onAcquisitionComplete()
+        }
+
+        val validDngs = dngFiles.filter { it.exists() && it.length() > 1024L }
+        val refJpegFile = jpegFiles.firstOrNull { it.exists() && it.length() > 1024L }
+            ?: throw IllegalStateException("未采集到有效夜景参考帧")
+
+        return withContext(Dispatchers.Default) {
+            onBackgroundProgress(48, "解码 ${validDngs.size} 帧 16-bit 线性 RAW…")
+            val decRef = ImageIo.decodeSampled(refJpegFile.absolutePath, maxEdge = 4096)
+                ?: throw IllegalStateException("参考帧解码失败")
+            val refOri = fixOrientation(decRef, refJpegFile.absolutePath)
+            if (refOri !== decRef) decRef.recycle()
+            val baseExif = readShootingExif(refJpegFile.absolutePath).toMutableMap().apply {
+                if (get("iso").isNullOrBlank() && iso != "AUTO") put("iso", iso)
+                if (get("shutterSeconds").isNullOrBlank() && shutter != "AUTO") {
+                    shutterNanos(shutter).takeIf { it > 0L }?.let {
+                        put("shutterSeconds", (it / 1_000_000_000.0).toString())
+                    }
+                }
+            }
+
+            val rawFrames = ArrayList<LinearRawImage>(validDngs.size)
+            for ((i, f) in validDngs.withIndex()) {
+                val decoded = DngRawDecoder.decodeFile(f) ?: continue
+                rawFrames.add(alignRawToReference(decoded, refJpegFile.absolutePath, refOri))
+                onBackgroundProgress(48 + ((i + 1) * 14 / validDngs.size.coerceAtLeast(1)), "解析 RAW #${i + 1}/${validDngs.size}…")
+            }
+
+            if (rawFrames.isEmpty()) {
+                Log.w("CameraRaw", "所有 DNG 解码均失败，降级使用参考帧增强")
+                val fallback = HdrBracketingEngine.enhanceSingleFrameHdr(refOri).also {
+                    if (it !== refOri) refOri.recycle()
+                }
+                val z = cropBitmap(fallback, snapZoom).also { if (it !== fallback) fallback.recycle() }
+                val asp = aspectSpec.cropBitmap(z).also { if (it !== z) z.recycle() }
+                val styled = FilterProcessor.apply(asp, style).also { if (it !== asp) asp.recycle() }
+                val uri = saveBitmap(ctx, styled, baseExif)
+                return@withContext styled to if (uri != null) "夜景已保存（兼容降级）" else "夜景保存失败"
+            }
+
+            onBackgroundProgress(64, "16-bit 线性光多帧配准降噪…")
+            val (mergedRaw, usedFrames) = MertensPyramidFusion.mergeLinearRawStack(rawFrames)
+            DngRawDecoder.calibrateToReferenceBitmap(mergedRaw, refOri)
+
+            // 端云协同轨道：在线且已登录时，优先上传无损 16-bit PNG 至 FastAPI 服务端跑 C++ Mertens + NLM
+            var finalFullBmp: Bitmap? = null
+            var resultSummary = ""
+            val canTryCloud = !ApiClient.offlineCheck() && UserManager.isLoggedIn
+            if (canTryCloud) {
+                runCatching {
+                    onBackgroundProgress(72, "端云协同 · 打包 16-bit 线性 RAW…")
+                    val pngBytes = DngRawDecoder.encodeLinear16BitPng(mergedRaw, maxVal = 2.0f)
+                    onBackgroundProgress(78, "端云协同 · 云端 C++ Mertens 夜景增强…")
+                    val filePart = MultipartBody.Part.createFormData(
+                        "file",
+                        "night_linear16_${ts}.png",
+                        pngBytes.toRequestBody("image/png".toMediaType())
+                    )
+                    val textType = "text/plain".toMediaType()
+                    val resp = withContext(Dispatchers.IO) {
+                        ApiClient.api.aiNightRaw(
+                            file = filePart,
+                            mode = "night".toRequestBody(textType),
+                            maxVal = "2.0".toRequestBody(textType),
+                            framesMerged = usedFrames.toString().toRequestBody(textType),
+                            boost = toneBoost.toString().toRequestBody(textType)
+                        )
+                    }
+                    val fullUrl = ApiClient.resolveImageUrl(resp.output_url)
+                    if (fullUrl.isNotBlank()) {
+                        onBackgroundProgress(90, "下载云端 16-bit 夜景成片…")
+                        val outBytes = withContext(Dispatchers.IO) { ApiClient.downloadBytes(fullUrl) }
+                        if (outBytes != null && outBytes.isNotEmpty()) {
+                            val decodedCloud = android.graphics.BitmapFactory.decodeByteArray(outBytes, 0, outBytes.size)
+                            if (decodedCloud != null) {
+                                finalFullBmp = decodedCloud
+                                val drText = if (resp.dynamic_range_stops > 1f) {
+                                    " · ${String.format(java.util.Locale.US, "%.1f", resp.dynamic_range_stops)}EV"
+                                } else ""
+                                resultSummary = "云端 16-bit RAW 夜景已保存 · 融合 ${usedFrames} 帧$drText"
+                                Log.i(
+                                    "CameraRaw",
+                                    "云端 RAW 夜景成功: provider=${resp.provider} out=${decodedCloud.width}x${decodedCloud.height} " +
+                                        "dr=${resp.dynamic_range_stops}EV duration=${resp.duration_ms}ms"
+                                )
+                            }
+                        }
+                    }
+                }.onFailure { err ->
+                    Log.w("CameraRaw", "云端 16-bit RAW 夜景不可用，无缝回退端侧 Mertens: ${err.message}")
+                }
+            }
+
+            // 离线兜底轨道：端侧 5 级 Mertens 拉普拉斯金字塔曝光融合 + 原生细节注入
+            if (finalFullBmp == null) {
+                onBackgroundProgress(82, "端侧 16-bit RAW 金字塔融合…")
+                finalFullBmp = MertensPyramidFusion.developRawToBitmap(
+                    raw = mergedRaw,
+                    refFullRes = refOri,
+                    isNight = true
+                )
+                resultSummary = "16-bit RAW 夜景已保存 · 端侧融合 ${usedFrames} 帧"
+            }
+            refOri.recycle()
+
+            onBackgroundProgress(95, "套用画幅与滤镜并保存…")
+            val developed = finalFullBmp!!
+            val zoomed = cropBitmap(developed, snapZoom)
+            if (zoomed !== developed) developed.recycle()
+            val cropped = aspectSpec.cropBitmap(zoomed)
+            if (keepOriginal && cropped !== zoomed) saveBitmap(ctx, zoomed, baseExif)
+            if (cropped !== zoomed) zoomed.recycle()
+            val styled = FilterProcessor.apply(cropped, style)
+            if (styled !== cropped) cropped.recycle()
+
+            val uri = saveBitmap(ctx, styled, baseExif)
+            val finalMsg = if (uri != null) resultSummary else "夜景保存失败"
+            styled to finalMsg
+        }
+    } finally {
+        dngFiles.forEach { runCatching { if (it.exists()) it.delete() } }
+        jpegFiles.forEach { runCatching { if (it.exists()) it.delete() } }
     }
 }

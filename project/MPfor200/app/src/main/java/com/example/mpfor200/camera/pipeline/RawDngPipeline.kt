@@ -69,6 +69,28 @@ object RawDngPipeline {
             }.getOrNull()
         }
     }
+
+    /** 将 CameraX `OUTPUT_FORMAT_RAW_JPEG` 拍出的 `.dng` 缓存文件拷贝至系统相册 `Pictures/BlackWhite/RAW` */
+    fun saveDngFileToMediaStore(ctx: Context, dngFile: java.io.File): Uri? {
+        if (!dngFile.exists() || dngFile.length() < 1024L) return null
+        return runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, "RAW_${System.currentTimeMillis()}.dng")
+                put(MediaStore.MediaColumns.MIME_TYPE, "image/x-adobe-dng")
+                if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/BlackWhite/RAW")
+                }
+            }
+            val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: return null
+            ctx.contentResolver.openOutputStream(uri)?.use { os ->
+                dngFile.inputStream().use { ins -> ins.copyTo(os) }
+            } ?: return null
+            uri
+        }.onFailure { e ->
+            Log.w(TAG, "DNG 拷贝至相册失败: ${e.message}")
+        }.getOrNull()
+    }
 }
 
 /**

@@ -107,8 +107,9 @@ enum class CaptureEngineMode(
 ) {
     STANDARD("std", "标准显影", "标准", "常规单张拍摄 + 暗房负片显影动效，兼顾画质与速度。"),
     FAST("fast", "极速抓拍", "FAST", "零等待 ZSL 直出 + 异步队列落盘 + 非阻塞快门帘，支持高速连拍。"),
+    HDR("hdr", "Ultra HDR", "HDR", "三层自适应：优先 12.6MP 硬件 10-bit Ultra HDR 增益图直出，不支持时无缝降级 16-bit RAW 与线性 HDR。"),
     HQ("hq", "高质量多帧", "HQ", "关闭硬件涂抹连拍 4 帧 → 锐度优选基准 → 相似变换融合 + Starlet 空洞小波精修。"),
-    NIGHT_ART("night", "夜景 ART", "夜景", "流式线性光多帧累加（防 OOM）+ 暗调高光滚降 + 克制暖色保真。"),
+    NIGHT_ART("night", "夜景 ART", "夜景", "自适应长短曝光包围（短曝保灯光 + 长曝积光子）+ 陀螺仪稳手十字线 + 流式线性光去鬼影融合。"),
     LIVE("live", "动态照片", "实况", "环形缓冲录制快门前后 3 秒 + CDF 影调同步 + Google Motion Photo XMP 封装。"),
     HQ_RAW("raw", "HQ RAW", "RAW", "双流保存 16-bit DNG + 线性域局部 HDR 高光防断层显影（不支持 RAW 时自动降级）。");
 

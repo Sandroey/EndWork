@@ -17,9 +17,10 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Callable
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from PIL import Image, ImageEnhance, ImageFilter
 from sqlalchemy.orm import Session, sessionmaker
+from starlette.concurrency import run_in_threadpool
 
 from app.auth import get_current_user
 from app.config import UPLOAD_DIR
@@ -51,14 +52,15 @@ from app.schemas import (  # noqa: F811 —— 自然语言编辑
     AgentEditRequest,
     AgentEditResponse,
 )
-from app.schemas import (  # noqa: F811 —— 多帧超分
+from app.schemas import (  # noqa: F811 —— 多帧超分 & 端云夜景 RAW
+    AiNightRawResult,
     AiSuperResJobStatus,
     AiSuperResRequest,
     AiSuperResResult,
 )
 from app.services import agent_edit
 from app.services import coach as coach_service
-from app.services import genimg, learned_sr, multiframe, style_guard
+from app.services import genimg, learned_sr, multiframe, raw_night, style_guard
 from app.services import llm
 from app.services.images import save_bytes, store_bgr_fast, store_image
 
@@ -931,6 +933,83 @@ def report_agent_run(
     db.commit()
     db.refresh(record)
     return {"id": record.id, "status": record.status}
+
+
+@router.post("/night", response_model=AiNightRawResult)
+async def ai_night_raw_enhance(
+    file: UploadFile = File(...),
+    mode: str = Form("night"),
+    max_val: float = Form(2.0),
+    frames_merged: int = Form(1),
+    boost: float = Form(1.0),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """端云协同 16-bit 线性 RAW 夜景 / HDR 增强端点。
+
+    直接接收无损 16-bit 线性 RGB PNG（不经 8-bit JPEG 损毁），
+    运行 OpenCV C++ SIMD Mertens 多尺度拉普拉斯融合 + 暗部掩码 NLM 降噪，
+    并将处理耗时与动态范围指标完整落库至 `ai_process_records`。
+    """
+    max_bytes = 35 * 1024 * 1024
+    raw_bytes = await file.read(max_bytes + 1)
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="上传的 RAW 图像为空")
+    if len(raw_bytes) > max_bytes:
+        raise HTTPException(status_code=413, detail="图像超过 35MB 上限")
+
+    safe_mode = "hdr" if mode.lower() == "hdr" else "night"
+    try:
+        res = await run_in_threadpool(
+            raw_night.enhance_linear_night_or_hdr,
+            raw_bytes,
+            mode=safe_mode,
+            max_val=float(max_val),
+            frames_merged=max(1, int(frames_merged)),
+            boost=float(boost),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("端云夜景 RAW 增强失败 user=%s", user.id)
+        raise HTTPException(status_code=500, detail=f"服务端夜景处理失败: {exc}") from exc
+
+    stored = await run_in_threadpool(store_bgr_fast, res.bgr, quality=94)
+    record = AiProcessRecord(
+        user_id=user.id,
+        process_type=f"{safe_mode}_raw",
+        input_url=f"raw16:{file.filename or 'linear.png'}",
+        output_url=stored.url,
+        params={
+            "mode": safe_mode,
+            "bit_depth": res.bit_depth,
+            "frames_merged": max(1, int(frames_merged)),
+            "ev_stops": res.ev_stops,
+            "dynamic_range_stops": res.dynamic_range_stops,
+            "notes": res.notes,
+        },
+        api_provider=res.provider[:30],
+        status="success",
+        duration_ms=res.duration_ms,
+    )
+    db.add(record)
+    db.commit()
+    db.refresh(record)
+
+    return AiNightRawResult(
+        output_url=stored.url,
+        thumbnail_url=stored.thumbnail_url,
+        width=res.width,
+        height=res.height,
+        bit_depth=res.bit_depth,
+        frames_merged=max(1, int(frames_merged)),
+        ev_stops=res.ev_stops,
+        dynamic_range_stops=res.dynamic_range_stops,
+        duration_ms=res.duration_ms,
+        process_id=record.id,
+        provider=res.provider,
+        notes=res.notes,
+    )
 
 
 @router.get("/records")

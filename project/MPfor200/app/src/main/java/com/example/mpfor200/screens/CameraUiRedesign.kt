@@ -52,8 +52,10 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BrandingWatermark
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Exposure
+import androidx.compose.material.icons.rounded.FlashAuto
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
+import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.GridOff
 import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.PhotoLibrary
@@ -125,8 +127,51 @@ private val CamGlassDark = Color(0xCC16181C)
 private val CamGlassSheet = Color(0xE817191E)
 private val CamGlassStroke = Color.White.copy(alpha = 0.16f)
 
+/** 闪光灯四档模式（彻底修复 Camera2Interop 覆盖 AE 导致闪光失效，并支持常亮补光） */
+internal enum class CameraFlashMode(
+    val id: String,
+    val label: String,
+    val shortLabel: String,
+    val desc: String
+) {
+    OFF("off", "关闭闪光灯", "关", "关闭闪光灯与补光灯。"),
+    AUTO("auto", "自动闪光", "自动", "暗光环境下拍照时由测光系统自动触发闪光灯。"),
+    ON("on", "强制闪光", "闪光", "每次拍摄均强制触发硬件闪光灯（手动曝光时自动瞬时补光）。"),
+    TORCH("torch", "常亮补光灯", "常亮", "持续开启 LED 补光灯，预览、夜景与多帧连拍全程稳定补光。");
+
+    fun next(): CameraFlashMode = when (this) {
+        OFF -> AUTO
+        AUTO -> ON
+        ON -> TORCH
+        TORCH -> OFF
+    }
+
+    fun icon(): ImageVector = when (this) {
+        OFF -> Icons.Rounded.FlashOff
+        AUTO -> Icons.Rounded.FlashAuto
+        ON -> Icons.Rounded.FlashOn
+        TORCH -> Icons.Rounded.FlashlightOn
+    }
+
+    companion object {
+        fun fromId(id: String?): CameraFlashMode =
+            entries.firstOrNull { it.id == id } ?: OFF
+    }
+}
+
+/** 对焦状态模型（支持默认连续自动对焦 + 单击手动对焦 + 长按 AE/AF 锁定） */
+internal enum class FocusStatus { FOCUSING, FOCUSED, FAILED }
+
+internal data class CameraFocusUiState(
+    val point: Offset,
+    val locked: Boolean,
+    val status: FocusStatus,
+    val token: Int
+)
+
 /** 图 4 底部选项选择框支持的参数类型 */
 internal enum class CameraOptionKind(val title: String) {
+    FLASH("闪光灯"),
     RESOLUTION("分辨率"),
     FILTER("滤镜风格"),
     ASPECT("画幅比例"),
@@ -134,7 +179,7 @@ internal enum class CameraOptionKind(val title: String) {
     EV("曝光补偿"),
     SHUTTER("快门速度"),
     ISO("感光度 ISO"),
-    GRID("构图辅助线")
+    GRID("构图辅助线（可多选叠加）")
 }
 
 /** 图 4 单条选项数据结构 */
@@ -157,7 +202,7 @@ private data class TopDynamicBadge(
 @Composable
 internal fun CameraTopBarV2(
     backdrop: LayerBackdrop,
-    flashOn: Boolean,
+    flashMode: CameraFlashMode,
     aiEnabled: Boolean,
     resolutionTier: Int,        // 0 = 12MP, 32, 50, 200
     filterLabel: String?,       // null = 原图
@@ -167,15 +212,16 @@ internal fun CameraTopBarV2(
     isoValue: String,           // "AUTO" 为默认
     shutterValue: String,       // "AUTO" 为默认
     gridEnabled: Boolean,
-    gridShortLabel: String,     // "三分" / "黄金" / "对角" / "中心"
+    gridShortLabel: String,     // "三分" / "三分+水平" / "构图×3"
     activeOption: CameraOptionKind?,
-    onToggleFlash: () -> Unit,
+    onCycleFlash: () -> Unit,
     onToggleAi: () -> Unit,
     onOpenOption: (CameraOptionKind) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val view = LocalView.current
     val palette = AppColor
+    val flashActive = flashMode != CameraFlashMode.OFF
 
     // 汇总「非默认参数」动态徽章：凡是用户改过非默认的参数，自动浮现在顶部栏供一键查看与回改
     val extraBadges = buildList {
@@ -208,22 +254,23 @@ internal fun CameraTopBarV2(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        // 左侧：闪光灯开关
+        // 左侧：闪光灯模式循环按钮（关闭 → 自动 → 闪光 → 常亮）
         CameraCircleGlassBtn(
             backdrop = backdrop,
-            active = flashOn,
+            active = flashActive,
             activeColor = CamGold,
             size = 44.dp,
-            contentDescription = if (flashOn) "关闭闪光灯" else "开启闪光灯",
+            contentDescription = flashMode.label,
+            stateDesc = flashMode.shortLabel,
             onClick = {
                 AppHaptics.detent(view)
-                onToggleFlash()
+                onCycleFlash()
             }
         ) {
             Icon(
-                imageVector = if (flashOn) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
+                imageVector = flashMode.icon(),
                 contentDescription = null,
-                tint = if (flashOn) CamGold else palette.textPrimary,
+                tint = if (flashActive) CamGold else palette.textPrimary,
                 modifier = Modifier.size(20.dp)
             )
         }
@@ -1188,6 +1235,8 @@ internal fun CameraShutterRowV2(
     capturing: Boolean,
     paramsExpanded: Boolean,
     hasActiveParams: Boolean,
+    countdownProgress: Float? = null,
+    canStopEarly: Boolean = false,
     onThumbBoundsChanged: (Rect) -> Unit = {},
     onOpenGallery: () -> Unit,
     onShutter: () -> Unit,
@@ -1196,10 +1245,25 @@ internal fun CameraShutterRowV2(
 ) {
     val view = LocalView.current
     val palette = AppColor
+    val isLiveBracket = countdownProgress != null
     val shutterInnerSize by animateDpAsState(
-        targetValue = if (capturing) 46.dp else 62.dp,
+        targetValue = when {
+            isLiveBracket && canStopEarly -> 30.dp
+            capturing -> 46.dp
+            else -> 62.dp
+        },
         animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f),
         label = "shutterInner"
+    )
+    val shutterCorner by animateDpAsState(
+        targetValue = if (isLiveBracket && canStopEarly) 8.dp else 31.dp,
+        animationSpec = tween(180),
+        label = "shutterCorner"
+    )
+    val smoothProgress by animateFloatAsState(
+        targetValue = countdownProgress?.coerceIn(0f, 1f) ?: 0f,
+        animationSpec = tween(120),
+        label = "shutterRingProgress"
     )
 
     Box(
@@ -1245,16 +1309,21 @@ internal fun CameraShutterRowV2(
             }
         }
 
-        // 中间：iPhone 风格双环大快门按钮
-        val ringColor = if (palette.isDark) Color.White else palette.textPrimary
-        val coreColor = if (capturing) palette.accent else if (palette.isDark) Color.White else palette.textPrimary
+        // 中间：iPhone 风格双环大快门按钮（夜景/HDR 采集中自动变身环形倒计时 + 提前结束方块）
+        val ringColor = if (isLiveBracket) Color.White.copy(alpha = 0.25f)
+            else if (palette.isDark) Color.White else palette.textPrimary
+        val coreColor = when {
+            isLiveBracket -> CamGold
+            capturing -> palette.accent
+            palette.isDark -> Color.White
+            else -> palette.textPrimary
+        }
         Box(
             modifier = Modifier
                 .size(76.dp)
-                .semantics { contentDescription = "拍摄" }
+                .semantics { contentDescription = if (isLiveBracket && canStopEarly) "提前结束夜景拍摄" else "拍摄" }
                 .clip(CircleShape)
                 .border(3.dp, ringColor, CircleShape)
-                .padding(5.dp)
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -1262,10 +1331,21 @@ internal fun CameraShutterRowV2(
                 ),
             contentAlignment = Alignment.Center
         ) {
+            if (isLiveBracket) {
+                Canvas(Modifier.fillMaxSize().padding(1.5.dp)) {
+                    drawArc(
+                        brush = Brush.sweepGradient(listOf(CamGold, Color(0xFF64D2FF), CamGold)),
+                        startAngle = -90f,
+                        sweepAngle = (smoothProgress * 360f).coerceAtLeast(14f),
+                        useCenter = false,
+                        style = Stroke(width = 3.2.dp.toPx(), cap = StrokeCap.Round)
+                    )
+                }
+            }
             Box(
                 modifier = Modifier
                     .size(shutterInnerSize)
-                    .clip(CircleShape)
+                    .clip(RoundedCornerShape(shutterCorner))
                     .background(coreColor)
             )
         }
@@ -1336,7 +1416,7 @@ private data class GridParamTile(
 @Composable
 internal fun CameraParamsGridSheet(
     visible: Boolean,
-    flashOn: Boolean,
+    flashMode: CameraFlashMode,
     aiEnabled: Boolean,
     resolutionTier: Int,
     filterLabel: String?,
@@ -1349,7 +1429,6 @@ internal fun CameraParamsGridSheet(
     gridEnabled: Boolean,
     gridShortLabel: String,
     watermarkEnabled: Boolean,
-    onToggleFlash: () -> Unit,
     onToggleAi: () -> Unit,
     onToggleWatermark: () -> Unit,
     onToggleKeepOriginal: () -> Unit,
@@ -1371,10 +1450,10 @@ internal fun CameraParamsGridSheet(
         val tiles = listOf(
             GridParamTile(
                 title = "闪光灯",
-                badge = if (flashOn) "开" else "关",
-                active = flashOn,
-                icon = if (flashOn) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
-                onClick = { AppHaptics.detent(view); onToggleFlash() }
+                badge = flashMode.shortLabel,
+                active = flashMode != CameraFlashMode.OFF,
+                icon = flashMode.icon(),
+                onClick = { AppHaptics.lightTap(view); onOpenOption(CameraOptionKind.FLASH) }
             ),
             GridParamTile(
                 title = "AI 处理",
@@ -1656,6 +1735,8 @@ internal fun CameraOptionBottomSheet(
     kind: CameraOptionKind?,
     items: List<CameraOptionItem>,
     selectedIndex: Int,
+    multiSelectedIndices: Set<Int>? = null,
+    multiDisplayTitle: String? = null,
     onSelect: (Int) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
@@ -1671,6 +1752,7 @@ internal fun CameraOptionBottomSheet(
         val currentKind = kind ?: return@AnimatedVisibility
         val safeIdx = selectedIndex.coerceIn(0, items.lastIndex.coerceAtLeast(0))
         val activeItem = items.getOrNull(safeIdx) ?: return@AnimatedVisibility
+        val isMulti = multiSelectedIndices != null
 
         Column(
             modifier = Modifier
@@ -1724,13 +1806,14 @@ internal fun CameraOptionBottomSheet(
 
             Spacer(Modifier.height(6.dp))
 
-            // 居中大号当前值（参考图 4「24 MP」）
+            // 居中大号当前值（多选构图线时展示叠加组合名称）
             Text(
-                text = activeItem.displayValue,
+                text = multiDisplayTitle ?: activeItem.displayValue,
                 color = Color.White,
-                fontSize = 26.sp,
+                fontSize = if ((multiDisplayTitle ?: activeItem.displayValue).length > 8) 20.sp else 26.sp,
                 fontWeight = FontWeight.Bold,
-                maxLines = 1
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
 
             Spacer(Modifier.height(14.dp))
@@ -1744,37 +1827,42 @@ internal fun CameraOptionBottomSheet(
                     (cellWidth * (safeIdx + 0.5f) - maxWidth / 2f).roundToPx().coerceAtLeast(0)
                 }
                 LaunchedEffect(currentKind, safeIdx) {
-                    scrollState.animateScrollTo(focusPx)
+                    if (!isMulti) scrollState.animateScrollTo(focusPx)
                 }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(scrollState)
                         .selectableGroup(),
-                    horizontalArrangement = if (items.size <= 4) Arrangement.SpaceEvenly else Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = if (items.size <= 4) Arrangement.SpaceEvenly else Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     items.forEachIndexed { idx, opt ->
-                        val isSel = idx == safeIdx
+                        val isSel = if (isMulti) idx in multiSelectedIndices!! else idx == safeIdx
                         Box(
                             modifier = Modifier
                                 .widthIn(min = if (items.size <= 4) 72.dp else 66.dp)
                                 .height(36.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (isSel) CamGold.copy(alpha = 0.14f) else Color.Transparent
+                                    if (isSel) CamGold.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.05f)
                                 )
-                                .selectable(isSel, role = Role.RadioButton) {
+                                .border(
+                                    width = if (isSel) 0.9.dp else 0.dp,
+                                    color = if (isSel) CamGold.copy(alpha = 0.72f) else Color.Transparent,
+                                    shape = CircleShape
+                                )
+                                .selectable(isSel, role = if (isMulti) Role.Checkbox else Role.RadioButton) {
                                     AppHaptics.detent(view)
                                     onSelect(idx)
                                 }
-                                .padding(horizontal = 10.dp),
+                                .padding(horizontal = 12.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = opt.shortLabel,
-                                color = if (isSel) CamGold else Color.White.copy(alpha = 0.78f),
-                                fontSize = 14.5.sp,
+                                color = if (isSel) CamGold else Color.White.copy(alpha = 0.80f),
+                                fontSize = 14.sp,
                                 fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
                                 maxLines = 1
                             )
@@ -1791,6 +1879,123 @@ internal fun CameraOptionBottomSheet(
                     fontSize = 12.sp,
                     textAlign = TextAlign.Center,
                     maxLines = 2
+                )
+            }
+        }
+    }
+}
+
+// ==================== 7. 对焦框与 AE/AF 锁定指示器 ====================
+
+/**
+ * 专业相机对焦框与状态指示：
+ *  - 单击取景器：弹性缩放对焦框 + 四边刻度 + 合焦轻震，5 秒后平滑恢复连续自动对焦；
+ *  - 长按取景器：进入 AE/AF 锁定，顶部显示可点击金色「AE/AF 锁定 · 点此恢复自动」胶囊；
+ *  - 手动对焦期间也可随时轻点顶部胶囊一键恢复连续自动对焦（CAF）。
+ */
+@Composable
+internal fun FocusReticleOverlay(
+    focusState: CameraFocusUiState?,
+    onResetAutoFocus: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val view = LocalView.current
+
+    Box(modifier = modifier.fillMaxSize()) {
+        if (focusState != null) {
+            val scaleAnim = remember(focusState.token) { Animatable(1.34f) }
+            val alphaAnim = remember(focusState.token) { Animatable(1f) }
+
+            LaunchedEffect(focusState.token) {
+                scaleAnim.snapTo(1.34f)
+                alphaAnim.snapTo(1f)
+                scaleAnim.animateTo(1.0f, spring(dampingRatio = 0.65f, stiffness = 520f))
+            }
+
+            // 未锁定时合焦 2 秒后渐隐；锁定时保持半透常亮提示焦点位置
+            LaunchedEffect(focusState.token, focusState.status, focusState.locked) {
+                if (focusState.status != FocusStatus.FOCUSING) {
+                    kotlinx.coroutines.delay(if (focusState.locked) 1400L else 2000L)
+                    alphaAnim.animateTo(
+                        targetValue = if (focusState.locked) 0.58f else 0f,
+                        animationSpec = tween(320)
+                    )
+                }
+            }
+
+            val boxColor = when (focusState.status) {
+                FocusStatus.FAILED -> Color(0xFFFF6B6B)
+                FocusStatus.FOCUSED -> CamGold
+                FocusStatus.FOCUSING -> CamGold.copy(alpha = 0.92f)
+            }
+
+            if (alphaAnim.value > 0.01f) {
+                Canvas(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer { alpha = alphaAnim.value }
+                ) {
+                    val half = 34.dp.toPx() * scaleAnim.value
+                    val cx = focusState.point.x.coerceIn(half + 6f, (size.width - half - 6f).coerceAtLeast(half))
+                    val cy = focusState.point.y.coerceIn(half + 6f, (size.height - half - 6f).coerceAtLeast(half))
+                    val left = cx - half
+                    val top = cy - half
+                    val side = half * 2f
+                    val strokeW = (if (focusState.locked) 1.9.dp else 1.5.dp).toPx()
+
+                    // 外框
+                    drawRect(
+                        color = boxColor,
+                        topLeft = Offset(left, top),
+                        size = Size(side, side),
+                        style = Stroke(width = strokeW)
+                    )
+                    // 四边居中短刻度（iPhone/莱卡经典对焦框）
+                    val tick = 6.dp.toPx()
+                    drawLine(boxColor, Offset(cx, top), Offset(cx, top + tick), strokeW)
+                    drawLine(boxColor, Offset(cx, top + side), Offset(cx, top + side - tick), strokeW)
+                    drawLine(boxColor, Offset(left, cy), Offset(left + tick, cy), strokeW)
+                    drawLine(boxColor, Offset(left + side, cy), Offset(left + side - tick, cy), strokeW)
+                    // 锁定态补中心微点
+                    if (focusState.locked) {
+                        drawCircle(boxColor, radius = 2.5.dp.toPx(), center = Offset(cx, cy))
+                    }
+                }
+            }
+
+            // 顶部对焦状态胶囊（手动对焦 / AE·AF 锁定时浮现，点击立刻恢复连续自动对焦）
+            val pillLabel = when {
+                focusState.locked -> "AE/AF 锁定 · 点此恢复自动"
+                focusState.status == FocusStatus.FOCUSING -> "手动对焦中…"
+                focusState.status == FocusStatus.FAILED -> "对焦未合焦 · 点此恢复自动"
+                else -> "手动对焦 · 点此恢复自动"
+            }
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 12.dp)
+                    .clip(CircleShape)
+                    .background(
+                        if (focusState.locked) CamGold.copy(alpha = 0.90f)
+                        else Color.Black.copy(alpha = 0.60f)
+                    )
+                    .border(
+                        0.8.dp,
+                        if (focusState.locked) CamGold else CamGold.copy(alpha = 0.55f),
+                        CircleShape
+                    )
+                    .clickable(role = Role.Button) {
+                        AppHaptics.lightTap(view)
+                        onResetAutoFocus()
+                    }
+                    .padding(horizontal = 12.dp, vertical = 5.dp)
+            ) {
+                Text(
+                    text = pillLabel,
+                    color = if (focusState.locked) Color.Black else CamGold,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
                 )
             }
         }
