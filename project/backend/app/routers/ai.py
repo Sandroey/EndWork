@@ -608,6 +608,115 @@ def aesthetic_endpoint(
     )
 
 
+# 50MP/200MP 多帧超分完成后交给即梦（Seedream 5.5）做画质通透精修的固定提示词
+HIRES_JIMENG_POLISH_PROMPT = (
+    "在原图基础上只做画质优化：抑制暗部与纯色区域的噪点和彩色噪斑，"
+    "去除灰雾与浑浊，让画面通透；轻微提升清晰度与层次，黑位扎实、白色干净、"
+    "颜色不混浊。保持原构图、人物、物体位置、光线方向和色彩倾向，"
+    "不重绘、不美化、不加颗粒、不加暗角。"
+)
+
+
+def _apply_jimeng_hires_polish(final_bgr, target_mp: int) -> dict:
+    """将 50MP/200MP 多帧超分成片交给即梦（Seedream 5.5）做只做画质优化的精修，
+    并采用分条带频域融合把即梦的去灰雾/去彩斑/扎实黑位回迁至完整 50MP/200MP 像素尺寸，
+    既不丢失 50MP/200MP 光学分辨率，也不爆内存。
+    """
+    if not genimg.is_available():
+        return {"applied": False, "reason": "ark_disabled"}
+    cv2 = multiframe.cv2
+    np = multiframe.np
+    if cv2 is None or np is None:
+        return {"applied": False, "reason": "no_cv2"}
+
+    out_h, out_w = final_bgr.shape[:2]
+    # 1) 生成长边 2048px 的无损比例参考图送给即梦（严格控制在 8MB 内）
+    max_edge = max(out_h, out_w)
+    scale = min(1.0, 2048.0 / float(max_edge))
+    ref_w = max(64, int(round(out_w * scale)))
+    ref_h = max(64, int(round(out_h * scale)))
+    ref_bgr = cv2.resize(final_bgr, (ref_w, ref_h), interpolation=cv2.INTER_AREA)
+    ok_enc, enc_buf = cv2.imencode(".jpg", ref_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+    del ref_bgr
+    if not ok_enc:
+        return {"applied": False, "reason": "ref_encode_failed"}
+
+    try:
+        res = genimg.generate(
+            HIRES_JIMENG_POLISH_PROMPT,
+            model="auto",
+            size="2k",
+            reference_bytes=enc_buf.tobytes(),
+            reference_mime="image/jpeg",
+            watermark=False,
+            output_format="jpeg",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("50/200MP 即梦画质精修失败，保留原生超分成片: %s", exc)
+        return {"applied": False, "reason": str(exc)[:160]}
+
+    ai_arr = np.frombuffer(res["raw"], dtype=np.uint8)
+    ai_bgr = cv2.imdecode(ai_arr, cv2.IMREAD_COLOR)
+    if ai_bgr is None or ai_bgr.shape[0] < 64 or ai_bgr.shape[1] < 64:
+        return {"applied": False, "reason": "ai_decode_failed"}
+
+    # 校验纵横比未偏移，防止构图被改动
+    orig_ratio = out_w / float(out_h)
+    ai_h, ai_w = ai_bgr.shape[:2]
+    ai_ratio = ai_w / float(ai_h)
+    if abs(orig_ratio - ai_ratio) > 0.05:
+        logger.warning("即梦返回纵横比偏差过大 (orig=%.3f ai=%.3f)，跳过融合", orig_ratio, ai_ratio)
+        return {"applied": False, "reason": "aspect_mismatch"}
+
+    # 2) 1024 行分条带频域回迁：
+    #    - 色度 Cr/Cb 85% 取即梦去彩斑/通透结果，彻底压制暗部与纯色区彩噪；
+    #    - 亮度 Y 取即梦通透基底 + 50MP/200MP 真实高信噪比边缘高频（噪声阈值屏蔽平坦区噪点）。
+    band_rows = 1024
+    for y0 in range(0, out_h, band_rows):
+        y1 = min(out_h, y0 + band_rows)
+        band_h = y1 - y0
+
+        # 从 ai_bgr 对应位置切片并精确重采样到 (out_w, band_h)
+        ay0 = max(0, int(np.floor(y0 * ai_h / float(out_h))) - 1)
+        ay1 = min(ai_h, int(np.ceil(y1 * ai_h / float(out_h))) + 1)
+        ai_slice = ai_bgr[ay0:ay1, :]
+        # 计算切片精确对齐偏移后缩放到当前条带
+        scale_y = out_h / float(ai_h)
+        slice_target_h = max(band_h, int(round((ay1 - ay0) * scale_y)))
+        ai_up_full = cv2.resize(ai_slice, (out_w, slice_target_h), interpolation=cv2.INTER_CUBIC)
+        crop_top = max(0, int(round(y0 - ay0 * scale_y)))
+        if crop_top + band_h > ai_up_full.shape[0]:
+            crop_top = max(0, ai_up_full.shape[0] - band_h)
+        ai_band = ai_up_full[crop_top:crop_top + band_h, :]
+        if ai_band.shape[0] != band_h:
+            ai_band = cv2.resize(ai_band, (out_w, band_h), interpolation=cv2.INTER_CUBIC)
+
+        orig_ycrcb = cv2.cvtColor(final_bgr[y0:y1], cv2.COLOR_BGR2YCrCb).astype(np.float32)
+        ai_ycrcb = cv2.cvtColor(ai_band, cv2.COLOR_BGR2YCrCb).astype(np.float32)
+
+        orig_y = orig_ycrcb[:, :, 0]
+        ai_y = ai_ycrcb[:, :, 0]
+        orig_low = cv2.GaussianBlur(orig_y, (0, 0), sigmaX=1.6)
+        hf_detail = orig_y - orig_low
+        # 平坦暗部微小噪点(|hf|<3)不回灌，真实 50/200MP 锐利纹理按边缘置信度保真叠加
+        edge_mask = np.clip((np.abs(hf_detail) - 3.0) / 10.0, 0.0, 1.0)
+        detail_gain = 0.72 if target_mp > 60 else 0.78
+        out_y = np.clip(ai_y + hf_detail * edge_mask * detail_gain, 0.0, 255.0)
+
+        out_cr = np.clip(ai_ycrcb[:, :, 1] * 0.85 + orig_ycrcb[:, :, 1] * 0.15, 0.0, 255.0)
+        out_cb = np.clip(ai_ycrcb[:, :, 2] * 0.85 + orig_ycrcb[:, :, 2] * 0.15, 0.0, 255.0)
+
+        merged_ycrcb = np.stack([out_y, out_cr, out_cb], axis=2).astype(np.uint8)
+        final_bgr[y0:y1] = cv2.cvtColor(merged_ycrcb, cv2.COLOR_YCrCb2BGR)
+
+    return {
+        "applied": True,
+        "model": res.get("model", ""),
+        "elapsed_ms": res.get("elapsed_ms", 0),
+        "target_mp": target_mp,
+    }
+
+
 def _execute_superres(
     body: AiSuperResRequest,
     user_id: int,
@@ -722,10 +831,15 @@ def _execute_superres(
                 del sr50_bgr
 
             out_h_px, out_w_px = final_bgr.shape[:2]
-            _notify("saving", 93, "高像素成片高速单次编码落盘中…")
+            _notify("ai_polish", 90, "即梦 AI 画质通透精修中…")
+            jimeng_info = _apply_jimeng_hires_polish(final_bgr, body.target_mp)
+            if jimeng_info.get("applied"):
+                used_model = f"{used_model}+jimeng"
+            _notify("saving", 95, "高像素成片高速单次编码落盘中…")
             stored = store_bgr_fast(final_bgr, quality=body.quality)
             del final_bgr
         else:
+            jimeng_info = {"applied": False, "reason": "pillow_fallback"}
             base_img = fused["image"]
             factor = 4 if body.target_mp > 60 else 2
             final_img = base_img.resize(
@@ -753,6 +867,7 @@ def _execute_superres(
                 "model": used_model,
                 "robust": body.robust,
                 "shifts": fused["shifts"],
+                "jimeng_polish": jimeng_info,
             },
             api_provider=f"multiframe+{used_model}",
             status="success",
@@ -942,13 +1057,14 @@ async def ai_night_raw_enhance(
     max_val: float = Form(2.0),
     frames_merged: int = Form(1),
     boost: float = Form(1.0),
+    algo_version: str = Form("v2"),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """端云协同 16-bit 线性 RAW 夜景 / HDR 增强端点。
 
     直接接收无损 16-bit 线性 RGB PNG（不经 8-bit JPEG 损毁），
-    运行 OpenCV C++ SIMD Mertens 多尺度拉普拉斯融合 + 暗部掩码 NLM 降噪，
+    支持算法版本协商（默认 v2 先线性降彩噪再色调映射，保留 v1 基线对照），
     并将处理耗时与动态范围指标完整落库至 `ai_process_records`。
     """
     max_bytes = 35 * 1024 * 1024
@@ -959,6 +1075,7 @@ async def ai_night_raw_enhance(
         raise HTTPException(status_code=413, detail="图像超过 35MB 上限")
 
     safe_mode = "hdr" if mode.lower() == "hdr" else "night"
+    safe_ver = "v1" if algo_version.lower() == "v1" else raw_night.LATEST_ALGO_VERSION
     try:
         res = await run_in_threadpool(
             raw_night.enhance_linear_night_or_hdr,
@@ -967,6 +1084,7 @@ async def ai_night_raw_enhance(
             max_val=float(max_val),
             frames_merged=max(1, int(frames_merged)),
             boost=float(boost),
+            algo_version=safe_ver,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -974,7 +1092,7 @@ async def ai_night_raw_enhance(
         logger.exception("端云夜景 RAW 增强失败 user=%s", user.id)
         raise HTTPException(status_code=500, detail=f"服务端夜景处理失败: {exc}") from exc
 
-    stored = await run_in_threadpool(store_bgr_fast, res.bgr, quality=94)
+    stored = await run_in_threadpool(store_bgr_fast, res.bgr, quality=95)
     record = AiProcessRecord(
         user_id=user.id,
         process_type=f"{safe_mode}_raw",
@@ -982,10 +1100,12 @@ async def ai_night_raw_enhance(
         output_url=stored.url,
         params={
             "mode": safe_mode,
+            "algo_version": res.algo_version,
             "bit_depth": res.bit_depth,
             "frames_merged": max(1, int(frames_merged)),
             "ev_stops": res.ev_stops,
             "dynamic_range_stops": res.dynamic_range_stops,
+            "metrics": res.metrics,
             "notes": res.notes,
         },
         api_provider=res.provider[:30],
@@ -1008,6 +1128,8 @@ async def ai_night_raw_enhance(
         duration_ms=res.duration_ms,
         process_id=record.id,
         provider=res.provider,
+        algo_version=res.algo_version,
+        metrics=res.metrics,
         notes=res.notes,
     )
 

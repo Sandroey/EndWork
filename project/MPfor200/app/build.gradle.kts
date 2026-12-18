@@ -18,8 +18,8 @@ android {
         applicationId = (project.findProperty("appId") as String?) ?: "com.example.mpfor200"
         minSdk = 28
         targetSdk = 36
-        versionCode = 11
-        versionName = "2.1.0"
+        versionCode = 12
+        versionName = "2.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // 后端地址不再硬编码在 ApiService.kt 里。
@@ -94,6 +94,7 @@ dependencies {
     implementation("androidx.camera:camera-core:1.5.3")
     implementation("androidx.camera:camera-camera2:1.5.3")
     implementation("androidx.camera:camera-lifecycle:1.5.3")
+    implementation("androidx.camera:camera-video:1.5.3")
     implementation("androidx.camera:camera-view:1.5.3")
     implementation("androidx.camera:camera-extensions:1.5.3")
     implementation("com.google.mlkit:pose-detection:18.0.0-beta5")

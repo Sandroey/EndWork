@@ -663,7 +663,7 @@ interface ApiService {
         @Header("Authorization") token: String? = null
     ): AiSuperResJobStatus
 
-    /** 端云协同 16-bit 线性 RAW 夜景 / HDR 增强（上传无损 16-bit PNG，服务端跑 C++ Mertens + 暗部 NLM） */
+    /** 端云协同 16-bit 线性 RAW 夜景 / HDR 增强（上传无损 16-bit PNG，支持算法版本协商） */
     @Multipart
     @POST("api/ai/night")
     suspend fun aiNightRaw(
@@ -672,7 +672,8 @@ interface ApiService {
         @Part("mode") mode: okhttp3.RequestBody,
         @Part("max_val") maxVal: okhttp3.RequestBody,
         @Part("frames_merged") framesMerged: okhttp3.RequestBody,
-        @Part("boost") boost: okhttp3.RequestBody
+        @Part("boost") boost: okhttp3.RequestBody,
+        @Part("algo_version") algoVersion: okhttp3.RequestBody
     ): AiNightRawResponse
 }
 
@@ -728,6 +729,8 @@ data class AiNightRawResponse(
     val duration_ms: Int = 0,
     val process_id: Int = 0,
     val provider: String = "",
+    val algo_version: String = "",
+    val metrics: Map<String, Double> = emptyMap(),
     val notes: List<String> = emptyList()
 )
 

@@ -11,13 +11,27 @@ import android.util.Log
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageProxy
 import com.example.mpfor200.imaging.pose.PreviewPoseDetector
+import kotlin.math.roundToInt
+
+/** 先复现 PreviewView 的 3:4 居中填充，再按拍摄画幅和剩余数字变焦截取可见范围。 */
+internal fun analysisFrameSize(
+    width: Int, height: Int, rotated: Boolean, aspect: Float, digitalZoom: Float
+): Pair<Int, Int> {
+    val previewRatio = if (rotated) 4f / 3f else 3f / 4f
+    val targetRatio = if (rotated) 1f / aspect else aspect
+    val viewW = minOf(width.toFloat(), height * previewRatio) / digitalZoom
+    val viewH = minOf(height.toFloat(), width / previewRatio) / digitalZoom
+    return minOf(viewW, viewH * targetRatio).roundToInt().coerceIn(1, width) to
+        minOf(viewH, viewW / targetRatio).roundToInt().coerceIn(1, height)
+}
 
 /** 换物理镜头或重拍创建新会话。仅人像手动调倍率时复用原场景。 */
 internal class CompositionFrameAnalyzer(
     private val onState: (GuideState) -> Unit
 ) : ImageAnalysis.Analyzer {
     private class Scan(
-        val guide: CompositionGuide, val digitalZoom: Float, val portrait: Boolean, val previewZoom: Float
+        val guide: CompositionGuide, val digitalZoom: Float, val portrait: Boolean,
+        val previewZoom: Float, val aspect: Float
     ) {
         var lastAt = 0L
         var failures = 0
@@ -68,10 +82,10 @@ internal class CompositionFrameAnalyzer(
     @Volatile private var active: Scan? = null
     private var pausedPortrait: CompositionGuide? = null
 
-    fun start(baseZoom: Float, maxZoom: Float, portrait: Boolean, allowCloud: Boolean) {
+    fun start(baseZoom: Float, maxZoom: Float, portrait: Boolean, allowCloud: Boolean, aspect: Float = 0.75f) {
         val guide = pausedPortrait?.takeIf { portrait } ?: CompositionGuide(baseZoom, maxZoom, portrait, allowCloud)
         pausedPortrait = null
-        active = Scan(guide, maxOf(1f, baseZoom / maxZoom), portrait, baseZoom)
+        active = Scan(guide, maxOf(1f, baseZoom / maxZoom), portrait, baseZoom, aspect)
     }
 
     /** 排在最后一帧之后，由单线程分析器释放原生模型。 */
@@ -109,13 +123,9 @@ internal class CompositionFrameAnalyzer(
     }
 
     private fun analyzeBitmap(raw: Bitmap, degrees: Int, scan: Scan, now: Long): GuideState {
-        // 旋转、居中裁切和缩放合在一次采样里，与 3:4 的 FILL_CENTER 预览对齐。
-        val rotated = degrees % 180 != 0
-        val aspect = if (rotated) 4f / 3f else 3f / 4f
-        val width = (minOf(raw.width.toFloat(), raw.height * aspect) / scan.digitalZoom)
-            .toInt().coerceIn(1, raw.width)
-        val height = (minOf(raw.height.toFloat(), raw.width / aspect) / scan.digitalZoom)
-            .toInt().coerceIn(1, raw.height)
+        val (width, height) = analysisFrameSize(
+            raw.width, raw.height, degrees % 180 != 0, scan.aspect, scan.digitalZoom
+        )
         val scale = (if (scan.portrait) 480f else 320f) / maxOf(width, height)
         val matrix = Matrix().apply {
             postRotate(degrees.toFloat())
@@ -125,7 +135,11 @@ internal class CompositionFrameAnalyzer(
             width, height, matrix, true)
         try {
             val body = if (scan.portrait) poses.detect(preview) else null
-            val scaled = if (scan.portrait) Bitmap.createScaledBitmap(preview, 240, 320, true) else preview
+            val scaled = if (scan.portrait) {
+                val ratio = 320f / maxOf(preview.width, preview.height)
+                Bitmap.createScaledBitmap(preview, (preview.width * ratio).roundToInt().coerceAtLeast(1),
+                    (preview.height * ratio).roundToInt().coerceAtLeast(1), true)
+            } else preview
             try {
                 val w = scaled.width
                 val h = scaled.height

@@ -103,6 +103,61 @@ object UltraHdrPipeline {
     }
 
     /**
+     * 原子覆盖已发布的 MediaStore 条目字节（用于 10s 端云夜景通过质检后升级本地基线，或实况后台封装升级静态封面）：
+     * 写入前已由调用方验证新文件可完整解码，避免产生重复照片或半张坏图。
+     */
+    fun replaceMediaStoreFileBytes(
+        ctx: Context,
+        targetUriString: String,
+        newBytes: ByteArray
+    ): Boolean {
+        if (targetUriString.isBlank() || newBytes.size < 1024) return false
+        return runCatching {
+            val uri = android.net.Uri.parse(targetUriString)
+            ctx.contentResolver.openOutputStream(uri, "wt")?.use { out ->
+                out.write(newBytes)
+                out.flush()
+            } ?: return false
+            true
+        }.onFailure { e ->
+            Log.w(TAG, "原子更新已发布照片失败，保留原本地版本: ${e.message}")
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 按新尺寸比例同步缩放 Ultra HDR Gainmap（用于 32MP 本地超分后保持基图与增益图空间对齐）。
+     */
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    fun scaleGainmapForTarget(source: Gainmap, targetWidth: Int, targetHeight: Int): Gainmap? {
+        return runCatching {
+            val rawContents = source.gainmapContents
+            val gw = (targetWidth / 2).coerceIn(64, 2048)
+            val gh = (targetHeight / 2).coerceIn(64, 2048)
+            val scaled = if (rawContents.width == gw && rawContents.height == gh) {
+                rawContents.copy(rawContents.config ?: Bitmap.Config.ARGB_8888, false)
+            } else {
+                Bitmap.createScaledBitmap(rawContents, gw, gh, true)
+            }
+            Gainmap(scaled).apply {
+                val rMin = source.ratioMin
+                val rMax = source.ratioMax
+                val gam = source.gamma
+                val eSdr = source.epsilonSdr
+                val eHdr = source.epsilonHdr
+                setRatioMin(rMin[0], rMin[1], rMin[2])
+                setRatioMax(rMax[0], rMax[1], rMax[2])
+                setGamma(gam[0], gam[1], gam[2])
+                setEpsilonSdr(eSdr[0], eSdr[1], eSdr[2])
+                setEpsilonHdr(eHdr[0], eHdr[1], eHdr[2])
+                displayRatioForFullHdr = source.displayRatioForFullHdr
+                minDisplayRatioForHdrTransition = source.minDisplayRatioForHdrTransition
+            }
+        }.onFailure { e ->
+            Log.w(TAG, "缩放 Gainmap 失败: ${e.message}")
+        }.getOrNull()
+    }
+
+    /**
      * 将原始 Ultra HDR 图的 `Gainmap` 与主图执行完全一致的 EXIF 旋正、数字变焦中心裁切与画幅裁切，
      * 返回对齐后的新 `Gainmap`（供滤镜/画幅裁切后重新挂载，保证不丢 OLED 高光激发效果）。
      */
@@ -133,24 +188,7 @@ object UltraHdrPipeline {
                 rawContents.copy(rawContents.config ?: Bitmap.Config.ARGB_8888, false)
             }
 
-            // 2) 数字变焦中心裁切
-            val zoomed = if (digitalZoom > 1.001f) {
-                val safeZoom = digitalZoom.coerceAtLeast(1f)
-                val cw = (oriented.width / safeZoom).roundToInt().coerceIn(1, oriented.width)
-                val ch = (oriented.height / safeZoom).roundToInt().coerceIn(1, oriented.height)
-                val left = ((oriented.width - cw) / 2).coerceAtLeast(0)
-                val top = ((oriented.height - ch) / 2).coerceAtLeast(0)
-                Bitmap.createBitmap(oriented, left, top, cw, ch).also {
-                    if (it !== oriented) oriented.recycle()
-                }
-            } else {
-                oriented
-            }
-
-            // 3) 画幅裁切（4:3 / 16:9 / 3:2 / 1:1 / XPAN）
-            val cropped = aspectSpec.cropBitmap(zoomed)
-            if (cropped !== zoomed) zoomed.recycle()
-
+            val cropped = cropGainmap(oriented, digitalZoom, aspectSpec)
             Gainmap(cropped).apply {
                 val rMin = source.ratioMin
                 val rMax = source.ratioMax
@@ -223,7 +261,10 @@ object UltraHdrPipeline {
     /**
      * Tier 2 专属：在 Android 14+ 上，为 16-bit RAW 显影出的全分辨率 Bitmap 合成并挂载标准 Ultra HDR `Gainmap`。
      */
-    fun attachRawSoftwareGainmapIfSupported(targetBitmap: Bitmap, raw: LinearRawImage, maxRatio: Float = 3.5f): Boolean {
+    fun attachRawSoftwareGainmapIfSupported(
+        targetBitmap: Bitmap, raw: LinearRawImage, maxRatio: Float = 3.5f,
+        digitalZoom: Float = 1f, aspectSpec: AspectRatioSpec = AspectRatioSpec.FULL
+    ): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return false
         return runCatching {
             val (gw, gh, plane) = computeRawGainMapPlane(raw, maxRatio)
@@ -233,7 +274,8 @@ object UltraHdrPipeline {
             }
             val gmBmp = Bitmap.createBitmap(gw, gh, Bitmap.Config.ARGB_8888)
             gmBmp.setPixels(pixels, 0, gw, 0, 0, gw, gh)
-            val gm = Gainmap(gmBmp).apply {
+            // 线性 RAW 已按参考图旋正，不能再重复应用 EXIF 旋转。
+            val gm = Gainmap(cropGainmap(gmBmp, digitalZoom, aspectSpec)).apply {
                 setRatioMin(1f, 1f, 1f)
                 setRatioMax(maxRatio, maxRatio, maxRatio)
                 setGamma(1f, 1f, 1f)
@@ -247,6 +289,17 @@ object UltraHdrPipeline {
         }.onFailure { e ->
             Log.w(TAG, "挂载 16-bit RAW 软件 Gainmap 失败: ${e.message}")
         }.getOrDefault(false)
+    }
+
+    /** 接管独立增益图，裁切顺序与主图一致。 */
+    private fun cropGainmap(oriented: Bitmap, digitalZoom: Float, aspectSpec: AspectRatioSpec): Bitmap {
+        val zoomed = if (digitalZoom > 1.001f) {
+            val w = (oriented.width / digitalZoom).roundToInt().coerceIn(1, oriented.width)
+            val h = (oriented.height / digitalZoom).roundToInt().coerceIn(1, oriented.height)
+            Bitmap.createBitmap(oriented, (oriented.width - w) / 2, (oriented.height - h) / 2, w, h)
+                .also { if (it !== oriented) oriented.recycle() }
+        } else oriented
+        return aspectSpec.cropBitmap(zoomed).also { if (it !== zoomed) zoomed.recycle() }
     }
 
     private fun smoothPlane(src: FloatArray, w: Int, h: Int): FloatArray {

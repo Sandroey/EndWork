@@ -26,10 +26,25 @@ enum class NightSceneProfile(val label: String) {
     TRIPOD_LONG("三脚架长曝")
 }
 
-/** 用户可选夜景时长偏好：自动规划 / 延长曝光（类比 Apple 夜景滑块 Auto / Max） */
-enum class NightDurationMode(val label: String) {
-    AUTO("自动"),
-    MAX("延长")
+/**
+ * 夜景处理档位（界面显示「3s」「10s」，对应端侧本地与端云协同两条处理路径）：
+ *  - [LOCAL_3S]：本地采集、本地融合、本地显影（不受登录与联网状态影响）；
+ *  - [CLOUD_10S]：端侧采集与线性融合 + 云端 v2 精细降彩噪显影（保留本地基线，云端过质量门槛才采用）。
+ *
+ * 两档共用基于场景（光线、稳定度、运动）的采集策略；旧版 AUTO / MAX 持久化配置统一迁移为 3s。
+ */
+enum class NightDurationMode(val id: String, val label: String, val desc: String) {
+    LOCAL_3S("3s", "3s", "本地采集、融合与显影，离线可用且不触发自动云端上传"),
+    CLOUD_10S("10s", "10s", "端侧采集与融合，云端精细降噪显影，不达标自动采用本地版本");
+
+    companion object {
+        fun fromStored(raw: String?): NightDurationMode = when (raw?.trim()?.uppercase()) {
+            "10S", "CLOUD_10S" -> CLOUD_10S
+            // 旧配置 AUTO / MAX 迁移为默认 3s
+            "3S", "LOCAL_3S", "AUTO", "MAX", null, "" -> LOCAL_3S
+            else -> LOCAL_3S
+        }
+    }
 }
 
 /**
@@ -100,7 +115,7 @@ object NightExposurePlanner {
         telemetry: CameraExposureTelemetry,
         stability: StabilityLevel,
         portraitMode: Boolean = false,
-        durationMode: NightDurationMode = NightDurationMode.AUTO
+        durationMode: NightDurationMode = NightDurationMode.LOCAL_3S
     ): AdaptiveNightPlan {
         val ev100 = telemetry.ev100
         val profile = when {
@@ -111,7 +126,8 @@ object NightExposurePlanner {
             else -> NightSceneProfile.CITY_NIGHT
         }
 
-        val maxFactor = if (durationMode == NightDurationMode.MAX) 1.35f else 1.0f
+        // 3s 和 10s 共用基于场景（光线、机身稳定度、人像）的采集策略
+        val maxFactor = 1.0f
 
         // 1) 按场景与稳定度决定：单帧长曝上限、帧数组合（短/中/长）与暗部物理提亮目标
         val maxSingleShutterNs: Long
@@ -139,15 +155,11 @@ object NightExposurePlanner {
             }
 
             NightSceneProfile.TRIPOD_LONG -> {
-                // 三脚架静置：可放心使用 0.5s~1.0s 单帧真长曝 + 1 帧短曝压高光
-                maxSingleShutterNs = if (durationMode == NightDurationMode.MAX) 1000L * MS else 500L * MS
+                // 三脚架静置：可放心使用 0.5s 单帧真长曝 + 1 帧短曝压高光
+                maxSingleShutterNs = 500L * MS
                 shortCount = 1
                 midCount = 1
-                longCount = if (ev100 < 0.5f) {
-                    if (durationMode == NightDurationMode.MAX) 6 else 4
-                } else {
-                    if (durationMode == NightDurationMode.MAX) 5 else 3
-                }
+                longCount = if (ev100 < 0.5f) 4 else 3
                 shortEv = -1.8f
                 longEvBoost = if (ev100 < 0.5f) 1.25f else 0.85f
                 toneBoost = if (ev100 < 0.5f) 1.32f else 1.18f
@@ -316,8 +328,7 @@ object NightExposurePlanner {
         } else {
             // 短曝高光保护帧：严格不高于基准 ISO！先缩短快门冻结运动，再降 ISO，绝不把短曝推成超高 ISO 噪点帧。
             val scaledExp = (telemetry.exposureNs * 2.0.pow(evOffset.toDouble())).toLong()
-            val safeShutterCap = maxOf(hwMaxShutter, telemetry.exposureNs / 2L)
-            chosenExpNs = telemetry.clampExposureNs(scaledExp.coerceAtMost(safeShutterCap))
+            chosenExpNs = telemetry.clampExposureNs(scaledExp.coerceAtMost(hwMaxShutter))
             val expSec = chosenExpNs / 1_000_000_000.0
             val isoCeiling = telemetry.iso.coerceIn(telemetry.minIso, telemetry.maxIso)
             chosenIso = (targetProduct / expSec).roundToInt().coerceIn(telemetry.minIso, isoCeiling)

@@ -2,6 +2,7 @@ package com.example.mpfor200.camera.pipeline
 
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
@@ -47,6 +48,8 @@ data class CameraExposureTelemetry(
     val ev100: Float = 2.5f,
     val sceneTier: SceneTier = SceneTier.DIM,
     val hasLiveMetering: Boolean = false,
+    val aeConverged: Boolean = false,
+    val lastMeteringMs: Long = 0L,
     val supportsManualSensor: Boolean = false,
     val minExposureNs: Long = 100_000L,
     val maxExposureNs: Long = 1_000_000_000L,
@@ -56,6 +59,9 @@ data class CameraExposureTelemetry(
     val aeCompMax: Int = 12,
     val aeCompStep: Float = 1f / 6f
 ) {
+    /** 当前测光是否新鲜（默认 1.5 秒内有效，避免过期遥测误触发自动融合） */
+    fun isMeteringFresh(nowMs: Long, maxAgeMs: Long = 1500L): Boolean =
+        hasLiveMetering && lastMeteringMs > 0L && (nowMs - lastMeteringMs) <= maxAgeMs
     /** 当前测光总曝光量乘积（秒 × ISO），用于物理包围曝光换算 */
     val baseExposureProduct: Double
         get() = (exposureNs.coerceAtLeast(100_000L) / 1_000_000_000.0) * iso.coerceAtLeast(25)
@@ -66,7 +72,7 @@ data class CameraExposureTelemetry(
 
     fun evOffsetToAeCompIndex(evOffset: Float): Int {
         if (aeCompStep <= 1e-4f) return 0
-        return (evOffset / aeCompStep).toInt().coerceIn(aeCompMin, aeCompMax)
+        return (evOffset / aeCompStep).roundToInt().coerceIn(aeCompMin, aeCompMax)
     }
 
     companion object {
@@ -74,7 +80,9 @@ data class CameraExposureTelemetry(
             previous: CameraExposureTelemetry,
             exposureNs: Long,
             iso: Int,
-            aperture: Float
+            aperture: Float,
+            aeConverged: Boolean = true,
+            nowMs: Long = 0L
         ): CameraExposureTelemetry {
             val safeExp = exposureNs.coerceAtLeast(10_000L)
             val safeIso = iso.coerceIn(25, 102400)
@@ -87,7 +95,9 @@ data class CameraExposureTelemetry(
                 aperture = safeAp,
                 ev100 = ev,
                 sceneTier = tier,
-                hasLiveMetering = true
+                hasLiveMetering = true,
+                aeConverged = aeConverged,
+                lastMeteringMs = nowMs
             )
         }
     }

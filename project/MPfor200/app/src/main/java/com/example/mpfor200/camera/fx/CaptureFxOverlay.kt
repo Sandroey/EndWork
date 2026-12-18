@@ -910,7 +910,7 @@ fun NightAndHdrLiveOverlay(
             }
         }
 
-        // 3. 拍前预告胶囊（夜景显示预计秒数 + 自动/延长切换；HDR 显示包围帧数与动态范围跨度）
+        // 3. 拍前预告胶囊（夜景显示 3s 本地 / 10s 端云档位切换；HDR 显示生效状态）
         if (!backgroundFusion.active && (engineMode == CaptureEngineMode.NIGHT_ART || engineMode == CaptureEngineMode.HDR)) {
             val stableDot = when (stability.level) {
                 StabilityLevel.TRIPOD, StabilityLevel.STEADY -> emerald
@@ -940,12 +940,15 @@ fun NightAndHdrLiveOverlay(
                         .background(stableDot)
                 )
                 if (engineMode == CaptureEngineMode.NIGHT_ART) {
+                    val pathTag = if (nightDurationMode == NightDurationMode.CLOUD_10S) "端云精修" else "全程本地"
                     val nightLabel = when {
-                        hwNightExtensionActive -> "夜景 · 硬件夜视"
-                        rawDualCaptureActive -> "$previewNightProfile · 16-bit RAW · ${stability.level.shortLabel}"
+                        nightDurationMode == NightDurationMode.LOCAL_3S && hwNightExtensionActive ->
+                            "夜景 3s · 硬件夜视"
+                        rawDualCaptureActive ->
+                            "$previewNightProfile · $pathTag · ${stability.level.shortLabel}"
                         else -> {
                             val secStr = String.format(java.util.Locale.US, "%.1fs", previewNightSeconds.coerceIn(0.8f, 15f))
-                            "$previewNightProfile · 约 $secStr · ${stability.level.shortLabel}"
+                            "$previewNightProfile · $pathTag · 约 $secStr"
                         }
                     }
                     Text(
@@ -958,21 +961,21 @@ fun NightAndHdrLiveOverlay(
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(
-                                if (nightDurationMode == NightDurationMode.MAX) gold.copy(alpha = 0.28f)
+                                if (nightDurationMode == NightDurationMode.CLOUD_10S) gold.copy(alpha = 0.28f)
                                 else Color.White.copy(alpha = 0.14f)
                             )
                             .border(
                                 0.7.dp,
-                                if (nightDurationMode == NightDurationMode.MAX) gold else Color.White.copy(alpha = 0.25f),
+                                if (nightDurationMode == NightDurationMode.CLOUD_10S) gold else Color.White.copy(alpha = 0.25f),
                                 CircleShape
                             )
                             .clickable(onClick = onToggleNightDuration)
-                            .padding(horizontal = 8.dp, vertical = 2.dp)
+                            .padding(horizontal = 9.dp, vertical = 2.dp)
                     ) {
                         Text(
                             text = nightDurationMode.label,
-                            color = if (nightDurationMode == NightDurationMode.MAX) gold else Color.White,
-                            fontSize = 10.sp,
+                            color = if (nightDurationMode == NightDurationMode.CLOUD_10S) gold else Color.White,
+                            fontSize = 10.5.sp,
                             fontWeight = FontWeight.Bold
                         )
                     }

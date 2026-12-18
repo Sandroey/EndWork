@@ -1,6 +1,7 @@
 package com.example.mpfor200.screens
 
 import android.net.Uri
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
@@ -21,9 +22,13 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.snapping.rememberSnapFlingBehavior
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -31,6 +36,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -42,6 +48,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -64,13 +72,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -79,8 +89,10 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
@@ -96,6 +108,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
@@ -106,11 +119,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.example.mpfor200.camera.config.AspectRatioSpec
+import com.example.mpfor200.camera.config.CameraUnifiedMode
 import com.example.mpfor200.camera.config.CaptureEngineMode
 import com.example.mpfor200.ui.glass.LiquidGlassSurface
 import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.kyant.backdrop.backdrops.LayerBackdrop
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.launch
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -204,6 +220,8 @@ internal fun CameraTopBarV2(
     backdrop: LayerBackdrop,
     flashMode: CameraFlashMode,
     aiEnabled: Boolean,
+    hdrPreference: Boolean = true,
+    hdrEffective: Boolean = true,
     resolutionTier: Int,        // 0 = 12MP, 32, 50, 200
     filterLabel: String?,       // null = 原图
     aspectSpec: AspectRatioSpec,
@@ -215,6 +233,7 @@ internal fun CameraTopBarV2(
     gridShortLabel: String,     // "三分" / "三分+水平" / "构图×3"
     activeOption: CameraOptionKind?,
     onCycleFlash: () -> Unit,
+    onToggleHdr: () -> Unit = {},
     onToggleAi: () -> Unit,
     onOpenOption: (CameraOptionKind) -> Unit,
     modifier: Modifier = Modifier
@@ -223,14 +242,8 @@ internal fun CameraTopBarV2(
     val palette = AppColor
     val flashActive = flashMode != CameraFlashMode.OFF
 
-    // 汇总「非默认参数」动态徽章：凡是用户改过非默认的参数，自动浮现在顶部栏供一键查看与回改
+    // 汇总「非默认参数」动态徽章（模式已移至下方滑动条，画幅常驻上方胶囊）
     val extraBadges = buildList {
-        if (engineMode != CaptureEngineMode.STANDARD) {
-            add(TopDynamicBadge(CameraOptionKind.ENGINE, engineMode.shortLabel, "", active = true))
-        }
-        if (aspectSpec != AspectRatioSpec.RATIO_4_3) {
-            add(TopDynamicBadge(CameraOptionKind.ASPECT, aspectSpec.shortLabel, "", active = true))
-        }
         if (evText != "0.0" && evText != "+0.0" && evText != "0") {
             add(TopDynamicBadge(CameraOptionKind.EV, "EV", evText, active = true))
         }
@@ -297,10 +310,41 @@ internal fun CameraTopBarV2(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                // 像素档位（参考图 1 HEIF / 24 叠排）
+                // 顶部独立手动 HDR 开关（默认开，冲突时暂停，主动点击解决冲突）
+                val hdrOn = hdrPreference && hdrEffective
+                val hdrSuspended = hdrPreference && !hdrEffective
+                TopOptionChip(
+                    selected = hdrOn,
+                    highlighted = hdrOn,
+                    contentDesc = "HDR",
+                    stateDescOverride = when {
+                        hdrOn -> "已开启"
+                        hdrSuspended -> "冲突已暂停"
+                        else -> "已关闭"
+                    },
+                    onClick = {
+                        AppHaptics.detent(view)
+                        onToggleHdr()
+                    }
+                ) { fg ->
+                    Text(
+                        text = if (hdrSuspended) "HDR·停" else "HDR",
+                        color = when {
+                            hdrOn -> fg
+                            hdrSuspended -> palette.textPrimary.copy(alpha = 0.55f)
+                            else -> palette.textPrimary.copy(alpha = 0.42f)
+                        },
+                        fontSize = 11.sp,
+                        fontWeight = if (hdrOn) FontWeight.ExtraBold else FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+
+                // 像素档位（两亿超清模式显示 50/200，其余模式仅 12/32）
+                val isUltraMode = engineMode == CaptureEngineMode.ULTRA_200MP
                 val mpNum = if (resolutionTier == 0) "12" else resolutionTier.toString()
                 val resSelected = activeOption == CameraOptionKind.RESOLUTION
-                val resChanged = resolutionTier != 0
+                val resChanged = if (isUltraMode) true else resolutionTier != 0
                 TopOptionChip(
                     selected = resSelected,
                     highlighted = resChanged,
@@ -329,6 +373,27 @@ internal fun CameraTopBarV2(
                             lineHeight = 13.sp
                         )
                     }
+                }
+
+                // 画幅选择常驻顶部栏（4:3 / 16:9 / 1:1 / 3:2 / XPAN）
+                val aspectSelected = activeOption == CameraOptionKind.ASPECT
+                val aspectChanged = aspectSpec != AspectRatioSpec.RATIO_4_3
+                TopOptionChip(
+                    selected = aspectSelected,
+                    highlighted = aspectChanged,
+                    contentDesc = "画幅",
+                    onClick = {
+                        AppHaptics.lightTap(view)
+                        onOpenOption(CameraOptionKind.ASPECT)
+                    }
+                ) { fg ->
+                    Text(
+                        text = aspectSpec.shortLabel,
+                        color = fg,
+                        fontSize = 11.5.sp,
+                        fontWeight = if (aspectChanged || aspectSelected) FontWeight.Bold else FontWeight.SemiBold,
+                        maxLines = 1
+                    )
                 }
 
                 // 滤镜选择
@@ -432,6 +497,7 @@ private fun TopOptionChip(
     selected: Boolean,
     highlighted: Boolean,
     contentDesc: String,
+    stateDescOverride: String? = null,
     onClick: () -> Unit,
     content: @Composable (Color) -> Unit
 ) {
@@ -454,7 +520,7 @@ private fun TopOptionChip(
             .clickable(role = Role.Button, onClick = onClick)
             .semantics {
                 contentDescription = contentDesc
-                stateDescription = if (selected) "已展开" else "已收起"
+                stateDescription = stateDescOverride ?: if (selected) "已展开" else "已收起"
             }
             .padding(horizontal = 9.dp),
         contentAlignment = Alignment.Center
@@ -535,11 +601,14 @@ private fun TriFilterIcon(tint: Color, size: Dp) {
 @Composable
 internal fun CameraZoomControlV2(
     effectiveZoom: Float,
+    focalMm: Int,
     hasUltraWide: Boolean,
     dialExpanded: Boolean,
     onDialExpandedChange: (Boolean) -> Unit,
     onZoomChange: (Float) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    mainMm: Float = 26f,
+    wideMm: Float = mainMm * 0.5f
 ) {
     val view = LocalView.current
     val minZoom = if (hasUltraWide) 0.5f else 1f
@@ -548,7 +617,10 @@ internal fun CameraZoomControlV2(
         if (hasUltraWide) listOf(0.5f, 1f, 2f, 5f, 10f) else listOf(1f, 2f, 5f, 10f)
     }
 
-    // 交互时间戳：松手 1.8 秒无操作自动收起半圆弧回到简洁悬浮药丸
+    val latestZoom by rememberUpdatedState(effectiveZoom)
+    val submitZoom by rememberUpdatedState(onZoomChange)
+    val expandDial by rememberUpdatedState(onDialExpandedChange)
+    val stops = remember(quickStops) { quickStops + listOf(30f, 120f) }
     var interactVersion by remember { mutableIntStateOf(0) }
     var dragging by remember { mutableStateOf(false) }
 
@@ -560,7 +632,44 @@ internal fun CameraZoomControlV2(
     }
 
     Box(
-        modifier = modifier.fillMaxWidth(),
+        // 胶囊与刻度盘切换时，手势始终属于同一个父节点。按事件累计，避免等待重组丢失细小位移。
+        modifier = modifier.fillMaxWidth()
+            .testTag("cameraZoom")
+            .pointerInput(minZoom, maxZoom) {
+                var dragZoom = 1f
+                var lastTick = 0
+                val travelPx = 260.dp.toPx()
+                detectHorizontalDragGestures(
+                    onDragStart = {
+                        dragging = true
+                        dragZoom = latestZoom.coerceIn(minZoom, maxZoom)
+                        lastTick = zoomToTick(dragZoom, minZoom, maxZoom)
+                        expandDial(true)
+                        AppHaptics.detent(view)
+                    },
+                    onDragEnd = {
+                        val stop = stops.firstOrNull { abs(dragZoom - it) / it < 0.03f }
+                        if (stop != null && dragZoom != stop) submitZoom(stop)
+                        dragging = false
+                        interactVersion++
+                    },
+                    onDragCancel = {
+                        dragging = false
+                        interactVersion++
+                    }
+                ) { change, amount ->
+                    change.consume()
+                    val u = zoomToNorm(dragZoom, minZoom, maxZoom)
+                    dragZoom = normToZoom(u - amount / travelPx, minZoom, maxZoom)
+                    val tick = zoomToTick(dragZoom, minZoom, maxZoom)
+                    if (tick != lastTick) {
+                        if (stops.any { abs(dragZoom - it) / it < 0.035f }) AppHaptics.detent(view)
+                        else AppHaptics.microTick(view, intensity = 0.24f)
+                        lastTick = tick
+                    }
+                    submitZoom(dragZoom)
+                }
+            },
         contentAlignment = Alignment.BottomCenter
     ) {
         AnimatedContent(
@@ -573,39 +682,12 @@ internal fun CameraZoomControlV2(
         ) { expanded ->
             if (!expanded) {
                 // -------- 图 1：悬浮胶囊按钮（支持点击切档 & 直接左右滑呼出弧形刻度盘） --------
-                var dragAccum by remember { mutableFloatStateOf(0f) }
-                val latestZoom by rememberUpdatedState(effectiveZoom)
-
                 Row(
                     modifier = Modifier
                         .padding(bottom = 12.dp)
                         .clip(CircleShape)
                         .background(Color.Black.copy(alpha = 0.44f))
                         .border(0.7.dp, Color.White.copy(alpha = 0.16f), CircleShape)
-                        .pointerInput(hasUltraWide) {
-                            detectHorizontalDragGestures(
-                                onDragStart = {
-                                    dragAccum = 0f
-                                    dragging = true
-                                    onDialExpandedChange(true)
-                                    AppHaptics.detent(view)
-                                },
-                                onDragEnd = {
-                                    dragging = false
-                                    interactVersion++
-                                },
-                                onDragCancel = {
-                                    dragging = false
-                                    interactVersion++
-                                },
-                                onHorizontalDrag = { change, dragAmount ->
-                                    change.consume()
-                                    dragAccum += dragAmount
-                                    val next = applyLogZoomDrag(latestZoom, dragAmount, minZoom, maxZoom)
-                                    onZoomChange(next)
-                                }
-                            )
-                        }
                         .padding(horizontal = 5.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -636,7 +718,7 @@ internal fun CameraZoomControlV2(
                                     shape = CircleShape
                                 )
                                 .clickable {
-                                    if (isActive) {
+                                    if (isActive && abs(effectiveZoom - stop) < 0.005f) {
                                         // 再次点击当前已选倍率，展开图 2 半圆弧刻度盘精细调节（最高 120×）
                                         AppHaptics.detent(view)
                                         interactVersion++
@@ -665,15 +747,10 @@ internal fun CameraZoomControlV2(
                     zoom = effectiveZoom.coerceIn(minZoom, maxZoom),
                     minZoom = minZoom,
                     maxZoom = maxZoom,
-                    hasUltraWide = hasUltraWide,
-                    onDragStateChange = { active ->
-                        dragging = active
-                        if (!active) interactVersion++
-                    },
-                    onZoomChange = { next ->
-                        interactVersion++
-                        onZoomChange(next)
-                    }
+                    majorStops = stops,
+                    focalMm = focalMm,
+                    mainMm = mainMm,
+                    wideMm = wideMm
                 )
             }
         }
@@ -694,52 +771,16 @@ private fun CameraArcZoomDial(
     zoom: Float,
     minZoom: Float,
     maxZoom: Float,
-    hasUltraWide: Boolean,
-    onDragStateChange: (Boolean) -> Unit,
-    onZoomChange: (Float) -> Unit
+    majorStops: List<Float>,
+    focalMm: Int,
+    mainMm: Float,
+    wideMm: Float
 ) {
-    val view = LocalView.current
-    val latestZoom by rememberUpdatedState(zoom)
-    var lastTickIndex by remember { mutableIntStateOf(-1) }
-    val majorStops = remember(hasUltraWide) {
-        if (hasUltraWide) listOf(0.5f, 1f, 2f, 5f, 10f, 30f, 120f) else listOf(1f, 2f, 5f, 10f, 30f, 120f)
-    }
-
-    val focalMm = (zoom * 26f).roundToInt()
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(148.dp)
-            .pointerInput(minZoom, maxZoom) {
-                detectHorizontalDragGestures(
-                    onDragStart = {
-                        onDragStateChange(true)
-                        lastTickIndex = zoomToTick(latestZoom, minZoom, maxZoom)
-                    },
-                    onDragEnd = {
-                        // 抬手时若极接近主要焦段（±3%），自动温柔磁吸到整数焦段
-                        val snapped = majorStops.firstOrNull { abs(latestZoom - it) / it < 0.04f }
-                        if (snapped != null && abs(snapped - latestZoom) > 0.005f) {
-                            AppHaptics.detent(view)
-                            onZoomChange(snapped)
-                        }
-                        onDragStateChange(false)
-                    },
-                    onDragCancel = { onDragStateChange(false) },
-                    onHorizontalDrag = { change, dragAmount ->
-                        change.consume()
-                        val next = applyLogZoomDrag(latestZoom, dragAmount, minZoom, maxZoom)
-                        val tick = zoomToTick(next, minZoom, maxZoom)
-                        if (tick != lastTickIndex) {
-                            val hitMajor = majorStops.any { abs(next - it) / it < 0.035f }
-                            if (hitMajor) AppHaptics.detent(view) else AppHaptics.microTick(view, intensity = 0.24f)
-                            lastTickIndex = tick
-                        }
-                        onZoomChange(next)
-                    }
-                )
-            },
+            .height(148.dp),
         contentAlignment = Alignment.BottomCenter
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -848,7 +889,8 @@ private fun CameraArcZoomDial(
                     val lx = cx + labelR * cosA
                     val ly = cy + labelR * sinA
                     val stopText = if (stop < 1f) "0.5" else stop.toInt().toString()
-                    val mmText = "${(stop * 26f).roundToInt()}MM"
+                    val equivalent = if (stop < 1f) wideMm else stop * mainMm
+                    val mmText = "${equivalent.roundToInt()}MM"
                     drawContext.canvas.nativeCanvas.apply {
                         save()
                         rotate(angleDeg + 90f, lx, ly)
@@ -908,13 +950,6 @@ private fun normToZoom(u: Float, minZoom: Float, maxZoom: Float): Float {
     return (safeMin * exp(u.coerceIn(0f, 1f) * ln(safeMax / safeMin))).coerceIn(safeMin, safeMax)
 }
 
-private fun applyLogZoomDrag(current: Float, dragPx: Float, minZoom: Float, maxZoom: Float): Float {
-    // 向左滑放大（顺着刻度走），向右滑缩小，与 iPhone 相机转盘手感一致；覆盖 0.5×~120× 对数跨度
-    val u = zoomToNorm(current, minZoom, maxZoom)
-    val nextU = (u - dragPx / 460f).coerceIn(0f, 1f)
-    return normToZoom(nextU, minZoom, maxZoom)
-}
-
 private fun zoomToTick(zoom: Float, minZoom: Float, maxZoom: Float): Int =
     (zoomToNorm(zoom, minZoom, maxZoom) * 96f).roundToInt()
 
@@ -937,11 +972,12 @@ internal fun formatCameraZoomLabel(zoom: Float, withX: Boolean = true): String {
 
 /**
  * 超长焦画中画定位雷达（10× ~ 120× 放大时浮现于取景框右上角）：
- * 外框表示 1× 原始视野，内部金色取景框随倍率实时缩放并标注等效焦距（最高 3120MM）。
+ * 外框表示 1× 原始视野，内部金色取景框随倍率实时缩放并标注当前镜头的等效焦距。
  */
 @Composable
 internal fun ZoomPipRadarOverlay(
     effectiveZoom: Float,
+    focalMm: Int,
     maxHardwareZoom: Float,
     modifier: Modifier = Modifier
 ) {
@@ -952,7 +988,6 @@ internal fun ZoomPipRadarOverlay(
         exit = fadeOut(tween(150)) + scaleOut(tween(150), targetScale = 0.90f),
         modifier = modifier
     ) {
-        val focalMm = (effectiveZoom * 26f).roundToInt()
         val isDigital = effectiveZoom > maxHardwareZoom + 0.05f
         Column(
             modifier = Modifier
@@ -1116,110 +1151,175 @@ internal fun AspectRatioMaskOverlay(
     }
 }
 
-// ==================== 3. 功能快速切换条（拍照 / 智能构图 / 人像） ====================
+// ==================== 3. 底部统一滑动模式条（参考相册底部缩略图条居中吸附 + 震动 + 边缘淡出） ====================
 
 @Composable
-internal fun CameraModeStripV2(
+internal fun CameraModeCarouselV2(
     backdrop: LayerBackdrop,
-    mode: CameraMode,
-    onModeChange: (CameraMode) -> Unit,
+    selectedMode: CameraUnifiedMode,
+    onModeChange: (CameraUnifiedMode) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val modes = CameraUnifiedMode.entries
+    val selectedIndex = modes.indexOf(selectedMode).coerceAtLeast(0)
+    val listState = rememberLazyListState(initialFirstVisibleItemIndex = selectedIndex)
+    val snapFling = rememberSnapFlingBehavior(lazyListState = listState)
+    val scope = rememberCoroutineScope()
     val view = LocalView.current
     val palette = AppColor
-    val labels = remember {
-        mapOf(
-            CameraMode.PHOTO to "拍照",
-            CameraMode.FRAME to "智能构图",
-            CameraMode.PORTRAIT to "人像"
-        )
-    }
-    val select by rememberUpdatedState { next: CameraMode ->
-        if (mode != next) {
-            AppHaptics.detent(view)
-            onModeChange(next)
+
+    var lastHapticIndex by remember { mutableIntStateOf(selectedIndex) }
+    var lastCommittedIndex by remember { mutableIntStateOf(selectedIndex) }
+    var isSyncingExternal by remember { mutableStateOf(false) }
+
+    // 追踪正居中的模式索引（与 PhotoViewerScreen 底部缩略图条算法完全一致）
+    val centeredIndex by remember {
+        derivedStateOf {
+            val info = listState.layoutInfo
+            val items = info.visibleItemsInfo
+            if (items.isEmpty()) {
+                selectedIndex
+            } else {
+                val viewportCenter = (info.viewportStartOffset + info.viewportEndOffset) / 2
+                items.minByOrNull { item ->
+                    abs((item.offset + item.size / 2) - viewportCenter)
+                }?.index ?: selectedIndex
+            }
         }
     }
 
-    LiquidGlassSurface(
-        backdrop = backdrop,
+    // 滑过每一格居中项时，复刻相册底部缩略图条同款轻快微震反馈
+    LaunchedEffect(Unit) {
+        snapshotFlow { centeredIndex }
+            .distinctUntilChanged()
+            .collect { idx ->
+                if (idx != lastHapticIndex) {
+                    lastHapticIndex = idx
+                    AppHaptics.microTick(view, intensity = 0.30f)
+                }
+            }
+    }
+
+    // 滑动停稳后自动提交居中的模式（避免快速滑过 5 格时反复重建相机流）
+    LaunchedEffect(listState.isScrollInProgress) {
+        if (!listState.isScrollInProgress) {
+            if (isSyncingExternal) {
+                isSyncingExternal = false
+            } else if (centeredIndex != selectedIndex && centeredIndex in modes.indices) {
+                lastCommittedIndex = centeredIndex
+                onModeChange(modes[centeredIndex])
+            }
+        }
+    }
+
+    // 外部状态变化（如点击顶部 HDR 从两亿超清/一瞬闪拍切回拍照）时平滑滚回居中
+    LaunchedEffect(selectedIndex) {
+        if (selectedIndex != lastCommittedIndex) {
+            lastCommittedIndex = selectedIndex
+            isSyncingExternal = true
+            listState.animateScrollToItem(selectedIndex)
+            isSyncingExternal = false
+        }
+    }
+
+    val itemWidth = 92.dp
+    val itemSpacing = 4.dp
+    val activeTextColor = if (palette.isDark) CamGold else palette.accent
+    val pillFill = if (palette.isDark) Color(0xCC1E1F23) else palette.accentSoft
+    val pillBorder = if (palette.isDark) Color.White.copy(alpha = 0.16f) else palette.accent.copy(alpha = 0.25f)
+
+    BoxWithConstraints(
         modifier = modifier
-            .widthIn(max = 310.dp)
+            .widthIn(max = 316.dp)
             .fillMaxWidth()
-            .height(42.dp)
+            .height(44.dp)
             .testTag("cameraModes"),
-        shape = CircleShape,
-        tint = palette.navigationGlass,
-        isDark = palette.isDark,
-        blurRadius = 8.dp,
-        lensRefraction = 4.dp,
-        lensAmount = 8.dp,
-        shadowElevation = 0.dp
+        contentAlignment = Alignment.Center
     ) {
-        BoxWithConstraints(
+        // 居中固定圆润胶囊底托（对齐图例居中选中态高亮胶囊）
+        Box(
+            modifier = Modifier
+                .width(itemWidth)
+                .height(36.dp)
+                .clip(CircleShape)
+                .background(pillFill)
+                .border(0.9.dp, pillBorder, CircleShape)
+        )
+
+        val sidePad = ((maxWidth - itemWidth) / 2).coerceAtLeast(16.dp)
+        LazyRow(
+            state = listState,
+            flingBehavior = snapFling,
+            contentPadding = PaddingValues(horizontal = sidePad),
+            horizontalArrangement = Arrangement.spacedBy(itemSpacing),
+            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxSize()
-                .selectableGroup()
-                .pointerInput(mode) {
-                    var drag = 0f
-                    detectHorizontalDragGestures(
-                        onDragStart = { drag = 0f },
-                        onDragEnd = {
-                            val delta = when {
-                                drag < -28.dp.toPx() -> 1
-                                drag > 28.dp.toPx() -> -1
-                                else -> 0
-                            }
-                            CameraMode.entries.getOrNull(mode.ordinal + delta)?.let { select(it) }
-                        }
-                    ) { change, d ->
-                        change.consume()
-                        drag += d
-                    }
-                }
-                .padding(3.dp)
-        ) {
-            val slotW = maxWidth / CameraMode.entries.size
-            val offset by animateDpAsState(
-                targetValue = slotW * mode.ordinal,
-                animationSpec = spring(dampingRatio = 0.82f, stiffness = 500f),
-                label = "modePillOffset"
-            )
-            val pillColor = if (palette.isDark) Color.White.copy(alpha = 0.14f) else palette.accentSoft
-            val activeTextColor = if (palette.isDark) CamGold else palette.accent
-
-            Box(
-                modifier = Modifier
-                    .offset(x = offset)
-                    .width(slotW)
-                    .fillMaxHeight()
-                    .clip(CircleShape)
-                    .background(pillColor)
-                    .border(
-                        0.7.dp,
-                        if (palette.isDark) Color.White.copy(alpha = 0.22f) else palette.accent.copy(alpha = 0.24f),
-                        CircleShape
+                // 最外侧左右边缘平滑淡出（参考图例左侧效果）
+                .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                .drawWithContent {
+                    drawContent()
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            0.0f to Color.Transparent,
+                            0.16f to Color.Black,
+                            0.84f to Color.Black,
+                            1.0f to Color.Transparent
+                        ),
+                        blendMode = BlendMode.DstIn
                     )
-            )
-            Row(Modifier.fillMaxSize()) {
-                CameraMode.entries.forEach { item ->
-                    val selected = item == mode
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(CircleShape)
-                            .selectable(selected, role = Role.Tab) { select(item) },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = labels[item] ?: item.title,
-                            color = if (selected) activeTextColor else palette.textPrimary.copy(alpha = 0.85f),
-                            fontSize = 13.5.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                            maxLines = 1
-                        )
-                    }
+                }
+        ) {
+            items(modes.size, key = { modes[it].id }) { index ->
+                val item = modes[index]
+                val isCentered = index == centeredIndex
+                val scale by animateFloatAsState(
+                    targetValue = if (isCentered) 1.04f else 0.94f,
+                    animationSpec = spring(dampingRatio = 0.76f, stiffness = 520f),
+                    label = "mode_item_scale"
+                )
+                val textAlpha by animateFloatAsState(
+                    targetValue = if (isCentered) 1f else 0.84f,
+                    animationSpec = tween(140),
+                    label = "mode_item_alpha"
+                )
+                Box(
+                    modifier = Modifier
+                        .width(itemWidth)
+                        .height(36.dp)
+                        .graphicsLayer {
+                            scaleX = scale
+                            scaleY = scale
+                            alpha = textAlpha
+                        }
+                        .clip(CircleShape)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            role = Role.Tab
+                        ) {
+                            if (index != selectedIndex) {
+                                lastCommittedIndex = index
+                                lastHapticIndex = index
+                                AppHaptics.microTick(view, intensity = 0.30f)
+                                onModeChange(item)
+                            }
+                            scope.launch {
+                                isSyncingExternal = true
+                                listState.animateScrollToItem(index)
+                                isSyncingExternal = false
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = item.label,
+                        color = if (isCentered) activeTextColor else palette.textPrimary,
+                        fontSize = 14.sp,
+                        fontWeight = if (isCentered) FontWeight.Bold else FontWeight.Medium,
+                        maxLines = 1,
+                        softWrap = false
+                    )
                 }
             }
         }
@@ -1237,6 +1337,11 @@ internal fun CameraShutterRowV2(
     hasActiveParams: Boolean,
     countdownProgress: Float? = null,
     canStopEarly: Boolean = false,
+    burstCount: Int? = null,
+    burstTarget: Int = 30,
+    longPressBurstEnabled: Boolean = false,
+    onLongPressBurstStart: () -> Unit = {},
+    onLongPressBurstStop: () -> Unit = {},
     onThumbBoundsChanged: (Rect) -> Unit = {},
     onOpenGallery: () -> Unit,
     onShutter: () -> Unit,
@@ -1246,9 +1351,16 @@ internal fun CameraShutterRowV2(
     val view = LocalView.current
     val palette = AppColor
     val isLiveBracket = countdownProgress != null
+    val isBursting = burstCount != null
+    val currentOnShutter by rememberUpdatedState(onShutter)
+    val currentBurstEnabled by rememberUpdatedState(longPressBurstEnabled)
+    val currentOnBurstStart by rememberUpdatedState(onLongPressBurstStart)
+    val currentOnBurstStop by rememberUpdatedState(onLongPressBurstStop)
+
     val shutterInnerSize by animateDpAsState(
         targetValue = when {
             isLiveBracket && canStopEarly -> 30.dp
+            isBursting -> 52.dp
             capturing -> 46.dp
             else -> 62.dp
         },
@@ -1261,8 +1373,12 @@ internal fun CameraShutterRowV2(
         label = "shutterCorner"
     )
     val smoothProgress by animateFloatAsState(
-        targetValue = countdownProgress?.coerceIn(0f, 1f) ?: 0f,
-        animationSpec = tween(120),
+        targetValue = when {
+            isLiveBracket -> countdownProgress?.coerceIn(0f, 1f) ?: 0f
+            isBursting -> ((burstCount ?: 0).toFloat() / burstTarget.coerceAtLeast(1)).coerceIn(0f, 1f)
+            else -> 0f
+        },
+        animationSpec = tween(90),
         label = "shutterRingProgress"
     )
 
@@ -1309,11 +1425,12 @@ internal fun CameraShutterRowV2(
             }
         }
 
-        // 中间：iPhone 风格双环大快门按钮（夜景/HDR 采集中自动变身环形倒计时 + 提前结束方块）
-        val ringColor = if (isLiveBracket) Color.White.copy(alpha = 0.25f)
+        // 中间：iPhone 风格双环大快门按钮（点按零延迟单拍；长按 >220ms 启动高速连拍，松手即停）
+        val ringColor = if (isLiveBracket || isBursting) Color.White.copy(alpha = 0.25f)
             else if (palette.isDark) Color.White else palette.textPrimary
         val coreColor = when {
             isLiveBracket -> CamGold
+            isBursting -> Color(0xFF141416)
             capturing -> palette.accent
             palette.isDark -> Color.White
             else -> palette.textPrimary
@@ -1321,17 +1438,82 @@ internal fun CameraShutterRowV2(
         Box(
             modifier = Modifier
                 .size(76.dp)
-                .semantics { contentDescription = if (isLiveBracket && canStopEarly) "提前结束夜景拍摄" else "拍摄" }
+                .semantics {
+                    contentDescription = when {
+                        isLiveBracket && canStopEarly -> "提前结束夜景拍摄"
+                        isBursting -> "正在连拍 ${burstCount ?: 0}/$burstTarget"
+                        else -> "拍摄"
+                    }
+                    onClick {
+                        currentOnShutter()
+                        true
+                    }
+                }
                 .clip(CircleShape)
                 .border(3.dp, ringColor, CircleShape)
-                .clickable(
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                    onClick = onShutter
-                ),
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        val pointerId = down.id
+                        if (!currentBurstEnabled) {
+                            var lifted = false
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == pointerId } ?: break
+                                change.consume()
+                                if (!change.pressed) {
+                                    lifted = true
+                                    break
+                                }
+                            }
+                            if (lifted) currentOnShutter()
+                            return@awaitEachGesture
+                        }
+
+                        // 严格追踪同一 pointerId：240ms 内抬手零延迟触发单拍；按住 >=240ms 启动长按连拍，
+                        // 期间消费微移事件防误取消，直到手指真正抬起才触发停止
+                        val downAt = SystemClock.uptimeMillis()
+                        var burstStarted = false
+                        var liftedEarly = false
+                        while (true) {
+                            val remain = if (burstStarted) Long.MAX_VALUE else (240L - (SystemClock.uptimeMillis() - downAt))
+                            if (!burstStarted && remain <= 0L) {
+                                burstStarted = true
+                                currentOnBurstStart()
+                            }
+                            val event = if (burstStarted) {
+                                awaitPointerEvent()
+                            } else {
+                                withTimeoutOrNull(remain.coerceAtLeast(1L)) {
+                                    awaitPointerEvent()
+                                }
+                            }
+                            if (event == null) {
+                                if (!burstStarted) {
+                                    burstStarted = true
+                                    currentOnBurstStart()
+                                }
+                                continue
+                            }
+                            val change = event.changes.firstOrNull { it.id == pointerId }
+                            if (change == null || !change.pressed) {
+                                change?.consume()
+                                if (!burstStarted) liftedEarly = true
+                                break
+                            }
+                            change.consume()
+                        }
+                        if (burstStarted) {
+                            currentOnBurstStop()
+                        } else if (liftedEarly) {
+                            currentOnShutter()
+                        }
+                    }
+                },
             contentAlignment = Alignment.Center
         ) {
-            if (isLiveBracket) {
+            if (isLiveBracket || isBursting) {
                 Canvas(Modifier.fillMaxSize().padding(1.5.dp)) {
                     drawArc(
                         brush = Brush.sweepGradient(listOf(CamGold, Color(0xFF64D2FF), CamGold)),
@@ -1346,8 +1528,18 @@ internal fun CameraShutterRowV2(
                 modifier = Modifier
                     .size(shutterInnerSize)
                     .clip(RoundedCornerShape(shutterCorner))
-                    .background(coreColor)
-            )
+                    .background(coreColor),
+                contentAlignment = Alignment.Center
+            ) {
+                if (isBursting) {
+                    Text(
+                        text = "${burstCount ?: 0}",
+                        color = CamGold,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.ExtraBold
+                    )
+                }
+            }
         }
 
         // 右侧：参数展开按钮（复刻图 1 / 图 3 右侧圆点阵图标）
@@ -1553,70 +1745,8 @@ internal fun CameraParamsGridSheet(
             )
             Spacer(Modifier.height(12.dp))
 
-            // 顶部双胶囊快捷行：画幅比例（含 XPAN 65:24）+ 拍摄引擎（FAST / HQ / 夜景 / 实况 / RAW）
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                val aspectActive = aspectSpec != AspectRatioSpec.RATIO_4_3
-                val engineActive = engineMode != CaptureEngineMode.STANDARD
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
-                        .clip(CircleShape)
-                        .background(if (aspectActive) CamGold.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.08f))
-                        .border(
-                            0.8.dp,
-                            if (aspectActive) CamGold.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.14f),
-                            CircleShape
-                        )
-                        .clickable(role = Role.Button) {
-                            AppHaptics.lightTap(view)
-                            onOpenOption(CameraOptionKind.ASPECT)
-                        }
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("画幅", color = Color.White.copy(alpha = 0.72f), fontSize = 11.5.sp)
-                    Text(
-                        text = aspectSpec.shortLabel,
-                        color = if (aspectActive) CamGold else Color.White,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
-                        .clip(CircleShape)
-                        .background(if (engineActive) CamGold.copy(alpha = 0.18f) else Color.White.copy(alpha = 0.08f))
-                        .border(
-                            0.8.dp,
-                            if (engineActive) CamGold.copy(alpha = 0.65f) else Color.White.copy(alpha = 0.14f),
-                            CircleShape
-                        )
-                        .clickable(role = Role.Button) {
-                            AppHaptics.lightTap(view)
-                            onOpenOption(CameraOptionKind.ENGINE)
-                        }
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("模式", color = Color.White.copy(alpha = 0.72f), fontSize = 11.5.sp)
-                    Text(
-                        text = engineMode.shortLabel,
-                        color = if (engineActive) CamGold else Color.White,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
+            // 裁切画幅保留原图快捷开关（画幅已移至顶部栏，模式已移至底部滑动条）
             if (aspectSpec != AspectRatioSpec.RATIO_4_3 && aspectSpec != AspectRatioSpec.FULL) {
-                Spacer(Modifier.height(6.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()

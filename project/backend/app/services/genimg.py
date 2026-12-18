@@ -94,12 +94,22 @@ def _download(url: str) -> bytes:
         raise GenImgUnavailable(f"结果图下载失败: {exc}") from exc
 
 
+def _data_uri_from_bytes(raw: bytes, mime: str = "image/jpeg") -> str:
+    if not raw:
+        raise GenImgUnavailable("参考图字节为空")
+    if len(raw) > MAX_REFERENCE_BYTES:
+        raise GenImgUnavailable("参考图过大（超过 8MB），请先压缩")
+    return f"data:{mime};base64,{base64.b64encode(raw).decode()}"
+
+
 def generate(
     prompt: str,
     *,
     model: str | None = None,
     size: str = "2k",
     image_url: str = "",
+    reference_bytes: bytes | None = None,
+    reference_mime: str = "image/jpeg",
     extra_reference_urls: list[str] | None = None,
     watermark: bool = False,
     output_format: str = "jpeg",
@@ -119,7 +129,9 @@ def generate(
     actual_model = resolve_model(model)
 
     refs: list[str] = []
-    if image_url:
+    if reference_bytes is not None:
+        refs.append(_data_uri_from_bytes(reference_bytes, reference_mime))
+    elif image_url:
         refs.append(_data_uri(image_url))
     for url in extra_reference_urls or []:
         refs.append(_data_uri(url))

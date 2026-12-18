@@ -63,39 +63,22 @@ object CameraHardware {
         }
     }
 
-    /** 一个后置镜头的描述 */
-    data class Lens(val id: String, val label: String, val focalMm: Float)
+    data class Lens(val id: String, val label: String, val focalMm: Float, val equivalentMm: Float = 0f)
 
-    /**
-     * 可用的后置镜头，按焦距从长到短排序（主摄在前、超广角在后）。
-     *
-     * 注意：本机默认只放出主摄；把 applicationId 换成厂商白名单里的包名
-     * （见 app/build.gradle.kts 的 -PappId）后，超广角 id=2 才会出现。
-     */
+    /** 用水平、垂直传感器尺寸换算全幅等效焦距。物理焦距本身无法比较两颗不同尺寸的传感器。 */
     fun backLenses(context: Context): List<Lens> {
-        val cm = context.getSystemService(Context.CAMERA_SERVICE) as? CameraManager
-            ?: return listOf(Lens("0", "主摄", 0f))
-        val raw = try {
-            cm.cameraIdList.mapNotNull { id ->
-                val c = cm.getCameraCharacteristics(id)
-                if (c.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) return@mapNotNull null
-                val focal = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: 0f
-                Lens(id, "", focal)
-            }
-        } catch (t: Throwable) {
-            emptyList()
-        }
-        if (raw.isEmpty()) return listOf(Lens("0", "主摄", 0f))
-
-        val sorted = raw.sortedByDescending { it.focalMm }
-        // 最长焦那颗叫主摄，明显更广的叫超广角，其余按序编号
-        return sorted.mapIndexed { i, l ->
-            val label = when {
-                i == 0 -> "主摄"
-                l.focalMm > 0f && sorted[0].focalMm > 0f && l.focalMm / sorted[0].focalMm < 0.7f -> "超广角"
-                else -> "镜头${i + 1}"
-            }
-            l.copy(label = label)
+        val manager = context.getSystemService(CameraManager::class.java) ?: return emptyList()
+        val ids = backCameraIds(context)
+        return ids.mapNotNull { id ->
+            runCatching {
+                val info = manager.getCameraCharacteristics(id)
+                val focal = info.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    ?.firstOrNull() ?: 0f
+                val sensor = info.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+                val diagonal = sensor?.let { kotlin.math.hypot(it.width, it.height) } ?: 0f
+                val equivalent = if (diagonal > 0f) focal * 43.2666f / diagonal else 0f
+                Lens(id, if (id == ids.first()) "主摄" else "镜头$id", focal, equivalent)
+            }.getOrNull()
         }
     }
 

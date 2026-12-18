@@ -8,7 +8,6 @@ import android.media.MediaMuxer
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.nio.ByteBuffer
 import kotlin.math.min
 import kotlin.math.roundToInt
 
@@ -38,7 +37,7 @@ class LiveFrameRingBuffer(
     private val buffer = ArrayDeque<LiveFrameSample>(maxFrames + 2)
     private var lastPushMs = 0L
 
-    fun pushBitmap(bitmap: Bitmap, nowMs: Long = System.currentTimeMillis()) {
+    fun pushBitmap(bitmap: Bitmap, nowMs: Long = android.os.SystemClock.elapsedRealtime()) {
         synchronized(lock) {
             if (nowMs - lastPushMs < minIntervalMs) return
             lastPushMs = nowMs
@@ -67,9 +66,8 @@ class LiveFrameRingBuffer(
     }
 
     /** 拷贝当前已收集的窗口帧（按时间升序） */
-    fun snapshot(windowStartMs: Long = 0L): List<LiveFrameSample> = synchronized(lock) {
-        buffer.filter { it.timestampMs >= windowStartMs }
-    }
+    fun snapshot(windowStartMs: Long = 0L, windowEndMs: Long = Long.MAX_VALUE): List<LiveFrameSample> =
+        synchronized(lock) { buffer.filter { it.timestampMs in windowStartMs..windowEndMs } }
 
     fun clear() = synchronized(lock) {
         buffer.clear()
@@ -249,12 +247,15 @@ object MotionPhotoMuxer {
             val mx = MediaMuxer(tempMp4File.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4).also { muxer = it }
             var trackIndex = -1
             val info = MediaCodec.BufferInfo()
-            val frameDurationUs = 1_000_000L / fps
+            val startMs = frames.first().timestampMs
+            var lastTimestampUs = -1L
             val yuvSize = w * h * 3 / 2
             val nv12 = ByteArray(yuvSize)
 
             fun drain(endOfStream: Boolean) {
+                val deadline = android.os.SystemClock.elapsedRealtime() + 2500L
                 while (true) {
+                    check(android.os.SystemClock.elapsedRealtime() < deadline) { "编码器未能结束输出" }
                     val outIdx = enc.dequeueOutputBuffer(info, if (endOfStream) 10_000L else 0L)
                     when {
                         outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> if (!endOfStream) break
@@ -281,33 +282,29 @@ object MotionPhotoMuxer {
                 }
             }
 
-            frames.forEachIndexed { idx, frame ->
-                if (frame.width != w || frame.height != h) return@forEachIndexed
+            fun nextInputBuffer(): Int {
+                repeat(40) {
+                    drain(false)
+                    val index = enc.dequeueInputBuffer(15_000L)
+                    if (index >= 0) return index
+                }
+                error("等待编码器输入超时")
+            }
+
+            for (frame in frames) {
+                if (frame.width != w || frame.height != h) continue
                 val graded = if (colorLut != null) CdfColorSync.applyLut(frame.pixels, colorLut) else frame.pixels
                 argbToNv12(graded, w, h, nv12)
-
-                val inIdx = enc.dequeueInputBuffer(15_000L)
-                if (inIdx >= 0) {
-                    val inBuf: ByteBuffer? = enc.getInputBuffer(inIdx)
-                    if (inBuf != null) {
-                        inBuf.clear()
-                        inBuf.put(nv12, 0, min(inBuf.capacity(), nv12.size))
-                        enc.queueInputBuffer(inIdx, 0, nv12.size, idx * frameDurationUs, 0)
-                    }
-                }
-                drain(false)
+                val index = nextInputBuffer()
+                val input = checkNotNull(enc.getInputBuffer(index))
+                input.clear()
+                input.put(nv12)
+                lastTimestampUs = ((frame.timestampMs - startMs) * 1000L).coerceAtLeast(lastTimestampUs + 1L)
+                enc.queueInputBuffer(index, 0, nv12.size, lastTimestampUs, 0)
             }
 
-            val eosIdx = enc.dequeueInputBuffer(15_000L)
-            if (eosIdx >= 0) {
-                enc.queueInputBuffer(
-                    eosIdx,
-                    0,
-                    0,
-                    frames.size * frameDurationUs,
-                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
-                )
-            }
+            val eosIdx = nextInputBuffer()
+            enc.queueInputBuffer(eosIdx, 0, 0, lastTimestampUs + 1_000_000L / fps, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
             drain(true)
 
             enc.stop()

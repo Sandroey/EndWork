@@ -342,12 +342,28 @@ object MertensPyramidFusion {
     ): Bitmap {
         val hdrBmp = Bitmap.createBitmap(hdrW, hdrH, Bitmap.Config.ARGB_8888)
         hdrBmp.setPixels(hdrPixels, 0, hdrW, 0, 0, hdrW, hdrH)
+        return restoreReferenceDetail(hdrBmp, refFullRes, naturalAnchor)
+    }
+
+    /**
+     * 本地和云端显影共用同一套细节还原。接管 hdrBmp，尺寸不匹配时原样返回。
+     * @param snrGatedForCloudNight 为 true 时提高暗部信噪比门槛与边缘阈值，避免将参考 JPEG 的暗部噪点重新注入已降噪的云端夜景图。
+     */
+    internal fun restoreReferenceDetail(
+        hdrBmp: Bitmap,
+        refFullRes: Bitmap?,
+        naturalAnchor: Boolean = false,
+        snrGatedForCloudNight: Boolean = false
+    ): Bitmap {
         if (refFullRes == null || refFullRes.isRecycled) return hdrBmp
+        val hdrW = hdrBmp.width
+        val hdrH = hdrBmp.height
         val fw = refFullRes.width
         val fh = refFullRes.height
         // 仅当参考图明显大于超像素图且内存充裕时，注入高频亮度细节还原原生 12.6MP 分辨率
         val maxHeapMb = Runtime.getRuntime().maxMemory() / (1024L * 1024L)
-        if (fw <= hdrW + 64 || fh <= hdrH + 64 || maxHeapMb < 384L) {
+        if (fw <= hdrW + 64 || fh <= hdrH + 64 || maxHeapMb < 384L ||
+            abs((fw.toFloat() / fh) / (hdrW.toFloat() / hdrH) - 1f) > 0.015f) {
             return hdrBmp
         }
         val longEdge = maxOf(fw, fh)
@@ -364,68 +380,82 @@ object MertensPyramidFusion {
         val refLow = Bitmap.createScaledBitmap(refDown, targetW, targetH, true)
         refDown.recycle()
 
-        val n = targetW * targetH
-        val outPx = IntArray(n)
-        val refPx = IntArray(n)
-        val lowPx = IntArray(n)
-        scaledHdr.getPixels(outPx, 0, targetW, 0, 0, targetW, targetH)
-        refScaled.getPixels(refPx, 0, targetW, 0, 0, targetW, targetH)
-        refLow.getPixels(lowPx, 0, targetW, 0, 0, targetW, targetH)
-        if (refScaled !== refFullRes) refScaled.recycle()
-        refLow.recycle()
+        // 按条带读写，避免同时持有三份整图 IntArray（12MP 时约 144MB）。
+        val stripe = 256
+        val outPx = IntArray(stripe * targetW)
+        val refPx = IntArray(outPx.size)
+        val lowPx = IntArray(outPx.size)
+        val hfGain = when {
+            naturalAnchor -> 0.85f
+            snrGatedForCloudNight -> 0.52f
+            else -> 0.70f
+        }
+        val minRefLuma = if (snrGatedForCloudNight) 42f else 18f
+        val minEdgeThreshold = if (snrGatedForCloudNight) 3.4f else 1.6f
+        for (top in 0 until targetH step stripe) {
+            val rows = minOf(stripe, targetH - top)
+            scaledHdr.getPixels(outPx, 0, targetW, 0, top, targetW, rows)
+            refScaled.getPixels(refPx, 0, targetW, 0, top, targetW, rows)
+            refLow.getPixels(lowPx, 0, targetW, 0, top, targetW, rows)
+            DngRawDecoder.parallelRows(rows) { yStart, yEnd ->
+                for (y in yStart until yEnd) {
+                    val row = y * targetW
+                    for (x in 0 until targetW) {
+                        val i = row + x
+                        val rp = refPx[i]
+                        val lp = lowPx[i]
+                        val op = outPx[i]
+                        val rr = (rp shr 16) and 0xFF; val rg = (rp shr 8) and 0xFF; val rb = rp and 0xFF
+                        val lr = (lp shr 16) and 0xFF; val lg = (lp shr 8) and 0xFF; val lb = lp and 0xFF
+                        val rY = 0.299f * rr + 0.587f * rg + 0.114f * rb
+                        val lY = 0.299f * lr + 0.587f * lg + 0.114f * lb
+                        var hr = (op shr 16) and 0xFF
+                        var hg = (op shr 8) and 0xFF
+                        var hb = op and 0xFF
 
-        val hfGain = if (naturalAnchor) 0.85f else 0.70f
-        DngRawDecoder.parallelRows(targetH) { yStart, yEnd ->
-            for (y in yStart until yEnd) {
-                val row = y * targetW
-                for (x in 0 until targetW) {
-                    val i = row + x
-                    val rp = refPx[i]
-                    val lp = lowPx[i]
-                    val op = outPx[i]
-                    val rr = (rp shr 16) and 0xFF; val rg = (rp shr 8) and 0xFF; val rb = rp and 0xFF
-                    val lr = (lp shr 16) and 0xFF; val lg = (lp shr 8) and 0xFF; val lb = lp and 0xFF
-                    val rY = 0.299f * rr + 0.587f * rg + 0.114f * rb
-                    val lY = 0.299f * lr + 0.587f * lg + 0.114f * lb
-                    var hr = (op shr 16) and 0xFF
-                    var hg = (op shr 8) and 0xFF
-                    var hb = op and 0xFF
-
-                    // Tier 2 HDR 自然反差锚定：在中灰非截断区保留 42% 原厂通透反差与黑位，仅在极暗/极亮区由 16-bit RAW 接管
-                    if (naturalAnchor && lY in 18f..235f) {
-                        val midWeight = (1f - abs(lY - 118f) / 128f).coerceIn(0f, 1f) * 0.42f
-                        hr = (hr + (rr - hr) * midWeight).roundToInt()
-                        hg = (hg + (rg - hg) * midWeight).roundToInt()
-                        hb = (hb + (rb - hb) * midWeight).roundToInt()
-                    }
-                    // 注入原生 12.6MP 干净高频边缘（暗部噪点与高光截断区不注入）
-                    if (lY > 18f && lY < 240f) {
-                        val hf = (rY - lY).coerceIn(-28f, 28f)
-                        if (abs(hf) > 1.6f) {
-                            val delta = (hf * hfGain).roundToInt()
-                            hr += delta
-                            hg += delta
-                            hb += delta
+                        // Tier 2 HDR 自然反差锚定：在中灰非截断区保留 42% 原厂通透反差与黑位，仅在极暗/极亮区由 16-bit RAW 接管
+                        if (naturalAnchor && lY in 18f..235f) {
+                            val midWeight = (1f - abs(lY - 118f) / 128f).coerceIn(0f, 1f) * 0.42f
+                            hr = (hr + (rr - hr) * midWeight).roundToInt()
+                            hg = (hg + (rg - hg) * midWeight).roundToInt()
+                            hb = (hb + (rb - hb) * midWeight).roundToInt()
                         }
+                        // 注入原生 12.6MP 干净高频边缘（暗部噪点与高光截断区不注入；云端夜景额外提高 SNR 门控防止引回噪点）
+                        if (lY > minRefLuma && lY < 240f) {
+                            val hf = (rY - lY).coerceIn(-28f, 28f)
+                            if (abs(hf) > minEdgeThreshold) {
+                                val snrScale = if (snrGatedForCloudNight) {
+                                    ((lY - minRefLuma) / 48f).coerceIn(0f, 1f)
+                                } else 1f
+                                val delta = (hf * hfGain * snrScale).roundToInt()
+                                hr += delta
+                                hg += delta
+                                hb += delta
+                            }
+                        }
+                        outPx[i] = (0xFF shl 24) or
+                            (hr.coerceIn(0, 255) shl 16) or
+                            (hg.coerceIn(0, 255) shl 8) or
+                            hb.coerceIn(0, 255)
                     }
-                    outPx[i] = (0xFF shl 24) or
-                        (hr.coerceIn(0, 255) shl 16) or
-                        (hg.coerceIn(0, 255) shl 8) or
-                        hb.coerceIn(0, 255)
                 }
             }
+            scaledHdr.setPixels(outPx, 0, targetW, 0, top, targetW, rows)
         }
-        scaledHdr.setPixels(outPx, 0, targetW, 0, 0, targetW, targetH)
+        if (refScaled !== refFullRes) refScaled.recycle()
+        refLow.recycle()
         return scaledHdr
     }
 
-    /**
-     * 多帧 16-bit 线性 RAW 对齐与严格去鬼影合并（用于夜景 3~4 帧 DNG 合并，信噪比提升 2× 且零 8-bit 截断）。
-     */
-    fun mergeLinearRawStack(frames: List<LinearRawImage>): Pair<LinearRawImage, Int> {
-        require(frames.isNotEmpty()) { "至少需要 1 帧 LinearRawImage" }
-        val ref = frames.first()
-        if (frames.size == 1) return ref to 1
+    /** 保留列表入口用于已解码的帧。夜景拍摄从磁盘逐帧解码。 */
+    fun mergeLinearRawStack(frames: List<LinearRawImage>): Pair<LinearRawImage, Int> =
+        requireNotNull(mergeLinearRawSequence(frames.asSequence())) { "至少需要 1 帧 LinearRawImage" }
+
+    internal fun mergeLinearRawSequence(frames: Sequence<LinearRawImage>): Pair<LinearRawImage, Int>? {
+        val iterator = frames.iterator()
+        if (!iterator.hasNext()) return null
+        val ref = iterator.next()
+        if (!iterator.hasNext()) return ref to 1
 
         val w = ref.width
         val h = ref.height
@@ -442,13 +472,12 @@ object MertensPyramidFusion {
         val refSmall = buildSmallLogLuma(ref, sw, sh, step)
 
         var used = 1
-        for (k in 1 until frames.size) {
-            val cur = frames[k]
+        while (iterator.hasNext()) {
+            val cur = iterator.next()
             if (cur.width != w || cur.height != h) continue
             val curSmall = buildSmallLogLuma(cur, sw, sh, step)
             val (dxSmall, dySmall) = estimateTranslation(refSmall, curSmall, sw, sh)
-            val dx = dxSmall * step
-            val dy = dySmall * step
+            val (dx, dy) = refineTranslation(ref, cur, dxSmall * step, dySmall * step, step)
             val maxShift = minOf(w, h) * 0.08f
             if (abs(dx) > maxShift || abs(dy) > maxShift) continue
 
@@ -782,6 +811,50 @@ object MertensPyramidFusion {
         }
         // 3×3 轻度平滑压制暗部散粒噪声，防止配准被单像素噪点误导偏移
         return boxBlur(rawSmall, sw, sh, radius = 1)
+    }
+
+    /** 缩略图上的 1 像素可能对应 RAW 中十余像素。用稀疏绿通道逐级细化到整像素，
+     * 对大残差限幅，避免运动物体主导背景配准。所有候选使用相同采样区域。 */
+    private fun refineTranslation(
+        ref: LinearRawImage, cur: LinearRawImage, initialX: Int, initialY: Int, coarseStep: Int
+    ): Pair<Int, Int> {
+        if (coarseStep <= 1) return initialX to initialY
+        val w = ref.width
+        val h = ref.height
+        val margin = maxOf(abs(initialX), abs(initialY)) + 2 * coarseStep + 1
+        val stride = maxOf(2, minOf(w, h) / 80)
+        fun error(dx: Int, dy: Int): Float {
+            val offset = dy * w + dx
+            var sum = 0f
+            for (y in margin until h - margin step stride) {
+                for (x in margin until w - margin step stride) {
+                    val i = y * w + x
+                    sum += minOf(0.08f, abs(ref.g[i] - cur.g[i + offset]))
+                }
+            }
+            return sum
+        }
+        var dx = initialX
+        var dy = initialY
+        var best = error(dx, dy)
+        var radius = (coarseStep + 1) / 2
+        while (radius > 0) {
+            val cx = dx
+            val cy = dy
+            for (y in cy - radius..cy + radius step radius) {
+                for (x in cx - radius..cx + radius step radius) {
+                    if (x == cx && y == cy) continue
+                    val cost = error(x, y)
+                    if (cost < best * 0.995f) {
+                        best = cost
+                        dx = x
+                        dy = y
+                    }
+                }
+            }
+            radius /= 2
+        }
+        return dx to dy
     }
 
     private fun estimateTranslation(ref: FloatArray, cur: FloatArray, sw: Int, sh: Int): Pair<Int, Int> {

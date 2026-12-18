@@ -481,6 +481,8 @@ class AiNightRawResult(BaseModel):
     duration_ms: int = 0
     process_id: int = 0
     provider: str = ""
+    algo_version: str = "v2"
+    metrics: dict = Field(default_factory=dict)
     notes: list[str] = Field(default_factory=list)
 
 

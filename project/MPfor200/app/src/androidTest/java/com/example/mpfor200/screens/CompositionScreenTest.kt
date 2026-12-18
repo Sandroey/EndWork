@@ -34,6 +34,9 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.foundation.layout.WindowInsets
@@ -49,6 +52,8 @@ import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.isSelectable
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.example.mpfor200.server.ApiClient
@@ -154,6 +159,112 @@ class CompositionScreenTest {
         compose.onNodeWithText("重新构图").assertDoesNotExist()
     }
 
+    @Test fun continuousDragSurvivesDialExpansionAndSmallStepsNearOne() {
+        val zoom = mutableStateOf(1f)
+        val expanded = mutableStateOf(false)
+        compose.setContent {
+            NegativeSpaceTheme {
+                CameraZoomControlV2(zoom.value, 24, true, expanded.value, { expanded.value = it }, { zoom.value = it })
+            }
+        }
+        val dial = compose.onNodeWithTag("cameraZoom")
+        dial.performTouchInput { swipe(center, center + Offset(width * 0.18f, 0f), 1600) }
+        compose.runOnIdle {
+            assertEquals(0.5f, zoom.value, 0.001f)
+            expanded.value = false
+        }
+        dial.performTouchInput { swipe(center, center - Offset(width * 0.18f, 0f), 1600) }
+        compose.runOnIdle { assertTrue(zoom.value > 1f) }
+    }
+
+    @Test fun offlineCameraRebindsBothDirections() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(ctx.checkSelfPermission(Manifest.permission.CAMERA) == PERMISSION_GRANTED)
+        assumeTrue(ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PERMISSION_GRANTED)
+        assumeTrue(CameraHardware.backLenses(ctx).size >= 2)
+        val offline = ApiClient.offlineCheck
+        val enabled = SettingsManager.aiCoachEnabled
+        try {
+            ApiClient.offlineCheck = { true }
+            SettingsManager.aiCoachEnabled = false
+            compose.setContent { NegativeSpaceTheme { CameraScreen(PaddingValues()) } }
+            val dial = compose.onNodeWithTag("cameraZoom")
+            fun awaitLens(name: String) {
+                compose.waitUntil(12000) {
+                    compose.onAllNodes(hasTestTag("cameraZoom")).fetchSemanticsNodes().any {
+                        it.config[SemanticsProperties.StateDescription].startsWith(name)
+                    }
+                }
+            }
+            awaitLens("主摄")
+            repeat(2) {
+                dial.performTouchInput { swipe(center, center + Offset(width * 0.26f, 0f), 1200) }
+                awaitLens("超广角 0.5×")
+                dial.performTouchInput { swipe(center, center - Offset(width * 0.22f, 0f), 1200) }
+                awaitLens("主摄")
+            }
+        } finally {
+            SettingsManager.aiCoachEnabled = enabled
+            ApiClient.offlineCheck = offline
+        }
+    }
+
+    private fun option(label: String) = compose.onNode(
+        hasText(label) and isSelectable() and hasAnyAncestor(hasTestTag("cameraOptions"))
+    )
+
+    private fun openParam(label: String) {
+        compose.onNodeWithContentDescription("展开拍摄参数").performClick()
+        compose.onNode(hasText(label) and hasAnyAncestor(hasTestTag("cameraParameters"))).performClick()
+    }
+
+    private fun closeOptions() {
+        compose.onNodeWithContentDescription("关闭选项框").performClick()
+    }
+
+    @Test fun offlineEnginesSwitchAndResolutionReturnsToStandard() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(ctx.checkSelfPermission(Manifest.permission.CAMERA) == PERMISSION_GRANTED)
+        assumeTrue(ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PERMISSION_GRANTED)
+        val offline = ApiClient.offlineCheck
+        val coach = SettingsManager.aiCoachEnabled
+        val multi = SettingsManager.multiFrameSuperRes
+        val single = SettingsManager.superResolution32
+        val target = SettingsManager.superResolutionTargetMp
+        try {
+            ApiClient.offlineCheck = { true }
+            SettingsManager.aiCoachEnabled = false
+            compose.setContent { NegativeSpaceTheme { CameraScreen(PaddingValues()) } }
+            compose.onNodeWithContentDescription("分辨率").performClick()
+            option("50 MP").performScrollTo().performClick()
+            closeOptions()
+            openParam("模式")
+            for (name in listOf("HDR", "夜景", "RAW", "HQ", "FAST", "实况")) {
+                option(name).performScrollTo().performClick()
+                option(name).assertIsSelected()
+                compose.onNode(hasText("12") and hasAnyAncestor(hasTestTag("cameraTop"))).assertExists()
+                compose.waitUntil(8000) {
+                    compose.onAllNodes(hasTestTag("cameraZoom")).fetchSemanticsNodes().any {
+                        it.config[SemanticsProperties.StateDescription].startsWith("主摄")
+                    }
+                }
+            }
+            closeOptions()
+            compose.onNodeWithContentDescription("分辨率").performClick()
+            option("200 MP").performScrollTo().performClick()
+            closeOptions()
+            openParam("模式")
+            option("标准").assertIsSelected()
+            closeOptions()
+        } finally {
+            SettingsManager.superResolutionTargetMp = target
+            SettingsManager.superResolution32 = single
+            SettingsManager.multiFrameSuperRes = multi
+            SettingsManager.aiCoachEnabled = coach
+            ApiClient.offlineCheck = offline
+        }
+    }
+
     @Test fun offlineCameraCanTogglePortraitZoomAndRecompose() {
         val ctx = InstrumentationRegistry.getInstrumentation().targetContext
         assumeTrue(ctx.checkSelfPermission(Manifest.permission.CAMERA) == PERMISSION_GRANTED)
@@ -192,27 +303,36 @@ class CompositionScreenTest {
             captureGallery("poses-top.png", "cameraTop")
             captureGallery("poses-controls.png", "cameraControls")
             compose.onNodeWithContentDescription("滤镜").performClick()
-            compose.onNodeWithText("原图").assertIsSelected()
-            compose.onNodeWithTag("cameraOptions").performTouchInput { swipeLeft() }
-            compose.onNodeWithText("哈苏").assertIsDisplayed().performClick()
-            compose.onNodeWithText("ISO").performClick()
-            compose.onNodeWithText("AUTO").assertIsSelected()
-            compose.onNodeWithContentDescription("曝光").performClick()
-            compose.onNodeWithText("0.0").assertIsSelected()
+            option("原图").assertIsSelected()
+            option("哈苏").performScrollTo().performClick()
+            closeOptions()
+            openParam("ISO")
+            option("AUTO").assertIsSelected()
+            closeOptions()
+            openParam("曝光")
+            option("0.0").assertIsSelected()
+            closeOptions()
             captureGallery("poses-expanded.png", "cameraControls")
             assertEquals(before, preview.fetchSemanticsNode().boundsInRoot)
             assertEquals(target, shutter.fetchSemanticsNode().boundsInRoot)
-            compose.onNodeWithContentDescription("收起拍摄参数").performClick()
-            compose.onNodeWithContentDescription("更多倍率").performClick()
-            compose.onNodeWithTag("cameraOptions").performTouchInput { swipeLeft() }
-            compose.onNodeWithText("120×").assertIsDisplayed()
-            compose.onNodeWithContentDescription("收起拍摄参数").performClick()
+            val zoomControl = compose.onNodeWithTag("cameraZoom")
+            repeat(2) { zoomControl.performTouchInput { swipeLeft() } }
+            compose.onNode(hasText("120×") and hasAnyAncestor(hasTestTag("cameraZoom"))).assertIsDisplayed()
+            repeat(2) { zoomControl.performTouchInput { swipeRight() } }
+            compose.waitUntil(6000) {
+                compose.onAllNodes(hasText("1") and hasAnyAncestor(hasTestTag("cameraZoom")))
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+            compose.onNode(hasText("1") and hasAnyAncestor(hasTestTag("cameraZoom"))).performClick()
             compose.onNodeWithTag("cameraModes").performTouchInput { swipeLeft() }
             compose.onNodeWithText("人像").assertIsSelected()
             val change = "动作不满意？换一个"
             fun awaitPortrait() {
                 compose.waitUntil(15000) { compose.onAllNodes(hasText(change)).fetchSemanticsNodes().isNotEmpty() }
                 compose.onNodeWithTag("portraitControls").assertIsDisplayed()
+                val button = compose.onNodeWithTag("changePose").fetchSemanticsNode().boundsInRoot
+                val dial = compose.onNodeWithTag("cameraZoom").fetchSemanticsNode().boundsInRoot
+                assertTrue("人像操作不能被变焦手势区遮挡", button.bottom <= dial.top)
                 compose.onNodeWithTag("poseReference").assertIsDisplayed()
                 compose.onNodeWithText("重新推荐").assertIsDisplayed()
                 compose.onNodeWithText("动作").assertDoesNotExist()
@@ -228,6 +348,7 @@ class CompositionScreenTest {
             awaitPortrait()
             fun galleryText(text: String) = compose.onNode(hasText(text) and hasAnyAncestor(hasTestTag("poseGallery")))
             compose.onNodeWithText(change).performClick()
+            compose.onNodeWithTag("poseGallery").assertIsDisplayed()
             galleryText("站姿").performClick()
             captureGallery("poses-front.png")
             galleryText("斜侧").performClick()
@@ -245,11 +366,11 @@ class CompositionScreenTest {
             galleryText("心意在胸前").performClick()
             compose.onNodeWithText("自选 · 心意在胸前").assertIsDisplayed()
             awaitPortrait()
-            compose.onNodeWithText("2×").performClick()
+            compose.onNode(hasText("2") and hasAnyAncestor(hasTestTag("cameraZoom"))).performClick()
             awaitPortrait()
             compose.onNodeWithText("自选 · 心意在胸前").assertIsDisplayed()
             compose.onNodeWithTag("cameraModes").performTouchInput { swipeRight() }
-            compose.onNodeWithText("构图").assertIsSelected()
+            compose.onNodeWithText("智能构图").assertIsSelected()
             compose.onNodeWithTag("poseReference").assertDoesNotExist()
             compose.onNodeWithText(change).assertDoesNotExist()
             compose.onNodeWithText("拍照").performClick()
@@ -257,7 +378,7 @@ class CompositionScreenTest {
             compose.onNode(detail).assertDoesNotExist()
             compose.onNodeWithText("动作").assertDoesNotExist()
             compose.onNodeWithTag("poseGallery").assertDoesNotExist()
-            compose.onNodeWithText("构图").performClick()
+            compose.onNodeWithText("智能构图").performClick()
             awaitDecision()
         } finally {
             SettingsManager.aiCoachEnabled = enabled

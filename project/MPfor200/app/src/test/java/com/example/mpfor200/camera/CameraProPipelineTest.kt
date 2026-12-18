@@ -1,8 +1,21 @@
 package com.example.mpfor200.camera
 
 import com.example.mpfor200.camera.config.AspectRatioSpec
+import com.example.mpfor200.camera.config.CameraUnifiedMode
+import com.example.mpfor200.camera.config.CaptureEngineMode
+import com.example.mpfor200.camera.config.ZoomRange
+import com.example.mpfor200.imaging.analysisFrameSize
+import com.example.mpfor200.tools.CameraHardware.Lens
+import com.example.mpfor200.camera.pipeline.AutoCaptureAdvisor
+import com.example.mpfor200.camera.pipeline.AutoStandardPath
+import com.example.mpfor200.camera.pipeline.Burst30Metrics
+import com.example.mpfor200.camera.pipeline.Burst30Controller
 import com.example.mpfor200.camera.pipeline.BurstFusionEngine
 import com.example.mpfor200.camera.pipeline.CameraExposureTelemetry
+import com.example.mpfor200.camera.pipeline.CaptureAnomaly
+import com.example.mpfor200.camera.pipeline.CaptureCapabilities
+import com.example.mpfor200.camera.pipeline.CapturePlanResolver
+import com.example.mpfor200.camera.pipeline.CaptureTelemetry
 import com.example.mpfor200.camera.pipeline.CdfColorSync
 import com.example.mpfor200.camera.pipeline.DngRawDecoder
 import com.example.mpfor200.camera.pipeline.ExposureFrameRole
@@ -15,13 +28,16 @@ import com.example.mpfor200.camera.pipeline.MotionPhotoMuxer
 import com.example.mpfor200.camera.pipeline.NightDurationMode
 import com.example.mpfor200.camera.pipeline.NightExposurePlanner
 import com.example.mpfor200.camera.pipeline.NightPlan
+import com.example.mpfor200.camera.pipeline.NightQualityGate
 import com.example.mpfor200.camera.pipeline.NightSceneProfile
 import com.example.mpfor200.camera.pipeline.NightStreamSession
+import com.example.mpfor200.camera.pipeline.PreviewMotionTracker
 import com.example.mpfor200.camera.pipeline.RadianceToneProfile
 import com.example.mpfor200.camera.pipeline.RawLocalHdr
 import com.example.mpfor200.camera.pipeline.SceneAnalyzer
 import com.example.mpfor200.camera.pipeline.SceneTier
 import com.example.mpfor200.camera.pipeline.StabilityLevel
+import com.example.mpfor200.camera.pipeline.StabilitySnapshot
 import com.example.mpfor200.camera.pipeline.StabilityTracker
 import com.example.mpfor200.camera.pipeline.StarletWaveletEnhance
 import com.example.mpfor200.camera.pipeline.UltraHdrPipeline
@@ -35,6 +51,91 @@ import kotlin.math.sqrt
 import kotlin.random.Random
 
 class CameraProPipelineTest {
+
+    @Test fun rawNightAlignsBetweenCoarseGridPointsAndHandlesEmptyInput() {
+        assertEquals(null, MertensPyramidFusion.mergeLinearRawSequence(emptySequence()))
+        val w = 432
+        val h = 420
+        val random = Random(193)
+        val blocks = FloatArray(64 * 64) { random.nextFloat() * 0.5f + 0.1f }
+        fun scene(x: Int, y: Int) = blocks[(y / 8) * 64 + x / 8] + x % 8 * 0.006f + y % 8 * 0.004f
+        fun frame(dx: Int, dy: Int, bias: Float): LinearRawImage {
+            val values = FloatArray(w * h) {
+                scene((it % w - dx).coerceIn(0, w - 1), (it / w - dy).coerceIn(0, h - 1)) + bias
+            }
+            return LinearRawImage(w, h, values, values, values)
+        }
+        val frames = sequenceOf(frame(0, 0, -0.004f), frame(4, -2, 0.004f))
+        val (merged, count) = requireNotNull(MertensPyramidFusion.mergeLinearRawSequence(frames))
+        assertEquals(2, count)
+        var residual = 0f
+        for (y in 10 until h - 10) for (x in 10 until w - 10) {
+            residual += abs(merged.g[y * w + x] - scene(x, y))
+        }
+        assertTrue("对齐后应抵消两帧相反的亮度偏差", residual / ((w - 20) * (h - 20)) < 0.0005f)
+    }
+
+    @Test fun guideFrameMatchesTheVisibleCropForEveryAspectAndOrientation() {
+        for (spec in AspectRatioSpec.entries) {
+            val bounds = spec.computeCropBounds(480, 640)
+            val size = analysisFrameSize(480, 640, false, spec.previewAspect(), 1f)
+            assertTrue(abs(size.first - bounds[2]) <= 1 && abs(size.second - bounds[3]) <= 1)
+            val rotated = analysisFrameSize(640, 480, true, spec.previewAspect(), 1f)
+            assertEquals(size.first to size.second, rotated.second to rotated.first)
+        }
+        // 16:9 的分析流必须先限制为 3:4 可见区域，再取中间的正方形。
+        assertEquals(360 to 360, analysisFrameSize(1280, 720, true, 1f, 2f))
+    }
+
+    @Test fun zoomCrossesOneWithoutDeadZoneOrTelephotoConfusion() {
+        val lenses = listOf(Lens("tele", "", 9f, 72f), Lens("wide", "", 2.31f, 15f), Lens("main", "", 5.56f, 24f))
+        val dual = ZoomRange("main", lenses, 1f)
+        val native = ZoomRange("main", lenses, 0.6f)
+        assertFalse(ZoomRange("main", lenses.filter { it.id != "wide" }, 1f).hasWide)
+        assertEquals(1f, dual.cameraZoom(0.5f), 0.0001f)
+        assertEquals(0.6f, native.cameraZoom(0.5f), 0.0001f)
+        for (z in listOf(0.5f, 0.7f, 0.96f, 0.998f, 0.999f, 1f, 1.001f, 2f, 120f)) {
+            assertEquals(if (z < 1f) "wide" else "main", dual.lensId(z))
+            assertEquals("main", native.lensId(z))
+            for (range in listOf(dual, native)) {
+                assertEquals(z, range.displayZoom(range.cameraZoom(z), range.lensId(z)), 0.0001f)
+            }
+        }
+        assertEquals(24f, dual.equivalentMm(dual.cameraZoom(0.9999f), "wide"), 0.01f)
+    }
+
+    @Test fun decoupledPixelTierAndAgentSuppressionRules() {
+        assertEquals("fast", CaptureEngineMode.FAST.id)
+        assertEquals("一瞬闪拍", CaptureEngineMode.FAST.label)
+        assertEquals(0, CaptureEngineMode.FAST.effectiveTier(200))
+        assertEquals(32, CaptureEngineMode.LIVE.effectiveTier(32))
+        assertEquals(0, CaptureEngineMode.LIVE.effectiveTier(200))
+        assertEquals(50, CaptureEngineMode.HQ.effectiveTier(50))
+        assertEquals(200, CaptureEngineMode.NIGHT_ART.effectiveTier(200))
+
+        for (mode in CaptureEngineMode.entries) {
+            if (mode != CaptureEngineMode.STANDARD && mode != CaptureEngineMode.FAST) {
+                assertFalse(mode.supportsFlashPulse(0))
+            }
+        }
+        assertFalse(CaptureEngineMode.STANDARD.supportsFlashPulse(50))
+        assertFalse(CaptureEngineMode.STANDARD.supportsAgent(200, false))
+        assertFalse(CaptureEngineMode.STANDARD.supportsAgent(0, false, localNightOnly = true))
+        assertFalse(CaptureEngineMode.NIGHT_ART.supportsAgent(0, true))
+        assertFalse(CaptureEngineMode.NIGHT_ART.supportsAgent(0, false, localNightOnly = true))
+        assertTrue(CaptureEngineMode.NIGHT_ART.supportsAgent(0, false, localNightOnly = false))
+    }
+
+    @Test fun shortHighlightRespectsMotionLimitEvenWithSlowMetering() {
+        val telemetry = CameraExposureTelemetry(exposureNs = 400_000_000L, iso = 1200,
+            hasLiveMetering = true, supportsManualSensor = true, aeCompStep = 1f / 3f)
+        val shot = NightExposurePlanner.buildShotSpec(telemetry, ExposureFrameRole.SHORT_HIGHLIGHT,
+            -1f, 20_000_000L, false)
+        assertEquals(20_000_000L, shot.targetExposureNs)
+        assertTrue(shot.targetIso <= telemetry.iso)
+        assertEquals(-2, telemetry.evOffsetToAeCompIndex(-0.6f))
+        assertEquals(2, telemetry.evOffsetToAeCompIndex(0.6f))
+    }
 
     // ==================== 1. 画幅比例几何裁切 ====================
 
@@ -272,9 +373,12 @@ class CameraProPipelineTest {
             steadyDark.totalExposureSec > 1.0f
         )
 
-        // 延长模式应进一步增加累计进光量
-        val maxDark = NightExposurePlanner.plan(darkTelemetry, StabilityLevel.STEADY, durationMode = NightDurationMode.MAX)
-        assertTrue(maxDark.totalExposureSec >= steadyDark.totalExposureSec)
+        // 3s 和 10s 共用基于场景的采集策略，且旧 AUTO/MAX 配置迁移为 3s
+        val cloud10sPlan = NightExposurePlanner.plan(darkTelemetry, StabilityLevel.STEADY, durationMode = NightDurationMode.CLOUD_10S)
+        assertEquals(steadyDark.frameCount, cloud10sPlan.frameCount)
+        assertEquals(NightDurationMode.LOCAL_3S, NightDurationMode.fromStored("AUTO"))
+        assertEquals(NightDurationMode.LOCAL_3S, NightDurationMode.fromStored("MAX"))
+        assertEquals(NightDurationMode.CLOUD_10S, NightDurationMode.fromStored("10s"))
 
         // 三脚架静置应启用长曝光方案（单帧 >= 500ms）
         val tripodPlan = NightExposurePlanner.plan(darkTelemetry, StabilityLevel.TRIPOD)
@@ -722,6 +826,339 @@ class CameraProPipelineTest {
         val brightGain = plane[(gh / 2) * gw + (gw * 3 / 4)].toInt() and 0xFF
         assertTrue("暗部增益图应接近 0，避免暗部漂灰: $darkGain", darkGain <= 2)
         assertTrue("高光区增益图应强激活以触发 OLED HDR 激发: $brightGain", brightGain > 160)
+    }
+
+    // ==================== 11. 拍摄时延埋点、夜景质检门槛、自动决策与 HDR/高像素冲突规则 ====================
+
+    @Test
+    fun captureTelemetry_groupsPercentilesAndIsolatesAnomalies() {
+        CaptureTelemetry.clear()
+        val latencies = listOf(320L, 410L, 520L, 640L, 1180L)
+        latencies.forEachIndexed { idx, ms ->
+            val tr = CaptureTelemetry.start("j$idx", "0", "std", "single", true, 0, nowMs = 1000L)
+            tr.markFirstFrame(1000L + ms / 2)
+            tr.markOpenable(1000L + ms, 4096, 3072)
+            tr.markFinalPublish(1000L + ms, 4096, 3072)
+            tr.commit(1000L + ms)
+        }
+        // 异常记录不混入常规分位
+        val anom = CaptureTelemetry.start("anom", "0", "std", "single", true, 0, nowMs = 2000L)
+        anom.markAnomaly(CaptureAnomaly.LENS_NOT_READY)
+        anom.commit(2050L)
+
+        val summaries = CaptureTelemetry.summarizeByGroup()
+        val stdGroup = summaries.first { it.groupKey == "std:single:hdr:lens0" }
+        assertEquals(5, stdGroup.count)
+        assertEquals(1, stdGroup.anomalyCount)
+        assertEquals(520.0, stdGroup.p50OpenableMs, 0.1)
+        assertEquals(1180.0, stdGroup.p95OpenableMs, 0.1)
+        assertEquals(0.20, stdGroup.over1000MsRatio, 0.01)
+
+        CaptureTelemetry.recordBurst30(
+            Burst30Metrics("B1", "0", 30, 30, 180L, 140.0, 4240L, 5100L, false)
+        )
+        assertEquals(1, CaptureTelemetry.snapshotBurst30().size)
+        CaptureTelemetry.clear()
+    }
+
+    @Test
+    fun nightQualityGate_adoptsCleanCloudAndRejectsDarkCheatOrCast() {
+        val w = 96
+        val h = 96
+        val rng = Random(2026)
+        // 构造含暗部彩噪 + 清晰中亮边缘的本地基线图
+        val localPx = IntArray(w * h)
+        val cleanCloudPx = IntArray(w * h)
+        val darkCheatPx = IntArray(w * h)
+        val castCloudPx = IntArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                val i = y * w + x
+                val isBrightBox = x in 52..88 && y in 52..88
+                if (isBrightBox) {
+                    val v = if ((x + y) % 4 < 2) 190 else 135
+                    val p = argb(v, v, v)
+                    localPx[i] = p
+                    cleanCloudPx[i] = p
+                    darkCheatPx[i] = argb(v / 2, v / 2, v / 2)
+                    castCloudPx[i] = argb((v + 24).coerceAtMost(255), v, (v - 20).coerceAtLeast(0))
+                } else {
+                    val base = 54
+                    val nr = (rng.nextInt(-18, 19))
+                    val ng = (rng.nextInt(-12, 13))
+                    val nb = (rng.nextInt(-18, 19))
+                    localPx[i] = argb(base + nr, base + ng, base + nb)
+                    cleanCloudPx[i] = argb(base + nr / 5, base + ng / 5, base + nb / 5)
+                    darkCheatPx[i] = argb(20, 20, 20)
+                    castCloudPx[i] = argb(base + 22, base, base - 16)
+                }
+            }
+        }
+        val good = NightQualityGate.evaluate(localPx, cleanCloudPx, w, h)
+        assertTrue("干净云端图应通过质检: $good", good.adoptCloud)
+        assertTrue("暗部色度噪声下降应 > 30%: ${good.chromaReductionRatio}", good.chromaReductionRatio > 0.30f)
+
+        val darkCheat = NightQualityGate.evaluate(localPx, darkCheatPx, w, h)
+        assertFalse("压黑作弊云图必须被拦截", darkCheat.adoptCloud)
+        assertEquals("cloud_too_dark", darkCheat.reason)
+
+        val cast = NightQualityGate.evaluate(localPx, castCloudPx, w, h)
+        assertFalse("严重偏色云图必须被拦截", cast.adoptCloud)
+    }
+
+    @Test
+    fun previewMotionTracker_ignoresGlobalPanAndDetectsLocalSubjectMotion() {
+        val w = 48
+        val h = 36
+        fun buildScene(shiftX: Int, subjectX: Int): FloatArray {
+            val out = FloatArray(w * h)
+            for (y in 0 until h) {
+                for (x in 0 until w) {
+                    val sx = (x - shiftX).coerceIn(0, w - 1)
+                    // 静态背景条纹 + 局部高对比运动方块
+                    var v = 0.25f + 0.15f * ((sx / 6) % 2)
+                    if (x in subjectX..(subjectX + 8) && y in 12..24) v = 0.92f
+                    out[y * w + x] = v
+                }
+            }
+            return out
+        }
+
+        val tracker = PreviewMotionTracker()
+        tracker.pushLumaFrame(buildScene(0, 16), w, h, 1000L)
+        // 纯全局镜头平移 2px（主体相对背景未动）：运动分应很低
+        val panScore = tracker.pushLumaFrame(buildScene(2, 18), w, h, 1180L)
+        assertTrue("纯全局镜头平移后局部残差应很低: $panScore", panScore < 0.14f)
+
+        // 主体相对背景大幅移动（18 -> 30）：局部运动分应明显上升
+        val moveScore = tracker.pushLumaFrame(buildScene(2, 30), w, h, 1360L)
+        assertTrue("真实主体移动应产生显著局部运动分: $moveScore > $panScore", moveScore > panScore + 0.08f)
+    }
+
+    @Test
+    fun autoCaptureAdvisor_confirmsAndFallsBackSafely() {
+        val advisor = AutoCaptureAdvisor(confirmFramesRequired = 3)
+        val dimTele = CameraExposureTelemetry(
+            exposureNs = 33_333_333L, iso = 800, ev100 = 4.5f, hasLiveMetering = true, aeConverged = true, lastMeteringMs = 2000L
+        )
+        val darkTele = dimTele.copy(ev100 = 1.1f)
+        val steady = StabilitySnapshot(level = StabilityLevel.STEADY, angularSpeedRadSec = 0.04f)
+        val shaky = StabilitySnapshot(level = StabilityLevel.SHAKY, angularSpeedRadSec = 0.45f)
+
+        // 前 2 帧尚未达到连续 3 帧确认，保持 SINGLE
+        assertEquals(AutoStandardPath.SINGLE, advisor.update(dimTele, steady, 0.04f, true, true, false, false, true))
+        assertEquals(AutoStandardPath.SINGLE, advisor.update(dimTele, steady, 0.04f, true, true, false, false, true))
+        // 第 3 帧确认进入 FAST_HQ
+        assertEquals(AutoStandardPath.FAST_HQ, advisor.update(dimTele, steady, 0.04f, true, true, false, false, true))
+
+        // 手抖或主体明显移动立即回落 SINGLE
+        assertEquals(AutoStandardPath.SINGLE, advisor.update(dimTele, shaky, 0.04f, true, true, false, false, true))
+
+        // 极暗稳景连续 3 帧进入 FAST_NIGHT
+        repeat(3) { advisor.update(darkTele, steady, 0.03f, true, true, false, false, true) }
+        assertEquals(AutoStandardPath.FAST_NIGHT, advisor.currentPath)
+
+        // 手动曝光或测光未收敛立即回落 SINGLE
+        assertEquals(AutoStandardPath.SINGLE, advisor.update(darkTele, steady, 0.03f, true, false, false, false, true))
+    }
+
+    @Test
+    fun capturePlanResolver_handlesHdrConflictsNightIsolationAndHighResDecoupling() {
+        val fullCaps = CaptureCapabilities(
+            supportsUltraHdr = true, supportsRawDual = true, supportsLiveVideo = true, cloudAvailable = true
+        )
+        // 默认标准 + HDR 开 -> HDR 生效
+        val stdPlan = CapturePlanResolver.resolve(
+            CaptureEngineMode.STANDARD, 0, true, NightDurationMode.LOCAL_3S, AutoStandardPath.SINGLE, fullCaps
+        )
+        assertTrue(stdPlan.hdrEffective)
+        assertTrue(stdPlan.allowAgent)
+
+        // 200MP + HDR 偏好开 -> 暂停 HDR，退出后恢复；主动点击 HDR 切回原生
+        val sr200Plan = CapturePlanResolver.resolve(
+            CaptureEngineMode.HQ, 200, true, NightDurationMode.LOCAL_3S, AutoStandardPath.SINGLE, fullCaps
+        )
+        assertEquals(200, sr200Plan.effectiveTier)
+        assertFalse(sr200Plan.hdrEffective)
+        assertFalse(sr200Plan.allowAgent)
+
+        val toggleRes = CapturePlanResolver.onUserToggleHdr(
+            currentPreference = true,
+            currentEffective = false,
+            engineMode = CaptureEngineMode.HQ,
+            requestedTier = 200
+        )
+        assertTrue(toggleRes.hdrPreference)
+        assertEquals(0, toggleRes.newRequestedTier)
+        assertTrue(toggleRes.notice.contains("HDR"))
+
+        // 夜景 3s 即使登录且联网也绝不允许云端夜景和自动 Agent 上传
+        val night3s = CapturePlanResolver.resolve(
+            CaptureEngineMode.NIGHT_ART, 0, true, NightDurationMode.LOCAL_3S, AutoStandardPath.SINGLE, fullCaps
+        )
+        assertFalse(night3s.allowCloudNight)
+        assertFalse(night3s.allowAgent)
+
+        // 夜景 10s 允许云端夜景
+        val night10s = CapturePlanResolver.resolve(
+            CaptureEngineMode.NIGHT_ART, 0, true, NightDurationMode.CLOUD_10S, AutoStandardPath.SINGLE, fullCaps
+        )
+        assertTrue(night10s.allowCloudNight)
+
+        // 标准模式快速夜景屏蔽自动 Agent 上传
+        val fastNight = CapturePlanResolver.resolve(
+            CaptureEngineMode.STANDARD, 0, true, NightDurationMode.LOCAL_3S, AutoStandardPath.FAST_NIGHT, fullCaps
+        )
+        assertFalse(fastNight.allowAgent)
+
+        // 主体移动时自动跳过 200MP 并给出说明
+        val moving200 = CapturePlanResolver.resolve(
+            CaptureEngineMode.STANDARD, 200, true, NightDurationMode.LOCAL_3S, AutoStandardPath.SINGLE, fullCaps,
+            subjectMoving = true
+        )
+        assertEquals(0, moving200.effectiveTier)
+        assertTrue(moving200.tierNote?.contains("200MP") == true)
+
+        // 夜景或环境快速夜景下暂挂 HDR（无直接用户冲突项）时，点击 HDR 开关应顺滑关闭而非卡死
+        val togglePausedNight = CapturePlanResolver.onUserToggleHdr(
+            currentPreference = true,
+            currentEffective = false,
+            engineMode = CaptureEngineMode.NIGHT_ART,
+            requestedTier = 0
+        )
+        assertFalse(togglePausedNight.hdrPreference)
+        assertEquals("HDR 已关闭", togglePausedNight.notice)
+    }
+
+    @Test
+    fun dngRawDecoder_subFilterPngRoundtripAndDownsampleLinear2x() {
+        val w = 8
+        val h = 6
+        val n = w * h
+        val r = FloatArray(n) { i -> 0.10f + (i % w) * 0.15f }
+        val g = FloatArray(n) { i -> 0.25f + (i / w) * 0.12f }
+        val b = FloatArray(n) { i -> 0.05f + ((i * 7) % 13) * 0.08f }
+        val raw = LinearRawImage(w, h, r, g, b, rotationDegrees = 90, effectiveBitDepth = 12f)
+
+        // 1) 2× 线性下采样保持尺寸与元数据
+        val ds = DngRawDecoder.downsampleLinear2x(raw)
+        assertEquals(4, ds.width)
+        assertEquals(3, ds.height)
+        assertEquals(90, ds.rotationDegrees)
+        val expectedR00 = (r[0] + r[1] + r[w] + r[w + 1]) * 0.25f
+        assertEquals(expectedR00, ds.r[0], 1e-5f)
+
+        // 2) Sub-filter 16-bit PNG 无损解码还原校验
+        val png = DngRawDecoder.encodeLinear16BitPng(raw, maxVal = 2.0f)
+        // 校验 PNG 文件头与 IHDR
+        assertEquals(0x89.toByte(), png[0])
+        assertEquals('P'.code.toByte(), png[1])
+        assertEquals('N'.code.toByte(), png[2])
+        assertEquals('G'.code.toByte(), png[3])
+        // 提取 IDAT 并 inflate 还原 Sub 滤波（bpp=6）
+        val bb = java.nio.ByteBuffer.wrap(png).order(java.nio.ByteOrder.BIG_ENDIAN)
+        var pos = 8
+        var idat: ByteArray? = null
+        while (pos + 8 <= png.size) {
+            val len = bb.getInt(pos)
+            val type = String(png, pos + 4, 4, Charsets.US_ASCII)
+            if (type == "IDAT") {
+                idat = png.copyOfRange(pos + 8, pos + 8 + len)
+                break
+            }
+            pos += 12 + len
+        }
+        assertTrue("应包含 IDAT 块", idat != null)
+        val inflater = java.util.zip.Inflater()
+        inflater.setInput(idat!!)
+        val stride = 1 + w * 6
+        val scanlines = ByteArray(h * stride)
+        val inflated = inflater.inflate(scanlines)
+        inflater.end()
+        assertEquals(scanlines.size, inflated)
+
+        val invMax = 65535f / 2.0f
+        for (y in 0 until h) {
+            val rowOff = y * stride
+            assertEquals("每行应采用 Sub 滤波 (1)", 1, scanlines[rowOff].toInt() and 0xFF)
+            val recon = IntArray(w * 6)
+            for (k in 0 until w * 6) {
+                val cur = scanlines[rowOff + 1 + k].toInt() and 0xFF
+                val left = if (k >= 6) recon[k - 6] else 0
+                recon[k] = (cur + left) and 0xFF
+            }
+            for (x in 0 until w) {
+                val idx = y * w + x
+                val r16 = (recon[x * 6] shl 8) or recon[x * 6 + 1]
+                val g16 = (recon[x * 6 + 2] shl 8) or recon[x * 6 + 3]
+                val b16 = (recon[x * 6 + 4] shl 8) or recon[x * 6 + 5]
+                assertEquals(kotlin.math.round(r[idx] * invMax).toInt(), r16)
+                assertEquals(kotlin.math.round(g[idx] * invMax).toInt(), g16)
+                assertEquals(kotlin.math.round(b[idx] * invMax).toInt(), b16)
+            }
+        }
+    }
+
+    @Test
+    fun burst30Controller_injectsValidExifOrientationHeader() {
+        val fakeJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xDB.toByte(), 0x01, 0x02)
+        val rot90 = Burst30Controller.injectExifOrientation(fakeJpeg, 90)
+        assertEquals(fakeJpeg.size + 36, rot90.size)
+        assertEquals(0xFF.toByte(), rot90[0])
+        assertEquals(0xD8.toByte(), rot90[1])
+        assertEquals(0xFF.toByte(), rot90[2])
+        assertEquals(0xE1.toByte(), rot90[3])
+        // Orientation tag value byte at offset 2 + 29 = 31 should be 6 (ROTATE_90)
+        assertEquals(6.toByte(), rot90[31])
+        // Original payload preserved immediately after APP1 segment
+        assertEquals(0xFF.toByte(), rot90[38])
+        assertEquals(0xDB.toByte(), rot90[39])
+        // 0° returns unchanged bytes
+        assertEquals(fakeJpeg.size, Burst30Controller.injectExifOrientation(fakeJpeg, 0).size)
+    }
+
+    @Test
+    fun unifiedModeAndUltra200Mp_enforcePriorityAndAutoIsolation() {
+        val labels = CameraUnifiedMode.entries.map { it.label }
+        assertTrue("底部模式条应包含两亿超清", "两亿超清" in labels)
+        assertFalse("底部模式条不应包含 HDR 模式", "HDR" in labels)
+        assertEquals(listOf(CameraUnifiedMode.PHOTO), CameraUnifiedMode.entries.filter { it.isAutoCapable })
+
+        val fullCaps = CaptureCapabilities(
+            supportsUltraHdr = true,
+            supportsHwHdrExt = false,
+            supportsHwNightExt = false,
+            supportsRawDual = true,
+            supportsLiveVideo = true,
+            cloudAvailable = true
+        )
+        // 两亿超清为最高优先级，即使主体移动或环境触发快速夜景也绝不被打断
+        val ultraPlan = CapturePlanResolver.resolve(
+            engineMode = CaptureEngineMode.ULTRA_200MP,
+            requestedTier = 200,
+            hdrPreference = true,
+            nightTier = NightDurationMode.LOCAL_3S,
+            autoStandardPath = AutoStandardPath.FAST_NIGHT,
+            capabilities = fullCaps,
+            subjectMoving = true
+        )
+        assertEquals(200, ultraPlan.effectiveTier)
+        assertEquals(AutoStandardPath.SINGLE, ultraPlan.autoStandardPath)
+        assertFalse(ultraPlan.hdrEffective)
+        assertFalse(ultraPlan.allowAgent)
+
+        // 智能构图/人像（allowAutoDecision=false）不被自动快速夜景/HQ 打断
+        val framePlan = CapturePlanResolver.resolve(
+            engineMode = CaptureEngineMode.STANDARD,
+            requestedTier = 0,
+            hdrPreference = true,
+            nightTier = NightDurationMode.LOCAL_3S,
+            autoStandardPath = AutoStandardPath.FAST_NIGHT,
+            capabilities = fullCaps,
+            allowAutoDecision = false
+        )
+        assertEquals(AutoStandardPath.SINGLE, framePlan.autoStandardPath)
+        assertTrue(framePlan.hdrEffective)
     }
 
     /** 构造最小合法 16-bit 未压缩 GBRG Adobe DNG（匹配本机 Motorola Edge 70 传感器参数） */

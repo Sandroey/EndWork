@@ -56,7 +56,7 @@ internal data class PoseAdvice(
 /** 一张锁定帧只筛一次，云端只能从这张图的候选中选，镜像方向由本地关节决定。 */
 internal class PoseCandidates(
     val presets: List<PosePreset>, private val x: Float, private val matched: Boolean,
-    private val people: PortraitTarget?, private val feetVisible: Boolean
+    private val people: PortraitTarget?, private val feetVisible: Boolean, private val aspect: Float
 ) {
     fun choose(remote: AgentPose?): PoseAdvice {
         val option = remote?.takeIf { it.x in 0.30f..0.70f }?.let { hint ->
@@ -66,11 +66,11 @@ internal class PoseCandidates(
         val desired = people?.eyesX ?: if (option != null) remote.x else x
         val anchor = people?.takeIf { it.count == 1 }?.let { PortraitAnchor.from(it, feetVisible) }
         val advice = PoseAdvice(option ?: presets.first(), desired, matched, option != null, ground, anchor)
-        if (ground == null || advice.place(advice.preset.diagram, 0.75f) != null) return advice
+        if (ground == null || advice.place(advice.preset.diagram, aspect) != null) return advice
         // 同一落脚点优先换一个能站下的动作，不把位置挪到地面区域之外。
         for (preset in presets) {
             val alternative = advice.copy(preset = preset, cloud = false)
-            if (alternative.place(preset.diagram, 0.75f) != null) return alternative
+            if (alternative.place(preset.diagram, aspect) != null) return alternative
         }
         return advice.copy(ground = null)
     }
@@ -107,7 +107,8 @@ internal object PoseRecommender {
     fun shortlist(report: CompositionReport, pixels: IntArray, body: BodyPose?): PoseCandidates {
         val people = report.portrait
         val solo = body?.takeIf { people?.count == 1 }
-        val observed = solo?.let { directions(it.points, report.width.toFloat() / report.height) }
+        val aspect = report.width.toFloat() / report.height
+        val observed = solo?.let { directions(it.points, aspect) }
         val upper = solo?.upperOnly ?: (people?.count == 1)
         val feetVisible = solo?.points?.keys?.any { it == Joint.L_ANKLE || it == Joint.R_ANKLE } == true
         // 纹理仅用于选择动作与朝向，不能证明此处可站人。
@@ -132,7 +133,7 @@ internal object PoseRecommender {
                     }
                     preset to error
                 }.sortedBy { it.second }.distinctBy { it.first.pose.name }.take(6).map { it.first }.toList()
-            if (ranked.isNotEmpty()) return PoseCandidates(ranked, x, true, people, feetVisible)
+            if (ranked.isNotEmpty()) return PoseCandidates(ranked, x, true, people, feetVisible, aspect)
         }
         val names = when {
             upper -> listOf("耳边碎发", "掌心捧脸", "心意在胸前", "俏皮单 V", "抬手敬礼", "双手取景")
@@ -143,7 +144,7 @@ internal object PoseRecommender {
         val presets = names.map { name ->
             PosePreset(PoseLibrary.all.first { it.name == name }, PoseView.FRONT, x > 0.57f)
         }
-        return PoseCandidates(presets, x, false, people, feetVisible)
+        return PoseCandidates(presets, x, false, people, feetVisible, aspect)
     }
 
     private fun background(report: CompositionReport, pixels: IntArray): Pair<Float, Float> {

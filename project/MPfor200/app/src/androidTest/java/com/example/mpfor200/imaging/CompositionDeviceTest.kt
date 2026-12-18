@@ -1,6 +1,15 @@
 package com.example.mpfor200.imaging
 
 import android.Manifest
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.media.MediaExtractor
+import com.example.mpfor200.camera.config.AspectRatioSpec
+import com.example.mpfor200.camera.pipeline.LiveFrameRingBuffer
+import com.example.mpfor200.camera.pipeline.LinearRawImage
+import com.example.mpfor200.camera.pipeline.UltraHdrPipeline
+import com.example.mpfor200.camera.pipeline.MertensPyramidFusion
+import com.example.mpfor200.camera.pipeline.MotionPhotoMuxer
 import androidx.compose.ui.graphics.asAndroidBitmap
 import com.example.mpfor200.imaging.pose.PoseBookmarks
 import com.example.mpfor200.imaging.pose.PoseLibrary
@@ -59,8 +68,82 @@ class CompositionDeviceTest {
                 assertTrue(android.graphics.Color.green(frame.getPixel(x, y)) > 210)
             }
             frame.recycle()
+            val squareBytes = burstFrameBytes(file, 2f, AspectRatioSpec.RATIO_1_1, PhotoStyle.DARK)
+            val square = BitmapFactory.decodeByteArray(squareBytes, 0, squareBytes.size)
+            assertEquals(240, square.width)
+            assertEquals(240, square.height)
+            assertTrue(Color.green(square.getPixel(120, 120)) > Color.red(square.getPixel(120, 120)))
+            square.recycle()
         } finally {
             file.delete()
+        }
+    }
+
+    @Test fun softwareHdrGainmapUsesSameZoomAndAspectAsTheImage() {
+        assumeTrue(android.os.Build.VERSION.SDK_INT >= 34)
+        val plane = FloatArray(240 * 320) { i -> if (i % 240 in 104..135) 1.5f else 0.2f }
+        val raw = LinearRawImage(240, 320, plane, plane, plane)
+        val target = Bitmap.createBitmap(240, 240, Bitmap.Config.ARGB_8888)
+        try {
+            assertTrue(UltraHdrPipeline.attachRawSoftwareGainmapIfSupported(target, raw,
+                digitalZoom = 2f, aspectSpec = AspectRatioSpec.RATIO_1_1))
+            val map = requireNotNull(target.gainmap).gainmapContents
+            assertEquals(60, map.width)
+            assertEquals(60, map.height)
+            assertTrue(Color.red(map.getPixel(30, 30)) > 200)
+            assertTrue(Color.red(map.getPixel(3, 30)) < 10)
+        } finally {
+            target.recycle()
+        }
+    }
+
+    @Test fun rawDetailRestorationCoversTheLastPartialStripe() {
+        assumeTrue(Runtime.getRuntime().maxMemory() >= 384L * 1024 * 1024)
+        val ref = Bitmap.createBitmap(800, 600, Bitmap.Config.ARGB_8888)
+        ref.eraseColor(Color.GRAY)
+        val raw = Bitmap.createBitmap(400, 300, Bitmap.Config.ARGB_8888)
+        raw.eraseColor(Color.rgb(42, 42, 42))
+        val out = MertensPyramidFusion.restoreReferenceDetail(raw, ref, naturalAnchor = true)
+        assertEquals(800, out.width)
+        assertEquals(600, out.height)
+        assertTrue(Color.green(out.getPixel(20, 599)) > 60)
+        assertEquals(out.getPixel(20, 1), out.getPixel(20, 599))
+        ref.recycle()
+        out.recycle()
+    }
+
+    @Test fun liveClipKeepsBothSidesOfShutterAndActualFrameTimes() {
+        val buffer = LiveFrameRingBuffer()
+        val bitmap = Bitmap.createBitmap(320, 240, Bitmap.Config.ARGB_8888)
+        val video = java.io.File.createTempFile("live_test_", ".mp4", ctx.cacheDir)
+        val extractor = MediaExtractor()
+        try {
+            fun addFrame(ms: Long) {
+                bitmap.eraseColor(Color.rgb((ms / 20L).toInt(), 64, 128))
+                buffer.pushBitmap(bitmap, ms)
+            }
+            for (ms in 400L..2000L step 100) addFrame(ms)
+            val before = buffer.snapshot(500L, 2000L)
+            for (ms in 2100L..3500L step 100) addFrame(ms)
+            val clip = before + buffer.snapshot(2001L, 3500L)
+            assertEquals(31, clip.size)
+            assertEquals(1, clip.count { it.timestampMs == 2000L })
+            val data = requireNotNull(MotionPhotoMuxer.encodeFramesToMp4(clip, null, video, fps = 14))
+            video.writeBytes(data)
+            extractor.setDataSource(video.absolutePath)
+            extractor.selectTrack(0)
+            val timestamps = mutableListOf<Long>()
+            do {
+                timestamps += extractor.sampleTime
+            } while (extractor.advance())
+            assertEquals(31, timestamps.size)
+            assertEquals(3_000_000L, timestamps.last() - timestamps.first())
+            buffer.clear()
+            assertTrue(buffer.snapshot().isEmpty())
+        } finally {
+            extractor.release()
+            video.delete()
+            bitmap.recycle()
         }
     }
 

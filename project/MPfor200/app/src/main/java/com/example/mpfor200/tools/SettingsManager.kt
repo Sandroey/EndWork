@@ -173,4 +173,19 @@ object SettingsManager {
     var autoTagLocation: Boolean
         get() = sp().getBoolean("autoTagLocation", true)
         set(value) = sp().edit().putBoolean("autoTagLocation", value).apply()
+
+    // ==================== 拍摄偏好（HDR 开关与夜景档位） ====================
+
+    /** 顶部手动 HDR 开关用户偏好（默认开启，冲突时暂挂并在退出冲突后自动恢复） */
+    var hdrPreference: Boolean
+        get() = sp().getBoolean("hdrPreference", true)
+        set(value) = sp().edit().putBoolean("hdrPreference", value).apply()
+
+    /** 夜景档位持久化（3s 本地 / 10s 端云；旧版 AUTO/MAX 统一迁移为 3s） */
+    var nightTierId: String
+        get() = when (sp().getString("nightTierId", "3s")?.trim()?.lowercase()) {
+            "10s", "cloud_10s" -> "10s"
+            else -> "3s"
+        }
+        set(value) = sp().edit().putString("nightTierId", if (value == "10s") "10s" else "3s").apply()
 }
