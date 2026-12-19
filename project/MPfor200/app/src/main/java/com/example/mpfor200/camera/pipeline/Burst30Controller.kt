@@ -8,7 +8,12 @@ import android.os.StatFs
 import android.os.SystemClock
 import android.util.Log
 import androidx.camera.core.ImageProxy
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -340,19 +345,27 @@ object Burst30Controller {
     }
 }
 
-/**
- * 高帧率实况 ISP YUV 零快门延迟连拍采集器（~12–15 张/秒，远快于手工点按）：
- *  - 空闲时直接 `image.close()`，零 CPU / 零内存分配；
- *  - 长按快门时立即激活，每 70ms 从真实 ISP 高分辨率 YUV 流直接抓取一帧（无 `TakePictureManager` 串行等待、无 HAL MFNR 停顿）；
- *  - 2ms 拷贝 YUV 后立刻归还 `ImageProxy` 保证取景丝滑，由 2 路并行 `libjpeg-turbo` 线程编码 JPEG + 注入 EXIF 方向送入保存管线。
- */
+/** 只接受原生尺寸，组合不支持时回退到硬件 JPEG，绝不把预览截图当成 12.6MP。 */
+internal fun fastBurstAnalysis(): ImageAnalysis = ImageAnalysis.Builder()
+    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_NV21)
+    .setResolutionSelector(
+        ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(ResolutionStrategy(android.util.Size(4096, 3072), ResolutionStrategy.FALLBACK_RULE_NONE))
+            .build()
+    )
+    .build()
+
 class BurstYuvFrameGrabber(
-    private val minIntervalMs: Long = 70L,
+    private val minIntervalMs: Long = 60L,
     private val jpegQuality: Int = 93
 ) {
     private val active = AtomicBoolean(false)
     private val lastGrabMs = AtomicLong(0L)
     private val inFlightEncodes = AtomicInteger(0)
+    // 4096×3072 的 NV21 帧约占 18 MiB，复用三个缓冲区，不在热路径分配 U/V 副本。
+    private val pool = java.util.concurrent.ArrayBlockingQueue<ByteArray>(3)
     private val execLock = Any()
     @Volatile
     private var encodeExecutor = newEncodeExecutor()
@@ -371,9 +384,19 @@ class BurstYuvFrameGrabber(
     @Volatile
     private var channel: Channel<Burst30Controller.CapturedRawJpeg>? = null
 
-    @Volatile
-    var isBoundAndStreaming: Boolean = false
-        private set
+    private val taps = java.util.concurrent.ConcurrentLinkedQueue<CompletableDeferred<Burst30Controller.CapturedRawJpeg>>()
+
+    // 每次点按只取快门之后的下一帧，绝不复用连拍缓冲中的旧图。
+    suspend fun captureTap(): Burst30Controller.CapturedRawJpeg? {
+        val tap = CompletableDeferred<Burst30Controller.CapturedRawJpeg>()
+        taps.add(tap)
+        return try {
+            withTimeoutOrNull(2200L) { tap.await() }
+        } finally {
+            taps.remove(tap)
+            tap.cancel()
+        }
+    }
 
     fun startSession() {
         ensureExecutor()
@@ -397,8 +420,7 @@ class BurstYuvFrameGrabber(
     }
 
     fun onFrame(image: ImageProxy) {
-        isBoundAndStreaming = true
-        if (!active.get()) {
+        if (!active.get() && taps.isEmpty()) {
             image.close()
             return
         }
@@ -416,6 +438,9 @@ class BurstYuvFrameGrabber(
         val w = image.width
         val h = image.height
         val rot = image.imageInfo.rotationDegrees
+        val tap = taps.poll()
+        val targetChannel = channel
+        if (tap == null && targetChannel == null) return image.close()
         val nv21 = try {
             yuv420888ToNv21(image)
         } catch (e: Exception) {
@@ -425,30 +450,36 @@ class BurstYuvFrameGrabber(
             image.close()
         }
 
-        if (nv21 == null) return
-        val targetChannel = channel ?: return
+        if (nv21 == null) {
+            tap?.cancel()
+            return
+        }
         val exec = ensureExecutor()
         inFlightEncodes.incrementAndGet()
         try {
             exec.execute {
                 try {
-                    if (!active.get()) return@execute
+                    if (tap == null && channel !== targetChannel) return@execute
                     val baos = ByteArrayOutputStream(w * h / 4)
                     val ok = YuvImage(nv21, ImageFormat.NV21, w, h, null)
                         .compressToJpeg(Rect(0, 0, w, h), jpegQuality, baos)
-                    if (ok && active.get()) {
+                    if (ok) {
                         val rawJpeg = baos.toByteArray()
                         val orientedJpeg = Burst30Controller.injectExifOrientation(rawJpeg, rot)
-                        targetChannel.trySend(Burst30Controller.CapturedRawJpeg(orientedJpeg, rot))
+                        val frame = Burst30Controller.CapturedRawJpeg(orientedJpeg, rot)
+                        if (tap != null) tap.complete(frame) else targetChannel?.trySend(frame)
                     }
                 } catch (e: Exception) {
                     Log.w("Burst30", "YUV 转 JPEG 失败: ${e.message}")
                 } finally {
+                    if (tap?.isActive == true) tap.cancel()
+                    pool.offer(nv21)
                     inFlightEncodes.decrementAndGet()
                 }
             }
         } catch (e: Exception) {
             inFlightEncodes.decrementAndGet()
+            tap?.cancel()
             Log.w("Burst30", "提交 YUV 编码任务失败: ${e.message}")
         }
     }
@@ -457,67 +488,40 @@ class BurstYuvFrameGrabber(
         val w = image.width
         val h = image.height
         val ySize = w * h
-        val nv21 = ByteArray(ySize + ySize / 2)
-
-        val yPlane = image.planes[0]
-        val uPlane = image.planes[1]
-        val vPlane = image.planes[2]
-
-        val yBuf = yPlane.buffer.duplicate().apply { rewind() }
-        val yRowStride = yPlane.rowStride
-        val yPixelStride = yPlane.pixelStride
-        if (yPixelStride == 1 && yRowStride == w) {
-            yBuf.get(nv21, 0, ySize)
-        } else if (yPixelStride == 1) {
-            for (row in 0 until h) {
-                yBuf.position(row * yRowStride)
-                yBuf.get(nv21, row * w, w)
+        val size = ySize + ySize / 2
+        val nv21 = pool.poll()?.takeIf { it.size == size } ?: ByteArray(size)
+        // CameraX OUTPUT_IMAGE_FORMAT_NV21 保证第三平面是交错的 VU。
+        fun copyRows(plane: ImageProxy.PlaneProxy, rows: Int, offset: Int) {
+            val buffer = plane.buffer.duplicate()
+            val start = buffer.position()
+            val length = rows * w
+            if (plane.rowStride == w && buffer.remaining() >= length) {
+                buffer.get(nv21, offset, length)
+                return
             }
-        } else {
-            val yBytes = ByteArray(yBuf.remaining())
-            yBuf.get(yBytes)
-            var dst = 0
-            for (row in 0 until h) {
-                val base = row * yRowStride
-                for (col in 0 until w) {
-                    val idx = base + col * yPixelStride
-                    nv21[dst++] = if (idx < yBytes.size) yBytes[idx] else 0
-                }
+            for (row in 0 until rows) {
+                buffer.position(start + row * plane.rowStride)
+                val count = minOf(w, buffer.remaining())
+                buffer.get(nv21, offset + row * w, count)
+                if (count == w - 1 && offset > 0 && row == rows - 1) {
+                    val u = image.planes[1].buffer
+                    nv21[size - 1] = u.get(u.limit() - 1)
+                } else check(count == w)
             }
         }
-
-        val uBuf = uPlane.buffer.duplicate().apply { rewind() }
-        val vBuf = vPlane.buffer.duplicate().apply { rewind() }
-        val uBytes = ByteArray(uBuf.remaining()).also { uBuf.get(it) }
-        val vBytes = ByteArray(vBuf.remaining()).also { vBuf.get(it) }
-        val uRowStride = uPlane.rowStride
-        val uPixelStride = uPlane.pixelStride
-        val vRowStride = vPlane.rowStride
-        val vPixelStride = vPlane.pixelStride
-
-        val chromaH = h / 2
-        val chromaW = w / 2
-        var dst = ySize
-        for (row in 0 until chromaH) {
-            val vRowBase = row * vRowStride
-            val uRowBase = row * uRowStride
-            for (col in 0 until chromaW) {
-                val vIdx = vRowBase + col * vPixelStride
-                val uIdx = uRowBase + col * uPixelStride
-                nv21[dst++] = if (vIdx < vBytes.size) vBytes[vIdx] else 128.toByte()
-                nv21[dst++] = if (uIdx < uBytes.size) uBytes[uIdx] else 128.toByte()
-            }
-        }
+        copyRows(image.planes[0], h, 0)
+        copyRows(image.planes[2], h / 2, ySize)
         return nv21
     }
 
     fun markUnbound() {
-        isBoundAndStreaming = false
+        while (true) (taps.poll() ?: break).cancel()
+        pool.clear()
     }
 
     fun release() {
         stopSession()
-        isBoundAndStreaming = false
+        markUnbound()
         runCatching { encodeExecutor.shutdownNow() }
     }
 }

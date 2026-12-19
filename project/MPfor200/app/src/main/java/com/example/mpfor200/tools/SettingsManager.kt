@@ -29,6 +29,11 @@ object SettingsManager {
 
     // ==================== 智能图像处理 ====================
 
+    // 只影响主动选择的拍摄滤镜。默认不上传照片。
+    var cloudCameraFilters: Boolean
+        get() = sp().getBoolean("cloudCameraFilters", false)
+        set(value) = sp().edit().putBoolean("cloudCameraFilters", value).apply()
+
     var autoEnhance: Boolean
         get() = sp().getBoolean("autoEnhance", true)
         set(value) = sp().edit().putBoolean("autoEnhance", value).apply()

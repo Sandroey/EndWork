@@ -112,6 +112,7 @@ private fun SettingsContent(onBack: () -> Unit) {
     var loaded by remember { mutableStateOf(false) }
 
     // 拍摄与出片核心偏好
+    var cloudFilters by remember { mutableStateOf(SettingsManager.cloudCameraFilters) }
     var watermarkEnabled by remember { mutableStateOf(SettingsManager.watermarkEnabled) }
     var autoTagLocation by remember { mutableStateOf(SettingsManager.autoTagLocation) }
     var autoPublish by remember { mutableStateOf(SettingsManager.autoPublish) }
@@ -259,6 +260,16 @@ private fun SettingsContent(onBack: () -> Unit) {
                 // ===================== 拍摄与出片 =====================
                 SectionTitle("拍摄与出片", Icons.Rounded.CameraAlt)
                 SectionCard {
+                    ToggleRow(
+                        title = if (cloudFilters) "拍摄滤镜 · 云端处理" else "拍摄滤镜 · 本地处理",
+                        subtitle = if (cloudFilters) "上传照片与提示词至即梦。成功后替换原片，分辨率可能降低，失败保留原片"
+                            else "在手机上套用滤镜。开启后上传至即梦，成功后替换原片",
+                        checked = cloudFilters
+                    ) {
+                        cloudFilters = it
+                        SettingsManager.cloudCameraFilters = it
+                    }
+                    Divider()
                     ToggleRow(
                         title = "署名水印",
                         subtitle = "出片时在右下角压上「留白」与账号名，随图幅等比",

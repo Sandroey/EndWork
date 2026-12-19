@@ -59,6 +59,36 @@ def test_edit_allows_realistic_prompt(client, auth_headers, sample_jpeg):
     assert resp.status_code == 503, resp.text
 
 
+def test_camera_filter_roundtrip(client, auth_headers, sample_jpeg, monkeypatch):
+    """用测试图片覆盖相机的上传、即梦请求和下载，不调用付费模型。"""
+    from app.services import genimg
+
+    source = _upload(client, auth_headers, sample_jpeg)
+    prompt = "保留主体与构图，深翡翠绿阴影搭配柔和琥珀暖光。"
+
+    def simulate_edit(text, **kwargs):
+        assert text == prompt
+        assert kwargs["image_url"] == source
+        assert kwargs["size"] == "2k"
+        assert kwargs["model"] == "auto"
+        assert kwargs["output_format"] == "jpeg"
+        return {"raw": sample_jpeg, "model": "seedream-test", "elapsed_ms": 10}
+
+    monkeypatch.setattr(genimg, "is_available", lambda: True)
+    monkeypatch.setattr(genimg, "generate", simulate_edit)
+    response = client.post(
+        "/api/ai/edit", headers=auth_headers,
+        json={"image_url": source, "prompt": prompt, "size": "2k", "model": "auto",
+              "watermark": False, "output_format": "jpeg"},
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["output_url"] != source
+    downloaded = client.get(result["output_url"])
+    assert downloaded.status_code == 200
+    assert downloaded.content.startswith(b"\xff\xd8")
+
+
 # ==================== 2. 复核令牌 ====================
 
 def test_review_token_rejects_wrong_ascii_token(client, auth_headers, sample_jpeg):

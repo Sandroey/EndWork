@@ -17,10 +17,11 @@ internal fun burstFrameBytes(
     file: File,
     remainingZoom: Float,
     aspect: AspectRatioSpec = AspectRatioSpec.FULL,
-    style: PhotoStyle = PhotoStyle.ORIGINAL
+    style: PhotoStyle = PhotoStyle.ORIGINAL,
+    filter: CameraFilter? = null
 ): ByteArray {
     require(remainingZoom.isFinite() && remainingZoom >= 1f)
-    if (remainingZoom <= 1.001f && style == PhotoStyle.ORIGINAL &&
+    if (remainingZoom <= 1.001f && style == PhotoStyle.ORIGINAL && (filter == null || filter.isOriginal || filter.cloud) &&
         (aspect == AspectRatioSpec.FULL || aspect == AspectRatioSpec.RATIO_4_3)) return file.readBytes()
 
     try {
@@ -47,7 +48,7 @@ internal fun burstFrameBytes(
         if (frame !== region) region.recycle()
         try {
             val output = ByteArrayOutputStream()
-            val styled = if (style == PhotoStyle.ORIGINAL) frame else FilterProcessor.apply(frame, style)
+            val styled = filter?.applyLocal(frame) ?: if (style == PhotoStyle.ORIGINAL) frame else FilterProcessor.apply(frame, style)
             try {
                 if (!styled.compress(Bitmap.CompressFormat.JPEG, 97, output)) throw IOException("连拍帧编码失败")
                 return output.toByteArray()

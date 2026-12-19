@@ -94,6 +94,7 @@ import com.example.mpfor200.camera.pipeline.AutoCaptureAdvisor
 import com.example.mpfor200.camera.pipeline.AutoStandardPath
 import com.example.mpfor200.camera.pipeline.BracketShotSpec
 import com.example.mpfor200.camera.pipeline.Burst30Controller
+import com.example.mpfor200.camera.pipeline.fastBurstAnalysis
 import com.example.mpfor200.camera.pipeline.Burst30FrameItem
 import com.example.mpfor200.camera.pipeline.Burst30UiState
 import com.example.mpfor200.camera.pipeline.BurstYuvFrameGrabber
@@ -119,6 +120,7 @@ import com.example.mpfor200.camera.pipeline.NightCloudStageTimings
 import com.example.mpfor200.camera.pipeline.NightDurationMode
 import com.example.mpfor200.camera.pipeline.NightExposurePlanner
 import com.example.mpfor200.camera.pipeline.NightQualityGate
+import com.example.mpfor200.camera.pipeline.LocalNightTone
 import com.example.mpfor200.camera.pipeline.PreviewMotionTracker
 import com.example.mpfor200.camera.pipeline.RadianceToneProfile
 import com.example.mpfor200.camera.pipeline.RawDngPipeline
@@ -128,7 +130,15 @@ import com.example.mpfor200.camera.pipeline.StabilityLevel
 import com.example.mpfor200.camera.pipeline.StabilitySnapshot
 import com.example.mpfor200.camera.pipeline.StabilityTracker
 import com.example.mpfor200.camera.pipeline.UltraHdrPipeline
-import com.example.mpfor200.imaging.FilterProcessor
+import com.example.mpfor200.imaging.CameraLook
+import com.example.mpfor200.imaging.CameraFilter
+import com.example.mpfor200.imaging.CameraTone
+import com.example.mpfor200.camera.fx.CameraFilterPreview
+import com.example.mpfor200.camera.pipeline.CloudCameraFilter
+import com.example.mpfor200.camera.pipeline.PhotoRecoveryRequired
+import com.example.mpfor200.camera.pipeline.photoDigest
+import com.example.mpfor200.camera.pipeline.replaceSavedPhoto
+import com.example.mpfor200.camera.pipeline.onSaved
 import com.example.mpfor200.GalleryActivity
 import com.example.mpfor200.imaging.pose.PoseLibrary
 import com.example.mpfor200.imaging.pose.PosePreset
@@ -200,6 +210,7 @@ class CameraActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SettingsManager.init(this)
+        UserManager.init(this)
         enableEdgeToEdge()
         setContent {
             NegativeSpaceTheme {
@@ -303,7 +314,8 @@ private fun CameraContent(
     var focusToken by remember { mutableIntStateOf(0) }
     var focusResetJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     // 默认「原图」：-1 表示不套滤镜（和发布页、编辑器一致）
-    var selectedStyle by rememberSaveable { mutableIntStateOf(-1) }
+    var selectedStyleId by key("camera-look-id") { rememberSaveable { mutableStateOf(CameraLook.original.id) } }
+    var filterStrength by rememberSaveable { mutableFloatStateOf(1f) }
     var requestedZoom by rememberSaveable { mutableFloatStateOf(1f) }
     var wideBindFailed by remember { mutableStateOf(false) }
     val zoomRange = remember(cameraProvider, wideBindFailed) {
@@ -349,7 +361,7 @@ private fun CameraContent(
     val liveRingBuffer = remember { LiveFrameRingBuffer() }
     val liveVideoRecorder = remember { LiveVideoRingRecorder() }
     var liveVideoBound by remember { mutableStateOf(false) }
-    val burstYuvGrabber = remember { BurstYuvFrameGrabber(minIntervalMs = 70L, jpegQuality = 93) }
+    val burstYuvGrabber = remember { BurstYuvFrameGrabber() }
     var burstYuvBound by remember { mutableStateOf(false) }
     var viewfinderBounds by remember { mutableStateOf<ComposeRect?>(null) }
     var thumbBounds by remember { mutableStateOf<ComposeRect?>(null) }
@@ -424,9 +436,10 @@ private fun CameraContent(
         if (styleRequestToken > appliedStyleToken &&
             (initialStyleIndex == -1 || initialStyleIndex in PhotoStyle.ALL.indices)
         ) {
-            selectedStyle = initialStyleIndex
+            val look = CameraLook.fromLegacyIndex(initialStyleIndex)
+            selectedStyleId = look.id
             appliedStyleToken = styleRequestToken
-            if (styleRequestToken > 0) statusText = "已套用「${PhotoStyle.fromIndex(initialStyleIndex).label}」风格"
+            if (styleRequestToken > 0) statusText = "已套用「${look.label}」风格"
         }
     }
     val statusAlpha by animateFloatAsState(
@@ -603,7 +616,11 @@ private fun CameraContent(
         mutableIntStateOf(if (SettingsManager.superResolutionTargetMp == 50) 50 else 200)
     }
     val isUltra200Mode = engineMode == CaptureEngineMode.ULTRA_200MP
-    val requestedTier = if (isUltra200Mode) ultraResolutionTier else normalResolutionTier
+    val requestedTier = when (engineMode) {
+        CaptureEngineMode.ULTRA_200MP -> ultraResolutionTier
+        CaptureEngineMode.FAST -> 0
+        else -> normalResolutionTier
+    }
     val isAutoPhotoMode = !coachEnabled.value && engineMode == CaptureEngineMode.STANDARD
     val manualExposure = shutterValue != "AUTO" || isoValue != "AUTO"
     val liveCapabilities = CaptureCapabilities(
@@ -691,10 +708,24 @@ private fun CameraContent(
         (engineMode == CaptureEngineMode.NIGHT_ART || engineMode == CaptureEngineMode.HQ_RAW) &&
         streamAvailable("raw_jpeg_capture")
     val wantLiveVideo = engineMode == CaptureEngineMode.LIVE && streamAvailable("live_video_stream")
-    val wantBurstYuv = !needsAnalysis && !wantLiveVideo &&
-        (engineMode == CaptureEngineMode.FAST || engineMode == CaptureEngineMode.STANDARD)
+    // 原生 YUV 与全尺寸 JPEG 同时绑定会迫使部分机型降低分辨率。脉冲闪光优先走硬件 JPEG。
+    val wantBurstYuv = engineMode == CaptureEngineMode.FAST && !needsAnalysis &&
+        flashMode != CameraFlashMode.AUTO && flashMode != CameraFlashMode.ON
     val extMgr = extensionsManager.takeIf { desiredExtensionMode != ExtensionMode.NONE }
     val pendingFastShots = remember { mutableIntStateOf(0) }
+    var pendingStyleSaves by remember { mutableIntStateOf(0) }
+    fun reserveStyleSave(): (() -> Unit)? {
+        if (!styleSaveSlots.tryAcquire()) return null
+        pendingStyleSaves++
+        var held = true
+        return {
+            if (held) {
+                held = false
+                pendingStyleSaves--
+                styleSaveSlots.release()
+            }
+        }
+    }
 
     LaunchedEffect(previewView, cameraProvider, extMgr, lensId, desiredExtensionMode, wantUltraHdr,
         wantRawDualCapture, wantLiveVideo, wantBurstYuv, needsAnalysis, bindingRevision) {
@@ -836,21 +867,8 @@ private fun CameraContent(
 
             // 高速长按连拍 YUV 流（仅空闲时零开销 close，长按时直出 ~12-15fps，绝不牺牲 UltraHDR/引导）
             val burstYuvAnalysis = if (wantBurstYuv) {
-                ImageAnalysis.Builder()
-                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                    .setResolutionSelector(
-                        ResolutionSelector.Builder()
-                            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
-                            .setResolutionStrategy(
-                                ResolutionStrategy(
-                                    android.util.Size(2560, 1920),
-                                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
-                                )
-                            )
-                            .build()
-                    )
-                    .build()
-                    .also { it.setAnalyzer(analysisExecutor) { img -> burstYuvGrabber.onFrame(img) } }
+                fastBurstAnalysis()
+                    .also { it.setAnalyzer(analysisExecutor, burstYuvGrabber::onFrame) }
             } else null
 
             provider.unbindAll()
@@ -868,11 +886,12 @@ private fun CameraContent(
                     }
                 } else if (burstYuvAnalysis != null) {
                     try {
-                        val bound = provider.bindToLifecycle(lifecycleOwner, selector, preview, capture, burstYuvAnalysis)
+                        val bound = provider.bindToLifecycle(lifecycleOwner, selector, preview, burstYuvAnalysis)
+                        Log.i("Burst30", "闪拍流 YUV=${burstYuvAnalysis.resolutionInfo?.resolution}")
                         burstYuvBound = true
                         return bound
                     } catch (error: Exception) {
-                        Log.i("CameraX", "镜头 $lensId 连拍 YUV 三流不可用，退回双流: ${error.message}")
+                        Log.i("CameraX", "镜头 $lensId 原生 YUV 不可用，改用硬件 JPEG: ${error.message}")
                         burstYuvBound = false
                         provider.unbindAll()
                     }
@@ -1069,9 +1088,6 @@ private fun CameraContent(
             Log.e("CameraZoom", "设置倍率失败", e)
         }
     }
-    // 风格统一由 PhotoStyle 枚举驱动，不再靠"列表下标"和 FilterProcessor 对齐
-    // 滤镜选项：-1 = 原图，其余是 PhotoStyle.ALL 的下标（0..7）
-    val styleChoices = remember { listOf(-1) + PhotoStyle.ALL.indices.toList() }
     val shutterOptions = listOf("AUTO","1/1000","1/500","1/250","1/125","1/60","1/30","1/15","1/8","1/4","1/2","1s")
         .filter { it == "AUTO" || shutterNanos(it) in exposureTelemetry.minExposureNs..exposureTelemetry.maxExposureNs }
     val isoOptions = listOf("AUTO","100","200","400","800","1600","3200","6400")
@@ -1424,7 +1440,9 @@ private fun CameraContent(
             durationMode = nightDurationMode
         )
     }
-    LaunchedEffect(photoRefreshTick) {
+    val filterRevision by CloudCameraFilter.revision.collectAsState()
+    val pendingFilters by CloudCameraFilter.pending.collectAsState()
+    LaunchedEffect(photoRefreshTick, filterRevision) {
         latestPhotoUri = withContext(Dispatchers.IO) { queryLatestGalleryPhoto(ctx) }
     }
 
@@ -1563,11 +1581,46 @@ private fun CameraContent(
 
     val evText = EV_OPTIONS.getOrNull(evIndex) ?: "0.0"
     val manual = isoValue != "AUTO" || shutterValue != "AUTO" || evIndex != EV_DEFAULT_INDEX
-    val hasNonDefaultParams = manual || currentTier != 0 || selectedStyle != -1 ||
+    val exclusiveNightPolish = SettingsManager.cloudCameraFilters && engineMode == CaptureEngineMode.NIGHT_ART &&
+        nightDurationMode == NightDurationMode.CLOUD_10S
+    val cloudFiltersAvailable = SettingsManager.cloudCameraFilters && engineMode != CaptureEngineMode.NIGHT_ART
+    val styleChoices = CameraLook.options(cloudFiltersAvailable)
+    val selectedLook = CameraLook.at(selectedStyleId).takeIf { !exclusiveNightPolish && it in styleChoices }
+        ?: CameraLook.original
+    val previewLook = selectedLook.takeIf { unifiedMode.allowsFilter && it != CameraLook.original }
+    val previewStrength = if (cloudFiltersAvailable) 1f else filterStrength
+    val previewFilterBinding = remember { mutableStateOf<CameraFilterPreview?>(null) }
+    DisposableEffect(previewView) {
+        val binding = previewView?.let(::CameraFilterPreview)
+        previewFilterBinding.value = binding
+        onDispose {
+            binding?.dispose()
+            previewFilterBinding.value = null
+        }
+    }
+    LaunchedEffect(previewFilterBinding.value, previewLook, previewStrength) {
+        val binding = previewFilterBinding.value ?: return@LaunchedEffect
+        if (previewLook == null) {
+            binding.show(null)
+        } else {
+            val effect = withContext(Dispatchers.Default) { CameraTone.buildPreview(previewLook, previewStrength) }
+            binding.show(effect)
+        }
+    }
+    val hasNonDefaultParams = manual || currentTier != 0 || selectedLook != CameraLook.original ||
         gridEnabled || aspectSpec != AspectRatioSpec.RATIO_4_3 ||
         engineMode != CaptureEngineMode.STANDARD || flashMode != CameraFlashMode.OFF
 
     fun openOptionSheet(kind: CameraOptionKind) {
+        if (kind == CameraOptionKind.FILTER && exclusiveNightPolish) {
+            statusText = "10 秒夜景使用专用即梦蓝调"
+            return
+        }
+        if (unifiedMode == CameraUnifiedMode.FAST &&
+            (kind == CameraOptionKind.FILTER || kind == CameraOptionKind.RESOLUTION)) {
+            statusText = "一瞬闪拍使用原生分辨率，不叠加滤镜"
+            return
+        }
         if (capturing) return
         if (kind == CameraOptionKind.SHUTTER || kind == CameraOptionKind.ISO) {
             if (engineMode.managesExposure || !exposureTelemetry.supportsManualSensor) {
@@ -1609,10 +1662,11 @@ private fun CameraContent(
             }
         }
         CameraOptionKind.FILTER -> {
-            val items = PhotoStyle.CHOICES.map { s ->
-                CameraOptionItem(s.label, s.label, s.desc)
+            val items = styleChoices.map { s ->
+                val route = if (cloudFiltersAvailable) "即梦 · 取景为近似效果" else "本地处理"
+                CameraOptionItem(s.label, s.label, if (s == CameraLook.original) s.desc else "$route · ${s.desc}")
             }
-            items to styleChoices.indexOf(selectedStyle).coerceAtLeast(0)
+            items to styleChoices.indexOf(selectedLook).coerceAtLeast(0)
         }
         CameraOptionKind.ASPECT -> {
             val items = AspectRatioSpec.entries.map { sp ->
@@ -1682,9 +1736,10 @@ private fun CameraContent(
                 }
             }
             CameraOptionKind.FILTER -> {
-                selectedStyle = styleChoices.getOrElse(index) { -1 }
-                val style = PhotoStyle.fromIndex(selectedStyle)
-                statusText = "${style.label} · ${style.desc}"
+                val style = styleChoices.getOrElse(index) { CameraLook.original }
+                selectedStyleId = style.id
+                val route = if (cloudFiltersAvailable) "云端" else "本地"
+                statusText = if (style == CameraLook.original) "已关闭滤镜" else "$route · ${style.label} · ${style.desc}"
             }
             CameraOptionKind.ASPECT -> {
                 val chosen = AspectRatioSpec.entries.getOrElse(index) { AspectRatioSpec.RATIO_4_3 }
@@ -1778,7 +1833,7 @@ private fun CameraContent(
                 hdrPreference = hdrPreference,
                 hdrEffective = livePlan.hdrEffective,
                 resolutionTier = currentTier,
-                filterLabel = if (selectedStyle == -1) null else PhotoStyle.fromIndex(selectedStyle).label,
+                filterLabel = selectedLook.takeIf { unifiedMode.allowsFilter && it != CameraLook.original }?.label,
                 aspectSpec = aspectSpec,
                 engineMode = engineMode,
                 evText = evText,
@@ -1891,7 +1946,7 @@ private fun CameraContent(
                                 nightTierId = nextNight.id
                                 SettingsManager.nightTierId = nextNight.id
                                 statusText = if (nextNight == NightDurationMode.CLOUD_10S) {
-                                    "夜景 10s · 端侧融合 + 云端精细降噪（保留本地兜底）"
+                                    "夜景 10s · 端云降噪后进行即梦蓝调"
                                 } else {
                                     "夜景 3s · 全程本地采集融合显影"
                                 }
@@ -2001,12 +2056,18 @@ private fun CameraContent(
                             .alpha(flashAlpha)
                             .background(Color.White)
                     )
-                    if (statusText.isNotEmpty()) {
+                    val savingHint = when {
+                        pendingStyleSaves > 0 -> "正在保存滤镜照片 · $pendingStyleSaves"
+                        pendingFilters > 0 -> "即梦处理中 · $pendingFilters"
+                        else -> ""
+                    }
+                    if (statusText.isNotEmpty() || savingHint.isNotEmpty()) {
                         Text(
-                            statusText,
+                            statusText.ifEmpty { savingHint },
                             Modifier
                                 .align(Alignment.BottomCenter)
-                                .alpha(statusAlpha)
+                                .alpha(if (savingHint.isNotEmpty()) 1f else statusAlpha)
+                                .then(if (pendingStyleSaves > 0) Modifier.testTag("filterSaving") else Modifier)
                                 .padding(
                                     start = 12.dp, end = 12.dp,
                                     bottom = controlsInset + if (coachEnabled.value) 82.dp else 0.dp
@@ -2093,11 +2154,12 @@ private fun CameraContent(
                     selectedMode = unifiedMode,
                     onModeChange = ::selectUnifiedMode
                 )
-                val canLongPressBurst = (unifiedMode == CameraUnifiedMode.FAST || unifiedMode == CameraUnifiedMode.PHOTO) &&
+                val canLongPressBurst = unifiedMode.supportsBurst && pendingFastShots.intValue == 0 &&
                     !liveBracketCapture.active && !capturing
                 CameraShutterRowV2(
                     backdrop = cameraGlass,
                     latestPhotoUri = latestPhotoUri,
+                    filterRevision = filterRevision,
                     capturing = capturing,
                     paramsExpanded = paramsDrawerOpen,
                     hasActiveParams = hasNonDefaultParams,
@@ -2107,7 +2169,7 @@ private fun CameraContent(
                     burstTarget = burst30State.targetCount,
                     longPressBurstEnabled = canLongPressBurst,
                     onLongPressBurstStart = {
-                        if (burst30State.active || capturing || liveBracketCapture.active) return@CameraShutterRowV2
+                        if (!canLongPressBurst || burst30State.active) return@CameraShutterRowV2
                         if (camera == null || boundLensId != lensId) {
                             statusText = "镜头准备中，请稍候"
                             return@CameraShutterRowV2
@@ -2132,7 +2194,6 @@ private fun CameraContent(
                         val snapSelectedZoom = zoomRange.displayZoom(hardware * snapZoom, lensId)
                         val snapAspect = aspectSpec
                         val snapKeepOrig = keepOriginal
-                        val snapStyle = PhotoStyle.fromIndex(selectedStyle)
                         val snapIso = isoValue
                         val snapShutter = shutterValue
                         val snapLensId = lensId
@@ -2142,42 +2203,12 @@ private fun CameraContent(
                         val appCtx = ctx.applicationContext
 
                         photoSaveScope.launch {
-                            // 三级高速连拍采集源（并带自动兜底：若 YUV 流短暂未吐帧，无缝回退高清预览表面帧，确保 100% 不空拍）：
-                            val useLiveYuv = burstYuvBound && burstYuvGrabber.isBoundAndStreaming
-                            val activePreview = previewView
-                            val lastPreviewGrabMs = java.util.concurrent.atomic.AtomicLong(0L)
+                            // 仅使用传感器全尺寸帧，YUV 不可用时走硬件 JPEG。
+                            val useLiveYuv = burstYuvBound
                             val prevFlash = activeBurstCapture.flashMode
                             activeBurstCapture.flashMode = ImageCapture.FLASH_MODE_OFF
                             if (useLiveYuv) burstYuvGrabber.startSession()
-                            Log.i("Burst30", "长按连拍启动: mode=${unifiedMode.id} useLiveYuv=$useLiveYuv hasPreview=${activePreview != null}")
-
-                            suspend fun grabPreviewFrame(): Burst30Controller.CapturedRawJpeg? {
-                                var ready = false
-                                while (!burst30StopFlag.get()) {
-                                    val now = android.os.SystemClock.elapsedRealtime()
-                                    val prev = lastPreviewGrabMs.get()
-                                    val waitMs = 72L - (now - prev)
-                                    if (waitMs <= 0L) {
-                                        if (lastPreviewGrabMs.compareAndSet(prev, now)) {
-                                            ready = true
-                                            break
-                                        }
-                                    } else {
-                                        delay(waitMs.coerceAtMost(20L))
-                                    }
-                                }
-                                if (!ready || activePreview == null) return null
-                                val bmp = withContext(Dispatchers.Main) {
-                                    runCatching { activePreview.bitmap }.getOrNull()
-                                } ?: return null
-                                return try {
-                                    val baos = java.io.ByteArrayOutputStream(256 * 1024)
-                                    val ok = bmp.compress(Bitmap.CompressFormat.JPEG, 93, baos)
-                                    if (ok) Burst30Controller.CapturedRawJpeg(baos.toByteArray(), 0) else null
-                                } finally {
-                                    bmp.recycle()
-                                }
-                            }
+                            Log.i("Burst30", "长按连拍启动: mode=${unifiedMode.id} useLiveYuv=$useLiveYuv")
 
                             try {
                                 val metrics = Burst30Controller.runBurst(
@@ -2191,10 +2222,7 @@ private fun CameraContent(
                                     },
                                     captureNext = {
                                         if (useLiveYuv) {
-                                            burstYuvGrabber.nextFrame(320L)
-                                                ?: if (!burst30StopFlag.get()) grabPreviewFrame() else null
-                                        } else if (activePreview != null) {
-                                            grabPreviewFrame()
+                                            burstYuvGrabber.nextFrame(650L)
                                         } else {
                                             captureBurstJpegBytes(activeBurstCapture)
                                         }
@@ -2207,7 +2235,6 @@ private fun CameraContent(
                                             digitalZoom = snapZoom,
                                             aspectSpec = snapAspect,
                                             keepOriginal = snapKeepOrig,
-                                            style = snapStyle,
                                             iso = snapIso,
                                             shutter = snapShutter,
                                             namePrefix = prefix
@@ -2320,13 +2347,13 @@ private fun CameraContent(
                         val snapKeepOrig = keepOriginal
                         val snapEngine = snapPlan.engineMode
                         val snapNightTier = snapPlan.nightTier
-                        val snapStyleIndex = selectedStyle
                         val snapShutter = shutterValue
                         val snapIso = isoValue
                         val snapEv = EV_OPTIONS.getOrNull(evIndex) ?: "0.0"
-                        val snapStyle = PhotoStyle.fromIndex(selectedStyle)
+                        // 10 秒夜景已经有专用即梦阶段，避免同一张照片同时提交两套云端提示词。
+                        val snapStyle = CameraFilter.select(unifiedMode, selectedLook.id, cloudFiltersAvailable, filterStrength)
                         val snapLensId = lensId
-                        val runAgent = aiRequested && snapPlan.allowAgent
+                        val runAgent = aiRequested && snapPlan.allowAgent && !snapStyle.cloud
                         val boundCapture = ultraHdrImageCapture ?: imageCapture
                         val rot = previewView?.display?.rotation ?: android.view.Surface.ROTATION_0
                         imageCapture.targetRotation = rot
@@ -2393,21 +2420,34 @@ private fun CameraContent(
                             )
                             captureFx.triggerFastCurtain()
                             val appCtx = ctx.applicationContext
-                            val file = File(appCtx.cacheDir, "fast_shot_${System.nanoTime()}.jpg")
-                            val job = FastShotJob(file, snapZoom, snapSelectedZoom, snapAspect,
-                                snapKeepOrig, snapStyle, snapIso, snapShutter)
+                            val job = if (burstYuvBound) null else FastShotJob(
+                                File(appCtx.cacheDir, "fast_shot_${System.nanoTime()}.jpg"),
+                                snapZoom, snapSelectedZoom, snapAspect, snapKeepOrig, snapIso, snapShutter
+                            )
+                            val tappedAt = System.currentTimeMillis()
                             pendingFastShots.intValue++
                             photoSaveScope.launch {
                                 try {
+                                    var frame: Burst30Controller.CapturedRawJpeg? = null
                                     val captured = try {
-                                        captureOnce(appCtx, imageCapture, file)
+                                        if (job == null) {
+                                            frame = burstYuvGrabber.captureTap()
+                                            frame != null
+                                        } else captureOnce(appCtx, imageCapture, job.file)
                                     } finally {
                                         pendingFastShots.intValue--
                                     }
                                     if (captured) {
                                         tracker.markFirstFrame(android.os.SystemClock.elapsedRealtime())
                                         val savedMsg = withContext(fastSaveDispatcher) {
-                                            processFastShotJob(appCtx, job)
+                                            val raw = frame
+                                            if (raw == null) processFastShotJob(appCtx, checkNotNull(job))
+                                            else {
+                                                val item = Burst30FrameItem(1, jobId, raw.bytes, raw.rotationDegrees, tappedAt)
+                                                if (processBurstJpegItem(appCtx, item, snapZoom, snapAspect,
+                                                        snapKeepOrig, snapIso, snapShutter, "IMG_FAST"))
+                                                    "一瞬闪拍 ${formatCameraZoomLabel(snapSelectedZoom)} 已保存" else null
+                                            }
                                         }
                                         val nowOpen = android.os.SystemClock.elapsedRealtime()
                                         if (savedMsg != null) {
@@ -2430,7 +2470,7 @@ private fun CameraContent(
                                 } finally {
                                     tracker.commit(android.os.SystemClock.elapsedRealtime())
                                     fastSlots.release()
-                                    file.delete()
+                                    job?.file?.delete()
                                 }
                             }
                             return@CameraShutterRowV2
@@ -2460,7 +2500,7 @@ private fun CameraContent(
                                                     try {
                                                         val directPass = snapZoom <= 1.001f &&
                                                             (snapAspect == AspectRatioSpec.RATIO_4_3 || snapAspect == AspectRatioSpec.FULL) &&
-                                                            snapStyleIndex == -1
+                                                            snapStyle.isOriginal
                                                         if (directPass) {
                                                             // 零损直出：直接保留 4096×3072 原始字节、硬件 3A EXIF 与 hdrgm 增益图！
                                                             val uri = UltraHdrPipeline.saveUltraHdrFileDirect(ctx, tempFile, "IMG_HDR")
@@ -2517,7 +2557,7 @@ private fun CameraContent(
                                                             UltraHdrPipeline.saveBitmapPreservingGainmap(ctx, styled, "IMG_HDR")
                                                         } else {
                                                             saveBitmap(ctx, styled, shotExif)
-                                                        }
+                                                        }.also { snapStyle.onSaved(ctx, it) }
                                                         val elapsed = android.os.SystemClock.elapsedRealtime() - tShot
                                                         Log.i(
                                                             "UltraHdr",
@@ -2539,7 +2579,7 @@ private fun CameraContent(
                                                 val base = processed
                                                 if (runAgent && base != null && !base.isRecycled) {
                                                     val options = AgentOptions(
-                                                        style = PhotoStyle.fromIndex(snapStyleIndex),
+                                                        style = PhotoStyle.ORIGINAL,
                                                         upscale = SettingsManager.resolutionUpscale,
                                                         caption = SettingsManager.autoCaption,
                                                         upload = true,
@@ -2647,7 +2687,7 @@ private fun CameraContent(
                                                 UltraHdrPipeline.saveBitmapPreservingGainmap(ctx, styled, "IMG_HDR")
                                             } else {
                                                 saveBitmap(ctx, styled, shotExif)
-                                            }
+                                            }.also { snapStyle.onSaved(ctx, it) }
                                             if (uri != null) {
                                                 when {
                                                     attachedGainmap -> "Ultra HDR (16-bit RAW) 已保存"
@@ -2669,7 +2709,7 @@ private fun CameraContent(
                                     val base = processed
                                     if (runAgent && base != null && !base.isRecycled) {
                                         val options = AgentOptions(
-                                            style = PhotoStyle.fromIndex(snapStyleIndex),
+                                            style = PhotoStyle.ORIGINAL,
                                             upscale = SettingsManager.resolutionUpscale,
                                             caption = SettingsManager.autoCaption,
                                             upload = true,
@@ -2726,7 +2766,7 @@ private fun CameraContent(
                                                     val styled = applyShotStyle(hdrBmp, snapStyle)
                                                     if (styled !== hdrBmp) hdrBmp.recycle()
                                                     processed = styled
-                                                    val uri = saveBitmap(ctx, styled, shotExif)
+                                                    val uri = saveBitmap(ctx, styled, shotExif).also { snapStyle.onSaved(ctx, it) }
                                                     if (uri != null) {
                                                         if (usingHwExt) "HDR 硬件直出已保存" else "HDR 已保存"
                                                     } else "HDR 保存失败"
@@ -2743,7 +2783,7 @@ private fun CameraContent(
                                             val base = processed
                                             if (runAgent && base != null && !base.isRecycled) {
                                                 val options = AgentOptions(
-                                                    style = PhotoStyle.fromIndex(snapStyleIndex),
+                                                    style = PhotoStyle.ORIGINAL,
                                                     upscale = SettingsManager.resolutionUpscale,
                                                     caption = SettingsManager.autoCaption,
                                                     upload = true,
@@ -2825,7 +2865,7 @@ private fun CameraContent(
                                 val base = processed
                                 if (runAgent && base != null && !base.isRecycled) {
                                     val options = AgentOptions(
-                                        style = PhotoStyle.fromIndex(snapStyleIndex),
+                                        style = PhotoStyle.ORIGINAL,
                                         upscale = SettingsManager.resolutionUpscale,
                                         caption = SettingsManager.autoCaption,
                                         upload = true,
@@ -2890,10 +2930,12 @@ private fun CameraContent(
                                                         val cropped = snapAspect.cropBitmap(z)
                                                         if (snapKeepOrig && cropped !== z) saveBitmap(ctx, z, exif)
                                                         if (cropped !== z) z.recycle()
-                                                        val styled = applyShotStyle(cropped, snapStyle)
-                                                        if (styled !== cropped) cropped.recycle()
+                                                        val developed = LocalNightTone.apply(cropped)
+                                                        if (developed !== cropped) cropped.recycle()
+                                                        val styled = applyShotStyle(developed, snapStyle)
+                                                        if (styled !== developed) developed.recycle()
                                                         val (finalBmp, upNote) = applyOptional32MpUpscale(styled, snapTier == 32)
-                                                        val uri = saveBitmap(ctx, finalBmp, exif)
+                                                        val uri = saveBitmap(ctx, finalBmp, exif, namePrefix = "IMG_NIGHT3S")
                                                         val fw = finalBmp.width
                                                         val fh = finalBmp.height
                                                         finalBmp.recycle()
@@ -2934,7 +2976,7 @@ private fun CameraContent(
                                 return@CameraShutterRowV2
                             }
 
-                            // 4b. 16-bit 线性 RAW+JPEG 夜景管线：3s 严格全程本地；10s 先出本地基线再云端 v2 质检择优
+                            // 4b. 16-bit 线性 RAW+JPEG 夜景管线：3s 严格全程本地；10s 先出本地基线再云端线性降噪质检择优
                             val activeRawCap = rawJpegImageCapture
                             if (activeRawCap != null) {
                                 val rawCamera = camera ?: run {
@@ -2944,7 +2986,7 @@ private fun CameraContent(
                                     return@CameraShutterRowV2
                                 }
                                 val frameCount = rawNightFrameCount(snapNightTier, stabilityTracker.snapshot.level, exposureTelemetry.ev100)
-                                val estSec = frameCount * 0.52f
+                                val estSec = frameCount * (if (isCloud10s) .72f else .52f)
                                 val profileLabel = if (isCloud10s) "夜景 10s · 端云精修" else "夜景 3s · 本地显影"
                                 val toneBoost = 1.05f
 
@@ -3035,22 +3077,7 @@ private fun CameraContent(
                                         releaseViewfinder()
                                         bgFusionState = BackgroundFusionState()
                                     }
-                                    val base = processed
-                                    // 3s 全程本地强制屏蔽本次触发的自动 Agent 上传；仅 10s 且用户开启 AI 时允许
-                                    if (runAgent && isCloud10s && base != null && !base.isRecycled) {
-                                        val options = AgentOptions(
-                                            style = PhotoStyle.fromIndex(snapStyleIndex),
-                                            upscale = SettingsManager.resolutionUpscale,
-                                            caption = SettingsManager.autoCaption,
-                                            upload = true,
-                                            autoPublish = SettingsManager.autoPublish,
-                                            maxEdge = 2560,
-                                            watermark = SettingsManager.watermarkEnabled,
-                                            watermarkText = UserManager.username,
-                                            userIntent = "把这张 16-bit RAW 夜景照片处理到最好并配文案"
-                                        )
-                                        launchAgent(base, options, snapShutter, snapIso, snapEv)
-                                    }
+                                    processed?.recycle()
                                 }
                                 return@CameraShutterRowV2
                             }
@@ -3112,6 +3139,7 @@ private fun CameraContent(
                                         imageCapture = imageCapture,
                                         lensId = snapLensId,
                                         mode = snapEngine,
+                                        nightDuration = snapNightTier,
                                         telemetry = snapTelemetry,
                                         plannedShots = shots,
                                         profileLabel = profileLabel,
@@ -3156,21 +3184,7 @@ private fun CameraContent(
                                     releaseViewfinder()
                                     bgFusionState = BackgroundFusionState()
                                 }
-                                val base = processed
-                                if (runAgent && isCloud10s && base != null && !base.isRecycled) {
-                                    val options = AgentOptions(
-                                        style = PhotoStyle.fromIndex(snapStyleIndex),
-                                        upscale = SettingsManager.resolutionUpscale,
-                                        caption = SettingsManager.autoCaption,
-                                        upload = true,
-                                        autoPublish = SettingsManager.autoPublish,
-                                        maxEdge = 2560,
-                                        watermark = SettingsManager.watermarkEnabled,
-                                        watermarkText = UserManager.username,
-                                        userIntent = "把这张夜景照片处理到最好并配文案"
-                                    )
-                                    launchAgent(base, options, snapShutter, snapIso, snapEv)
-                                }
+                                processed?.recycle()
                             }
                             return@CameraShutterRowV2
                         }
@@ -3303,7 +3317,7 @@ private fun CameraContent(
                                         val styled = applyShotStyle(cropped, snapStyle)
                                         if (styled !== cropped) cropped.recycle()
                                         processed = styled
-                                        val savedUri = saveBitmap(ctx, styled, shotExif)
+                                        val savedUri = saveBitmap(ctx, styled, shotExif).also { snapStyle.onSaved(ctx, it) }
                                         if (savedUri == null) "保存失败"
                                         else {
                                             val dngTag = if (dngUri != null) " · 16-bit DNG+HDR" else " · RAW HDR"
@@ -3330,6 +3344,13 @@ private fun CameraContent(
                             snapPlan.autoStandardPath != AutoStandardPath.SINGLE &&
                             snapTier == 0
                         ) {
+                            val queuedStyle = !snapStyle.isOriginal
+                            val releaseStyleSave = if (queuedStyle) reserveStyleSave() else null
+                            if (queuedStyle && releaseStyleSave == null) {
+                                capturing = false
+                                statusText = "正在保存滤镜照片，请稍候"
+                                return@CameraShutterRowV2
+                            }
                             val autoPath = snapPlan.autoStandardPath
                             val tracker = CaptureTelemetry.start(
                                 jobId = jobId,
@@ -3341,8 +3362,10 @@ private fun CameraContent(
                                 nowMs = shutterElapsedMs
                             )
                             captureFx.triggerFastCurtain()
-                            pipelineScope.launch {
+                            val autoScope = if (queuedStyle) photoSaveScope else pipelineScope
+                            autoScope.launch {
                                 var processed: Bitmap? = null
+                                var acquisitionFinished = false
                                 try {
                                     val (bmp, msg) = runStandardFastAutoCapture(
                                         ctx = ctx,
@@ -3355,7 +3378,14 @@ private fun CameraContent(
                                         style = snapStyle,
                                         iso = snapIso,
                                         shutter = snapShutter,
-                                        telemetryTracker = tracker
+                                        telemetryTracker = tracker,
+                                        onAcquired = {
+                                            if (queuedStyle) {
+                                                acquisitionFinished = true
+                                                capturing = false
+                                                statusText = if (snapStyle.cloud) "正在保存原片" else "正在处理滤镜"
+                                            }
+                                        }
                                     )
                                     processed = bmp
                                     statusText = snapPlan.tierNote?.let { "$msg · $it" } ?: msg
@@ -3366,13 +3396,14 @@ private fun CameraContent(
                                     statusText = "拍摄失败"
                                 } finally {
                                     tracker.commit(android.os.SystemClock.elapsedRealtime())
-                                    capturing = false
+                                    if (!acquisitionFinished) capturing = false
+                                    releaseStyleSave?.invoke()
                                 }
                                 // 标准快速夜景屏蔽自动 Agent 上传；自动 HQ 遵循 runAgent
                                 val base = processed
                                 if (runAgent && autoPath != AutoStandardPath.FAST_NIGHT && base != null && !base.isRecycled) {
                                     val options = AgentOptions(
-                                        style = PhotoStyle.fromIndex(snapStyleIndex),
+                                        style = PhotoStyle.ORIGINAL,
                                         upscale = SettingsManager.resolutionUpscale,
                                         caption = SettingsManager.autoCaption,
                                         upload = true,
@@ -3383,6 +3414,8 @@ private fun CameraContent(
                                         userIntent = "把这张${snapStyle.label}风格的照片处理到最好并配文案"
                                     )
                                     launchAgent(base, options, snapShutter, snapIso, snapEv)
+                                } else {
+                                    base?.recycle()
                                 }
                             }
                             return@CameraShutterRowV2
@@ -3404,9 +3437,18 @@ private fun CameraContent(
                         val fastSingleDirect = snapEngine == CaptureEngineMode.STANDARD &&
                             snapZoom <= 1.001f &&
                             (snapAspect == AspectRatioSpec.RATIO_4_3 || snapAspect == AspectRatioSpec.FULL) &&
-                            snapStyle == PhotoStyle.ORIGINAL &&
+                            (snapStyle.isOriginal || snapStyle.cloud) &&
                             snapTier == 0
-                        if (fastSingleDirect) {
+                        // 滤镜单拍在相机交付 JPEG 后释放快门。限制排队数量，避免连续拍摄堆积全尺寸位图。
+                        val queuedStyle = snapEngine == CaptureEngineMode.STANDARD && !snapStyle.isOriginal
+                        val releaseStyleSave = if (queuedStyle) reserveStyleSave() else null
+                        if (queuedStyle && releaseStyleSave == null) {
+                            capturing = false
+                            statusText = "正在保存滤镜照片，请稍候"
+                            return@CameraShutterRowV2
+                        }
+                        val useDarkroom = !fastSingleDirect && !queuedStyle
+                        if (!useDarkroom) {
                             captureFx.triggerFastCurtain()
                         } else {
                             startDarkroomFx(
@@ -3423,21 +3465,23 @@ private fun CameraContent(
                         }
                         val tempFile = File(ctx.cacheDir, "negative_space_${System.currentTimeMillis()}.jpg")
                         val outputOptions = ImageCapture.OutputFileOptions.Builder(tempFile).build()
-                        activeStdCapture.takePicture(
-                            outputOptions,
-                            ContextCompat.getMainExecutor(ctx),
-                            object : ImageCapture.OnImageSavedCallback {
-                                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                                    stdTracker.markFirstFrame(android.os.SystemClock.elapsedRealtime())
-                                    if (manualTorchPulse) {
-                                        runCatching { camera?.cameraControl?.enableTorch(false) }
-                                    }
-                                    pipelineScope.launch {
-                                        var processed: Bitmap? = null
-
-                                        val result = withContext(Dispatchers.IO) {
+                        val stillCallback = object : ImageCapture.OnImageSavedCallback {
+                            override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
+                                stdTracker.markFirstFrame(android.os.SystemClock.elapsedRealtime())
+                                if (manualTorchPulse) {
+                                    runCatching { camera?.cameraControl?.enableTorch(false) }
+                                }
+                                if (queuedStyle) {
+                                    capturing = false
+                                    statusText = if (snapStyle.cloud) "正在保存原片" else "正在处理滤镜"
+                                }
+                                val saveScope = if (queuedStyle) photoSaveScope else pipelineScope
+                                saveScope.launch {
+                                    var processed: Bitmap? = null
+                                    try {
+                                        val result = withStyleSaveTurn(queuedStyle) {
                                             try {
-                                                // 快速直出路径（无变焦/裁切/滤镜/32MP）：零重编码直接原子落盘，轻松守住 1s 内可打开！
+                                                // 几何无需改动且不做本地滤镜时，相机 JPEG 可以直接保存。
                                                 if (fastSingleDirect) {
                                                     val prefix = if (stdUseUltraHdr) "IMG_HDR" else "IMG"
                                                     val savedUri = UltraHdrPipeline.saveUltraHdrFileDirect(ctx, tempFile, prefix)
@@ -3445,6 +3489,7 @@ private fun CameraContent(
                                                     val optsBounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
                                                     android.graphics.BitmapFactory.decodeFile(tempFile.absolutePath, optsBounds)
                                                     if (savedUri != null) {
+                                                        snapStyle.onSaved(ctx, savedUri)
                                                         stdTracker.markOpenable(nowOpen, optsBounds.outWidth, optsBounds.outHeight)
                                                         stdTracker.markFinalPublish(nowOpen, optsBounds.outWidth, optsBounds.outHeight)
                                                         if (runAgent) {
@@ -3457,14 +3502,15 @@ private fun CameraContent(
                                                         }
                                                         val hdrTag = if (stdUseUltraHdr) " · HDR" else ""
                                                         val tierNote = snapPlan.tierNote?.let { " · $it" } ?: ""
-                                                        return@withContext "${formatCameraZoomLabel(snapSelectedZoom)} 已保存$hdrTag$tierNote"
+                                                        val saveNote = if (snapStyle.cloud) "原片已保存 · 即梦处理中" else "已保存"
+                                                        return@withStyleSaveTurn "${formatCameraZoomLabel(snapSelectedZoom)} $saveNote$hdrTag$tierNote"
                                                     } else {
                                                         stdTracker.markAnomaly(CaptureAnomaly.DISK_ERROR)
-                                                        return@withContext "保存失败"
+                                                        return@withStyleSaveTurn "保存失败"
                                                     }
                                                 }
 
-                                                captureFx.updateProgress(35, "解码与画幅裁切…")
+                                                if (useDarkroom) captureFx.updateProgress(35, "解码与画幅裁切…")
                                                 val decoded = if (stdUseUltraHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                                                     android.graphics.BitmapFactory.decodeFile(tempFile.absolutePath)
                                                 } else {
@@ -3507,7 +3553,7 @@ private fun CameraContent(
 
                                                 var rawNote = ""
                                                 val baseForStyle = if (snapEngine == CaptureEngineMode.HQ_RAW) {
-                                                    captureFx.updateProgress(62, "线性域局部 HDR + 高光滚降…")
+                                                    if (useDarkroom) captureFx.updateProgress(62, "线性域局部 HDR + 高光滚降…")
                                                     val hdrBmp = RawLocalHdr.applyLocalHdrBitmap(aspectCropped)
                                                     if (hdrBmp !== aspectCropped) aspectCropped.recycle()
                                                     rawNote = " · JPEG 高光优化"
@@ -3516,7 +3562,7 @@ private fun CameraContent(
                                                     aspectCropped
                                                 }
 
-                                                captureFx.updateProgress(78, "影调显影与保存…")
+                                                if (useDarkroom) captureFx.updateProgress(78, "影调显影与保存…")
                                                 val styled = applyShotStyle(baseForStyle, snapStyle)
                                                 if (styled !== baseForStyle) baseForStyle.recycle()
 
@@ -3543,7 +3589,7 @@ private fun CameraContent(
                                                     UltraHdrPipeline.saveBitmapPreservingGainmap(ctx, finalBmp, "IMG_HDR")
                                                 } else {
                                                     saveBitmap(ctx, finalBmp, shotExif)
-                                                }
+                                                }.also { snapStyle.onSaved(ctx, it) }
                                                 val nowOpen = android.os.SystemClock.elapsedRealtime()
                                                 if (savedUri == null) {
                                                     stdTracker.markAnomaly(CaptureAnomaly.DISK_ERROR)
@@ -3573,13 +3619,13 @@ private fun CameraContent(
 
                                         statusText = result
                                         photoRefreshTick++
-                                        if (!fastSingleDirect) captureFx.completeCapture(processed)
-                                        capturing = false
+                                        if (useDarkroom) captureFx.completeCapture(processed)
+                                        if (!queuedStyle) capturing = false
 
                                         val baseBitmap = processed
                                         if (runAgent && baseBitmap != null && !baseBitmap.isRecycled) {
                                             val options = AgentOptions(
-                                                style = PhotoStyle.fromIndex(snapStyleIndex),
+                                                style = PhotoStyle.ORIGINAL,
                                                 upscale = SettingsManager.resolutionUpscale,
                                                 caption = SettingsManager.autoCaption,
                                                 upload = true,
@@ -3590,24 +3636,35 @@ private fun CameraContent(
                                                 userIntent = "把这张${snapStyle.label}风格的照片处理到最好并配文案"
                                             )
                                             launchAgent(baseBitmap, options, snapShutter, snapIso, snapEv)
+                                            processed = null // Agent 接管该位图
                                         }
+                                    } finally {
+                                        if (!queuedStyle) capturing = false
+                                        processed?.recycle()
+                                        releaseStyleSave?.invoke()
                                     }
-                                }
-                                override fun onError(exception: ImageCaptureException) {
-                                    if (manualTorchPulse) {
-                                        runCatching { camera?.cameraControl?.enableTorch(false) }
-                                    }
-                                    if (stdUseUltraHdr) suspendStream(snapLensId, "ultra_hdr_capture")
-                                    stdTracker.markAnomaly(CaptureAnomaly.CAMERA_ERROR)
-                                    stdTracker.commit(android.os.SystemClock.elapsedRealtime())
-                                    capturing = false
-                                    if (!fastSingleDirect) captureFx.cancel()
-                                    if (tempFile.exists()) tempFile.delete()
-                                    statusText = "拍摄失败"
-                                    Log.e("CameraX", "拍摄失败", exception)
                                 }
                             }
-                        )
+                            override fun onError(exception: ImageCaptureException) {
+                                if (manualTorchPulse) {
+                                    runCatching { camera?.cameraControl?.enableTorch(false) }
+                                }
+                                if (stdUseUltraHdr) suspendStream(snapLensId, "ultra_hdr_capture")
+                                stdTracker.markAnomaly(CaptureAnomaly.CAMERA_ERROR)
+                                stdTracker.commit(android.os.SystemClock.elapsedRealtime())
+                                capturing = false
+                                if (useDarkroom) captureFx.cancel()
+                                releaseStyleSave?.invoke()
+                                if (tempFile.exists()) tempFile.delete()
+                                statusText = "拍摄失败"
+                                Log.e("CameraX", "拍摄失败", exception)
+                            }
+                        }
+                        try {
+                            activeStdCapture.takePicture(outputOptions, ContextCompat.getMainExecutor(ctx), stillCallback)
+                        } catch (error: Exception) {
+                            stillCallback.onError(ImageCaptureException(ImageCapture.ERROR_UNKNOWN, "照片请求失败", error))
+                        }
                     }
                 )
             }
@@ -3630,7 +3687,7 @@ private fun CameraContent(
             flashMode = flashMode,
             aiEnabled = aiEnabled,
             resolutionTier = currentTier,
-            filterLabel = if (selectedStyle == -1) null else PhotoStyle.fromIndex(selectedStyle).label,
+            filterLabel = selectedLook.takeIf { unifiedMode.allowsFilter && it != CameraLook.original }?.label,
             aspectSpec = aspectSpec,
             engineMode = engineMode,
             keepOriginal = keepOriginal,
@@ -3673,6 +3730,10 @@ private fun CameraContent(
             selectedIndex = optIndex,
             multiSelectedIndices = if (optKind == CameraOptionKind.GRID) multiSelectedGridIndices else null,
             multiDisplayTitle = if (optKind == CameraOptionKind.GRID) gridMultiTitle else null,
+            filterStrength = filterStrength.takeIf {
+                optKind == CameraOptionKind.FILTER && !cloudFiltersAvailable && selectedLook != CameraLook.original
+            },
+            onFilterStrength = { filterStrength = it },
             onSelect = { idx -> optKind?.let { onSelectOptionItem(it, idx) } },
             onClose = { activeOption = null },
             modifier = Modifier
@@ -3840,6 +3901,10 @@ private fun rawNightFrameCount(
     ev100: Float = 2.0f
 ): Int = when {
     stability == StabilityLevel.SHAKY -> 2
+    mode == NightDurationMode.CLOUD_10S && stability == StabilityLevel.TRIPOD -> 7
+    mode == NightDurationMode.CLOUD_10S && stability == StabilityLevel.STEADY -> 6
+    mode == NightDurationMode.CLOUD_10S && ev100 < 0.8f -> 5
+    mode == NightDurationMode.CLOUD_10S -> 4
     stability == StabilityLevel.TRIPOD -> 4
     ev100 < 0.8f -> 4
     else -> 3
@@ -3865,8 +3930,7 @@ private fun applyOptional32MpUpscale(src: Bitmap, enable32Mp: Boolean): Pair<Bit
     }
 }
 
-private fun applyShotStyle(bitmap: Bitmap, style: PhotoStyle): Bitmap =
-    if (style == PhotoStyle.ORIGINAL) bitmap else FilterProcessor.apply(bitmap, style)
+private fun applyShotStyle(bitmap: Bitmap, style: CameraFilter): Bitmap = style.applyLocal(bitmap)
 
 private fun cropBitmap(bitmap: Bitmap, digitalZoom: Float): Bitmap {
     if (digitalZoom <= 1.001f) return bitmap
@@ -3934,6 +3998,11 @@ private fun fixOrientation(
 /** FAST 和云端超分共用应用级保存任务，页面重建时继续处理已接收的照片。 */
 private val photoSaveScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 private val fastSlots = kotlinx.coroutines.sync.Semaphore(4)
+private val styleSaveSlots = kotlinx.coroutines.sync.Semaphore(2)
+private val styleSaveTurn = kotlinx.coroutines.sync.Semaphore(1)
+private suspend fun <T> withStyleSaveTurn(queued: Boolean, save: suspend () -> T): T =
+    if (queued) styleSaveTurn.withPermit { withContext(Dispatchers.IO) { save() } }
+    else withContext(Dispatchers.IO) { save() }
 private val fastSaveDispatcher = Dispatchers.IO.limitedParallelism(1)
 private val burstDecodePermit = kotlinx.coroutines.sync.Semaphore(1)
 
@@ -3959,7 +4028,7 @@ private suspend fun captureHires50(
     targetMp: Int,
     remainingZoom: Float,
     aspect: AspectRatioSpec,
-    style: PhotoStyle,
+    style: CameraFilter,
     keepOriginal: Boolean,
     telemetryTracker: CaptureTelemetry.Tracker? = null,
     onFramesCaptured: () -> Unit,
@@ -4057,7 +4126,7 @@ private suspend fun captureHires50(
             orderedFiles.map { f ->
                 async(Dispatchers.IO) {
                     val bytes = burstDecodePermit.withPermit {
-                        burstFrameBytes(f, remainingZoom, aspect, style)
+                        burstFrameBytes(f, remainingZoom, aspect, filter = style)
                     }
                     val part = MultipartBody.Part.createFormData(
                         "file",
@@ -4106,7 +4175,9 @@ private suspend fun captureHires50(
         step("下载 ${resp.width}x${resp.height}...")
         val out = withContext(Dispatchers.IO) { ApiClient.downloadBytes(resp.output_url) }
         check(out != null && out.isNotEmpty()) { "下载高像素图失败" }
-        val savedHires = withContext(Dispatchers.IO) { saveJpegBytes(appCtx, out, "IMG_${targetMp}MP") }
+        val savedHires = withContext(Dispatchers.IO) {
+            saveJpegBytesReturningUri(appCtx, out, "IMG_${targetMp}MP").also { style.onSaved(appCtx, it) } != null
+        }
         check(savedHires) { "写入相册失败" }
         val nowPub = android.os.SystemClock.elapsedRealtime()
         telemetryTracker?.markOpenable(nowPub, resp.width, resp.height)
@@ -4123,8 +4194,8 @@ private suspend fun captureHires50(
             val best = reference ?: return@withContext false
             val saved = runCatching {
                 burstDecodePermit.withPermit {
-                    val data = burstFrameBytes(best, remainingZoom, aspect, style)
-                    saveJpegBytes(appCtx, data, "IMG_LOCAL")
+                    val data = burstFrameBytes(best, remainingZoom, aspect, filter = style)
+                    saveJpegBytesReturningUri(appCtx, data, "IMG_LOCAL").also { style.onSaved(appCtx, it) } != null
                 }
             }.getOrDefault(false)
             saved || originalSaved || UltraHdrPipeline.saveUltraHdrFileDirect(appCtx, best, "IMG_ORIG") != null
@@ -4191,7 +4262,7 @@ private suspend fun captureBurstJpegBytes(
 /**
  * 内存直通连拍单帧保存器：
  *  - 默认无裁切/无滤镜场景直接把 JPEG 字节写入 MediaStore（~6ms，零 Bitmap 解码、零临时文件）；
- *  - 有数字变焦/画幅裁切/滤镜时直接从内存字节流解码处理后落盘。
+ *  - 有数字变焦/画幅裁切时直接从内存字节流解码处理后落盘。
  */
 private fun processBurstJpegItem(
     ctx: Context,
@@ -4199,14 +4270,12 @@ private fun processBurstJpegItem(
     digitalZoom: Float,
     aspectSpec: AspectRatioSpec,
     keepOriginal: Boolean,
-    style: PhotoStyle,
     iso: String,
     shutter: String,
     namePrefix: String
 ): Boolean {
     return try {
         val directPass = digitalZoom <= 1.001f &&
-            style == PhotoStyle.ORIGINAL &&
             (aspectSpec == AspectRatioSpec.RATIO_4_3 || aspectSpec == AspectRatioSpec.FULL)
         if (directPass) {
             return saveJpegBytesReturningUri(ctx, item.jpegBytes, namePrefix, item.capturedWallMs) != null
@@ -4250,10 +4319,8 @@ private fun processBurstJpegItem(
             saveBitmap(ctx, zoomed, shotExif, namePrefix = "${namePrefix}_ORIG", takenAtMs = item.capturedWallMs)
         }
         if (cropped !== zoomed) zoomed.recycle()
-        val styled = applyShotStyle(cropped, style)
-        if (styled !== cropped) cropped.recycle()
-        val uri = saveBitmap(ctx, styled, shotExif, namePrefix = namePrefix, takenAtMs = item.capturedWallMs)
-        styled.recycle()
+        val uri = saveBitmap(ctx, cropped, shotExif, namePrefix = namePrefix, takenAtMs = item.capturedWallMs)
+        cropped.recycle()
         uri != null
     } catch (e: Exception) {
         Log.e("Burst30", "保存连拍帧失败", e)
@@ -4296,7 +4363,7 @@ private fun saveJpegBytes(
     namePrefix: String = "IMG_HIRES"
 ): Boolean = saveJpegBytesReturningUri(ctx, bytes, namePrefix) != null
 
-private fun saveJpegBytesReturningUri(
+internal fun saveJpegBytesReturningUri(
     ctx: android.content.Context,
     bytes: ByteArray,
     namePrefix: String = "IMG_HIRES",
@@ -4978,17 +5045,16 @@ private data class FastShotJob(
     val selectedZoom: Float,
     val aspectSpec: AspectRatioSpec,
     val keepOriginal: Boolean,
-    val style: PhotoStyle,
     val iso: String,
     val shutter: String,
     val namePrefix: String = "IMG_FAST",
     val takenAtMs: Long = 0L
 )
 
-/** 一瞬闪拍（原 FAST）后台消费者：解码 → 旋转 → 变焦/画幅裁切 → 滤镜 → EXIF 落盘（30 连拍复用同一直存路径） */
+/** 一瞬闪拍（原 FAST）后台消费者：解码 → 旋转 → 变焦/画幅裁切 → EXIF 落盘（30 连拍复用同一直存路径） */
 private fun processFastShotJob(ctx: Context, job: FastShotJob): String? {
     return try {
-        if (job.digitalZoom <= 1.001f && job.style == PhotoStyle.ORIGINAL &&
+        if (job.digitalZoom <= 1.001f &&
             (job.aspectSpec == AspectRatioSpec.RATIO_4_3 || job.aspectSpec == AspectRatioSpec.FULL)) {
             val saved = if (job.takenAtMs > 0L) {
                 saveJpegBytesReturningUri(ctx, job.file.readBytes(), job.namePrefix, job.takenAtMs)
@@ -5019,11 +5085,8 @@ private fun processFastShotJob(ctx: Context, job: FastShotJob): String? {
         }
         if (cropped !== zoomed) zoomed.recycle()
 
-        val styled = applyShotStyle(cropped, job.style)
-        if (styled !== cropped) cropped.recycle()
-
-        val uri = saveBitmap(ctx, styled, shotExif, namePrefix = job.namePrefix, takenAtMs = job.takenAtMs)
-        styled.recycle()
+        val uri = saveBitmap(ctx, cropped, shotExif, namePrefix = job.namePrefix, takenAtMs = job.takenAtMs)
+        cropped.recycle()
         if (uri != null) {
             val aspectTag = if (job.aspectSpec != AspectRatioSpec.RATIO_4_3) " · ${job.aspectSpec.shortLabel}" else ""
             "一瞬闪拍 ${formatCameraZoomLabel(job.selectedZoom)}$aspectTag 已保存"
@@ -5051,10 +5114,11 @@ private suspend fun runStandardFastAutoCapture(
     snapZoom: Float,
     aspectSpec: AspectRatioSpec,
     keepOriginal: Boolean,
-    style: PhotoStyle,
+    style: CameraFilter,
     iso: String,
     shutter: String,
-    telemetryTracker: CaptureTelemetry.Tracker
+    telemetryTracker: CaptureTelemetry.Tracker,
+    onAcquired: () -> Unit
 ): Pair<Bitmap?, String> {
     val isFastNight = autoPath == AutoStandardPath.FAST_NIGHT
     val files = ArrayList<File>(3)
@@ -5082,15 +5146,16 @@ private suspend fun runStandardFastAutoCapture(
             }
         }
 
+        onAcquired()
         // 若没有补拍余量，且无变焦/裁切/滤镜，或者已接近 1s 预算上限（> 520ms），直接零解码交付清晰首帧（严守 1s 红线）
         val elapsedAfterCap = android.os.SystemClock.elapsedRealtime() - shutterElapsedMs
-        val canDirectPassGeometry = snapZoom <= 1.001f && style == PhotoStyle.ORIGINAL &&
+        val canDirectPassGeometry = snapZoom <= 1.001f && (style.isOriginal || style.cloud) &&
             (aspectSpec == AspectRatioSpec.RATIO_4_3 || aspectSpec == AspectRatioSpec.FULL)
         val canDirectFirst = validFiles.size == 1 && canDirectPassGeometry &&
             (!isFastNight || elapsedAfterCap > 520L)
         if (canDirectFirst) {
             val saved = withContext(Dispatchers.IO) {
-                UltraHdrPipeline.saveUltraHdrFileDirect(ctx, f0, "IMG")
+                UltraHdrPipeline.saveUltraHdrFileDirect(ctx, f0, "IMG").also { style.onSaved(ctx, it) }
             }
             val nowOpen = android.os.SystemClock.elapsedRealtime()
             val optsBounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -5099,11 +5164,15 @@ private suspend fun runStandardFastAutoCapture(
                 telemetryTracker.actualPath = if (isFastNight) "fast_night_budget_fallback" else "single_budget_fallback"
                 telemetryTracker.markOpenable(nowOpen, optsBounds.outWidth, optsBounds.outHeight)
                 telemetryTracker.markFinalPublish(nowOpen, optsBounds.outWidth, optsBounds.outHeight)
-                return null to if (isFastNight) "快速夜景已保存" else "已保存"
+                return null to when {
+                    style.cloud -> "原片已保存 · 即梦处理中"
+                    isFastNight -> "快速夜景已保存"
+                    else -> "已保存"
+                }
             }
         }
 
-        return withContext(Dispatchers.Default) {
+        return withStyleSaveTurn(!style.isOriginal) {
             val baseExif = readShootingExif(f0.absolutePath).toMutableMap().apply {
                 if (get("iso").isNullOrBlank() && iso != "AUTO") put("iso", iso)
                 if (get("shutterSeconds").isNullOrBlank() && shutter != "AUTO") {
@@ -5177,7 +5246,7 @@ private suspend fun runStandardFastAutoCapture(
 
             val styled = applyShotStyle(resultBmp, style)
             if (styled !== resultBmp) resultBmp.recycle()
-            val uri = saveBitmap(ctx, styled, baseExif)
+            val uri = saveBitmap(ctx, styled, baseExif).also { style.onSaved(ctx, it) }
             val nowOpen = android.os.SystemClock.elapsedRealtime()
             val msg = if (uri != null) {
                 telemetryTracker.markOpenable(nowOpen, styled.width, styled.height)
@@ -5257,7 +5326,7 @@ private suspend fun runHqBurstCapture(
     snapZoom: Float,
     aspectSpec: AspectRatioSpec,
     keepOriginal: Boolean,
-    style: PhotoStyle,
+    style: CameraFilter,
     iso: String,
     shutter: String,
     targetLocal32Mp: Boolean = false,
@@ -5368,7 +5437,7 @@ private suspend fun runHqBurstCapture(
             if (styled !== fused) fused.recycle()
 
             val (finalBmp, upNote) = applyOptional32MpUpscale(styled, targetLocal32Mp)
-            val uri = saveBitmap(ctx, finalBmp, baseExif)
+            val uri = saveBitmap(ctx, finalBmp, baseExif).also { style.onSaved(ctx, it) }
             val nowDone = android.os.SystemClock.elapsedRealtime()
             val mpText = String.format(java.util.Locale.US, "%.1fMP", (finalBmp.width.toLong() * finalBmp.height) / 1_000_000.0)
             val msg = if (uri != null) {
@@ -5545,9 +5614,10 @@ private suspend fun runAdaptiveBracketCapture(
     snapZoom: Float,
     aspectSpec: AspectRatioSpec,
     keepOriginal: Boolean,
-    style: PhotoStyle,
+    style: CameraFilter,
     iso: String,
     shutter: String,
+    nightDuration: NightDurationMode? = null,
     targetLocal32Mp: Boolean = false,
     telemetryTracker: CaptureTelemetry.Tracker? = null,
     onLiveCaptureUpdate: (LiveBracketCaptureState) -> Unit,
@@ -5760,11 +5830,19 @@ private suspend fun runAdaptiveBracketCapture(
                     baseExif["shutterSeconds"] = (it / 1_000_000_000.0).toString()
                 }
             }
-            val styled = applyShotStyle(fusedBmp, style)
-            if (styled !== fusedBmp) fusedBmp.recycle()
+            val developed = if (nightDuration == NightDurationMode.LOCAL_3S) LocalNightTone.apply(fusedBmp) else fusedBmp
+            if (developed !== fusedBmp) fusedBmp.recycle()
+            val styled = applyShotStyle(developed, style)
+            if (styled !== developed) developed.recycle()
 
             val (finalBmp, upNote) = applyOptional32MpUpscale(styled, targetLocal32Mp)
-            val uri = saveBitmap(ctx, finalBmp, baseExif)
+            val prefix = when (nightDuration) {
+                NightDurationMode.LOCAL_3S -> "IMG_NIGHT3S"
+                NightDurationMode.CLOUD_10S -> "IMG_NIGHT10S"
+                null -> "IMG"
+            }
+            val uri = saveBitmap(ctx, finalBmp, baseExif, namePrefix = prefix)
+            if (!isNight) style.onSaved(ctx, uri)
             val nowDone = android.os.SystemClock.elapsedRealtime()
             val msg = if (uri != null) {
                 telemetryTracker?.markOpenable(nowDone, finalBmp.width, finalBmp.height)
@@ -5816,7 +5894,7 @@ private suspend fun runLivePhotoCapture(
     snapZoom: Float,
     aspectSpec: AspectRatioSpec,
     keepOriginal: Boolean,
-    style: PhotoStyle,
+    style: CameraFilter,
     iso: String,
     shutter: String,
     targetLocal32Mp: Boolean = false,
@@ -5901,12 +5979,14 @@ private suspend fun runLivePhotoCapture(
 
         return withContext(Dispatchers.IO) {
             onProgress(86, "封装 Motion Photo XMP…")
+            var motion: CloudCameraFilter.Motion? = null
             val msg: String
             if (videoRecorder != null && videoRecorder.isActive) {
                 val clip = videoRecorder.exportClipAroundShutter(shutterMs, mp4Tmp, beforeMs = 1500L, afterMs = 1500L)
                 if (clip != null && clip.mp4Bytes.isNotEmpty()) {
                     val muxed = MotionPhotoMuxer.buildMotionPhotoBytes(jpegWithExif, clip.mp4Bytes, clip.presentationTimestampUs)
                     val upgraded = UltraHdrPipeline.replaceMediaStoreFileBytes(ctx, coverUri, muxed)
+                    if (upgraded) motion = CloudCameraFilter.Motion(clip.mp4Bytes.size, clip.presentationTimestampUs)
                     telemetryTracker?.markFinalPublish(android.os.SystemClock.elapsedRealtime(), finalStillBmp.width, finalStillBmp.height)
                     val resTag = if (maxOf(clip.width, clip.height) >= 1400) "1080p" else "${minOf(clip.width, clip.height)}p"
                     val hdrTag = if (keptGainmap) " · Ultra HDR" else ""
@@ -5935,6 +6015,7 @@ private suspend fun runLivePhotoCapture(
                     val presUs = (shutterMs.coerceIn(startTs, frames.last().timestampMs) - startTs) * 1000L
                     val muxed = MotionPhotoMuxer.buildMotionPhotoBytes(jpegWithExif, mp4Bytes, presUs)
                     val upgraded = UltraHdrPipeline.replaceMediaStoreFileBytes(ctx, coverUri, muxed)
+                    if (upgraded) motion = CloudCameraFilter.Motion(mp4Bytes.size, presUs)
                     telemetryTracker?.markFinalPublish(android.os.SystemClock.elapsedRealtime(), finalStillBmp.width, finalStillBmp.height)
                     msg = if (upgraded) "实况照片已保存（兼容缓冲 ${frames.size} 帧$upNote）" else "已保留静态照$upNote"
                 } else {
@@ -5942,6 +6023,7 @@ private suspend fun runLivePhotoCapture(
                     msg = "实况视频不可用，已保存静态照片$upNote"
                 }
             }
+            style.onSaved(ctx, coverUri, motion)
             finalStillBmp to msg
         }
     } finally {
@@ -6048,7 +6130,7 @@ private suspend fun runRouteBRawNightCapture(
     snapZoom: Float,
     aspectSpec: AspectRatioSpec,
     keepOriginal: Boolean,
-    style: PhotoStyle,
+    style: CameraFilter,
     iso: String,
     shutter: String,
     onLiveCaptureUpdate: (LiveBracketCaptureState) -> Unit,
@@ -6061,13 +6143,17 @@ private suspend fun runRouteBRawNightCapture(
     val jpegFiles = ArrayList<File>(frameCount)
     val startMs = android.os.SystemClock.elapsedRealtime()
     var captured = 0
+    var localSnapshot: File? = null
+    var retainSnapshot = false
 
     try {
         val validDngs = ArrayList<File>(frameCount)
         var firstJpeg: File? = null
         try {
             for (idx in 0 until frameCount) {
-                if (captured >= 2 && (earlyStopFlag.get() || isShaky())) {
+                val captureBudget = if (allowCloud) 9_000L else 2_850L
+                val budgetUsed = android.os.SystemClock.elapsedRealtime() - startMs >= captureBudget
+                if (captured >= 2 && (earlyStopFlag.get() || isShaky() || budgetUsed)) {
                     Log.i("CameraRaw", "提前结束 RAW 夜景采集，已采 $captured 帧")
                     break
                 }
@@ -6094,19 +6180,22 @@ private suspend fun runRouteBRawNightCapture(
                 dngFiles.add(dng)
                 jpegFiles.add(jpg)
                 val ok = captureRawJpegOnce(ctx, rawCapture, dng, jpg)
+                if (jpg.length() > 1024L && firstJpeg == null) {
+                    firstJpeg = jpg
+                    telemetryTracker?.markFirstFrame(android.os.SystemClock.elapsedRealtime())
+                }
                 if (ok && dng.length() > 1024L && jpg.length() > 1024L) {
-                    if (captured == 0) telemetryTracker?.markFirstFrame(android.os.SystemClock.elapsedRealtime())
                     validDngs.add(dng)
                     captured++
-                    if (firstJpeg == null) firstJpeg = jpg else runCatching { jpg.delete() }
                 } else {
-                    runCatching { if (dng.exists()) dng.delete() }
-                    runCatching { if (jpg.exists()) jpg.delete() }
+                    dng.delete()
                     if (captured == 0 && idx >= 1) {
                         onCaptureFailure()
-                        throw IllegalStateException("RAW 夜景连拍失败，下次快门将使用包围曝光")
+                        if (firstJpeg == null) error("RAW 夜景未返回照片，下次快门使用包围曝光")
+                        break
                     }
                 }
+                if (firstJpeg !== jpg) jpg.delete()
             }
         } finally {
             onAcquisitionComplete()
@@ -6141,9 +6230,7 @@ private suspend fun runRouteBRawNightCapture(
 
             if (merged == null) {
                 Log.w("CameraRaw", "所有 DNG 解码均失败，降级本地参考帧增强（不上传普通 JPEG）")
-                val fallback = HdrBracketingEngine.enhanceSingleFrameHdr(refOri).also {
-                    if (it !== refOri) refOri.recycle()
-                }
+                val fallback = LocalNightTone.apply(refOri).also { if (it !== refOri) refOri.recycle() }
                 val z = cropBitmap(fallback, snapZoom).also { if (it !== fallback) fallback.recycle() }
                 val asp = aspectSpec.cropBitmap(z)
                 if (asp !== z) {
@@ -6152,7 +6239,9 @@ private suspend fun runRouteBRawNightCapture(
                 }
                 val styled = applyShotStyle(asp, style).also { if (it !== asp) asp.recycle() }
                 val (finalFb, upNote) = applyOptional32MpUpscale(styled, targetLocal32Mp)
-                val uri = saveBitmap(ctx, finalFb, baseExif)
+                val uri = saveBitmap(
+                    ctx, finalFb, baseExif, namePrefix = if (allowCloud) "IMG_NIGHT10S" else "IMG_NIGHT3S"
+                )
                 val nowDone = android.os.SystemClock.elapsedRealtime()
                 if (uri != null) {
                     telemetryTracker?.markOpenable(nowDone, finalFb.width, finalFb.height)
@@ -6171,7 +6260,8 @@ private suspend fun runRouteBRawNightCapture(
             val localDeveloped = MertensPyramidFusion.developRawToBitmap(
                 raw = mergedRaw,
                 refFullRes = refOri,
-                isNight = true
+                isNight = true,
+                localNight = !allowCloud
             )
 
             fun finalizeFromBase(baseBmp: Bitmap, saveOrig: Boolean): Pair<Bitmap, String> {
@@ -6187,6 +6277,21 @@ private suspend fun runRouteBRawNightCapture(
 
             val (localFinalBmp, localUpNote) = finalizeFromBase(localDeveloped, saveOrig = true)
             val savedLocalUri = saveBitmap(ctx, localFinalBmp, baseExif, namePrefix = if (allowCloud) "IMG_NIGHT10S" else "IMG_NIGHT3S")
+            if (allowCloud && savedLocalUri != null && UserManager.isLoggedIn && !ApiClient.offlineCheck()) {
+                localSnapshot = withContext(Dispatchers.IO) {
+                    val copy = File(ctx.cacheDir, "night_snapshot_$jobId.jpg")
+                    try {
+                        checkNotNull(ctx.contentResolver.openInputStream(android.net.Uri.parse(savedLocalUri))).use { input ->
+                            copy.outputStream().use { input.copyTo(it) }
+                        }
+                        copy
+                    } catch (e: Exception) {
+                        copy.delete()
+                        Log.w("CameraRaw", "无法备份本地夜景，跳过替换", e)
+                        null
+                    }
+                }
+            }
             val nowLocalOpen = android.os.SystemClock.elapsedRealtime()
             if (savedLocalUri != null) {
                 telemetryTracker?.markOpenable(nowLocalOpen, localFinalBmp.width, localFinalBmp.height)
@@ -6203,7 +6308,7 @@ private suspend fun runRouteBRawNightCapture(
                 return@withContext localFinalBmp to msg
             }
 
-            // ===== 10s 端云协同路径：上传 16-bit PNG → 校验 v2 → 质检对比本地基线 → 通过才原子升级 =====
+            // ===== 10s 端云协同路径：上传 16-bit PNG → 校验版本 → 对比本地基线 → 通过才原子升级 =====
             var encodeMs = 0L
             var uploadAndServerMs = 0L
             var serverDurationMs = 0L
@@ -6215,11 +6320,13 @@ private suspend fun runRouteBRawNightCapture(
             var returnedBmp: Bitmap = localFinalBmp
             var finalMsg = if (savedLocalUri != null) "夜景 10s · 已使用本地结果$localUpNote" else "夜景保存失败"
 
-            val canTryCloud = savedLocalUri != null && !ApiClient.offlineCheck() && UserManager.isLoggedIn
-            if (!canTryCloud) {
+            val original = localSnapshot
+            var polishSourceHash: ByteArray? = null
+            if (savedLocalUri == null || original == null || !UserManager.isLoggedIn || ApiClient.offlineCheck()) {
                 fallbackReason = if (savedLocalUri == null) "local_save_failed"
                 else if (!UserManager.isLoggedIn) "not_logged_in"
-                else "offline"
+                else if (ApiClient.offlineCheck()) "offline"
+                else "local_snapshot_failed"
             } else {
                 val cloudOutcome = kotlinx.coroutines.withTimeoutOrNull(25_000L) {
                     runCatching {
@@ -6249,13 +6356,13 @@ private suspend fun runRouteBRawNightCapture(
                                 maxVal = "2.0".toRequestBody(textType),
                                 framesMerged = usedFrames.toString().toRequestBody(textType),
                                 boost = toneBoost.toString().toRequestBody(textType),
-                                algoVersion = "v2".toRequestBody(textType)
+                                algoVersion = "v3".toRequestBody(textType)
                             )
                         }
                         uploadAndServerMs = android.os.SystemClock.elapsedRealtime() - tUp0
                         serverDurationMs = resp.duration_ms.toLong()
 
-                        if (resp.algo_version.lowercase() != "v2") {
+                        if (resp.algo_version.lowercase() !in setOf("v2", "v3")) {
                             fallbackReason = "server_version_${resp.algo_version.ifBlank { "legacy" }}"
                             return@runCatching null
                         }
@@ -6275,6 +6382,7 @@ private suspend fun runRouteBRawNightCapture(
                         }
                         val decodedCloud = android.graphics.BitmapFactory.decodeByteArray(outBytes, 0, outBytes.size)
                         if (decodedCloud == null || decodedCloud.width < 64 || decodedCloud.height < 64) {
+                            decodedCloud?.recycle()
                             fallbackReason = "decode_failed"
                             return@runCatching null
                         }
@@ -6324,32 +6432,9 @@ private suspend fun runRouteBRawNightCapture(
                             return@runCatching null
                         }
 
-                        // 编码最终 JPEG、验证可解码，再原子升级同一 MediaStore 条目（无重复图、无半张图）
-                        onBackgroundProgress(95, "画质检查通过 · 发布云端夜景成片…")
-                        val tPub0 = android.os.SystemClock.elapsedRealtime()
-                        val tmpUpgrade = File(ctx.cacheDir, "night10s_up_${jobId}.jpg")
-                        try {
-                            java.io.FileOutputStream(tmpUpgrade).use { out ->
-                                check(cloudFinalBmp.compress(Bitmap.CompressFormat.JPEG, 95, out))
-                            }
-                            writeExifToPath(tmpUpgrade.absolutePath, baseExif)
-                            val verifyBounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                            android.graphics.BitmapFactory.decodeFile(tmpUpgrade.absolutePath, verifyBounds)
-                            check(verifyBounds.outWidth > 0 && verifyBounds.outHeight > 0) { "云端成片二次校验失败" }
-                            val upgradedBytes = tmpUpgrade.readBytes()
-                            val replaced = UltraHdrPipeline.replaceMediaStoreFileBytes(ctx, savedLocalUri, upgradedBytes)
-                            publishMs = android.os.SystemClock.elapsedRealtime() - tPub0
-                            if (!replaced) {
-                                cloudFinalBmp.recycle()
-                                fallbackReason = "atomic_upgrade_failed"
-                                return@runCatching null
-                            }
-                        } finally {
-                            runCatching { if (tmpUpgrade.exists()) tmpUpgrade.delete() }
-                        }
-                        adoptedCloud = true
                         Triple(cloudFinalBmp, cloudUpNote, resp.dynamic_range_stops)
                     }.onFailure { err ->
+                        if (err is kotlinx.coroutines.CancellationException) throw err
                         fallbackReason = err.javaClass.simpleName
                         Log.w("CameraRaw", "夜景 10s 云端处理回退本地: ${err.message}")
                     }.getOrNull()
@@ -6359,12 +6444,32 @@ private suspend fun runRouteBRawNightCapture(
                 }
                 if (cloudOutcome != null) {
                     val (cloudBmp, cloudUpNote, drStops) = cloudOutcome
-                    localFinalBmp.recycle()
-                    returnedBmp = cloudBmp
-                    val drText = if (drStops > 1f) " · ${String.format(java.util.Locale.US, "%.1f", drStops)}EV" else ""
-                    finalMsg = "夜景 10s 云端精修已保存 · 融合 ${usedFrames} 帧$drText$cloudUpNote"
-                } else {
-                    finalMsg = "夜景 10s · 已使用本地结果$localUpNote"
+                    onBackgroundProgress(95, "画质检查通过 · 保存端云夜景…")
+                    val startPublish = android.os.SystemClock.elapsedRealtime()
+                    val tmpUpgrade = File(ctx.cacheDir, "night10s_up_$jobId.jpg")
+                    try {
+                        withContext(Dispatchers.IO) {
+                            tmpUpgrade.outputStream().use { check(cloudBmp.compress(Bitmap.CompressFormat.JPEG, 95, it)) }
+                            writeExifToPath(tmpUpgrade.absolutePath, baseExif)
+                            val expected = photoDigest(tmpUpgrade.inputStream())
+                            replaceSavedPhoto(ctx, android.net.Uri.parse(savedLocalUri), original, tmpUpgrade)
+                            polishSourceHash = expected
+                        }
+                        publishMs = android.os.SystemClock.elapsedRealtime() - startPublish
+                        adoptedCloud = true
+                        localFinalBmp.recycle()
+                        returnedBmp = cloudBmp
+                        val drText = if (drStops > 1f) " · ${String.format(java.util.Locale.US, "%.1f", drStops)}EV" else ""
+                        finalMsg = "夜景 10s 端云降噪已保存 · 融合 ${usedFrames} 帧$drText$cloudUpNote"
+                    } catch (e: Exception) {
+                        cloudBmp.recycle()
+                        if (e is PhotoRecoveryRequired) retainSnapshot = true
+                        if (e is kotlinx.coroutines.CancellationException) throw e
+                        fallbackReason = e.javaClass.simpleName
+                        Log.w("CameraRaw", "夜景 10s 相册更新未完成", e)
+                    } finally {
+                        tmpUpgrade.delete()
+                    }
                 }
             }
 
@@ -6383,9 +6488,17 @@ private suspend fun runRouteBRawNightCapture(
                 )
             )
             telemetryTracker?.markFinalPublish(nowFinal, returnedBmp.width, returnedBmp.height)
+            val expected = polishSourceHash
+            if (adoptedCloud && savedLocalUri != null && expected != null) {
+                CloudCameraFilter.enqueueNight(ctx, savedLocalUri, expected)
+                finalMsg = "$finalMsg · 等待即梦蓝调"
+            } else if (retainSnapshot) {
+                finalMsg = "夜景写回失败，原片备份在 ${localSnapshot?.absolutePath}"
+            }
             returnedBmp to finalMsg
         }
     } finally {
+        if (!retainSnapshot) localSnapshot?.delete()
         dngFiles.forEach { runCatching { if (it.exists()) it.delete() } }
         jpegFiles.forEach { runCatching { if (it.exists()) it.delete() } }
     }

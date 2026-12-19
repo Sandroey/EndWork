@@ -169,6 +169,26 @@ def test_raw_night_v2_reduces_chroma_speckles_and_blotches_without_losing_detail
     assert scr_bg - scr_txt > 25.0, f"亮屏文字应清晰: bg={scr_bg:.1f}, txt={scr_txt:.1f}"
 
 
+def test_raw_night_v3_keeps_colored_lights_and_reduces_flat_wall_blotches():
+    linear, _ = _decode_linear_radiance(_make_noisy_night_benchmark_png())
+    # 在暗墙旁放置亮度接近的蓝色灯带，检查色彩边界是否被降噪抹平。
+    linear[24:68, 134:137] = (0.52, 0.018, 0.013)
+    source = _encode_linear_bgr_16bit_png(linear)
+    v2, v3 = [enhance_linear_night_or_hdr(source, algo_version=v, frames_merged=4) for v in ("v2", "v3")]
+    assert v3.algo_version == "v3"
+    wall2, wall3 = [result.bgr[8:88, 8:120] for result in (v2, v3)]
+    hf2, lf2 = _chroma_noise_metrics(wall2)
+    hf3, lf3 = _chroma_noise_metrics(wall3)
+    assert lf3 < lf2 and hf3 <= hf2 * 1.05
+    avg2, avg3 = (float(cv2.cvtColor(wall, cv2.COLOR_BGR2GRAY).mean()) for wall in (wall2, wall3))
+    assert 0.95 < avg3 / avg2 < 1.05
+    blue, green, red = [float(v3.bgr[32:60, 135, c].mean()) for c in range(3)]
+    assert blue > max(green, red) + 35
+    bright = float(v3.bgr[112:120, 192:236].mean())
+    letters = float(v3.bgr[124:128, 192:236].mean())
+    assert bright - letters > 25
+
+
 def test_raw_hdr_endpoint_returns_result_and_negotiates_version(client, auth_headers):
     png_bytes = _make_16bit_dark_room_with_bright_screen_png(128, 96)
     resp = client.post(
@@ -188,15 +208,19 @@ def test_raw_hdr_endpoint_returns_result_and_negotiates_version(client, auth_hea
     assert "v2" in data["provider"]
     assert "input_clip_ratio" in data["metrics"]
 
-    # 同时验证 v1 兼容协商
-    resp_v1 = client.post(
-        "/api/ai/night",
-        headers=auth_headers,
-        files={"file": ("linear16.png", png_bytes, "image/png")},
-        data={"mode": "night", "max_val": "2.0", "frames_merged": "3", "boost": "1.0", "algo_version": "v1"},
-    )
-    assert resp_v1.status_code == 200, resp_v1.text
-    assert resp_v1.json()["algo_version"] == "v1"
+    # 同时验证旧版兼容以及新端点对应的版本与存档信息。
+    for version in ("v1", "v3"):
+        response = client.post(
+            "/api/ai/night",
+            headers=auth_headers,
+            files={"file": ("linear16.png", png_bytes, "image/png")},
+            data={"mode": "night", "max_val": "2.0", "frames_merged": "3",
+                  "boost": "1.0", "algo_version": version},
+        )
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["algo_version"] == version
+        assert result["provider"].endswith(version)
 
 
 def test_hires_jimeng_polish_uses_exact_prompt_and_preserves_resolution(monkeypatch):

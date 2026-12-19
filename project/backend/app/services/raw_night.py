@@ -26,7 +26,7 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 LATEST_ALGO_VERSION = "v2"
-SUPPORTED_ALGO_VERSIONS = ("v1", "v2")
+SUPPORTED_ALGO_VERSIONS = ("v1", "v2", "v3")
 
 
 @dataclass
@@ -173,6 +173,7 @@ def _denoise_linear_v2(
     *,
     is_night: bool,
     frames_merged: int,
+    protect_color_edges: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, float]]:
     """v2 线性域先降彩噪（粗尺度消低频色斑 + 细尺度消高频彩点）与保守暗部亮度降噪。
 
@@ -211,6 +212,21 @@ def _denoise_linear_v2(
     edge_scale = max(0.035, sigma_y * 4.5)
     flat_w = (1.0 / (1.0 + np.square(grad / edge_scale))).astype(np.float32)
 
+    # 霓虹等高饱和区域可能整体亮度偏低，峰值通道仍需要高光保护。
+    # 色度边界用低噪声梯度识别，保留亮度接近的暖窗与冷墙之间的色彩分界。
+    color_edge_w = np.ones_like(flat_w)
+    if protect_color_edges and is_night:
+        peak = cv2.GaussianBlur(np.max(x, axis=2), (0, 0), 0.7)
+        shadow_w *= 1.0 - np.clip((peak - 0.22) / 0.42, 0.0, 1.0)
+        chroma_edge = np.zeros_like(yz)
+        for chroma in (cb, cr):
+            smooth = cv2.GaussianBlur(chroma, (0, 0), 1.05)
+            dx = cv2.Sobel(smooth, cv2.CV_32F, 1, 0, ksize=3)
+            dy = cv2.Sobel(smooth, cv2.CV_32F, 0, 1, ksize=3)
+            chroma_edge = np.maximum(chroma_edge, cv2.magnitude(dx, dy))
+        confidence = np.clip((chroma_edge - max(0.075, 5.0 * sigma_c)) / 0.12, 0.0, 3.0)
+        color_edge_w = 1.0 / (1.0 + confidence * confidence)
+
     # 帧数只作为温和微调系数，核心强度由局部实测噪声主导
     frame_factor = float(np.clip(1.0 / np.power(max(1, frames_merged), 0.18), 0.72, 1.05))
     night_mult = (1.15 if is_night else 0.75) * frame_factor
@@ -230,6 +246,10 @@ def _denoise_linear_v2(
         cb_low_delta = cv2.resize(cb_c_dn - cb_c, (w, h), interpolation=cv2.INTER_LINEAR)
         cr_low_delta = cv2.resize(cr_c_dn - cr_c, (w, h), interpolation=cv2.INTER_LINEAR)
         coarse_mix = np.clip(shadow_w * (0.55 + 0.45 * flat_w) * min(1.0, 0.88 * night_mult), 0.0, 0.96)
+        if protect_color_edges and is_night:
+            coarse_mix *= color_edge_w
+            # 平坦深暗区出现明显的低频色斑时加强一轮低频修正。
+            coarse_mix = np.clip(coarse_mix * (1.20 + 0.30 * shadow_w), 0.0, 1.0)
         cb_stage1 = cb + cb_low_delta * coarse_mix
         cr_stage1 = cr + cr_low_delta * coarse_mix
     else:
@@ -244,6 +264,8 @@ def _denoise_linear_v2(
 
     # 暗部强压色度噪声，中灰轻压（保肤色和色彩自然），亮部保持原样
     chroma_w = np.clip((0.18 + 0.82 * shadow_w) * (0.45 + 0.55 * flat_w) * min(1.0, 0.94 * night_mult), 0.0, 0.96)
+    if protect_color_edges and is_night:
+        chroma_w = np.clip(chroma_w * color_edge_w * (1.0 + 0.22 * shadow_w), 0.0, 0.96)
     cb_out = cb_stage1 * (1.0 - chroma_w) + cb_fine * chroma_w
     cr_out = cr_stage1 * (1.0 - chroma_w) + cr_fine * chroma_w
 
@@ -260,6 +282,8 @@ def _denoise_linear_v2(
     zg_out = (yz_out - 0.2126 * zr_out - 0.0722 * zb_out) * (1.0 / 0.7152)
 
     z_out = np.stack([zb_out, zg_out, zr_out], axis=2)
+    if protect_color_edges:
+        np.maximum(z_out, 0.0, out=z_out)
     lin_dn = np.maximum(z_out * z_out - offset, 0.0).astype(np.float32)
 
     sigma_c_after = max(_estimate_mad_sigma(cb_out, dark_mask_bool), _estimate_mad_sigma(cr_out, dark_mask_bool))
@@ -443,9 +467,10 @@ def enhance_linear_night_or_hdr(
     algo_version: str = LATEST_ALGO_VERSION,
     return_stages: bool = False,
 ) -> RawNightResult:
-    """端云协同 16-bit 线性 RAW 夜景 / HDR 主入口（支持 v1 基线与 v2 先降彩噪精修版本）。"""
+    """端云协同 16-bit 线性 RAW 夜景 / HDR 主入口（支持 v1 基线和 v2、v3 线性降噪）。"""
     t0 = time.perf_counter()
-    ver = "v1" if str(algo_version).lower() == "v1" else LATEST_ALGO_VERSION
+    requested = str(algo_version).strip().lower()
+    ver = requested if requested in SUPPORTED_ALGO_VERSIONS else LATEST_ALGO_VERSION
     lin_bgr, bit_depth = _decode_linear_radiance(raw_bytes, max_val=max_val)
     h, w = lin_bgr.shape[:2]
     is_night = mode != "hdr"
@@ -500,6 +525,7 @@ def enhance_linear_night_or_hdr(
         lin_bgr,
         is_night=is_night,
         frames_merged=max(1, int(frames_merged)),
+        protect_color_edges=ver == "v3",
     )
     ev_stops, dr_stops = _plan_virtual_ev_stops(lin_dn, mode=mode, boost=boost, algo_version="v2")
 
@@ -529,14 +555,15 @@ def enhance_linear_night_or_hdr(
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     dn_metrics["input_clip_ratio"] = round(clip_ratio, 5)
     notes = [
-        f"{bit_depth}-bit 线性域输入（端侧合并 {frames_merged} 帧 · v2）",
+        f"{bit_depth}-bit 线性域输入（端侧合并 {frames_merged} 帧 · {ver}）",
         "线性 Anscombe 多尺度保边色度降噪（先于色调映射）",
         f"统一亮度高光滚降 + Mertens {len(ev_stops)} 档融合 {ev_stops}",
         "原始信噪比门控微反差与边缘锐化（单次量化）",
     ]
     logger.info(
-        "raw_night v2 完成 mode=%s size=%dx%d bits=%d frames=%d dr=%.1fEV evs=%s clip=%.4f "
+        "raw_night %s 完成 mode=%s size=%dx%d bits=%d frames=%d dr=%.1fEV evs=%s clip=%.4f "
         "c_noise=%.4f->%.4f ms=%d",
+        ver,
         mode,
         w,
         h,
@@ -557,9 +584,9 @@ def enhance_linear_night_or_hdr(
         ev_stops=ev_stops,
         dynamic_range_stops=dr_stops,
         duration_ms=elapsed_ms,
-        provider=f"opencv-raw{bit_depth}-v2",
+        provider=f"opencv-raw{bit_depth}-{ver}",
         notes=notes,
-        algo_version="v2",
+        algo_version=ver,
         metrics=dn_metrics,
         debug_stages=stages,
     )

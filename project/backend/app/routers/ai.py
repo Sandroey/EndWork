@@ -1075,7 +1075,9 @@ async def ai_night_raw_enhance(
         raise HTTPException(status_code=413, detail="图像超过 35MB 上限")
 
     safe_mode = "hdr" if mode.lower() == "hdr" else "night"
-    safe_ver = "v1" if algo_version.lower() == "v1" else raw_night.LATEST_ALGO_VERSION
+    requested_version = algo_version.strip().lower()
+    safe_ver = (requested_version if requested_version in raw_night.SUPPORTED_ALGO_VERSIONS
+                else raw_night.LATEST_ALGO_VERSION)
     try:
         res = await run_in_threadpool(
             raw_night.enhance_linear_night_or_hdr,

@@ -642,6 +642,9 @@ interface ApiService {
         @Body body: AgentEditRequest
     ): AgentEditResponse
 
+    @POST("api/ai/edit")
+    suspend fun editCameraPhoto(@Body body: CameraEditRequest): CameraEditResult
+
     /** 多帧超分：连拍多帧 → 服务端配准融合 → 学习型放大 → 高像素图（同步兼容） */
     @POST("api/ai/superres")
     suspend fun aiSuperRes(
@@ -733,6 +736,17 @@ data class AiNightRawResponse(
     val metrics: Map<String, Double> = emptyMap(),
     val notes: List<String> = emptyList()
 )
+
+data class CameraEditRequest(
+    val image_url: String,
+    val prompt: String,
+    val model: String = "auto",
+    val size: String = "2k",
+    val output_format: String = "jpeg",
+    val watermark: Boolean = false
+)
+
+data class CameraEditResult(val output_url: String)
 
 /** 自然语言编辑请求：image_url 必须是 /api/upload 返回的服务端地址 */
 data class AgentEditRequest(

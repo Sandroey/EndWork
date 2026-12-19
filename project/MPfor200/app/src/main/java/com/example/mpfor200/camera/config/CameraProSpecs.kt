@@ -106,7 +106,7 @@ enum class CaptureEngineMode(
     val desc: String
 ) {
     STANDARD("std", "拍照", "拍照", "自动在原生单拍、快速 HQ 与快速夜景间切换，兼顾 1 秒内出片与暗光画质。"),
-    FAST("fast", "一瞬闪拍", "一瞬闪拍", "低延迟抓拍，保留点按黑帘与连续快门；长按快门可高速连拍最多 30 张。"),
+    FAST("fast", "一瞬闪拍", "一瞬闪拍", "主摄原生 12.6MP，禁用滤镜。长按快门高速连拍，最多 30 张。"),
     ULTRA_200MP("ultra200", "两亿超清", "两亿超清", "最高优先级 50MP / 200MP 多帧超清模式，不受自动 HQ、夜景或智能处理打断。"),
     HDR("hdr", "Ultra HDR", "HDR", "优先 12.6MP 硬件 10-bit Ultra HDR 增益图直出，不支持时无缝降级 16-bit RAW 与线性 HDR。"),
     HQ("hq", "高质量多帧", "HQ", "主动尝试本地多帧配准融合（最多 4 帧），按清晰度、光照与运动动态取舍。"),
@@ -163,6 +163,9 @@ enum class CameraUnifiedMode(
     FRAME("frame", "智能构图", CaptureEngineMode.STANDARD),
     PORTRAIT("portrait", "人像", CaptureEngineMode.STANDARD),
     LIVE("live", "实况", CaptureEngineMode.LIVE);
+
+    val supportsBurst: Boolean get() = this == FAST
+    val allowsFilter: Boolean get() = this != FAST
 
     companion object {
         fun fromId(id: String?): CameraUnifiedMode =

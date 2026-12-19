@@ -35,7 +35,7 @@ enum class NightSceneProfile(val label: String) {
  */
 enum class NightDurationMode(val id: String, val label: String, val desc: String) {
     LOCAL_3S("3s", "3s", "本地采集、融合与显影，离线可用且不触发自动云端上传"),
-    CLOUD_10S("10s", "10s", "端侧采集与融合，云端精细降噪显影，不达标自动采用本地版本");
+    CLOUD_10S("10s", "10s", "端云降噪通过质检后进行即梦蓝调，失败时保留相册成片");
 
     companion object {
         fun fromStored(raw: String?): NightDurationMode = when (raw?.trim()?.uppercase()) {

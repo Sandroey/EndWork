@@ -30,6 +30,7 @@ import androidx.compose.runtime.mutableStateOf
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertIsDisplayed
@@ -53,6 +54,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToKey
 import androidx.compose.ui.test.isSelectable
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -220,6 +222,151 @@ class CompositionScreenTest {
 
     private fun closeOptions() {
         compose.onNodeWithContentDescription("关闭选项框").performClick()
+    }
+
+    @Test fun localNightSavesWithCloudFiltersEnabledButNetworkUnavailable() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(ctx.checkSelfPermission(Manifest.permission.CAMERA) == PERMISSION_GRANTED)
+        assumeTrue(ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PERMISSION_GRANTED)
+        val images = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val idColumn = android.provider.MediaStore.Images.Media._ID
+        val nameColumn = android.provider.MediaStore.Images.Media.DISPLAY_NAME
+        fun nightImages(): Set<android.net.Uri> =
+            ctx.contentResolver.query(images, arrayOf(idColumn), "$nameColumn LIKE ?", arrayOf("IMG_NIGHT3S_%"), null)
+                ?.use { cursor ->
+                    buildSet {
+                        while (cursor.moveToNext()) add(android.content.ContentUris.withAppendedId(images, cursor.getLong(0)))
+                    }
+                }.orEmpty()
+        val before = nightImages()
+        val offline = ApiClient.offlineCheck
+        val coach = SettingsManager.aiCoachEnabled
+        val cloud = SettingsManager.cloudCameraFilters
+        val tier = SettingsManager.nightTierId
+        try {
+            ApiClient.offlineCheck = { true }
+            SettingsManager.aiCoachEnabled = false
+            SettingsManager.cloudCameraFilters = true
+            SettingsManager.nightTierId = "3s"
+            compose.setContent { NegativeSpaceTheme { CameraScreen(PaddingValues()) } }
+            compose.onNodeWithContentDescription("滤镜").performClick()
+            option("经典铬").performScrollTo().performClick()
+            closeOptions()
+            compose.onNodeWithTag("cameraModeList").performScrollToKey("night")
+            compose.onNode(hasText("夜景") and hasAnyAncestor(hasTestTag("cameraModes"))).performClick()
+            compose.waitUntil(12_000) {
+                compose.onAllNodes(hasText("3s")).fetchSemanticsNodes().isNotEmpty() &&
+                    compose.onAllNodes(hasTestTag("cameraZoom")).fetchSemanticsNodes()
+                    .any { it.config[SemanticsProperties.StateDescription].startsWith("主摄") }
+            }
+            compose.onNodeWithContentDescription("拍摄").performClick()
+            compose.waitUntil(22_000) { (nightImages() - before).isNotEmpty() }
+            val captured = (nightImages() - before).single()
+            val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            ctx.contentResolver.openInputStream(captured)!!.use {
+                android.graphics.BitmapFactory.decodeStream(it, null, bounds)
+            }
+            assertTrue(bounds.outWidth > 1000 && bounds.outHeight > 1000)
+            android.util.Log.i("NightDeviceTest", "3s JPEG saved ${bounds.outWidth}x${bounds.outHeight}")
+        } finally {
+            ApiClient.offlineCheck = offline
+            SettingsManager.aiCoachEnabled = coach
+            SettingsManager.cloudCameraFilters = cloud
+            SettingsManager.nightTierId = tier
+            (nightImages() - before).forEach { ctx.contentResolver.delete(it, null, null) }
+        }
+    }
+
+    @Test fun standardFilterReleasesShutterWhileFirstPhotoIsSaving() {
+        val ctx = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(ctx.checkSelfPermission(Manifest.permission.CAMERA) == PERMISSION_GRANTED)
+        assumeTrue(ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PERMISSION_GRANTED)
+        val image = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val id = android.provider.MediaStore.Images.Media._ID
+        val relativePath = android.provider.MediaStore.Images.Media.RELATIVE_PATH
+        val owner = android.provider.MediaStore.Images.Media.OWNER_PACKAGE_NAME
+        fun photos(): Set<android.net.Uri> =
+            ctx.contentResolver.query(image, arrayOf(id), "$relativePath LIKE ? AND $owner = ?",
+                arrayOf("Pictures/BlackWhite%", ctx.packageName), null)?.use { cursor ->
+                buildSet {
+                    while (cursor.moveToNext()) add(android.content.ContentUris.withAppendedId(image, cursor.getLong(0)))
+                }
+            }.orEmpty()
+        val before = photos()
+        val offline = ApiClient.offlineCheck
+        val coach = SettingsManager.aiCoachEnabled
+        val cloud = SettingsManager.cloudCameraFilters
+        val originalHdr = SettingsManager.hdrPreference
+        val original32 = SettingsManager.superResolution32
+        try {
+            ApiClient.offlineCheck = { true }
+            SettingsManager.aiCoachEnabled = false
+            SettingsManager.cloudCameraFilters = false
+            SettingsManager.hdrPreference = false
+            SettingsManager.superResolution32 = false
+            compose.setContent { NegativeSpaceTheme { CameraScreen(PaddingValues()) } }
+            compose.onNodeWithContentDescription("滤镜").performClick()
+            option("翡翠绿").performScrollTo().performClick()
+            closeOptions()
+            compose.waitUntil(12_000) {
+                compose.onAllNodes(hasTestTag("cameraZoom")).fetchSemanticsNodes().any {
+                    it.config[SemanticsProperties.StateDescription].startsWith("主摄")
+                }
+            }
+            val shutter = hasContentDescription("拍摄")
+            val start = android.os.SystemClock.elapsedRealtime()
+            compose.onNode(shutter).performClick()
+            compose.waitUntil(10_000) {
+                val ready = compose.onAllNodes(shutter).fetchSemanticsNodes().any {
+                    it.config[SemanticsProperties.StateDescription] == "可拍摄"
+                }
+                ready && compose.onAllNodes(hasTestTag("filterSaving")).fetchSemanticsNodes().isNotEmpty()
+            }
+            val nextAt = android.os.SystemClock.elapsedRealtime() - start
+            compose.onNode(shutter).performClick()
+            compose.waitUntil(16_000) { (photos() - before).size >= 2 }
+            val saved = photos() - before
+            assertEquals(2, saved.size)
+            for (photo in saved) {
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                ctx.contentResolver.openInputStream(photo)!!.use {
+                    android.graphics.BitmapFactory.decodeStream(it, null, bounds)
+                }
+                assertTrue(bounds.outWidth > 1000 && bounds.outHeight > 1000)
+            }
+            android.util.Log.i("FilterShutterTest",
+                "shutter available after ${nextAt}ms, two photos saved after ${android.os.SystemClock.elapsedRealtime() - start}ms")
+        } finally {
+            ApiClient.offlineCheck = offline
+            SettingsManager.aiCoachEnabled = coach
+            SettingsManager.cloudCameraFilters = cloud
+            SettingsManager.hdrPreference = originalHdr
+            SettingsManager.superResolution32 = original32
+            (photos() - before).forEach { ctx.contentResolver.delete(it, null, null) }
+        }
+    }
+
+    @Test fun fastModeSuspendsSelectedFilterAndRestoresItOnReturn() {
+        val offline = ApiClient.offlineCheck
+        val coach = SettingsManager.aiCoachEnabled
+        try {
+            ApiClient.offlineCheck = { true }
+            SettingsManager.aiCoachEnabled = false
+            compose.setContent { NegativeSpaceTheme { CameraScreen(PaddingValues()) } }
+            compose.onNodeWithContentDescription("滤镜").performClick()
+            option("经典铬").performScrollTo().performClick()
+            option("经典铬").assertIsSelected()
+            closeOptions()
+            compose.onNodeWithText("一瞬闪拍").performClick()
+            compose.onNodeWithContentDescription("滤镜").assertDoesNotExist()
+            compose.onNodeWithText("12.6").assertExists()
+            compose.onNodeWithText("拍照").performClick()
+            compose.onNodeWithContentDescription("滤镜").performClick()
+            option("经典铬").assertIsSelected()
+        } finally {
+            SettingsManager.aiCoachEnabled = coach
+            ApiClient.offlineCheck = offline
+        }
     }
 
     @Test fun offlineEnginesSwitchAndResolutionReturnsToStandard() {

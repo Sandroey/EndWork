@@ -342,7 +342,7 @@ internal fun CameraTopBarV2(
 
                 // 像素档位（两亿超清模式显示 50/200，其余模式仅 12/32）
                 val isUltraMode = engineMode == CaptureEngineMode.ULTRA_200MP
-                val mpNum = if (resolutionTier == 0) "12" else resolutionTier.toString()
+                val mpNum = if (engineMode == CaptureEngineMode.FAST) "12.6" else if (resolutionTier == 0) "12" else resolutionTier.toString()
                 val resSelected = activeOption == CameraOptionKind.RESOLUTION
                 val resChanged = if (isUltraMode) true else resolutionTier != 0
                 TopOptionChip(
@@ -396,28 +396,30 @@ internal fun CameraTopBarV2(
                     )
                 }
 
-                // 滤镜选择
-                val filterSelected = activeOption == CameraOptionKind.FILTER
-                val filterChanged = filterLabel != null
-                TopOptionChip(
-                    selected = filterSelected,
-                    highlighted = filterChanged,
-                    contentDesc = "滤镜",
-                    onClick = {
-                        AppHaptics.lightTap(view)
-                        onOpenOption(CameraOptionKind.FILTER)
-                    }
-                ) { fg ->
-                    if (filterLabel == null) {
-                        TriFilterIcon(tint = fg, size = 19.dp)
-                    } else {
-                        Text(
-                            text = filterLabel,
-                            color = fg,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1
-                        )
+                if (engineMode != CaptureEngineMode.FAST) {
+                    // 滤镜选择
+                    val filterSelected = activeOption == CameraOptionKind.FILTER
+                    val filterChanged = filterLabel != null
+                    TopOptionChip(
+                        selected = filterSelected,
+                        highlighted = filterChanged,
+                        contentDesc = "滤镜",
+                        onClick = {
+                            AppHaptics.lightTap(view)
+                            onOpenOption(CameraOptionKind.FILTER)
+                        }
+                    ) { fg ->
+                        if (filterLabel == null) {
+                            TriFilterIcon(tint = fg, size = 19.dp)
+                        } else {
+                            Text(
+                                text = filterLabel,
+                                color = fg,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
 
@@ -1255,6 +1257,7 @@ internal fun CameraModeCarouselV2(
             verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxSize()
+                .testTag("cameraModeList")
                 // 最外侧左右边缘平滑淡出（参考图例左侧效果）
                 .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
                 .drawWithContent {
@@ -1332,6 +1335,7 @@ internal fun CameraModeCarouselV2(
 internal fun CameraShutterRowV2(
     backdrop: LayerBackdrop,
     latestPhotoUri: Uri?,
+    filterRevision: Long = 0L,
     capturing: Boolean,
     paramsExpanded: Boolean,
     hasActiveParams: Boolean,
@@ -1410,7 +1414,10 @@ internal fun CameraShutterRowV2(
         ) {
             if (latestPhotoUri != null) {
                 AsyncImage(
-                    model = latestPhotoUri,
+                    model = coil.request.ImageRequest.Builder(view.context)
+                        .data(latestPhotoUri)
+                        .memoryCacheKey("$latestPhotoUri#$filterRevision")
+                        .build(),
                     contentDescription = "最新照片",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
@@ -1444,6 +1451,7 @@ internal fun CameraShutterRowV2(
                         isBursting -> "正在连拍 ${burstCount ?: 0}/$burstTarget"
                         else -> "拍摄"
                     }
+                    stateDescription = if (capturing) "采集中" else "可拍摄"
                     onClick {
                         currentOnShutter()
                         true
@@ -1636,7 +1644,7 @@ internal fun CameraParamsGridSheet(
         exit = fadeOut(tween(150)) + slideOutVertically(tween(180)) { it / 2 },
         modifier = modifier
     ) {
-        val mpLabel = if (resolutionTier == 0) "12" else resolutionTier.toString()
+        val mpLabel = if (engineMode == CaptureEngineMode.FAST) "12.6" else if (resolutionTier == 0) "12" else resolutionTier.toString()
         val evChanged = evText != "0.0" && evText != "+0.0" && evText != "0"
 
         val tiles = listOf(
@@ -1663,7 +1671,7 @@ internal fun CameraParamsGridSheet(
             ),
             GridParamTile(
                 title = "滤镜",
-                badge = filterLabel ?: "原图",
+                badge = if (engineMode == CaptureEngineMode.FAST) "禁用" else filterLabel ?: "原图",
                 active = filterLabel != null,
                 isFilterIcon = true,
                 onClick = { AppHaptics.lightTap(view); onOpenOption(CameraOptionKind.FILTER) }
@@ -1867,6 +1875,8 @@ internal fun CameraOptionBottomSheet(
     selectedIndex: Int,
     multiSelectedIndices: Set<Int>? = null,
     multiDisplayTitle: String? = null,
+    filterStrength: Float? = null,
+    onFilterStrength: (Float) -> Unit = {},
     onSelect: (Int) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
@@ -1952,7 +1962,12 @@ internal fun CameraOptionBottomSheet(
             val scrollState = rememberScrollState()
             val density = LocalDensity.current
             BoxWithConstraints(Modifier.fillMaxWidth()) {
-                val cellWidth = if (items.size <= 4) maxWidth / items.size else 74.dp
+                val filterCell = 106.dp
+                val cellWidth = when {
+                    currentKind == CameraOptionKind.FILTER -> filterCell + 6.dp
+                    items.size <= 4 -> maxWidth / items.size
+                    else -> 74.dp
+                }
                 val focusPx = with(density) {
                     (cellWidth * (safeIdx + 0.5f) - maxWidth / 2f).roundToPx().coerceAtLeast(0)
                 }
@@ -1971,7 +1986,8 @@ internal fun CameraOptionBottomSheet(
                         val isSel = if (isMulti) idx in multiSelectedIndices!! else idx == safeIdx
                         Box(
                             modifier = Modifier
-                                .widthIn(min = if (items.size <= 4) 72.dp else 66.dp)
+                                .then(if (currentKind == CameraOptionKind.FILTER) Modifier.width(filterCell)
+                                    else Modifier.widthIn(min = if (items.size <= 4) 72.dp else 66.dp))
                                 .height(36.dp)
                                 .clip(CircleShape)
                                 .background(
@@ -1997,6 +2013,25 @@ internal fun CameraOptionBottomSheet(
                                 maxLines = 1
                             )
                         }
+                    }
+                }
+            }
+
+            if (filterStrength != null) {
+                Spacer(Modifier.height(10.dp))
+                Row(Modifier.selectableGroup(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    for ((label, value) in listOf("极轻" to .6f, "标准" to 1f, "明显" to 1.4f)) {
+                        val selected = filterStrength == value
+                        Text(
+                            text = label,
+                            color = if (selected) CamGold else Color.White.copy(alpha = .78f),
+                            fontSize = 12.sp,
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(if (selected) CamGold.copy(alpha = .14f) else Color.Transparent)
+                                .selectable(selected, role = Role.RadioButton) { onFilterStrength(value) }
+                                .padding(horizontal = 10.dp, vertical = 7.dp)
+                        )
                     }
                 }
             }

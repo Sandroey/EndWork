@@ -93,14 +93,33 @@ object MertensPyramidFusion {
     fun developRawToBitmap(
         raw: LinearRawImage,
         refFullRes: Bitmap?,
-        isNight: Boolean = false
+        isNight: Boolean = false,
+        localNight: Boolean = false
     ): Bitmap {
         val workRaw = if (refFullRes != null && !refFullRes.isRecycled && maxOf(raw.width, raw.height) > 1080) {
             downsampleLinear2x(raw)
         } else {
             raw
         }
-        val fusedPx = if (isNight) developRawNightOffline(workRaw) else developRawInstantHdr(workRaw)
+        val fusedPx = when {
+            localNight -> {
+                val stats = analyzeLinearDynamicRange(workRaw)
+                val stops = when {
+                    stats.brightRatio > 0.025f -> floatArrayOf(-1.8f, 0f, 1.7f)
+                    stats.darkRatio > 0.55f -> floatArrayOf(-0.9f, 0.4f, 2.3f)
+                    else -> floatArrayOf(-1.25f, 0.1f, 1.45f)
+                }
+                fuseVirtualExposures(workRaw, stops, chromaDenoiseDark = true, nightWarmPreserve = true)
+            }
+            isNight -> developRawNightOffline(workRaw)
+            else -> developRawInstantHdr(workRaw)
+        }
+        if (localNight && refFullRes != null && !refFullRes.isRecycled) {
+            val developed = Bitmap.createBitmap(fusedPx, workRaw.width, workRaw.height, Bitmap.Config.ARGB_8888)
+            return restoreReferenceDetail(
+                developed, refFullRes, snrGatedForCloudNight = true
+            )
+        }
         return toBitmapWithOptionalDetailUpscale(
             hdrPixels = fusedPx,
             hdrW = workRaw.width,
