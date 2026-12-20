@@ -122,6 +122,11 @@ import com.example.mpfor200.camera.pipeline.NightExposurePlanner
 import com.example.mpfor200.camera.pipeline.NightQualityGate
 import com.example.mpfor200.camera.pipeline.LocalNightTone
 import com.example.mpfor200.camera.pipeline.PreviewMotionTracker
+import com.example.mpfor200.camera.pipeline.PortraitAperture
+import com.example.mpfor200.camera.pipeline.PortraitDepth
+import com.example.mpfor200.camera.pipeline.PortraitFocalLength
+import com.example.mpfor200.camera.pipeline.PortraitPoint
+import com.example.mpfor200.camera.pipeline.PortraitSegmenter
 import com.example.mpfor200.camera.pipeline.RadianceToneProfile
 import com.example.mpfor200.camera.pipeline.RawDngPipeline
 import com.example.mpfor200.camera.pipeline.RawLocalHdr
@@ -140,9 +145,6 @@ import com.example.mpfor200.camera.pipeline.photoDigest
 import com.example.mpfor200.camera.pipeline.replaceSavedPhoto
 import com.example.mpfor200.camera.pipeline.onSaved
 import com.example.mpfor200.GalleryActivity
-import com.example.mpfor200.imaging.pose.PoseLibrary
-import com.example.mpfor200.imaging.pose.PosePreset
-import com.example.mpfor200.imaging.pose.PoseAdvice
 import com.example.mpfor200.imaging.GuideState
 import com.example.mpfor200.imaging.GuideStage
 import com.example.mpfor200.imaging.requestBody
@@ -154,6 +156,7 @@ import com.example.mpfor200.imaging.ImageIo
 import com.example.mpfor200.agent.AgentOptions
 import com.example.mpfor200.agent.AgentOrchestrator
 import com.example.mpfor200.agent.AgentRun
+import com.example.mpfor200.agent.AgentStatus
 import com.example.mpfor200.agent.AgentTimeline
 import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
@@ -313,6 +316,15 @@ private fun CameraContent(
     var focusUiState by remember { mutableStateOf<CameraFocusUiState?>(null) }
     var focusToken by remember { mutableIntStateOf(0) }
     var focusResetJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var portraitMode by rememberSaveable { mutableStateOf(false) }
+    var apertureStrength by key("portrait-aperture-slider") { rememberSaveable { mutableFloatStateOf(PortraitAperture.F28.strength) } }
+    val portraitAperture = PortraitAperture(apertureStrength)
+    var portraitFocalName by rememberSaveable { mutableStateOf(PortraitFocalLength.FULL_BODY.name) }
+    val portraitFocal = PortraitFocalLength.valueOf(portraitFocalName)
+    var portraitFocus by remember { mutableStateOf<PortraitPoint?>(null) }
+    var portraitFocusFuture by remember { mutableStateOf<com.google.common.util.concurrent.ListenableFuture<*>?>(null) }
+    var portraitCloud by remember { mutableStateOf(SettingsManager.cloudCameraFilters) }
+    var boundForPortrait by remember { mutableStateOf(false) }
     // 默认「原图」：-1 表示不套滤镜（和发布页、编辑器一致）
     var selectedStyleId by key("camera-look-id") { rememberSaveable { mutableStateOf(CameraLook.original.id) } }
     var filterStrength by rememberSaveable { mutableFloatStateOf(1f) }
@@ -328,9 +340,11 @@ private fun CameraContent(
         ZoomRange(mainId, usable, main?.zoomState?.value?.minZoomRatio ?: 1f)
     }
     val hasUltraWide = zoomRange.hasWide
-    val lensId = zoomRange.lensId(requestedZoom)
+    val lensId = if (portraitMode) zoomRange.mainId else zoomRange.lensId(requestedZoom)
     val isUltraWideActive = lensId != zoomRange.mainId
-    val selectedZoom = zoomRange.cameraZoom(requestedZoom)
+    val selectedZoom = if (portraitMode) 1f else zoomRange.cameraZoom(requestedZoom)
+    // 固定主摄采集，在预览和成片使用同一个中心裁切。避免逻辑相机在长焦档切换物理镜头。
+    val portraitCropZoom = portraitFocal.cropZoom(zoomRange.mainMm)
     var boundLensId by remember { mutableStateOf<String?>(null) }
     var bindingRevision by remember { mutableIntStateOf(0) }
     var sessionGeneration by remember { mutableIntStateOf(0) }
@@ -341,6 +355,8 @@ private fun CameraContent(
     var evIndex by rememberSaveable { mutableIntStateOf(EV_DEFAULT_INDEX) }
     // AI 一键处理开关：打开后每次拍照结束都会自动跑一遍 Agent 流水线
     var aiRequested by rememberSaveable { mutableStateOf(false) }
+    // 关闭处理面板只收起光效，保留下一次拍摄的 AI 偏好。
+    var aiLightArmed by rememberSaveable { mutableStateOf(false) }
     /**
      * 连拍期间锁定 AE / AWB。
      *
@@ -390,17 +406,10 @@ private fun CameraContent(
     var agentSource by remember { mutableStateOf<Bitmap?>(null) }
     var agentJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
-    // ===== 智能构图与人像取景 =====
+    // ===== 智能构图 =====
     val coachEnabled = remember { mutableStateOf(SettingsManager.aiCoachEnabled) }
-    var poseCoachEnabled by rememberSaveable { mutableStateOf(false) }
-    var picker by remember { mutableStateOf<PoseAdvice?>(null) }
-    val poseSheetOpen = picker != null
-    var manualPose by remember { mutableStateOf<PoseAdvice?>(null) }
     val coachVoice = remember { mutableStateOf(SettingsManager.aiCoachVoice) }
     var guide by remember { mutableStateOf(GuideState()) }
-    val advice = if (poseCoachEnabled) manualPose?.let { picked ->
-        guide.recommendation?.copy(preset = picked.preset) ?: picked.copy(ground = null, anchor = null)
-    } ?: guide.recommendation else null
     // 手选倍率独立于本次自动构图。连拍结束或重构图后不在上次结果上继续放大。
     var autoZoom by remember { mutableFloatStateOf(1f) }
     var extraDigitalZoom by remember { mutableFloatStateOf(1f) }
@@ -411,7 +420,6 @@ private fun CameraContent(
     var capturing by remember { mutableStateOf(false) }
     var zoomJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var nextReviewAt by remember { mutableLongStateOf(0L) }
-    var nextPortraitReviewAt by remember { mutableLongStateOf(0L) }
     val voiceCoach = remember { VoiceCoach() }
 
     var activeGuides by remember { mutableStateOf(SettingsManager.compositionModes) }
@@ -454,30 +462,24 @@ private fun CameraContent(
     }
     // 分析线程只消费最新的预览帧。
     val analysisExecutor = remember { java.util.concurrent.Executors.newSingleThreadExecutor() }
-    fun resetCoach(keepPortrait: Boolean = false) {
-        frameAnalyzer.stop(keepPortrait)
+    fun resetCoach() {
+        frameAnalyzer.stop()
         zoomJob?.cancel()
         zoomJob = null
         autoZoom = 1f
         extraDigitalZoom = 1f
-        guide = if (keepPortrait) guide.copy(scene = null, people = null, body = null) else GuideState()
+        guide = GuideState()
         voiceCoach.stop()
         analysisRevision++
-    }
-
-    picker?.let { opened ->
-        val preset = opened.preset
-        PoseSheet(PoseLibrary.all.indexOf(preset.pose), preset.view, preset.mirrored,
-            onDismiss = { picker = null }) { index, angle, flip ->
-            manualPose = opened.copy(preset = PosePreset(PoseLibrary.all[index], angle, flip))
-            picker = null
-        }
     }
 
     DisposableEffect(lifecycleOwner) {
         val observer = androidx.lifecycle.LifecycleEventObserver { _, event ->
             when (event) {
-                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> foreground = true
+                androidx.lifecycle.Lifecycle.Event.ON_RESUME -> {
+                    foreground = true
+                    portraitCloud = SettingsManager.cloudCameraFilters
+                }
                 androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> {
                     foreground = false
                     burst30StopFlag.set(true)
@@ -501,7 +503,7 @@ private fun CameraContent(
     LaunchedEffect(guide.review) {
         val review = guide.review ?: return@LaunchedEffect
         val next = android.os.SystemClock.elapsedRealtime() + 4000L
-        if (review.portrait) nextPortraitReviewAt = next else nextReviewAt = next
+        nextReviewAt = next
         review.resolve {
             val body = withContext(Dispatchers.Default) { review.requestBody() }
             ApiClient.api.agentCompose(body = body)
@@ -517,8 +519,7 @@ private fun CameraContent(
     fun applyGuideZoom() {
         val current = camera ?: return
         val plan = guide.plan ?: return
-        if (poseCoachEnabled || guide.stage != GuideStage.ALIGNED) return
-        if (poseSheetOpen || capturing || !foreground) return
+        if (guide.stage != GuideStage.ALIGNED || capturing || !foreground) return
         if (android.os.SystemClock.elapsedRealtime() - guide.frameTime > 350L) {
             resetCoach()
             return
@@ -562,8 +563,8 @@ private fun CameraContent(
             guide = guide.copy(stage = GuideStage.READY)
         }
     }
-    LaunchedEffect(guide.stage, guide.plan, poseCoachEnabled) {
-        if (!poseCoachEnabled && guide.stage == GuideStage.ALIGNED) {
+    LaunchedEffect(guide.stage, guide.plan) {
+        if (guide.stage == GuideStage.ALIGNED) {
             delay(450L)
             if (guide.stage == GuideStage.ALIGNED) applyGuideZoom()
         }
@@ -619,9 +620,9 @@ private fun CameraContent(
     val requestedTier = when (engineMode) {
         CaptureEngineMode.ULTRA_200MP -> ultraResolutionTier
         CaptureEngineMode.FAST -> 0
-        else -> normalResolutionTier
+        else -> if (portraitMode) 0 else normalResolutionTier
     }
-    val isAutoPhotoMode = !coachEnabled.value && engineMode == CaptureEngineMode.STANDARD
+    val isAutoPhotoMode = !portraitMode && !coachEnabled.value && engineMode == CaptureEngineMode.STANDARD
     val manualExposure = shutterValue != "AUTO" || isoValue != "AUTO"
     val liveCapabilities = CaptureCapabilities(
         supportsUltraHdr = ultraHdrImageCapture != null,
@@ -645,14 +646,21 @@ private fun CameraContent(
     )
     val currentTier = livePlan.effectiveTier
     val agentSupported = livePlan.allowAgent
-    val aiEnabled = aiRequested && agentSupported
+    val aiEnabled = if (portraitMode) portraitCloud else aiRequested && agentSupported
     fun toggleAgent() {
         if (capturing || burst30State.active) return
+        if (portraitMode) {
+            portraitCloud = !portraitCloud
+            SettingsManager.cloudCameraFilters = portraitCloud
+            statusText = if (portraitCloud) "云端处理 · 添加即梦人像精修" else "本地处理 · 模拟光圈"
+            return
+        }
         if (!agentSupported) {
             statusText = "当前模式已关闭自动云端/AI 后处理"
             return
         }
         aiRequested = !aiRequested
+        aiLightArmed = aiRequested
         statusText = if (aiRequested) "AI 处理已开启 · 拍摄后自动增强" else "AI 处理已关闭"
     }
     fun toggleHdr() {
@@ -684,7 +692,7 @@ private fun CameraContent(
             else -> it
         }
     }
-    val needsAnalysis = coachEnabled.value
+    val needsAnalysis = coachEnabled.value && !portraitMode
     // 中断、写盘失败或相机被抢占不代表硬件长期不可用。仅在本次相机页面中降级。
     var failedStreams by remember { mutableStateOf(emptySet<Pair<String, String>>()) }
     fun streamAvailable(feature: String): Boolean =
@@ -692,7 +700,7 @@ private fun CameraContent(
     fun suspendStream(id: String, feature: String) {
         failedStreams = failedStreams + (id to feature)
     }
-    val wantUltraHdr = hdrPreference &&
+    val wantUltraHdr = !portraitMode && hdrPreference &&
         (engineMode == CaptureEngineMode.STANDARD || engineMode == CaptureEngineMode.LIVE) &&
         !isUltra200Mode &&
         !manualExposure &&
@@ -713,6 +721,7 @@ private fun CameraContent(
         flashMode != CameraFlashMode.AUTO && flashMode != CameraFlashMode.ON
     val extMgr = extensionsManager.takeIf { desiredExtensionMode != ExtensionMode.NONE }
     val pendingFastShots = remember { mutableIntStateOf(0) }
+    var portraitSaving by remember { mutableStateOf(false) }
     var pendingStyleSaves by remember { mutableIntStateOf(0) }
     fun reserveStyleSave(): (() -> Unit)? {
         if (!styleSaveSlots.tryAcquire()) return null
@@ -728,7 +737,7 @@ private fun CameraContent(
     }
 
     LaunchedEffect(previewView, cameraProvider, extMgr, lensId, desiredExtensionMode, wantUltraHdr,
-        wantRawDualCapture, wantLiveVideo, wantBurstYuv, needsAnalysis, bindingRevision) {
+        wantRawDualCapture, wantLiveVideo, wantBurstYuv, needsAnalysis, bindingRevision, portraitMode) {
         val provider = cameraProvider ?: return@LaunchedEffect
         val view = previewView ?: return@LaunchedEffect
         // 合并在 1× 附近短暂的反向切换，已接收的快门结束后再拆旧会话。
@@ -738,6 +747,8 @@ private fun CameraContent(
         val generation = ++sessionGeneration
         focusResetJob?.cancel()
         focusUiState = null
+        portraitFocus = null
+        portraitFocusFuture = null
         liveRingBuffer.clear()
         liveVideoRecorder.stopInternal()
         liveVideoBound = false
@@ -983,6 +994,7 @@ private fun CameraContent(
 
             camera = boundCamera
             boundLensId = lensId
+            boundForPortrait = portraitMode
             lensReadyAtMs = android.os.SystemClock.elapsedRealtime()
             if (needsAnalysis && !analysisBound) guide = GuideState(GuideStage.UNAVAILABLE)
             if (wantLiveVideo && !liveVideoBound) {
@@ -1055,7 +1067,7 @@ private fun CameraContent(
         label = "digitalZoom"
     )
     val acquiring = capturing || pendingFastShots.intValue > 0
-    LaunchedEffect(analysisRevision, needsAnalysis, poseCoachEnabled, camera, foreground, acquiring, analysisBound, lensId) {
+    LaunchedEffect(analysisRevision, needsAnalysis, camera, foreground, acquiring, analysisBound, lensId) {
         if (boundLensId != lensId || !foreground || !needsAnalysis || acquiring) return@LaunchedEffect
         if (!analysisBound) {
             guide = GuideState(GuideStage.UNAVAILABLE)
@@ -1067,10 +1079,9 @@ private fun CameraContent(
         val network = ctx.getSystemService(android.net.ConnectivityManager::class.java)
         val online = network?.getNetworkCapabilities(network.activeNetwork)
             ?.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) == true
-        val earliest = if (poseCoachEnabled) nextPortraitReviewAt else nextReviewAt
         val review = UserManager.isLoggedIn && online && !ApiClient.offlineCheck() &&
-            android.os.SystemClock.elapsedRealtime() >= earliest
-        frameAnalyzer.start(selectedZoom, safeMaxHardwareZoom, poseCoachEnabled, review, aspectSpec.previewAspect())
+            android.os.SystemClock.elapsedRealtime() >= nextReviewAt
+        frameAnalyzer.start(selectedZoom, safeMaxHardwareZoom, false, review, aspectSpec.previewAspect())
     }
     LaunchedEffect(selectedZoom, camera, safeMaxHardwareZoom, analysisRevision, acquiring, boundLensId, lensId, sessionGeneration) {
         if (boundLensId != lensId || acquiring || guide.stage == GuideStage.ZOOMING || guide.stage == GuideStage.READY) return@LaunchedEffect
@@ -1092,28 +1103,14 @@ private fun CameraContent(
         .filter { it == "AUTO" || shutterNanos(it) in exposureTelemetry.minExposureNs..exposureTelemetry.maxExposureNs }
     val isoOptions = listOf("AUTO","100","200","400","800","1600","3200","6400")
         .filter { it == "AUTO" || it.toInt() in exposureTelemetry.minIso..exposureTelemetry.maxIso }
-    val mode = when {
-        !coachEnabled.value -> CameraMode.PHOTO
-        poseCoachEnabled -> CameraMode.PORTRAIT
-        else -> CameraMode.FRAME
-    }
-    fun setMode(next: CameraMode) {
-        if (capturing) return
-        resetCoach()
-        manualPose = null
-        picker = null
-        coachEnabled.value = next != CameraMode.PHOTO
-        SettingsManager.aiCoachEnabled = coachEnabled.value
-        poseCoachEnabled = next == CameraMode.PORTRAIT
-    }
     val unifiedMode = when {
+        portraitMode -> CameraUnifiedMode.PORTRAIT
         engineMode == CaptureEngineMode.ULTRA_200MP -> CameraUnifiedMode.ULTRA_200MP
         engineMode == CaptureEngineMode.NIGHT_ART -> CameraUnifiedMode.NIGHT
         engineMode == CaptureEngineMode.FAST -> CameraUnifiedMode.FAST
         engineMode == CaptureEngineMode.LIVE -> CameraUnifiedMode.LIVE
         engineMode == CaptureEngineMode.HQ -> CameraUnifiedMode.HQ
         engineMode == CaptureEngineMode.HQ_RAW -> CameraUnifiedMode.RAW
-        coachEnabled.value && poseCoachEnabled -> CameraUnifiedMode.PORTRAIT
         coachEnabled.value -> CameraUnifiedMode.FRAME
         else -> CameraUnifiedMode.PHOTO
     }
@@ -1123,11 +1120,10 @@ private fun CameraContent(
         paramsDrawerOpen = false
         zoomDialExpanded = false
         engineModeId = next.engineMode.id
-        when (next) {
-            CameraUnifiedMode.FRAME -> setMode(CameraMode.FRAME)
-            CameraUnifiedMode.PORTRAIT -> setMode(CameraMode.PORTRAIT)
-            else -> setMode(CameraMode.PHOTO)
-        }
+        resetCoach()
+        portraitMode = next == CameraUnifiedMode.PORTRAIT
+        coachEnabled.value = next == CameraUnifiedMode.FRAME
+        SettingsManager.aiCoachEnabled = coachEnabled.value
         if (next.engineMode.managesExposure) {
             shutterValue = "AUTO"
             isoValue = "AUTO"
@@ -1144,7 +1140,7 @@ private fun CameraContent(
             CameraUnifiedMode.HQ -> "HQ 高质量多帧融合"
             CameraUnifiedMode.RAW -> "HQ RAW · 16-bit DNG + 线性显影"
             CameraUnifiedMode.FRAME -> "智能构图 · 实时引导"
-            CameraUnifiedMode.PORTRAIT -> "人像 · 姿势与景别引导"
+            CameraUnifiedMode.PORTRAIT -> "主摄 · 点击画面切换焦点"
             CameraUnifiedMode.PHOTO -> "拍照 · 自动画质与场景优化"
         }
     }
@@ -1253,6 +1249,7 @@ private fun CameraContent(
             null
         }
         agentRun = run
+        aiLightArmed = false
         agentOptions = options
         agentSource = source
 
@@ -1432,11 +1429,11 @@ private fun CameraContent(
     }
 
     // 拍前实时规划（供取景器顶部胶囊实时显示预计夜景秒数与 HDR 包围帧数）
-    val previewNightPlan = remember(exposureTelemetry, stabilitySnapshot.level, poseCoachEnabled, nightDurationMode) {
+    val previewNightPlan = remember(exposureTelemetry, stabilitySnapshot.level, nightDurationMode) {
         NightExposurePlanner.plan(
             telemetry = exposureTelemetry,
             stability = stabilitySnapshot.level,
-            portraitMode = poseCoachEnabled,
+            portraitMode = false,
             durationMode = nightDurationMode
         )
     }
@@ -1447,11 +1444,10 @@ private fun CameraContent(
     }
 
     fun setUnifiedZoom(target: Float) {
-        if (capturing) return
+        if (capturing || portraitMode) return
         val next = target.coerceIn(if (hasUltraWide) 0.5f else 1f, 120f)
         if (requestedZoom == next && autoZoom == 1f) return
-        resetCoach(keepPortrait = zoomRange.lensId(next) == lensId && poseCoachEnabled &&
-            guide.recommendation != null && (guide.scene != null || guide.stage == GuideStage.LOST))
+        resetCoach()
         requestedZoom = next
         statusText = when {
             next == 0.5f -> "0.5× 超广角"
@@ -1486,7 +1482,11 @@ private fun CameraContent(
         val crop = aspectSpec.computeCropBounds(pv.width, pv.height)
         if (offset.x < crop[0] || offset.x >= crop[0] + crop[2] ||
             offset.y < crop[1] || offset.y >= crop[1] + crop[3]) return
-        val scale = animatedDigitalZoom * extraDigitalZoom
+        if (portraitMode) {
+            if (!boundForPortrait) return
+            portraitFocus = PortraitPoint(offset.x / pv.width, offset.y / pv.height)
+        }
+        val scale = if (portraitMode) portraitCropZoom else animatedDigitalZoom * extraDigitalZoom
         val center = Offset(pv.width / 2f, pv.height / 2f)
         val sensorPoint = center + (offset - center) / scale
         val point = pv.meteringPointFactory.createPoint(sensorPoint.x, sensorPoint.y)
@@ -1494,7 +1494,7 @@ private fun CameraContent(
             point,
             FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
         )
-        if (lock) {
+        if (lock || portraitMode) {
             builder.disableAutoCancel()
         } else {
             builder.setAutoCancelDuration(5L, java.util.concurrent.TimeUnit.SECONDS)
@@ -1511,6 +1511,7 @@ private fun CameraContent(
         focusResetJob?.cancel()
         runCatching {
             val future = cam.cameraControl.startFocusAndMetering(builder.build())
+            if (portraitMode) portraitFocusFuture = future
             future.addListener(
                 {
                     val ok = runCatching { future.get().isFocusSuccessful }.getOrDefault(false)
@@ -1537,11 +1538,25 @@ private fun CameraContent(
         }
     }
 
-    fun resetToAutoFocus() {
+    fun resetToAutoFocus(showStatus: Boolean = true) {
         focusResetJob?.cancel()
         runCatching { camera?.cameraControl?.cancelFocusAndMetering() }
         focusUiState = null
-        statusText = "已恢复连续自动对焦"
+        portraitFocus = null
+        portraitFocusFuture = null
+        if (showStatus) statusText = "已恢复连续自动对焦"
+    }
+
+    fun focusDetectedPortrait(point: PortraitPoint) {
+        val pv = previewView ?: return
+        val cam = camera ?: return
+        if (!portraitMode || !boundForPortrait || portraitFocus != null || capturing || pv.width == 0 || pv.height == 0) return
+        if (point.inCrop(pv.width.toFloat() / pv.height, aspectSpec.previewAspect()) == null) return
+        val x = (.5f + (point.x - .5f) / portraitCropZoom) * pv.width
+        val y = (.5f + (point.y - .5f) / portraitCropZoom) * pv.height
+        val target = pv.meteringPointFactory.createPoint(x, y)
+        val action = FocusMeteringAction.Builder(target, FocusMeteringAction.FLAG_AF).disableAutoCancel().build()
+        portraitFocusFuture = runCatching { cam.cameraControl.startFocusAndMetering(action) }.getOrNull()
     }
 
     val gridChoices = remember {
@@ -1612,6 +1627,10 @@ private fun CameraContent(
         engineMode != CaptureEngineMode.STANDARD || flashMode != CameraFlashMode.OFF
 
     fun openOptionSheet(kind: CameraOptionKind) {
+        if (portraitMode && (kind == CameraOptionKind.FILTER || kind == CameraOptionKind.RESOLUTION)) {
+            statusText = if (kind == CameraOptionKind.FILTER) "人像模式使用模拟光圈与专用精修" else "人像模式使用主摄原生分辨率"
+            return
+        }
         if (kind == CameraOptionKind.FILTER && exclusiveNightPolish) {
             statusText = "10 秒夜景使用专用即梦蓝调"
             return
@@ -1809,15 +1828,21 @@ private fun CameraContent(
     }
 
     androidx.activity.compose.BackHandler(
-        (activeOption != null || paramsDrawerOpen || zoomDialExpanded) && !poseSheetOpen
+        activeOption != null || paramsDrawerOpen || zoomDialExpanded
     ) {
         activeOption = null
         paramsDrawerOpen = false
         zoomDialExpanded = false
     }
 
+    val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
+    val aiMotion = remember(rtl) { CameraAiMotion(rtl) }
+    val aiEffect = cameraAiEffect(aiMotion, foreground && showAiLight(
+        armed = aiLightArmed && aiEnabled && !portraitMode,
+        status = agentRun?.status
+    ))
     Box(
-        Modifier.fillMaxSize().background(Bg).padding(innerPadding)
+        Modifier.fillMaxSize().then(aiEffect).background(Bg).padding(innerPadding)
             .consumeWindowInsets(innerPadding).safeDrawingPadding()
     ) {
         CameraLight(cameraGlass)
@@ -1828,8 +1853,10 @@ private fun CameraContent(
             // ==================== 1. 顶部栏（闪光 | HDR + 可变选项胶囊 | AI） ====================
             CameraTopBarV2(
                 backdrop = cameraGlass,
+                aiMotion = aiMotion,
                 flashMode = flashMode,
                 aiEnabled = aiEnabled,
+                portraitMode = portraitMode,
                 hdrPreference = hdrPreference,
                 hdrEffective = livePlan.hdrEffective,
                 resolutionTier = currentTier,
@@ -1848,7 +1875,15 @@ private fun CameraContent(
                     else selectFlashMode(flashMode.next())
                 },
                 onToggleHdr = ::toggleHdr,
-                onToggleAi = ::toggleAgent,
+                onToggleAi = {
+                    val wasRequested = aiRequested
+                    toggleAgent()
+                    if (!wasRequested && aiRequested) {
+                        activeOption = null
+                        zoomDialExpanded = false
+                        aiMotion.start()
+                    }
+                },
                 onOpenOption = ::openOptionSheet
             )
 
@@ -1870,7 +1905,7 @@ private fun CameraContent(
                         .clip(RoundedCornerShape(24.dp))
                         .background(Color.Black)
                         .border(0.8.dp, AppColor.stroke.copy(alpha = 0.65f), RoundedCornerShape(24.dp))
-                        .pointerInput(camera, previewView, activeOption, paramsDrawerOpen, zoomDialExpanded, capturing, aspectSpecId, lensId) {
+                        .pointerInput(camera, previewView, activeOption, paramsDrawerOpen, zoomDialExpanded, capturing, aspectSpecId, lensId, portraitMode, boundForPortrait, portraitCropZoom) {
                             detectTapGestures(
                                 onTap = { offset ->
                                     if (activeOption != null || paramsDrawerOpen || zoomDialExpanded) {
@@ -1906,13 +1941,17 @@ private fun CameraContent(
                         modifier = Modifier
                             .fillMaxSize()
                             .graphicsLayer {
-                                scaleX = animatedDigitalZoom * extraDigitalZoom
+                                scaleX = if (portraitMode) portraitCropZoom else animatedDigitalZoom * extraDigitalZoom
                                 scaleY = scaleX
                             }
                             .background(Color.Black)
                     )
+                    if (portraitMode && boundForPortrait && camera != null && foreground && !capturing) {
+                        PortraitPreview(previewView, sessionGeneration, portraitCropZoom, portraitAperture,
+                            portraitFocus, focusToken, ::focusDetectedPortrait)
+                    }
                     val guideBounds = Modifier.align(Alignment.Center).aspectRatio(aspectSpec.previewAspect())
-                    if (!poseCoachEnabled && activeGuides.isNotEmpty()) {
+                    if (activeGuides.isNotEmpty()) {
                         Box(guideBounds) { CompositionGuides(activeModes = activeGuides) }
                     }
                     // 暗房负片显影动效 + FAST 瞬时快门帘 + HQ/夜景多帧 HUD（位于画幅遮罩之下，1:1 像素对齐零跳变）
@@ -1999,40 +2038,23 @@ private fun CameraContent(
                     if (!capturing) {
                         FocusReticleOverlay(
                             focusState = focusUiState,
-                            onResetAutoFocus = ::resetToAutoFocus
+                            onResetAutoFocus = { resetToAutoFocus() }
                         )
                     }
                     // 变焦胶囊高 56dp，刻度盘高 148dp。辅助操作与整条横向拖动区域分离。
-                    val controlsInset = if (zoomDialExpanded) 156.dp else 64.dp
-                    if (coachEnabled.value && !capturing) {
-                        if (poseCoachEnabled) {
-                            if (advice != null) {
-                                Box(guideBounds) {
-                                    PoseOverlay(advice, manualPose != null, guide.people, guide.body, guide.scene) {
-                                        manualPose = advice.copy(preset = it)
-                                    }
-                                }
-                            }
-                            PortraitControls(guide, advice != null, bottomInset = controlsInset,
-                                onChangePose = {
-                                    activeOption = null
-                                    paramsDrawerOpen = false
-                                    picker = advice
-                                },
-                                onRestart = {
-                                    manualPose = null
-                                    nextPortraitReviewAt = 0L
-                                    resetCoach()
-                                })
-                        } else {
-                            CoachOverlay(guide, currentZoom, aspectSpec.previewAspect(), controlsInset) {
-                                resetCoach()
-                                statusText = "重新分析构图…"
-                            }
+                    val controlsInset = when {
+                        portraitMode -> 114.dp
+                        zoomDialExpanded -> 156.dp
+                        else -> 64.dp
+                    }
+                    if (needsAnalysis && !capturing) {
+                        CoachOverlay(guide, currentZoom, aspectSpec.previewAspect(), controlsInset) {
+                            resetCoach()
+                            statusText = "重新分析构图…"
                         }
                     }
                     // 超长焦画中画取景雷达（>= 10× 激活）
-                    if (!isUltraWideActive && advice == null) {
+                    if (!portraitMode && !isUltraWideActive) {
                         ZoomPipRadarOverlay(
                             effectiveZoom = effectiveZoom,
                             focalMm = focalMm,
@@ -2042,7 +2064,7 @@ private fun CameraContent(
                                 .padding(10.dp)
                         )
                     }
-                    if (!isUltraWideActive && effectiveZoom < 9.8f && selectedZoom > safeMaxHardwareZoom && advice == null) {
+                    if (!portraitMode && !isUltraWideActive && effectiveZoom < 9.8f && selectedZoom > safeMaxHardwareZoom) {
                         Text(
                             "数字裁切 ${formatZoom(digitalZoom * extraDigitalZoom)}",
                             Modifier.align(Alignment.TopEnd).padding(10.dp)
@@ -2057,6 +2079,7 @@ private fun CameraContent(
                             .background(Color.White)
                     )
                     val savingHint = when {
+                        portraitSaving && !capturing -> "正在保存人像"
                         pendingStyleSaves > 0 -> "正在保存滤镜照片 · $pendingStyleSaves"
                         pendingFilters > 0 -> "即梦处理中 · $pendingFilters"
                         else -> ""
@@ -2081,7 +2104,25 @@ private fun CameraContent(
                     }
 
                     // 悬浮在取景框底部的变焦条 / 图 2 半圆弧滑动刻度盘
-                    if (!capturing && !paramsDrawerOpen) {
+                    if (!capturing && !paramsDrawerOpen && portraitMode) {
+                        Column(Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            PortraitFocalControl(portraitFocal, onSelect = { focal ->
+                                if (portraitFocalName != focal.name) {
+                                    activeOption = null
+                                    portraitFocalName = focal.name
+                                    resetToAutoFocus(showStatus = false)
+                                    AppHaptics.detent(view)
+                                }
+                            })
+                            PortraitApertureControl(portraitAperture, onChange = {
+                                activeOption = null
+                                apertureStrength = it
+                            }, onChangeFinished = { AppHaptics.lightTap(view) }, modifier = Modifier.semantics {
+                                stateDescription = if (boundLensId == lensId && boundForPortrait) "主摄 · 模拟光圈" else "主摄切换中"
+                            })
+                        }
+                    } else if (!capturing && !paramsDrawerOpen) {
                         CameraZoomControlV2(
                             effectiveZoom = effectiveZoom,
                             focalMm = focalMm,
@@ -2158,6 +2199,7 @@ private fun CameraContent(
                     !liveBracketCapture.active && !capturing
                 CameraShutterRowV2(
                     backdrop = cameraGlass,
+                    aiMotion = aiMotion,
                     latestPhotoUri = latestPhotoUri,
                     filterRevision = filterRevision,
                     capturing = capturing,
@@ -2292,7 +2334,7 @@ private fun CameraContent(
                             statusText = "正在完成上一组连拍"
                             return@CameraShutterRowV2
                         }
-                        if (camera == null || boundLensId != lensId) {
+                        if (camera == null || boundLensId != lensId || boundForPortrait != portraitMode) {
                             val nowAnom = android.os.SystemClock.elapsedRealtime()
                             CaptureTelemetry.start(
                                 jobId = "anom_$nowAnom",
@@ -2323,12 +2365,66 @@ private fun CameraContent(
                         zoomDialExpanded = false
                         AppHaptics.shutter(view)
 
+                        if (portraitMode) {
+                            if (!portraitSaveSlot.tryAcquire()) {
+                                statusText = "正在保存上一张人像"
+                                return@CameraShutterRowV2
+                            }
+                            val pv = previewView
+                            val focusAt = portraitFocus?.inCrop(
+                                pv?.takeIf { it.height > 0 }?.let { it.width.toFloat() / it.height } ?: .75f,
+                                aspectSpec.previewAspect()
+                            )
+                            val focusJob = portraitFocusFuture
+                            val options = PortraitShotOptions(portraitFocal, portraitAperture, portraitCropZoom, focusAt, aspectSpec, keepOriginal,
+                                portraitCloud, if (portraitCloud) ApiClient.tokenProvider() else null)
+                            imageCapture.targetRotation = pv?.display?.rotation ?: android.view.Surface.ROTATION_0
+                            val shutterTime = System.currentTimeMillis()
+                            capturing = true
+                            portraitSaving = true
+                            photoSaveScope.launch {
+                                var file: File? = null
+                                var acquiringPortrait = true
+                                try {
+                                    val output = withContext(Dispatchers.IO) { File.createTempFile("portrait_", ".jpg", ctx.cacheDir) }
+                                    file = output
+                                    if (focusJob != null && !focusJob.isDone) {
+                                        kotlinx.coroutines.withTimeoutOrNull(420L) {
+                                            while (!focusJob.isDone) delay(16L)
+                                        }
+                                    }
+                                    captureFx.triggerFastCurtain()
+                                    val acquired = captureOnce(ctx, imageCapture, output)
+                                    acquiringPortrait = false
+                                    capturing = false
+                                    if (!acquired) {
+                                        statusText = "人像拍摄失败"
+                                        return@launch
+                                    }
+                                    statusText = "正在保存人像"
+                                    val result = withContext(Dispatchers.IO) {
+                                        savePortraitShot(ctx.applicationContext, output, options, shutterTime)
+                                    }
+                                    photoRefreshTick++
+                                    statusText = result
+                                } catch (e: Exception) {
+                                    Log.w("Portrait", "人像拍摄未完成", e)
+                                    statusText = "人像保存失败"
+                                } finally {
+                                    if (acquiringPortrait) capturing = false
+                                    portraitSaving = false
+                                    file?.delete()
+                                    portraitSaveSlot.release()
+                                }
+                            }
+                            return@CameraShutterRowV2
+                        }
+
                         // 在按快门这一刻冻结视野、参数与统一拍摄计划，拍摄期间禁止旧帧或网络回包再推动镜头。
                         val shutterElapsedMs = android.os.SystemClock.elapsedRealtime()
                         val jobId = "shot_${System.currentTimeMillis()}"
                         val hardware = camera?.cameraInfo?.zoomState?.value?.zoomRatio ?: actualHardwareZoom
-                        val snapZoom = if (poseCoachEnabled) animatedDigitalZoom
-                            else guide.captureZoom(animatedDigitalZoom, hardware)
+                        val snapZoom = guide.captureZoom(animatedDigitalZoom, hardware)
                         val snapSelectedZoom = zoomRange.displayZoom(hardware * snapZoom, lensId)
                         val snapPlan = CapturePlanResolver.resolve(
                             engineMode = engineMode,
@@ -2354,6 +2450,7 @@ private fun CameraContent(
                         val snapStyle = CameraFilter.select(unifiedMode, selectedLook.id, cloudFiltersAvailable, filterStrength)
                         val snapLensId = lensId
                         val runAgent = aiRequested && snapPlan.allowAgent && !snapStyle.cloud
+                        if (runAgent) aiLightArmed = true
                         val boundCapture = ultraHdrImageCapture ?: imageCapture
                         val rot = previewView?.display?.rotation ?: android.view.Surface.ROTATION_0
                         imageCapture.targetRotation = rot
@@ -3094,7 +3191,7 @@ private fun CameraContent(
                             val nightPlanSnap = NightExposurePlanner.plan(
                                 telemetry = snapTelemetry,
                                 stability = snapStability,
-                                portraitMode = poseCoachEnabled,
+                                portraitMode = false,
                                 durationMode = snapNightTier
                             )
                             val shots = nightPlanSnap.shots
@@ -3686,6 +3783,7 @@ private fun CameraContent(
             visible = paramsDrawerOpen,
             flashMode = flashMode,
             aiEnabled = aiEnabled,
+            portraitMode = portraitMode,
             resolutionTier = currentTier,
             filterLabel = selectedLook.takeIf { unifiedMode.allowsFilter && it != CameraLook.original }?.label,
             aspectSpec = aspectSpec,
@@ -3743,7 +3841,7 @@ private fun CameraContent(
 
         // ==================== Agent 时间线 ====================
         val run = agentRun
-        if (run != null && run.status != com.example.mpfor200.agent.AgentStatus.IDLE) {
+        if (run != null && run.status != AgentStatus.IDLE) {
             Box(
                 Modifier
                     .fillMaxSize()
@@ -3757,7 +3855,7 @@ private fun CameraContent(
                         .padding(horizontal = 10.dp, vertical = 12.dp),
                     onCancel = {
                         agentJob?.cancel()
-                        run.status = com.example.mpfor200.agent.AgentStatus.CANCELLED
+                        run.status = AgentStatus.CANCELLED
                     },
                     onConfirmPublish = {
                         val opts = agentOptions
@@ -3932,7 +4030,7 @@ private fun applyOptional32MpUpscale(src: Bitmap, enable32Mp: Boolean): Pair<Bit
 
 private fun applyShotStyle(bitmap: Bitmap, style: CameraFilter): Bitmap = style.applyLocal(bitmap)
 
-private fun cropBitmap(bitmap: Bitmap, digitalZoom: Float): Bitmap {
+internal fun cropBitmap(bitmap: Bitmap, digitalZoom: Float): Bitmap {
     if (digitalZoom <= 1.001f) return bitmap
     val safeZoom = digitalZoom.coerceAtLeast(1f)
     val width = bitmap.width
@@ -3999,12 +4097,104 @@ private fun fixOrientation(
 private val photoSaveScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 private val fastSlots = kotlinx.coroutines.sync.Semaphore(4)
 private val styleSaveSlots = kotlinx.coroutines.sync.Semaphore(2)
+private val portraitSaveSlot = kotlinx.coroutines.sync.Semaphore(1)
 private val styleSaveTurn = kotlinx.coroutines.sync.Semaphore(1)
 private suspend fun <T> withStyleSaveTurn(queued: Boolean, save: suspend () -> T): T =
     if (queued) styleSaveTurn.withPermit { withContext(Dispatchers.IO) { save() } }
     else withContext(Dispatchers.IO) { save() }
 private val fastSaveDispatcher = Dispatchers.IO.limitedParallelism(1)
 private val burstDecodePermit = kotlinx.coroutines.sync.Semaphore(1)
+
+private data class PortraitShotOptions(
+    val focalLength: PortraitFocalLength,
+    val aperture: PortraitAperture,
+    val cropZoom: Float,
+    val focus: PortraitPoint?,
+    val aspect: AspectRatioSpec,
+    val keepOriginal: Boolean,
+    val cloud: Boolean,
+    val cloudToken: String?
+)
+
+private suspend fun savePortraitShot(ctx: Context, file: File, options: PortraitShotOptions, takenAt: Long): String {
+    fun saveSource() = saveJpegBytesReturningUri(ctx, file.readBytes(), "IMG_PORTRAIT", takenAt)
+
+    val source = try {
+        PortraitDepth.decode(file)
+    } catch (e: Exception) {
+        Log.w("Portrait", "无法解码成片，保留相机 JPEG", e)
+        return if (saveSource() == null) "人像保存失败" else "人像原片已保存"
+    } catch (e: OutOfMemoryError) {
+        return if (saveSource() == null) "人像保存失败" else "人像原片已保存"
+    }
+    var focalCrop = source
+    var photo = source
+    try {
+        focalCrop = cropBitmap(source, options.cropZoom)
+        photo = options.aspect.cropBitmap(focalCrop)
+        val matte = if (options.aperture.radiusFraction > 0f || options.cloud) {
+            try {
+                PortraitSegmenter().use { it.detect(photo) }
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                Log.w("Portrait", "人物分割失败，保留清晰成片", e)
+                null
+            }
+        } else null
+        val focusedPlane = matte?.focus(options.focus)
+        val overlay = if (focusedPlane != null) PortraitDepth.overlay(photo, matte, options.aperture, focusedPlane) else null
+        val exif = readShootingExif(file.absolutePath)
+        val uri = if (overlay == null && photo === source) {
+            saveSource()
+        } else {
+            // 裁切后的位图可能为只读。直接合成到原始尺寸，保留清晰平面的像素和拍摄 EXIF。
+            val output = if (photo.isMutable || overlay == null) photo else photo.copy(Bitmap.Config.ARGB_8888, true)
+            try {
+                if (overlay != null) {
+                    val bounds = android.graphics.Rect(0, 0, output.width, output.height)
+                    android.graphics.Canvas(output).drawBitmap(overlay, null, bounds,
+                        android.graphics.Paint(android.graphics.Paint.FILTER_BITMAP_FLAG))
+                }
+                saveBitmap(ctx, output, exif, "IMG_PORTRAIT", takenAt)
+            } finally {
+                overlay?.recycle()
+                if (output !== photo) output.recycle()
+            }
+        } ?: return "人像保存失败"
+        if (options.keepOriginal && photo !== source) {
+            saveJpegBytesReturningUri(ctx, file.readBytes(), "IMG_PORTRAIT_ORIG", takenAt)
+        }
+        if (options.cloud && matte?.hasPerson == true) {
+            if (options.cloudToken.isNullOrBlank() || options.cloudToken != ApiClient.tokenProvider()) {
+                return "人像已保存 · 登录后可用云端精修"
+            }
+            val digest = runCatching {
+                photoDigest(checkNotNull(ctx.contentResolver.openInputStream(android.net.Uri.parse(uri))))
+            }.getOrNull()
+            if (digest != null) {
+                CloudCameraFilter.enqueuePortrait(
+                    ctx, uri, matte, digest, options.cloudToken,
+                    focalLength = options.focalLength,
+                    aperture = options.aperture,
+                    focusedPlane = focusedPlane.takeIf { overlay != null }
+                )
+                return "本地人像已保存 · 即梦精修排队中"
+            }
+        }
+        return when {
+            options.cloud && matte?.hasPerson != true -> "未识别到人物 · 清晰成片已保存"
+            overlay == null && options.aperture.radiusFraction > 0f -> "人像已保存 · 当前画面未应用虚化"
+            else -> "人像已保存 · ${options.aperture.label}"
+        }
+    } catch (oom: OutOfMemoryError) {
+        Log.w("Portrait", "内存不足，保留相机 JPEG", oom)
+        return if (saveSource() == null) "人像保存失败" else "人像原片已保存"
+    } finally {
+        if (photo !== focalCrop) photo.recycle()
+        if (focalCrop !== source) focalCrop.recycle()
+        source.recycle()
+    }
+}
 
 /**
  * 50/200MP 模式：连拍 4 帧 → 筛选上传 → 服务端多帧融合 + ESPCN 放大 → 下载落盘。

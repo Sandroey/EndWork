@@ -99,6 +99,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
@@ -117,6 +118,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import coil.compose.AsyncImage
 import com.example.mpfor200.camera.config.AspectRatioSpec
 import com.example.mpfor200.camera.config.CameraUnifiedMode
@@ -218,8 +220,10 @@ private data class TopDynamicBadge(
 @Composable
 internal fun CameraTopBarV2(
     backdrop: LayerBackdrop,
+    aiMotion: CameraAiMotion,
     flashMode: CameraFlashMode,
     aiEnabled: Boolean,
+    portraitMode: Boolean = false,
     hdrPreference: Boolean = true,
     hdrEffective: Boolean = true,
     resolutionTier: Int,        // 0 = 12MP, 32, 50, 200
@@ -241,6 +245,10 @@ internal fun CameraTopBarV2(
     val view = LocalView.current
     val palette = AppColor
     val flashActive = flashMode != CameraFlashMode.OFF
+    // 下落中的图标仅作展示，不截获快门和取景器的触摸。
+    val moving by remember(aiMotion) {
+        derivedStateOf { aiMotion.running && aiMotion.frame.ms < AiMotionFrame.RESTORED }
+    }
 
     // 汇总「非默认参数」动态徽章（模式已移至下方滑动条，画幅常驻上方胶囊）
     val extraBadges = buildList {
@@ -263,6 +271,17 @@ internal fun CameraTopBarV2(
             .fillMaxWidth()
             .height(54.dp)
             .padding(horizontal = 14.dp)
+            .onGloballyPositioned { aiMotion.bar = it.boundsInRoot() }
+            .zIndex(if (aiMotion.running) 1f else 0f)
+            .pointerInput(moving) {
+                // 胶囊折叠时只拦截顶栏区域的误触，快门与预览继续响应。
+                if (moving) awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        event.changes.filter { it.position.y in 0f..size.height.toFloat() }.forEach { it.consume() }
+                    }
+                }
+            }
             .testTag("cameraTop"),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
@@ -270,6 +289,7 @@ internal fun CameraTopBarV2(
         // 左侧：闪光灯模式循环按钮（关闭 → 自动 → 闪光 → 常亮）
         CameraCircleGlassBtn(
             backdrop = backdrop,
+            modifier = aiMotion.tools(flash = true),
             active = flashActive,
             activeColor = CamGold,
             size = 44.dp,
@@ -293,7 +313,8 @@ internal fun CameraTopBarV2(
             backdrop = backdrop,
             modifier = Modifier
                 .padding(horizontal = 8.dp)
-                .weight(1f, fill = false),
+                .weight(1f, fill = false)
+                .then(aiMotion.tools()),
             shape = CircleShape,
             tint = palette.navigationGlass,
             isDark = palette.isDark,
@@ -313,7 +334,7 @@ internal fun CameraTopBarV2(
                 // 顶部独立手动 HDR 开关（默认开，冲突时暂停，主动点击解决冲突）
                 val hdrOn = hdrPreference && hdrEffective
                 val hdrSuspended = hdrPreference && !hdrEffective
-                TopOptionChip(
+                if (!portraitMode) TopOptionChip(
                     selected = hdrOn,
                     highlighted = hdrOn,
                     contentDesc = "HDR",
@@ -345,7 +366,7 @@ internal fun CameraTopBarV2(
                 val mpNum = if (engineMode == CaptureEngineMode.FAST) "12.6" else if (resolutionTier == 0) "12" else resolutionTier.toString()
                 val resSelected = activeOption == CameraOptionKind.RESOLUTION
                 val resChanged = if (isUltraMode) true else resolutionTier != 0
-                TopOptionChip(
+                if (!portraitMode) TopOptionChip(
                     selected = resSelected,
                     highlighted = resChanged,
                     contentDesc = "分辨率",
@@ -396,7 +417,7 @@ internal fun CameraTopBarV2(
                     )
                 }
 
-                if (engineMode != CaptureEngineMode.FAST) {
+                if (engineMode != CaptureEngineMode.FAST && !portraitMode) {
                     // 滤镜选择
                     val filterSelected = activeOption == CameraOptionKind.FILTER
                     val filterChanged = filterLabel != null
@@ -474,18 +495,19 @@ internal fun CameraTopBarV2(
         // 右侧：AI 一键处理开关
         CameraCircleGlassBtn(
             backdrop = backdrop,
+            modifier = aiMotion.badge(palette),
             active = aiEnabled,
             activeColor = palette.accent,
             size = 44.dp,
-            contentDescription = "AI 一键处理",
+            contentDescription = if (portraitMode) "人像云端精修" else "AI 一键处理",
             stateDesc = if (aiEnabled) "已开启" else "已关闭",
-            onClick = {
+            onClick = if (moving) null else ({
                 AppHaptics.detent(view)
                 onToggleAi()
-            }
+            })
         ) {
             Text(
-                text = "AI",
+                text = if (portraitMode) "云" else "AI",
                 color = if (aiEnabled) palette.accent else palette.textPrimary,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.ExtraBold
@@ -540,7 +562,7 @@ private fun CameraCircleGlassBtn(
     contentDescription: String,
     stateDesc: String? = null,
     modifier: Modifier = Modifier,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)?,
     content: @Composable BoxScope.() -> Unit
 ) {
     val palette = AppColor
@@ -1296,7 +1318,8 @@ internal fun CameraModeCarouselV2(
                             alpha = textAlpha
                         }
                         .clip(CircleShape)
-                        .clickable(
+                        .selectable(
+                            selected = index == selectedIndex,
                             interactionSource = remember { MutableInteractionSource() },
                             indication = null,
                             role = Role.Tab
@@ -1334,6 +1357,7 @@ internal fun CameraModeCarouselV2(
 @Composable
 internal fun CameraShutterRowV2(
     backdrop: LayerBackdrop,
+    aiMotion: CameraAiMotion,
     latestPhotoUri: Uri?,
     filterRevision: Long = 0L,
     capturing: Boolean,
@@ -1445,6 +1469,7 @@ internal fun CameraShutterRowV2(
         Box(
             modifier = Modifier
                 .size(76.dp)
+                .onGloballyPositioned { aiMotion.shutter = it.boundsInRoot().center }
                 .semantics {
                     contentDescription = when {
                         isLiveBracket && canStopEarly -> "提前结束夜景拍摄"
@@ -1535,6 +1560,10 @@ internal fun CameraShutterRowV2(
             Box(
                 modifier = Modifier
                     .size(shutterInnerSize)
+                    .graphicsLayer {
+                        scaleX = 1f - .13f * aiMotion.frame.impact
+                        scaleY = scaleX
+                    }
                     .clip(RoundedCornerShape(shutterCorner))
                     .background(coreColor),
                 contentAlignment = Alignment.Center
@@ -1618,6 +1647,7 @@ internal fun CameraParamsGridSheet(
     visible: Boolean,
     flashMode: CameraFlashMode,
     aiEnabled: Boolean,
+    portraitMode: Boolean = false,
     resolutionTier: Int,
     filterLabel: String?,
     aspectSpec: AspectRatioSpec,
@@ -1647,7 +1677,7 @@ internal fun CameraParamsGridSheet(
         val mpLabel = if (engineMode == CaptureEngineMode.FAST) "12.6" else if (resolutionTier == 0) "12" else resolutionTier.toString()
         val evChanged = evText != "0.0" && evText != "+0.0" && evText != "0"
 
-        val tiles = listOf(
+        val tiles = listOfNotNull(
             GridParamTile(
                 title = "闪光灯",
                 badge = flashMode.shortLabel,
@@ -1656,26 +1686,26 @@ internal fun CameraParamsGridSheet(
                 onClick = { AppHaptics.lightTap(view); onOpenOption(CameraOptionKind.FLASH) }
             ),
             GridParamTile(
-                title = "AI 处理",
+                title = if (portraitMode) "云端精修" else "AI 处理",
                 badge = if (aiEnabled) "开" else "关",
                 active = aiEnabled,
                 icon = Icons.Rounded.AutoAwesome,
                 onClick = { AppHaptics.detent(view); onToggleAi() }
             ),
-            GridParamTile(
+            if (!portraitMode) GridParamTile(
                 title = "分辨率",
                 badge = "${mpLabel}MP",
                 active = resolutionTier != 0,
                 customGlyph = "MP\n$mpLabel",
                 onClick = { AppHaptics.lightTap(view); onOpenOption(CameraOptionKind.RESOLUTION) }
-            ),
-            GridParamTile(
+            ) else null,
+            if (!portraitMode) GridParamTile(
                 title = "滤镜",
                 badge = if (engineMode == CaptureEngineMode.FAST) "禁用" else filterLabel ?: "原图",
                 active = filterLabel != null,
                 isFilterIcon = true,
                 onClick = { AppHaptics.lightTap(view); onOpenOption(CameraOptionKind.FILTER) }
-            ),
+            ) else null,
             GridParamTile(
                 title = "曝光",
                 badge = if (evChanged) evText else "±0",

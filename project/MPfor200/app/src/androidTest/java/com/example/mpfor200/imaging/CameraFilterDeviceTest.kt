@@ -8,6 +8,13 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.example.mpfor200.camera.config.CameraUnifiedMode
 import com.example.mpfor200.camera.pipeline.CloudCameraFilter
 import com.example.mpfor200.camera.pipeline.MotionPhotoMuxer
+import com.example.mpfor200.camera.pipeline.PortraitAperture
+import com.example.mpfor200.camera.pipeline.PortraitDepth
+import com.example.mpfor200.camera.pipeline.PortraitMatte
+import com.example.mpfor200.camera.pipeline.PortraitPlane
+import com.example.mpfor200.camera.pipeline.PortraitPoint
+import com.example.mpfor200.camera.pipeline.PortraitSegmenter
+import com.example.mpfor200.camera.fx.PortraitLivePreview
 import com.example.mpfor200.camera.pipeline.photoDigest
 import com.example.mpfor200.screens.saveJpegBytesReturningUri
 import java.io.ByteArrayOutputStream
@@ -25,6 +32,237 @@ class CameraFilterDeviceTest {
         check(bitmap.compress(Bitmap.CompressFormat.JPEG, 96, buf))
         bitmap.recycle()
         return buf.toByteArray()
+    }
+
+    @Test fun portraitApertureKeepsSelectedPlaneSharpAndUsesBundledModel() = runBlocking {
+        val width = 400
+        val height = 300
+        val matte = PortraitMatte(width, height, FloatArray(width * height) { if (it % width < width / 2) 1f else 0f })
+        val person = matte.focus(PortraitPoint(.25f, .5f))
+        val background = matte.focus(PortraitPoint(.75f, .5f))
+        assertEquals(PortraitPlane.PERSON, person)
+        assertEquals(PortraitPlane.BACKGROUND, background)
+        val source = Bitmap.createBitmap(IntArray(width * height) {
+            val x = it % width
+            if (x < width / 2) Color.RED else if (x % 8 < 4) Color.BLACK else Color.WHITE
+        }, width, height, Bitmap.Config.ARGB_8888)
+        val strong = checkNotNull(PortraitDepth.overlay(source, matte, PortraitAperture.F14, person))
+        val subtle = checkNotNull(PortraitDepth.overlay(source, matte, PortraitAperture.F40, person))
+        val reversed = checkNotNull(PortraitDepth.overlay(source, matte, PortraitAperture.F14, background))
+        try {
+            assertEquals(0, Color.alpha(strong.getPixel(100, 120)))
+            assertEquals(255, Color.alpha(strong.getPixel(230, 120)))
+            assertEquals(0, Color.alpha(reversed.getPixel(280, 120)))
+            assertEquals(255, Color.alpha(reversed.getPixel(100, 120)))
+            fun softening(overlay: Bitmap) = (224 until 384).map { x ->
+                val original = Color.red(source.getPixel(x, 120))
+                val layer = overlay.getPixel(x, 120)
+                kotlin.math.abs(Color.red(layer) - original) * (Color.alpha(layer) / 255.0)
+            }.average()
+            val mild = softening(subtle)
+            assertTrue("f/4 retains background detail ($mild)", mild in 5.0..52.0)
+            assertTrue(softening(strong) > mild * 1.65)
+            val edge = strong.getPixel(203, 120)
+            assertTrue(kotlin.math.abs(Color.red(edge) - Color.green(edge)) <= 1)
+            assertNull(PortraitDepth.overlay(source, matte, PortraitAperture.F80, person))
+            val blank = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.GRAY) }
+            try {
+                val empty = PortraitSegmenter().use { it.detect(blank) }
+                assertFalse(empty.hasPerson)
+                assertNull(PortraitDepth.overlay(blank, empty, PortraitAperture.F14, person))
+            } finally { blank.recycle() }
+        } finally {
+            listOf(strong, subtle, reversed, source).forEach { it.recycle() }
+        }
+    }
+
+    @Test fun portraitBoundaryFollowsImageEdgesAndKeepsForegroundColorOutOfTheBlur() {
+        val width = 360
+        val height = 240
+        val boundary = width / 2
+        val matte = PortraitMatte(width, height, FloatArray(width * height) { i ->
+            (.5f - (i % width + .5f - boundary) * .10f).coerceIn(0f, 1f)
+        })
+        val subject = Color.rgb(233, 98, 92)
+        val source = Bitmap.createBitmap(IntArray(width * height) { i ->
+            val x = i % width
+            if (x < boundary) subject else if (x % 8 < 4) Color.BLACK else Color.rgb(82, 82, 82)
+        }, width, height, Bitmap.Config.ARGB_8888)
+        val raw = matte.alphaMask()
+        val aligned = matte.alphaMask(source)
+        val blurred = checkNotNull(PortraitDepth.overlay(source, matte, PortraitAperture.F14, PortraitPlane.PERSON))
+        try {
+            val row = height / 2
+            assertTrue(Color.alpha(aligned.getPixel(boundary - 1, row)) > Color.alpha(raw.getPixel(boundary - 1, row)) + 10)
+            assertTrue(Color.alpha(aligned.getPixel(boundary, row)) < Color.alpha(raw.getPixel(boundary, row)) - 8)
+            assertEquals(0, Color.alpha(blurred.getPixel(boundary - 1, row)))
+            assertTrue(Color.alpha(blurred.getPixel(boundary + 2, row)) < Color.alpha(blurred.getPixel(boundary + 8, row)))
+            for (x in boundary until boundary + 10) {
+                val pixel = blurred.getPixel(x, row)
+                assertTrue("foreground color bled into background at x=$x", kotlin.math.abs(Color.red(pixel) - Color.green(pixel)) <= 2)
+            }
+        } finally {
+            listOf(blurred, aligned, raw, source).forEach { it.recycle() }
+        }
+    }
+
+    @Test fun fineHairAndFingerGapsUseTheColorsOnBothSidesOfTheContour() {
+        val width = 432
+        val height = 320
+        val boundary = width / 2
+        val hairX = boundary + 2
+        val gapX = boundary - 3
+        // 同一张粗蒙版漏掉一根发丝，并把窄指缝当成了手指。
+        val matte = PortraitMatte(width, height, FloatArray(width * height) { i ->
+            (.5f - (i % width + .5f - boundary) / 8f).coerceIn(0f, 1f)
+        })
+        val source = Bitmap.createBitmap(IntArray(width * height) { i ->
+            val x = i % width
+            val y = i / width
+            val background = if (y % 2 == 0) Color.rgb(208, 208, 208) else Color.rgb(185, 185, 185)
+            if (y < height / 2) {
+                if (x < boundary || x == hairX) Color.rgb(38, 26, 19) else background
+            } else {
+                if (x < boundary && x != gapX) Color.rgb(200, 129, 93) else background
+            }
+        }, width, height, Bitmap.Config.ARGB_8888)
+        val mask = matte.alphaMask(source)
+        val blur = checkNotNull(PortraitDepth.overlay(source, matte, PortraitAperture.F14, PortraitPlane.PERSON))
+        val reverse = checkNotNull(PortraitDepth.overlay(source, matte, PortraitAperture.F14, PortraitPlane.BACKGROUND))
+        try {
+            assertTrue(Color.alpha(mask.getPixel(hairX, 80)) > 200)
+            assertTrue(Color.alpha(mask.getPixel(gapX, 240)) < 55)
+            assertEquals(0, Color.alpha(blur.getPixel(hairX, 80)))
+            assertEquals(0, Color.alpha(blur.getPixel(gapX - 1, 240)))
+            val gap = blur.getPixel(gapX, 240)
+            assertTrue(Color.alpha(gap) > 20)
+            assertTrue(kotlin.math.abs(Color.red(gap) - Color.green(gap)) <= 3)
+            assertEquals(0, Color.alpha(reverse.getPixel(gapX, 240)))
+            assertTrue(Color.alpha(reverse.getPixel(hairX, 80)) > 20)
+        } finally {
+            listOf(reverse, blur, mask, source).forEach { it.recycle() }
+        }
+    }
+
+    @Test fun movingPortraitPreviewUsesTheNewTextureWithTheSameMatte() {
+        org.junit.Assume.assumeTrue(android.os.Build.VERSION.SDK_INT >= 33)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val ready = java.util.concurrent.CountDownLatch(1)
+        val main = android.os.Handler(android.os.Looper.getMainLooper())
+        val matte = PortraitMatte(32, 32, FloatArray(32 * 32) { if (it % 32 < 16) 1f else 0f }).alphaMask()
+        androidx.test.core.app.ActivityScenario.launch(androidx.activity.ComponentActivity::class.java).use { scenario ->
+            lateinit var texture: android.view.TextureView
+            lateinit var window: android.view.Window
+            lateinit var effect: PortraitLivePreview
+            scenario.onActivity { activity ->
+                window = activity.window
+                val root = android.widget.FrameLayout(activity)
+                texture = android.view.TextureView(activity)
+                texture.surfaceTextureListener = object : android.view.TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(surface: android.graphics.SurfaceTexture, width: Int, height: Int) {
+                        ready.countDown()
+                    }
+                    override fun onSurfaceTextureSizeChanged(surface: android.graphics.SurfaceTexture, width: Int, height: Int) = Unit
+                    override fun onSurfaceTextureDestroyed(surface: android.graphics.SurfaceTexture) = true
+                    override fun onSurfaceTextureUpdated(surface: android.graphics.SurfaceTexture) = Unit
+                }
+                root.addView(texture, android.widget.FrameLayout.LayoutParams(-1, -1))
+                activity.setContentView(root)
+                effect = PortraitLivePreview(root)
+            }
+            assertTrue(ready.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            fun paint(color: Int, edge: Float) = scenario.onActivity {
+                val canvas = checkNotNull(texture.lockCanvas())
+                try {
+                    canvas.drawColor(Color.BLACK)
+                    val p = android.graphics.Paint().apply { this.color = color }
+                    canvas.drawRect((canvas.width * edge).toInt().toFloat(), 0f, canvas.width.toFloat(), canvas.height.toFloat(), p)
+                } finally { texture.unlockCanvasAndPost(canvas) }
+            }
+            fun awaitPixel(edge: Float, match: (Int) -> Boolean): Int {
+                val image = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+                try {
+                    val deadline = android.os.SystemClock.elapsedRealtime() + 5000L
+                    var last = 0
+                    while (android.os.SystemClock.elapsedRealtime() < deadline) {
+                        instrumentation.waitForIdleSync()
+                        val result = java.util.concurrent.ArrayBlockingQueue<Int>(1)
+                        scenario.onActivity {
+                            val origin = IntArray(2).also(texture::getLocationInWindow)
+                            val x = origin[0] + (texture.width * edge).toInt() - 1
+                            val y = origin[1] + texture.height / 2
+                            android.view.PixelCopy.request(window, android.graphics.Rect(x, y, x + 1, y + 1),
+                                image, { result.offer(it) }, main)
+                        }
+                        if (result.poll(2, java.util.concurrent.TimeUnit.SECONDS) == android.view.PixelCopy.SUCCESS) {
+                            last = image.getPixel(0, 0)
+                            if (match(last)) return last
+                        }
+                        android.os.SystemClock.sleep(40)
+                    }
+                    fail("Preview at $edge was ${last.toUInt().toString(16)}")
+                    return last
+                } finally { image.recycle() }
+            }
+            try {
+                paint(Color.GREEN, .68f)
+                scenario.onActivity { effect.show(matte, PortraitAperture.F14, PortraitPlane.PERSON, 1f) }
+                awaitPixel(.68f) { Color.green(it) in 25..160 && Color.blue(it) < 4 }
+                // 纹理移动并更换颜色，分割蒙版故意保持不动。
+                paint(Color.BLUE, .78f)
+                val full = awaitPixel(.78f) { Color.blue(it) in 25..160 && Color.green(it) < 4 }
+                awaitPixel(.68f) { Color.blue(it) < 4 && Color.green(it) < 4 }
+                scenario.onActivity { effect.show(matte, PortraitAperture.F14, PortraitPlane.PERSON, 1f, visibility = .5f) }
+                awaitPixel(.78f) { Color.blue(it) in 8..(Color.blue(full) - 5) && Color.green(it) < 4 }
+                scenario.onActivity { effect.show(matte, PortraitAperture.F14, PortraitPlane.PERSON, 1f, visibility = 0f) }
+                awaitPixel(.78f) { Color.blue(it) < 4 }
+            } finally { scenario.onActivity { effect.clear() } }
+        }
+        matte.recycle()
+    }
+
+    @Test fun portraitCloudReplyOnlyRetouchesPersonAndKeepsNativeSize() = runBlocking {
+        val width = 600
+        val height = 450
+        fun scene(blue: Boolean): ByteArray {
+            val bitmap = Bitmap.createBitmap(IntArray(width * height) { i ->
+                val x = i % width
+                val y = i / width
+                val shade = when {
+                    x in 210..211 -> 45 // 指缝中与肤色相近的暗背景，被粗蒙版误判为人物
+                    (x / 12 + y / 12) % 2 == 0 -> 100
+                    else -> 160
+                }
+                val skin = y < height / 2
+                Color.rgb(shade + if (skin) 22 else 0, shade, shade - (if (skin) 15 else 0) + (if (blue) 24 else 0))
+            }, width, height, Bitmap.Config.ARGB_8888)
+            return ByteArrayOutputStream().use {
+                check(bitmap.compress(Bitmap.CompressFormat.JPEG, 97, it))
+                bitmap.recycle()
+                it.toByteArray()
+            }
+        }
+        val original = scene(false)
+        val uri = Uri.parse(checkNotNull(saveJpegBytesReturningUri(ctx, original, "TEST_PORTRAIT")))
+        val mask = PortraitMatte(40, 30, FloatArray(40 * 30) { if (it % 40 < 20) 1f else 0f })
+        try {
+            CloudCameraFilter.process(ctx, uri, null, { true }, photoDigest(original.inputStream()), portrait = mask) {
+                scene(true)
+            }
+            val output = checkNotNull(ctx.contentResolver.openInputStream(uri)).use { BitmapFactory.decodeStream(it) }
+            try {
+                assertEquals(width, output.width)
+                assertEquals(height, output.height)
+                val near = output.getPixel(126, 126)
+                val gap = output.getPixel(210, 126)
+                val far = output.getPixel(426, 126)
+                val clothing = output.getPixel(126, 330)
+                assertTrue(Color.blue(near) - Color.green(near) >= 4)
+                assertTrue(Color.green(gap) - Color.blue(gap) >= 8)
+                assertTrue(Color.green(far) - Color.blue(far) >= 10)
+                assertTrue(kotlin.math.abs(Color.blue(clothing) - Color.red(clothing)) <= 4)
+            } finally { output.recycle() }
+        } finally { ctx.contentResolver.delete(uri, null, null) }
     }
 
     @Test fun localEffectsAreVisibleDistinctAndPreserveDimensions() {

@@ -165,7 +165,7 @@ enum class CameraUnifiedMode(
     LIVE("live", "实况", CaptureEngineMode.LIVE);
 
     val supportsBurst: Boolean get() = this == FAST
-    val allowsFilter: Boolean get() = this != FAST
+    val allowsFilter: Boolean get() = this != FAST && this != PORTRAIT
 
     companion object {
         fun fromId(id: String?): CameraUnifiedMode =

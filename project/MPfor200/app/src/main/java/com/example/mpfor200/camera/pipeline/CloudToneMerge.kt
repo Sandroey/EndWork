@@ -11,10 +11,11 @@ internal object CloudToneMerge {
     const val MAX_SOURCE_PIXELS = 34_000_000L
 
     /** 即梦只提供低频色调变化。用同一张本地照片的像素恢复原生纹理和尺寸。 */
-    fun merge(original: File, reference: File, edited: File, cameraLookId: String? = null) {
-        val base = decodePreview(reference)
+    fun merge(original: File, reference: File, edited: File, cameraLookId: String? = null, portrait: PortraitMatte? = null) {
+        val edge = if (portrait != null) 1152 else 640
+        val base = decodePreview(reference, edge)
         val candidate = try {
-            decodePreview(edited)
+            decodePreview(edited, edge)
         } catch (e: Exception) {
             base.recycle()
             throw e
@@ -36,8 +37,11 @@ internal object CloudToneMerge {
             base.recycle()
             candidate.recycle()
         }
-        check(sameStructure(basePixels, editedPixels, width, height, strict = cameraLookId != null)) { "model output changed photo structure" }
+        check(sameStructure(basePixels, editedPixels, width, height, strict = cameraLookId != null || portrait != null)) {
+            "model output changed photo structure"
+        }
 
+        val interior = portrait?.let { portraitInterior(it, basePixels, width, height) }
         val toneMap = Array(3) { channel ->
             val shift = 16 - 8 * channel
             IntArray(width * height) { i ->
@@ -50,7 +54,7 @@ internal object CloudToneMerge {
                     total += (editedPixels[j] ushr shift and 255) - (basePixels[j] ushr shift and 255)
                     samples++
                 }
-                total / samples
+                if (interior == null) total / samples else (total.toFloat() / samples * interior[i]).roundToInt()
             }
         }
 
@@ -69,6 +73,12 @@ internal object CloudToneMerge {
                 val yMix = mapY - top
                 full.getPixels(row, 0, full.width, 0, y, full.width, 1)
                 for (x in row.indices) {
+                    // 人物遮罩和连续的肤色权重共同限制色差，保护背景、服装和发丝轮廓。
+                    val portraitWeight = portrait?.let {
+                        smoothStep(it.confidenceAt((x + .5f) / full.width, (y + .5f) / full.height), .86f, .99f) *
+                            skinWeight(row[x])
+                    } ?: 1f
+                    if (portraitWeight == 0f) continue
                     val left = mapX[x].toInt()
                     val right = minOf(left + 1, width - 1)
                     val xMix = mapX[x] - left
@@ -78,7 +88,9 @@ internal object CloudToneMerge {
                         val upper = delta[top * width + left] * (1f - xMix) + delta[top * width + right] * xMix
                         val lower = delta[bottom * width + left] * (1f - xMix) + delta[bottom * width + right] * xMix
                         val shift = 16 - 8 * channel
-                        val value = (row[x] ushr shift and 255) + (upper * (1f - yMix) + lower * yMix).roundToInt()
+                        val change = upper * (1f - yMix) + lower * yMix
+                        val deltaValue = if (portrait == null) change else change.coerceIn(-24f, 24f) * portraitWeight
+                        val value = (row[x] ushr shift and 255) + deltaValue.roundToInt()
                         pixel = pixel or (value.coerceIn(0, 255) shl shift)
                     }
                     if (cameraLookId == "S17") {
@@ -95,18 +107,49 @@ internal object CloudToneMerge {
         }
     }
 
-    private fun decodePreview(file: File): Bitmap =
+    private fun decodePreview(file: File, maxEdge: Int): Bitmap =
         ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
             decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             val width = info.size.width
             val height = info.size.height
             check(width.toLong() * height in 100_000L..32_000_000L)
             val edge = maxOf(width, height)
-            if (edge > 640) decoder.setTargetSize(maxOf(1, width * 640 / edge), maxOf(1, height * 640 / edge))
+            if (edge > maxEdge) decoder.setTargetSize(maxOf(1, width * maxEdge / edge), maxOf(1, height * maxEdge / edge))
         }
 
     private fun luma(pixel: Int) =
         (54 * (pixel ushr 16 and 255) + 183 * (pixel ushr 8 and 255) + 19 * (pixel and 255)) ushr 8
+
+    /** 在参考图上为精修留出一圈保护区，避免肤色色差越过碎发、指缝和衣领。 */
+    private fun portraitInterior(matte: PortraitMatte, pixels: IntArray, w: Int, h: Int): FloatArray {
+        val aligned = matte.alignedBoundary(pixels, w, h)
+        val weights = FloatArray(pixels.size)
+        for (y in 0 until h) for (x in 0 until w) {
+            val i = y * w + x
+            if (aligned[i] <= .84f) continue
+            var support = aligned[i]
+            val center = luma(pixels[i])
+            var contrast = 0
+            for (dy in -1..1) for (dx in -1..1) {
+                val j = (y + dy).coerceIn(0, h - 1) * w + (x + dx).coerceIn(0, w - 1)
+                support = minOf(support, aligned[j])
+                contrast = maxOf(contrast, abs(center - luma(pixels[j])))
+            }
+            weights[i] = smoothStep(support, .84f, .98f) * (1f - smoothStep(contrast.toFloat(), 28f, 76f))
+        }
+        return weights
+    }
+
+    private fun skinWeight(pixel: Int): Float {
+        val red = (pixel ushr 16 and 255).toFloat()
+        val green = (pixel ushr 8 and 255).toFloat()
+        val blue = (pixel and 255).toFloat()
+        val cb = 128f - .1687f * red - .3313f * green + .5f * blue
+        val cr = 128f + .5f * red - .4187f * green - .0813f * blue
+        // 中性灰的 Cr 为 128，避免灰白衣物也沾上肤色修正。
+        return smoothStep(cb, 68f, 89f) * (1f - smoothStep(cb, 127f, 144f)) *
+            smoothStep(cr, 129f, 138f) * (1f - smoothStep(cr, 173f, 198f))
+    }
 
     private fun sameStructure(a: IntArray, b: IntArray, width: Int, height: Int, strict: Boolean): Boolean {
         val tileCount = if (strict) 5 else 1

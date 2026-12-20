@@ -37,7 +37,13 @@ internal object CloudCameraFilter {
     val pending = MutableStateFlow(0)
 
     fun enqueueNight(ctx: Context, uri: String, expectedSource: ByteArray) =
-        enqueue(ctx, uri, NightPolish.prompt, null, expectedSource)
+        enqueue(ctx, uri, NightPolish.prompt, null, sourceHash = expectedSource)
+
+    fun enqueuePortrait(
+        ctx: Context, uri: String, matte: PortraitMatte, expectedSource: ByteArray,
+        token: String, focalLength: PortraitFocalLength, aperture: PortraitAperture, focusedPlane: PortraitPlane?
+    ) = enqueue(ctx, uri, PortraitRetouch.prompt(focalLength, aperture, focusedPlane), null,
+        sourceHash = expectedSource, portrait = matte, token = token)
 
     fun enqueueLook(ctx: Context, uri: String, look: CameraLook, motion: Motion?) =
         enqueue(ctx, uri, CameraPrompts.forLook(look), motion, look = look)
@@ -47,28 +53,35 @@ internal object CloudCameraFilter {
         uriString: String,
         prompt: String,
         motion: Motion?,
-        nightSourceHash: ByteArray? = null,
-        look: CameraLook? = null
+        sourceHash: ByteArray? = null,
+        look: CameraLook? = null,
+        portrait: PortraitMatte? = null,
+        token: String? = ApiClient.tokenProvider()
     ) {
         val app = ctx.applicationContext
-        val token = ApiClient.tokenProvider()
-        val night = nightSourceHash != null
+        val night = sourceHash != null && portrait == null
         pending.update { it + 1 }
         scope.launch {
             val message = try {
                 check(!token.isNullOrBlank()) { "not logged in" }
-                process(app, Uri.parse(uriString), motion, { token == ApiClient.tokenProvider() }, nightSourceHash, look) {
+                process(app, Uri.parse(uriString), motion, { token == ApiClient.tokenProvider() }, sourceHash, look, portrait) {
                     edit(it, prompt, token)
                 }
                 revision.update { it + 1 }
-                if (night) "10 秒夜景 · 即梦蓝调已替换本地成片" else "即梦处理完成，已替换原片"
+                when {
+                    portrait != null -> "即梦人像精修完成，已替换本地成片"
+                    night -> "10 秒夜景 · 即梦蓝调已替换本地成片"
+                    else -> "即梦处理完成，已替换原片"
+                }
             } catch (e: Exception) {
                 Log.w("CloudFilter", "处理未完成：${e.javaClass.simpleName}")
                 when {
+                    portrait != null && token.isNullOrBlank() -> "云端人像精修需要登录，已保留本地成片"
                     token.isNullOrBlank() -> "云端滤镜需要登录，已保留原片"
                     e is FlatExposure -> "这张照片曝光正常，已保留原片"
                     e is OversizedPhoto -> "当前尺寸无法安全保留原像素，已保留原片"
                     e is PhotoRecoveryRequired -> "写入失败，原片备份在 ${e.backup.absolutePath}"
+                    portrait != null -> "即梦人像精修未替换，已保留本地成片"
                     night -> "即梦夜景未替换，已保留端云成片"
                     else -> "云端滤镜未完成，未替换原片"
                 }
@@ -101,6 +114,7 @@ internal object CloudCameraFilter {
         stillAuthorized: () -> Boolean,
         nightSourceHash: ByteArray? = null,
         look: CameraLook? = null,
+        portrait: PortraitMatte? = null,
         request: suspend (File) -> ByteArray
     ) {
         val resolver = ctx.contentResolver
@@ -117,7 +131,7 @@ internal object CloudCameraFilter {
             slots.withPermit {
                 check(stillAuthorized())
                 check(nightSourceHash == null || nightSourceHash.contentEquals(photoDigest(original.inputStream())))
-                render(original, reference, result, motion, nightSourceHash != null, look, request)
+                render(original, reference, result, motion, nightSourceHash != null && portrait == null, look, portrait, request)
             }
 
             check(stillAuthorized())
@@ -141,6 +155,7 @@ internal object CloudCameraFilter {
         motion: Motion?,
         mergeNightTone: Boolean,
         look: CameraLook?,
+        portrait: PortraitMatte?,
         request: suspend (File) -> ByteArray
     ) {
         // 只上传静态画面，不发送定位、其他 EXIF 或实况视频。旋正后限制参考图大小。
@@ -148,7 +163,7 @@ internal object CloudCameraFilter {
             d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
             val w = info.size.width
             val h = info.size.height
-            if ((mergeNightTone || look != null) && w.toLong() * h > CloudToneMerge.MAX_SOURCE_PIXELS) {
+            if ((mergeNightTone || look != null || portrait != null) && w.toLong() * h > CloudToneMerge.MAX_SOURCE_PIXELS) {
                 throw OversizedPhoto()
             }
             val edge = maxOf(w, h)
@@ -164,9 +179,9 @@ internal object CloudCameraFilter {
         val bytes = withTimeout(180_000L) { request(reference) }
         check(bytes.size >= 1024 && bytes[0] == 0xff.toByte() && bytes[1] == 0xd8.toByte())
         result.writeBytes(bytes)
-        if (mergeNightTone || look != null) {
+        if (mergeNightTone || look != null || portrait != null) {
             try {
-                CloudToneMerge.merge(original, reference, result, cameraLookId = look?.id)
+                CloudToneMerge.merge(original, reference, result, cameraLookId = look?.id, portrait = portrait)
             } catch (oom: OutOfMemoryError) {
                 throw java.io.IOException("内存不足，无法保留原照片尺寸", oom)
             }

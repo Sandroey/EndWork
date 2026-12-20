@@ -40,6 +40,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
+import androidx.compose.ui.test.click
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.navigationBars
@@ -419,10 +420,23 @@ class CompositionScreenTest {
         val offline = ApiClient.offlineCheck
         val enabled = SettingsManager.aiCoachEnabled
         val voice = SettingsManager.aiCoachVoice
+        val cloud = SettingsManager.cloudCameraFilters
+        val image = android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+        val displayName = android.provider.MediaStore.Images.Media.DISPLAY_NAME
+        val owner = android.provider.MediaStore.Images.Media.OWNER_PACKAGE_NAME
+        fun portraits(): Set<android.net.Uri> = ctx.contentResolver.query(image, arrayOf("_id"),
+            "$displayName LIKE ? AND $owner = ?",
+            arrayOf("IMG_PORTRAIT_%", ctx.packageName), null)?.use { cursor ->
+            buildSet {
+                while (cursor.moveToNext()) add(android.content.ContentUris.withAppendedId(image, cursor.getLong(0)))
+            }
+        }.orEmpty()
+        val beforePortrait = portraits()
         try {
             ApiClient.offlineCheck = { true }
             SettingsManager.aiCoachEnabled = true
             SettingsManager.aiCoachVoice = false
+            SettingsManager.cloudCameraFilters = false
             compose.setContent {
                 NegativeSpaceTheme {
                     val inset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -451,7 +465,7 @@ class CompositionScreenTest {
             captureGallery("poses-controls.png", "cameraControls")
             compose.onNodeWithContentDescription("滤镜").performClick()
             option("原图").assertIsSelected()
-            option("哈苏").performScrollTo().performClick()
+            option("翡翠绿").performScrollTo().performClick()
             closeOptions()
             openParam("ISO")
             option("AUTO").assertIsSelected()
@@ -465,61 +479,54 @@ class CompositionScreenTest {
             val zoomControl = compose.onNodeWithTag("cameraZoom")
             repeat(2) { zoomControl.performTouchInput { swipeLeft() } }
             compose.onNode(hasText("120×") and hasAnyAncestor(hasTestTag("cameraZoom"))).assertIsDisplayed()
-            repeat(2) { zoomControl.performTouchInput { swipeRight() } }
-            compose.waitUntil(6000) {
-                compose.onAllNodes(hasText("1") and hasAnyAncestor(hasTestTag("cameraZoom")))
-                    .fetchSemanticsNodes().isNotEmpty()
+            compose.onNodeWithText("人像").performClick().assertIsSelected()
+            compose.waitUntil(12_000) {
+                compose.onAllNodes(hasTestTag("portraitAperture")).fetchSemanticsNodes().any {
+                    it.config[SemanticsProperties.StateDescription] == "主摄 · 模拟光圈"
+                }
             }
-            compose.onNode(hasText("1") and hasAnyAncestor(hasTestTag("cameraZoom"))).performClick()
-            compose.onNodeWithTag("cameraModes").performTouchInput { swipeLeft() }
-            compose.onNodeWithText("人像").assertIsSelected()
-            val change = "动作不满意？换一个"
-            fun awaitPortrait() {
-                compose.waitUntil(15000) { compose.onAllNodes(hasText(change)).fetchSemanticsNodes().isNotEmpty() }
-                compose.onNodeWithTag("portraitControls").assertIsDisplayed()
-                val button = compose.onNodeWithTag("changePose").fetchSemanticsNode().boundsInRoot
-                val dial = compose.onNodeWithTag("cameraZoom").fetchSemanticsNode().boundsInRoot
-                assertTrue("人像操作不能被变焦手势区遮挡", button.bottom <= dial.top)
-                compose.onNodeWithTag("poseReference").assertIsDisplayed()
-                compose.onNodeWithText("重新推荐").assertIsDisplayed()
-                compose.onNodeWithText("动作").assertDoesNotExist()
-                compose.onNodeWithTag("poseGallery").assertDoesNotExist()
-                compose.onNodeWithText("双圈", substring = true).assertDoesNotExist()
-                compose.onNodeWithText("两个圈", substring = true).assertDoesNotExist()
-                compose.onNodeWithText("变焦", substring = true).assertDoesNotExist()
-                compose.onNodeWithText("评分", substring = true).assertDoesNotExist()
-                compose.onNode(controls).assertDoesNotExist()
-            }
-            awaitPortrait()
-            compose.onNodeWithText("重新推荐").performClick()
-            awaitPortrait()
-            fun galleryText(text: String) = compose.onNode(hasText(text) and hasAnyAncestor(hasTestTag("poseGallery")))
-            compose.onNodeWithText(change).performClick()
-            compose.onNodeWithTag("poseGallery").assertIsDisplayed()
-            galleryText("站姿").performClick()
-            captureGallery("poses-front.png")
-            galleryText("斜侧").performClick()
-            galleryText("镜像").performClick()
-            galleryText("自然偏重心").performClick()
-            compose.onNodeWithText("自选 · 自然偏重心").assertIsDisplayed()
-            compose.onNodeWithText("斜侧").performClick()
-            compose.onNodeWithText("侧面").assertExists()
-            compose.onNodeWithContentDescription("镜像姿势").performClick()
-            compose.onNodeWithText(change).performClick()
-            galleryText("半身").performClick()
-            galleryText("正面").performClick()
-            captureGallery("poses-upper.png")
-            galleryText("线稿").performClick()
-            galleryText("心意在胸前").performClick()
-            compose.onNodeWithText("自选 · 心意在胸前").assertIsDisplayed()
-            awaitPortrait()
-            compose.onNode(hasText("2") and hasAnyAncestor(hasTestTag("cameraZoom"))).performClick()
-            awaitPortrait()
-            compose.onNodeWithText("自选 · 心意在胸前").assertIsDisplayed()
-            compose.onNodeWithTag("cameraModes").performTouchInput { swipeRight() }
-            compose.onNodeWithText("智能构图").assertIsSelected()
+            zoomControl.assertDoesNotExist()
             compose.onNodeWithTag("poseReference").assertDoesNotExist()
-            compose.onNodeWithText(change).assertDoesNotExist()
+            compose.onNodeWithText("全身").assertIsSelected()
+            compose.onNodeWithText("f/2.8").assertIsDisplayed()
+            val slider = compose.onNodeWithTag("portraitApertureSlider")
+            assertEquals(0, slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].steps)
+            slider.performTouchInput {
+                swipe(Offset(width * .45f, height * .5f), Offset(width * .59f, height * .5f), durationMillis = 320)
+            }
+            val dragValue = slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current
+            assertTrue("continuous aperture value was $dragValue", dragValue in .53f..0.67f)
+            val cloudToggle = compose.onNodeWithContentDescription("人像云端精修")
+            cloudToggle.performClick()
+            assertTrue(SettingsManager.cloudCameraFilters)
+            cloudToggle.performClick()
+            assertTrue(!SettingsManager.cloudCameraFilters)
+            preview.performTouchInput { click(Offset(width * .45f, height * .4f)) }
+            assertEquals(dragValue, slider.fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo].current, .001f)
+            fun shoot(): Pair<Int, Int> {
+                val alreadySaved = portraits()
+                compose.onNodeWithContentDescription("拍摄").performClick()
+                compose.waitUntil(12_000) { (portraits() - alreadySaved).isNotEmpty() }
+                val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                ctx.contentResolver.openInputStream((portraits() - alreadySaved).single())!!.use {
+                    android.graphics.BitmapFactory.decodeStream(it, null, bounds)
+                }
+                compose.waitUntil(4_000) {
+                    compose.onAllNodes(hasText("人像已保存", substring = true)).fetchSemanticsNodes().isNotEmpty()
+                }
+                return bounds.outWidth to bounds.outHeight
+            }
+            val full = shoot()
+            compose.onNodeWithText("半身").performClick().assertIsSelected()
+            compose.onNodeWithText("面部").performClick().assertIsSelected()
+            val face = shoot()
+            assertTrue("35mm=$full, 85mm=$face", full.first > 1000 && full.second > 1000 &&
+                face.first > 300 && face.second > 300 && face.first.toFloat() / full.first in .38f..0.45f)
+            compose.onNodeWithText("智能构图").performClick().assertIsSelected()
+            compose.onNodeWithTag("poseReference").assertDoesNotExist()
+            compose.onNodeWithTag("portraitAperture").assertDoesNotExist()
+            zoomControl.assertExists()
+            repeat(2) { zoomControl.performTouchInput { swipeRight() } }
             compose.onNodeWithText("拍照").performClick()
             compose.onNode(controls).assertDoesNotExist()
             compose.onNode(detail).assertDoesNotExist()
@@ -530,7 +537,9 @@ class CompositionScreenTest {
         } finally {
             SettingsManager.aiCoachEnabled = enabled
             SettingsManager.aiCoachVoice = voice
+            SettingsManager.cloudCameraFilters = cloud
             ApiClient.offlineCheck = offline
+            (portraits() - beforePortrait).forEach { ctx.contentResolver.delete(it, null, null) }
         }
     }
 }
