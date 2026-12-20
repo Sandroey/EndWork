@@ -146,7 +146,7 @@ internal class CompositionGuide(
         }
         pending?.let { review ->
             val response = review.result
-            if (response == null && now - requestedAt < 4000L) return state(GuideStage.REVIEWING)
+            if (response == null && now - requestedAt < 6000L) return state(GuideStage.REVIEWING)
             pending = null
             plan = FramingPlan.choose(review.report, baseZoom, maxZoom, response)
         }

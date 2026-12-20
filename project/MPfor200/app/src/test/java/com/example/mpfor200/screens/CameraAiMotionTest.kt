@@ -2,7 +2,10 @@ package com.example.mpfor200.screens
 
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import com.example.mpfor200.agent.AgentRun
 import com.example.mpfor200.agent.AgentStatus
+import com.example.mpfor200.agent.AgentStepResult
+import com.example.mpfor200.agent.StepStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -76,5 +79,85 @@ class CameraAiMotionTest {
         }
         assertFalse(showAiLight(true, AgentStatus.CANCELLED))
         assertFalse(showAiLight(false, null))
+    }
+
+    @Test fun singleLineStatusFormatsEveryLifecycleStage() {
+        assertEquals("", formatAiSingleLineStatus(null, preparing = false))
+        assertTrue(formatAiSingleLineStatus(null, preparing = true).contains("AI"))
+
+        val run = AgentRun(intent = "测试").apply {
+            status = AgentStatus.RUNNING
+            steps = listOf(
+                AgentStepResult(tool = "analyze", title = "分析场景", status = StepStatus.OK),
+                AgentStepResult(tool = "polish", title = "画质精修", status = StepStatus.RUNNING, reason = "提亮暗部细节"),
+                AgentStepResult(tool = "caption", title = "生成文案", status = StepStatus.PENDING)
+            )
+        }
+        assertEquals("画质精修（2/3）· 提亮暗部细节", formatAiSingleLineStatus(run, preparing = false))
+
+        run.status = AgentStatus.AWAITING_CONFIRM
+        run.caption = "晚风里的光影"
+        assertEquals("处理完成 · 「晚风里的光影」", formatAiSingleLineStatus(run, preparing = false))
+
+        run.status = AgentStatus.PUBLISHING
+        assertTrue(formatAiSingleLineStatus(run, preparing = false).contains("发布"))
+
+        run.status = AgentStatus.DONE
+        run.postId = 42
+        assertEquals("已发布作品 #42", formatAiSingleLineStatus(run, preparing = false))
+
+        run.status = AgentStatus.FAILED
+        run.error = "网络超时"
+        assertTrue(formatAiSingleLineStatus(run, preparing = false).contains("网络超时"))
+
+        run.status = AgentStatus.CANCELLED
+        assertEquals("已取消 AI 处理", formatAiSingleLineStatus(run, preparing = false))
+    }
+
+    @Test fun reviewActionsFollowLeftToRightSequentialOrderAndBuildRollbackCandidates() {
+        val run = AgentRun(intent = "测试").apply {
+            status = AgentStatus.AWAITING_CONFIRM
+            sourcePath = "/tmp/src.jpg"
+            outputPath = "/tmp/final.jpg"
+            caption = "城市微光"
+            steps = listOf(
+                AgentStepResult(tool = "analyze", title = "分析画面", status = StepStatus.OK),
+                AgentStepResult(tool = "denoise", title = "智能降噪", status = StepStatus.OK, detail = "去噪完成"),
+                AgentStepResult(tool = "tone", title = "影调增强", status = StepStatus.OK, detail = "拉升动态范围")
+            )
+            snapshotPaths = listOf("", "/tmp/s1.jpg", "/tmp/s2.jpg")
+        }
+
+        val candidates = buildAiRollbackCandidates(run)
+        assertEquals(3, candidates.size)
+        assertEquals(-1, candidates[0].stepIndex)
+        assertEquals("原图", candidates[0].label)
+        assertFalse(candidates[0].isCurrentLatest)
+        assertEquals(1, candidates[1].stepIndex)
+        assertEquals(2, candidates[2].stepIndex)
+        assertTrue(candidates[2].isCurrentLatest)
+        assertEquals("/tmp/final.jpg", candidates[2].imagePath)
+
+        val actions = buildAiReviewActions(run, canRollback = candidates.size > 1, hasRecipe = true)
+        assertEquals(
+            listOf(
+                AiReviewAction.ROLLBACK,
+                AiReviewAction.CAPTION,
+                AiReviewAction.SAVE_RECIPE,
+                AiReviewAction.PUBLISH,
+                AiReviewAction.RETAKE
+            ),
+            actions
+        )
+
+        run.status = AgentStatus.DONE
+        assertEquals(listOf(AiReviewAction.NEXT_SHOT), buildAiReviewActions(run, canRollback = true, hasRecipe = true))
+
+        run.status = AgentStatus.FAILED
+        run.checkpointPath = "/tmp/cp.jpg"
+        assertEquals(
+            listOf(AiReviewAction.RESUME, AiReviewAction.RETRY, AiReviewAction.DISCARD),
+            buildAiReviewActions(run, canRollback = true, hasRecipe = true)
+        )
     }
 }

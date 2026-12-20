@@ -260,4 +260,11 @@ class CompositionGuideTest {
         tracker.init(FloatArray(w * h) { 0.5f }, w, h, 0.5f, 0.5f, 0.09f)
         assertFalse(tracker.initialized)
     }
+
+    @Test fun cloudFirstAcceptsValidSemanticCloudCropEvenWhenDifferentFromLocalEstimate() {
+        val cloudResponse = remote(crop = listOf(0.08f, 0.12f, 0.45f, 0.45f), source = "cloud")
+        val plan = FramingPlan.choose(report, 1f, 8f, cloudResponse)
+        assertTrue(plan.cloud)
+        assertEquals(1f / 0.45f, plan.targetZoom, 0.01f)
+    }
 }

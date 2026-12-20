@@ -329,8 +329,9 @@ class AgentOrchestrator {
             run.delta = delta
             run.verdict = run.evalMode?.let { ImageQuality.evaluate(delta, it) }
         }
-        run.outputPath = runCatching { ctx.saveIntermediate(bitmap, "agent_${run.id}_rollback") }.getOrNull()
-            ?: run.outputPath
+        run.outputPath = runCatching {
+            ctx.saveIntermediate(bitmap, "agent_${run.id}_rb_${index}_${System.currentTimeMillis()}")
+        }.getOrNull() ?: run.outputPath
         run.status = AgentStatus.AWAITING_CONFIRM
         run.rolledBackTo = index
         run.error = null

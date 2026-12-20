@@ -124,7 +124,7 @@ def portrait(image_b64: str, options: list[str], has_person: bool) -> AgentOutco
 def run(
     image_b64: str,
     features: dict[str, Any] | None = None,
-    timeout: float = 2.8,
+    timeout: float = 4.5,
     use_hints: bool = True,
     subject_hint: list[float] | None = None,
     pose_options: list[str] | None = None,

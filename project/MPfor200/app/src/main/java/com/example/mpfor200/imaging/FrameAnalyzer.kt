@@ -172,7 +172,7 @@ internal fun PreviewReview.requestBody(): com.example.mpfor200.server.AgentCompo
         scene = if (portrait) "人像" else "",
         client_crop = report.framing?.let { listOf(it.left, it.top, it.width) },
         mode = if (portrait) "portrait" else "compose",
-        prefer = "balanced",
+        prefer = "cloud",
         subject_hint = report.portrait?.let { listOf(it.eyesX, it.eyesY) },
         pose_options = candidates?.presets.orEmpty().map { it.pose.name }
     )

@@ -109,6 +109,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -240,11 +241,17 @@ internal fun CameraTopBarV2(
     onToggleHdr: () -> Unit = {},
     onToggleAi: () -> Unit,
     onOpenOption: (CameraOptionKind) -> Unit,
+    aiImmersive: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val view = LocalView.current
     val palette = AppColor
     val flashActive = flashMode != CameraFlashMode.OFF
+    val nonAiAlpha by animateFloatAsState(
+        targetValue = if (aiImmersive) 0f else 1f,
+        animationSpec = tween(260),
+        label = "topBarNonAiAlpha"
+    )
     // 下落中的图标仅作展示，不截获快门和取景器的触摸。
     val moving by remember(aiMotion) {
         derivedStateOf { aiMotion.running && aiMotion.frame.ms < AiMotionFrame.RESTORED }
@@ -286,16 +293,17 @@ internal fun CameraTopBarV2(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        // 左侧：闪光灯模式循环按钮（关闭 → 自动 → 闪光 → 常亮）
+        // 左侧：闪光灯模式循环按钮（关闭 → 自动 → 闪光 → 常亮；沉浸 AI 模式下隐藏）
         CameraCircleGlassBtn(
             backdrop = backdrop,
-            modifier = aiMotion.tools(flash = true),
+            modifier = aiMotion.tools(flash = true).graphicsLayer { alpha = nonAiAlpha },
             active = flashActive,
             activeColor = CamGold,
             size = 44.dp,
             contentDescription = flashMode.label,
             stateDesc = flashMode.shortLabel,
             onClick = {
+                if (aiImmersive) return@CameraCircleGlassBtn
                 AppHaptics.detent(view)
                 onCycleFlash()
             }
@@ -308,13 +316,14 @@ internal fun CameraTopBarV2(
             )
         }
 
-        // 中间：选项胶囊（像素 + 滤镜 + 所有非默认参数可变显示）
+        // 中间：选项胶囊（像素 + 滤镜 + 所有非默认参数可变显示；沉浸 AI 模式下隐藏）
         LiquidGlassSurface(
             backdrop = backdrop,
             modifier = Modifier
                 .padding(horizontal = 8.dp)
                 .weight(1f, fill = false)
-                .then(aiMotion.tools()),
+                .then(aiMotion.tools())
+                .graphicsLayer { alpha = nonAiAlpha },
             shape = CircleShape,
             tint = palette.navigationGlass,
             isDark = palette.isDark,
@@ -344,6 +353,7 @@ internal fun CameraTopBarV2(
                         else -> "已关闭"
                     },
                     onClick = {
+                        if (aiImmersive) return@TopOptionChip
                         AppHaptics.detent(view)
                         onToggleHdr()
                     }
@@ -371,6 +381,7 @@ internal fun CameraTopBarV2(
                     highlighted = resChanged,
                     contentDesc = "分辨率",
                     onClick = {
+                        if (aiImmersive) return@TopOptionChip
                         AppHaptics.lightTap(view)
                         onOpenOption(CameraOptionKind.RESOLUTION)
                     }
@@ -404,6 +415,7 @@ internal fun CameraTopBarV2(
                     highlighted = aspectChanged,
                     contentDesc = "画幅",
                     onClick = {
+                        if (aiImmersive) return@TopOptionChip
                         AppHaptics.lightTap(view)
                         onOpenOption(CameraOptionKind.ASPECT)
                     }
@@ -426,6 +438,7 @@ internal fun CameraTopBarV2(
                         highlighted = filterChanged,
                         contentDesc = "滤镜",
                         onClick = {
+                            if (aiImmersive) return@TopOptionChip
                             AppHaptics.lightTap(view)
                             onOpenOption(CameraOptionKind.FILTER)
                         }
@@ -1374,16 +1387,34 @@ internal fun CameraShutterRowV2(
     onOpenGallery: () -> Unit,
     onShutter: () -> Unit,
     onToggleParams: () -> Unit,
+    aiImmersive: Boolean = false,
+    shutterEnabled: Boolean = true,
+    aiImmersiveRow: (@Composable (onTriggerShutter: () -> Unit) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    if (aiImmersive && aiImmersiveRow != null) {
+        aiImmersiveRow(onShutter)
+        return
+    }
     val view = LocalView.current
     val palette = AppColor
     val isLiveBracket = countdownProgress != null
     val isBursting = burstCount != null
     val currentOnShutter by rememberUpdatedState(onShutter)
     val currentBurstEnabled by rememberUpdatedState(longPressBurstEnabled)
+    val currentShutterEnabled by rememberUpdatedState(shutterEnabled)
     val currentOnBurstStart by rememberUpdatedState(onLongPressBurstStart)
     val currentOnBurstStop by rememberUpdatedState(onLongPressBurstStop)
+    val sideControlsAlpha by animateFloatAsState(
+        targetValue = if (aiImmersive) 0f else 1f,
+        animationSpec = tween(260),
+        label = "shutterSideAlpha"
+    )
+    val shutterVisualAlpha by animateFloatAsState(
+        targetValue = if (shutterEnabled) 1f else 0.34f,
+        animationSpec = tween(220),
+        label = "shutterDisabledAlpha"
+    )
 
     val shutterInnerSize by animateDpAsState(
         targetValue = when {
@@ -1418,18 +1449,19 @@ internal fun CameraShutterRowV2(
             .padding(horizontal = 30.dp),
         contentAlignment = Alignment.Center
     ) {
-        // 左侧：相册圆形缩略图按钮（无图时回退相册图标）
+        // 左侧：相册圆形缩略图按钮（无图时回退相册图标；沉浸 AI 模式下隐藏）
         Box(
             modifier = Modifier
                 .align(Alignment.CenterStart)
                 .size(50.dp)
+                .graphicsLayer { alpha = sideControlsAlpha }
                 .onGloballyPositioned { coords ->
                     onThumbBoundsChanged(coords.boundsInRoot())
                 }
                 .clip(CircleShape)
                 .background(palette.surfaceRaised)
                 .border(1.2.dp, palette.strokeStrong, CircleShape)
-                .clickable(role = Role.Button) {
+                .clickable(enabled = !aiImmersive, role = Role.Button) {
                     AppHaptics.lightTap(view)
                     onOpenGallery()
                 }
@@ -1469,6 +1501,7 @@ internal fun CameraShutterRowV2(
         Box(
             modifier = Modifier
                 .size(76.dp)
+                .graphicsLayer { alpha = shutterVisualAlpha }
                 .onGloballyPositioned { aiMotion.shutter = it.boundsInRoot().center }
                 .semantics {
                     contentDescription = when {
@@ -1476,9 +1509,14 @@ internal fun CameraShutterRowV2(
                         isBursting -> "正在连拍 ${burstCount ?: 0}/$burstTarget"
                         else -> "拍摄"
                     }
-                    stateDescription = if (capturing) "采集中" else "可拍摄"
+                    stateDescription = when {
+                        !shutterEnabled -> "AI 处理中，暂不可拍"
+                        capturing -> "采集中"
+                        else -> "可拍摄"
+                    }
+                    if (!shutterEnabled) disabled()
                     onClick {
-                        currentOnShutter()
+                        if (currentShutterEnabled) currentOnShutter()
                         true
                     }
                 }
@@ -1487,6 +1525,11 @@ internal fun CameraShutterRowV2(
                 .pointerInput(Unit) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        if (!currentShutterEnabled) {
+                            down.consume()
+                            waitForUpOrCancellation()
+                            return@awaitEachGesture
+                        }
                         down.consume()
                         val pointerId = down.id
                         if (!currentBurstEnabled) {
@@ -1500,7 +1543,7 @@ internal fun CameraShutterRowV2(
                                     break
                                 }
                             }
-                            if (lifted) currentOnShutter()
+                            if (lifted && currentShutterEnabled) currentOnShutter()
                             return@awaitEachGesture
                         }
 
@@ -1579,15 +1622,18 @@ internal fun CameraShutterRowV2(
             }
         }
 
-        // 右侧：参数展开按钮（复刻图 1 / 图 3 右侧圆点阵图标）
+        // 右侧：参数展开按钮（复刻图 1 / 图 3 右侧圆点阵图标；沉浸 AI 模式下隐藏）
         CameraCircleGlassBtn(
             backdrop = backdrop,
             active = paramsExpanded || hasActiveParams,
             activeColor = if (palette.isDark) CamGold else palette.accent,
             size = 50.dp,
             contentDescription = if (paramsExpanded) "收起拍摄参数" else "展开拍摄参数",
-            modifier = Modifier.align(Alignment.CenterEnd),
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .graphicsLayer { alpha = sideControlsAlpha },
             onClick = {
+                if (aiImmersive) return@CameraCircleGlassBtn
                 AppHaptics.detent(view)
                 onToggleParams()
             }

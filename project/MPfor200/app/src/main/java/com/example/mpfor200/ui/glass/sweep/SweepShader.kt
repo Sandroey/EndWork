@@ -91,17 +91,16 @@ internal object WaveSpec {
     const val SPACING_DP = 110f
     const val LINE_DP = 5f           // 波前那道白亮线
 
-    /** 屏幕四周的余晖：宽度、强度、不均匀程度（不规则光的来源） */
-    const val RIM_DP = 32f
-    const val RIM_STRENGTH = 0.9f
-    const val RIM_UNEVEN = 1f
+    /** 屏幕四周的余晖：宽度、强度、不均匀程度（温和收束，避免末尾边缘强闪） */
+    const val RIM_DP = 18f
+    const val RIM_STRENGTH = 0.28f
+    const val RIM_UNEVEN = 0.35f
 
     /**
      * 余晖在波后能拖多长（dp）。
-     * 太长（>200dp）整圈边几乎同时亮着，看不出"扫过去"；太短像一条跟着跑的细边。
-     * 130dp 大约是"一段会移动的弧"。
+     * 太长（>200dp）整圈边几乎同时亮着；收短至 85dp 让余晖轻柔掠过。
      */
-    const val RIM_TRAIL_DP = 130f
+    const val RIM_TRAIL_DP = 85f
 
     /**
      * 快照在波后让位给真页面的距离。
@@ -371,8 +370,8 @@ half4 main(float2 p) {
     float rimW = rimW0 * max(shrink, 0.02);
     float hug = exp(-(inset * inset) / max(rimW * rimW, 1.0));
 
-    float residual = smoothstep(0.50, 0.72, uProgress);
-    float rimA = hug * uRimStrength * max(trail, residual) * pow(max(shrink, 0.0), 0.6);
+    float residual = smoothstep(0.52, 0.72, uProgress) * 0.35;
+    float rimA = hug * uRimStrength * max(trail, residual) * pow(max(shrink, 0.0), 1.4);
 
     if (bandA <= 0.0001 && rimA <= 0.0001) {
         return half4(col * cov * uFade);
