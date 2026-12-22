@@ -473,3 +473,187 @@ def local_reply(message: str) -> str:
         "我是摄影助手。可以问我：构图建议、曝光与白平衡、滤镜风格怎么选、"
         "或者让我帮你把这张图自动处理一遍。"
     )
+
+
+# ==================== 自动滤镜筛选 + 即梦微调提示词（DeepSeek / 视觉模型） ====================
+
+_DEFAULT_FILTER_CANDIDATES: list[dict[str, str]] = [
+    {"id": "S01", "label": "原图", "desc": "保留原始色彩"},
+    {"id": "S02", "label": "电影青灰", "desc": "冷青灰阴影 · 凝实黑位"},
+    {"id": "S03", "label": "电影暖调", "desc": "暖色高光 · 冷色阴影"},
+    {"id": "S04", "label": "日系清新", "desc": "明亮低反差 · 青白清爽"},
+    {"id": "S05", "label": "韩系柔和", "desc": "柔和米白 · 明亮肤色"},
+    {"id": "S06", "label": "暗黑胶片", "desc": "低曝光 · 深黑与单色颗粒"},
+    {"id": "S07", "label": "复古胶片", "desc": "暖黄褪色 · 抬黑与胶片颗粒"},
+    {"id": "S08", "label": "富士胶片", "desc": "青绿层次 · 克制蓝色"},
+    {"id": "S09", "label": "港风夜景", "desc": "浓郁朱红 · 蓝影暖灯"},
+    {"id": "S10", "label": "黑金质感", "desc": "深黑背景 · 暖金高光"},
+    {"id": "S14", "label": "清透日光", "desc": "明亮清透 · 自然暖光"},
+    {"id": "S15", "label": "森系青绿", "desc": "蓝绿森林 · 克制冷色"},
+    {"id": "S16", "label": "暖金夕阳", "desc": "暖金高光 · 橙黄通透"},
+    {"id": "S17", "label": "黑白经典", "desc": "中性灰阶 · 扎实黑位"},
+    {"id": "F-01", "label": "Leica 人像质感", "desc": "自然肤色 · 柔亮微反差"},
+    {"id": "P-05", "label": "胶片 250D", "desc": "青灰天空 · 蜂蜜金高光"},
+    {"id": "P-09", "label": "经典铬", "desc": "纪实冷青灰 · 橄榄绿"},
+    {"id": "P-10", "label": "蓝调时刻", "desc": "深蓝环境 · 保留已有暖光"},
+]
+
+FILTER_RECOMMEND_SYSTEM_PROMPT = """你是资深摄影后期调色总监。请仔细观察用户提供的照片缩略图与画面统计特征，从给定候选滤镜列表中选出最契合当前场景光影、主体和氛围的唯一一款滤镜，并写出给即梦 5.5 摄影精修的针对性微调提示词。
+只输出严格 JSON：
+{"look_id":"候选中的id","reason":"不超过22字中文说明为何适合此画面","tweak_prompt":"20~55字中文微调要求，聚焦明暗、高光、阴影、噪点、局部色温与肤色/材质保护"}
+硬性要求：
+1) look_id 必须严格来自候选列表；若画面本身色彩与光影已极佳或需要纯写实记录，可选 S14 或 S01；
+2) tweak_prompt 只能做写实摄影后期微调（曝光、反差、高光压制、暗部细节、去灰雾、克制色温），严禁出现动漫、油画、水彩、插画、赛博朋克、重绘、添加物体、换背景等改画风或改构图词语。"""
+
+
+def _local_recommend_filter(
+    stats: dict | None,
+    candidates: list[dict[str, str]],
+) -> dict[str, str]:
+    s = stats or {}
+    luma = float(s.get("mean_luma") or 0.45)
+    contrast = float(s.get("contrast") or 0.22)
+    noise = float(s.get("noise") or 0.015)
+    by_id = {c["id"]: c for c in candidates}
+
+    def pick(preferred_id: str, reason: str, tweak: str) -> dict[str, str]:
+        chosen = by_id.get(preferred_id) or (candidates[0] if candidates else {"id": "S14", "label": "清透日光"})
+        return {
+            "look_id": chosen["id"],
+            "look_label": chosen["label"],
+            "reason": reason,
+            "tweak_prompt": tweak,
+        }
+
+    if luma < 0.26:
+        return pick(
+            "P-10" if "P-10" in by_id else "S09",
+            "暗光夜色层次丰富，适合冷蓝暗部与暖灯分离",
+            "抑制暗部彩噪与灰雾，保留灯光高光层次，黑位扎实不死黑。",
+        )
+    if luma > 0.66 and contrast < 0.22:
+        return pick(
+            "S04",
+            "画面明亮柔和，适合日系清新通透影调",
+            "轻微压住亮部防过曝，拉开中灰与细节层次，保持干净通透。",
+        )
+    if contrast > 0.30:
+        return pick(
+            "S02" if noise > 0.03 else "P-05",
+            "画面光比鲜明，适合电影感层次收束高光",
+            "柔和收住高光肩部并打开暗部轮廓，减少硬反差与暗处杂色。",
+        )
+    return pick(
+        "S14",
+        "光线均衡自然，适合清透日光增强通透与质感",
+        "去除轻微灰雾，适度提升画面通透度与立体层次，保持原色自然准确。",
+    )
+
+
+def recommend_filter(
+    image_b64: str = "",
+    stats: dict | None = None,
+    candidates: list[dict] | None = None,
+    intent: str = "",
+) -> tuple[dict[str, str], str]:
+    """用缩略图 + 画面指标调用 DeepSeek / 视觉模型筛选最合适滤镜与微调提示词。"""
+    normalized: list[dict[str, str]] = []
+    for item in (candidates or []):
+        cid = str(item.get("id") or "").strip()
+        label = str(item.get("label") or "").strip()
+        desc = str(item.get("desc") or "").strip()
+        if cid and label:
+            normalized.append({"id": cid, "label": label, "desc": desc})
+    if not normalized:
+        normalized = list(_DEFAULT_FILTER_CANDIDATES)
+
+    by_id = {c["id"]: c for c in normalized}
+    by_label = {c["label"]: c for c in normalized}
+    fallback = _local_recommend_filter(stats, normalized)
+
+    if not LLM_ENABLED:
+        return fallback, "local"
+
+    catalog_text = "\n".join(
+        f"- {c['id']} | {c['label']}：{c['desc']}" for c in normalized
+    )
+    user_text = (
+        f"画面统计指标：{json.dumps(stats or {}, ensure_ascii=False)}\n"
+        + (f"用户补充意图：{intent.strip()}\n" if intent and intent.strip() else "")
+        + f"候选滤镜列表：\n{catalog_text}\n"
+        + "请根据图片实际内容返回 JSON。"
+    )
+
+    clean_b64 = (image_b64 or "").strip()
+    if clean_b64.startswith("data:"):
+        clean_b64 = clean_b64.split(",", 1)[-1]
+
+    raw = ""
+    used_provider = PROVIDER
+    try:
+        if clean_b64:
+            messages = [
+                {"role": "system", "content": FILTER_RECOMMEND_SYSTEM_PROMPT},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": user_text},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{clean_b64}"}},
+                    ],
+                },
+            ]
+            raw = chat_json(
+                messages,
+                model=LLM_VISION_MODEL,
+                max_tokens=260,
+                temperature=0.2,
+                timeout=12.0,
+            )
+    except LlmUnavailable as exc:
+        logger.warning("视觉模型滤镜筛选不可用，尝试文本模型：%s", exc)
+        raw = ""
+
+    if not raw:
+        try:
+            messages = [
+                {"role": "system", "content": FILTER_RECOMMEND_SYSTEM_PROMPT},
+                {"role": "user", "content": user_text},
+            ]
+            raw = chat_json(
+                messages,
+                model=LLM_CHAT_MODEL,
+                max_tokens=240,
+                temperature=0.2,
+                timeout=10.0,
+            )
+        except LlmUnavailable as exc:
+            logger.warning("滤镜筛选降级为本地规则：%s", exc)
+            return fallback, "local"
+
+    parsed = _extract_json(raw)
+    if not isinstance(parsed, dict):
+        return fallback, "local"
+
+    raw_id = str(parsed.get("look_id") or parsed.get("id") or "").strip()
+    raw_label = str(parsed.get("look_label") or parsed.get("label") or "").strip()
+    matched = by_id.get(raw_id) or by_label.get(raw_label)
+    if not matched:
+        return fallback, "local"
+
+    reason = str(parsed.get("reason") or "").strip()[:48] or fallback["reason"]
+    tweak = str(parsed.get("tweak_prompt") or "").strip()[:140]
+    # 防止大模型输出触碰即梦画风红线的词
+    try:
+        from app.services import style_guard
+
+        if tweak and style_guard.detect_style_intent(tweak):
+            tweak = fallback["tweak_prompt"]
+    except Exception:  # noqa: BLE001
+        pass
+
+    return {
+        "look_id": matched["id"],
+        "look_label": matched["label"],
+        "reason": reason,
+        "tweak_prompt": tweak or fallback["tweak_prompt"],
+    }, used_provider

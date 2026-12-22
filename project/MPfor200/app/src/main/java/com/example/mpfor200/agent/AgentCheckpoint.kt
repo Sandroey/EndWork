@@ -75,6 +75,10 @@ data class AgentCheckpoint(
             put("userIntent", options.userIntent)
             put("watermark", options.watermark)
             put("watermarkText", options.watermarkText)
+            put("autoSelectFilter", options.autoSelectFilter)
+            put("deferCloudCommit", options.deferCloudCommit)
+            put("defaultUpscaleTier", options.defaultUpscaleTier)
+            put("autoCaptionOnPublish", options.autoCaptionOnPublish)
         })
     }
 
@@ -136,7 +140,11 @@ data class AgentCheckpoint(
                         maxEdge = opts.optInt("maxEdge", 2560),
                         userIntent = opts.optString("userIntent", "继续上次未完成的处理"),
                         watermark = opts.optBoolean("watermark"),
-                        watermarkText = opts.optString("watermarkText")
+                        watermarkText = opts.optString("watermarkText"),
+                        autoSelectFilter = opts.optBoolean("autoSelectFilter"),
+                        deferCloudCommit = opts.optBoolean("deferCloudCommit"),
+                        defaultUpscaleTier = opts.optString("defaultUpscaleTier", "12MP"),
+                        autoCaptionOnPublish = opts.optBoolean("autoCaptionOnPublish")
                     ),
                     caption = obj.optString("caption"),
                     uploadedUrl = obj.optString("uploadedUrl"),

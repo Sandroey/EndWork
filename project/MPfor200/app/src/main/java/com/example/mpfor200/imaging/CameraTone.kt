@@ -75,11 +75,40 @@ internal object CameraTone {
         ForkJoinPool((Runtime.getRuntime().availableProcessors() - 2).coerceIn(1, 4))
     }
 
+    private data class BaseLutKey(val id: String, val strength: Float)
+    @Volatile
+    private var cachedPreviewBase: Pair<BaseLutKey, IntArray>? = null
+
+    private fun basePreviewLutValues(look: CameraLook, strength: Float): IntArray {
+        val key = BaseLutKey(look.id, strength)
+        cachedPreviewBase?.let { (cachedKey, cachedValues) ->
+            if (cachedKey == key) return cachedValues
+        }
+        val values = if (look == CameraLook.original || strength <= 0f) {
+            ColorLut { r, g, b -> (r shl 16) or (g shl 8) or b }.copyValues()
+        } else {
+            Renderer(look, previewRange, strength, CameraTonePalette.Neutral).buildColorLut().copyValues()
+        }
+        cachedPreviewBase = key to values
+        return values
+    }
+
     /** 取景只计算色调与空间渐变，照片显影另外保留降噪、细节、颗粒。 */
-    internal fun buildPreview(look: CameraLook, strength: Float): PreviewLook {
-        val lut = Renderer(look, previewRange, strength).buildColorLut()
-        return PreviewLook(lut.toBitmap(), matrixApproximation(lut),
-            look.parameters.detail.vignette * strength * .0056f, look.id, strength)
+    internal fun buildPreview(
+        look: CameraLook,
+        strength: Float,
+        palette: CameraTonePalette = CameraTonePalette.Neutral
+    ): PreviewLook {
+        val values = basePreviewLutValues(look, strength).copyOf()
+        if (!palette.isNeutral) palette.applyToArray(values)
+        val lut = ColorLut.fromValues(values)
+        return PreviewLook(
+            lut.toBitmap(),
+            matrixApproximation(lut),
+            look.parameters.detail.vignette * strength * .0056f,
+            look.id,
+            strength
+        )
     }
 
     internal data class PreviewLook(
@@ -111,13 +140,22 @@ internal object CameraTone {
         return ColorMatrix(matrix)
     }
 
-    fun render(source: Bitmap, look: CameraLook, strength: Float = 1f): Bitmap {
-        if (look == CameraLook.original || look.cloudOnly || strength <= 0f) return source
+    fun render(
+        source: Bitmap,
+        look: CameraLook,
+        strength: Float = 1f,
+        palette: CameraTonePalette = CameraTonePalette.Neutral
+    ): Bitmap {
+        if (look == CameraLook.original || look.cloudOnly || strength <= 0f) {
+            return if (palette.isNeutral) source else palette.applyToBitmap(source)
+        }
         val range = measure(sample(source, 160))
-        if (look.backlightOnly && !range.needsBacklightRecovery) return source
+        if (look.backlightOnly && !range.needsBacklightRecovery) {
+            return if (palette.isNeutral) source else palette.applyToBitmap(source)
+        }
         val result = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
         return try {
-            val renderer = Renderer(look, range, strength.coerceAtMost(1.4f))
+            val renderer = Renderer(look, range, strength.coerceAtMost(1.4f), palette)
             if (!renderer.renderInStripes(source, result)) {
                 renderer.toneAndColor(source, result)
                 renderer.finish(result)
@@ -129,7 +167,13 @@ internal object CameraTone {
         }
     }
 
-    private class Renderer(val look: CameraLook, range: Range, val strength: Float) {
+    private class Renderer(
+        val look: CameraLook,
+        range: Range,
+        val strength: Float,
+        val palette: CameraTonePalette = CameraTonePalette.Neutral
+    ) {
+        private val paletteGammaLut = if (palette.isNeutral) null else palette.buildGammaLut()
         private val tone = look.parameters.tone
         private val color = look.parameters.color
         private val detail = look.parameters.detail
@@ -253,7 +297,10 @@ internal object CameraTone {
             if (look.id == "P-04") targetY -= .10f * strength * smooth(.40f, 1f, py) * preserveHighlight
             if (look.id == "P-10") targetY -= .08f * strength * smooth(.18f, .78f, yOriginal)
             targetY = targetY.coerceIn(0f, 1f)
-            if (monochrome) return argb(original, targetY, targetY, targetY)
+            if (monochrome) {
+                val base = argb(original, targetY, targetY, targetY)
+                return paletteGammaLut?.let { palette.applyPixel(base, it) } ?: base
+            }
 
             // 仅移动亮度基准。彩色分量在此后才接受白平衡、HSL 和分离色调。
             val sr = encode(lr)
@@ -264,7 +311,8 @@ internal object CameraTone {
             val r = sr - sy + targetY + (wbWarm + wbTint * .45f) * wbMask
             val g = sg - sy + targetY - wbTint * wbMask
             val b = sb - sy + targetY + (-wbWarm + wbTint * .35f) * wbMask
-            return finishColor(original, r, g, b, targetY)
+            val graded = finishColor(original, r, g, b, targetY)
+            return paletteGammaLut?.let { palette.applyPixel(graded, it) } ?: graded
         }
 
         fun buildColorLut(): ColorLut = ColorLut { r, g, b ->
@@ -497,17 +545,23 @@ internal object CameraTone {
      * 固定场景曲线与色彩运算在 33³ 格点预计算。四面体插值保留连续过渡，
      * 全尺寸照片按行处理，避免每个像素重复算 HSL 和曲线。
      */
-    private class ColorLut(grade: (Int, Int, Int) -> Int) {
+    private class ColorLut private constructor(private val values: IntArray) {
         private val grid = 33
         private val redStride = grid * grid
-        private val values = IntArray(redStride * grid)
         private val base = IntArray(256) { (it * 32 / 255).coerceAtMost(31) }
         private val weight = IntArray(256) { (it * 32 - 255 * base[it]) * 256 / 255 }
 
-        init {
-            for (r in 0 until grid) for (g in 0 until grid) for (b in 0 until grid) {
-                values[r * redStride + g * grid + b] = grade((r * 255 + 16) / 32, (g * 255 + 16) / 32, (b * 255 + 16) / 32)
+        constructor(grade: (Int, Int, Int) -> Int) : this(IntArray(33 * 33 * 33).also { arr ->
+            val stride = 33 * 33
+            for (r in 0 until 33) for (g in 0 until 33) for (b in 0 until 33) {
+                arr[r * stride + g * 33 + b] = grade((r * 255 + 16) / 32, (g * 255 + 16) / 32, (b * 255 + 16) / 32)
             }
+        })
+
+        fun copyValues(): IntArray = values.copyOf()
+
+        companion object {
+            fun fromValues(values: IntArray): ColorLut = ColorLut(values)
         }
 
         fun toBitmap(): Bitmap {

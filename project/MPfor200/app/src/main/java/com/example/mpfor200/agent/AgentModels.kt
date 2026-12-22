@@ -101,10 +101,21 @@ class AgentRun(val intent: String = "自动处理并发部") {
     var caption by mutableStateOf("")
     var candidates by mutableStateOf<List<String>>(emptyList())
 
-    /** 发布结果 */
+    /** 自动筛选滤镜 + 即梦微调提示词（仅记录，确认保存/发布后才交即梦处理） */
+    var selectedLookId by mutableStateOf("")
+    var selectedLookLabel by mutableStateOf("")
+    var filterReason by mutableStateOf("")
+    var filterTweakPrompt by mutableStateOf("")
+    var jimengPrompt by mutableStateOf("")
+    /** 超分档位：12MP（原分辨率） / 32MP（端侧） / 50MP / 200MP（确认后云端超分） */
+    var upscaleTier by mutableStateOf("12MP")
+
+    /** 发布 / 保存结果 */
     var uploadedUrl by mutableStateOf("")
     var uploadedThumbUrl by mutableStateOf("")
     var postId by mutableStateOf<Long?>(null)
+    var savedUri by mutableStateOf<String?>(null)
+    var savedOnly by mutableStateOf(false)
 
     var error by mutableStateOf<String?>(null)
 
@@ -120,7 +131,7 @@ class AgentRun(val intent: String = "自动处理并发部") {
             AgentStatus.RUNNING -> "正在处理…（${steps.count { it.status == StepStatus.OK }}/${steps.size}）"
             AgentStatus.AWAITING_CONFIRM -> "已处理完成，等你确认发布"
             AgentStatus.PUBLISHING -> "正在上传发布…"
-            AgentStatus.DONE -> "已发布 #${postId ?: "-"}"
+            AgentStatus.DONE -> if (savedOnly) "已保存到相册（未发布）" else "已发布 #${postId ?: "-"}"
             AgentStatus.FAILED -> "失败：${error ?: "未知错误"}"
             AgentStatus.CANCELLED -> "已取消"
         }
@@ -156,9 +167,17 @@ class AgentRun(val intent: String = "自动处理并发部") {
         sourcePath = null
         caption = ""
         candidates = emptyList()
+        selectedLookId = ""
+        selectedLookLabel = ""
+        filterReason = ""
+        filterTweakPrompt = ""
+        jimengPrompt = ""
+        upscaleTier = "12MP"
         uploadedUrl = ""
         uploadedThumbUrl = ""
         postId = null
+        savedUri = null
+        savedOnly = false
         error = null
         width = 0
         height = 0
@@ -192,5 +211,13 @@ data class AgentOptions(
     /** 出片时是否压水印（发布链路里的一个开关） */
     val watermark: Boolean = false,
     /** 水印主文字；空则用"留白 NEGATIVE SPACE" */
-    val watermarkText: String = ""
+    val watermarkText: String = "",
+    /** 启用缩略图交给 DeepSeek 自动筛选最合适滤镜 + 微调提示词 */
+    val autoSelectFilter: Boolean = false,
+    /** 延迟云端提交：预览阶段不上传原图、不调用即梦，全部等用户确认保存/发布后再执行 */
+    val deferCloudCommit: Boolean = false,
+    /** 默认超分档位（"12MP" / "32MP" / "50MP" / "200MP"） */
+    val defaultUpscaleTier: String = "12MP",
+    /** 未开自动发布时预览阶段不生成文案；若用户手动切换为发布且此项为 true，发布前自动补全一段文案 */
+    val autoCaptionOnPublish: Boolean = false
 )

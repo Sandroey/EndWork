@@ -37,13 +37,25 @@ import androidx.camera.extensions.ExtensionMode
 import androidx.camera.extensions.ExtensionsManager
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.ui.input.pointer.pointerInput
@@ -53,7 +65,9 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
@@ -138,6 +152,7 @@ import com.example.mpfor200.camera.pipeline.UltraHdrPipeline
 import com.example.mpfor200.imaging.CameraLook
 import com.example.mpfor200.imaging.CameraFilter
 import com.example.mpfor200.imaging.CameraTone
+import com.example.mpfor200.imaging.CameraTonePalette
 import com.example.mpfor200.camera.fx.CameraFilterPreview
 import com.example.mpfor200.camera.pipeline.CloudCameraFilter
 import com.example.mpfor200.camera.pipeline.PhotoRecoveryRequired
@@ -331,6 +346,9 @@ private fun CameraContent(
     // 默认「原图」：-1 表示不套滤镜（和发布页、编辑器一致）
     var selectedStyleId by key("camera-look-id") { rememberSaveable { mutableStateOf(CameraLook.original.id) } }
     var filterStrength by rememberSaveable { mutableFloatStateOf(1f) }
+    var paletteTone by rememberSaveable { mutableIntStateOf(0) }
+    var paletteColor by rememberSaveable { mutableIntStateOf(0) }
+    val tonePalette = CameraTonePalette(paletteTone, paletteColor)
     var requestedZoom by rememberSaveable { mutableFloatStateOf(1f) }
     var wideBindFailed by remember { mutableStateOf(false) }
     val zoomRange = remember(cameraProvider, wideBindFailed) {
@@ -1699,7 +1717,8 @@ private fun CameraContent(
     val styleChoices = CameraLook.options(cloudFiltersAvailable)
     val selectedLook = CameraLook.at(selectedStyleId).takeIf { !exclusiveNightPolish && it in styleChoices }
         ?: CameraLook.original
-    val previewLook = selectedLook.takeIf { unifiedMode.allowsFilter && it != CameraLook.original }
+    val activeTonePalette = if (unifiedMode.allowsFilter && !exclusiveNightPolish) tonePalette else CameraTonePalette.Neutral
+    val previewLook = selectedLook.takeIf { unifiedMode.allowsFilter && (it != CameraLook.original || !activeTonePalette.isNeutral) }
     val previewStrength = if (cloudFiltersAvailable) 1f else filterStrength
     val previewFilterBinding = remember { mutableStateOf<CameraFilterPreview?>(null) }
     DisposableEffect(previewView) {
@@ -1710,16 +1729,19 @@ private fun CameraContent(
             previewFilterBinding.value = null
         }
     }
-    LaunchedEffect(previewFilterBinding.value, previewLook, previewStrength) {
+    LaunchedEffect(previewFilterBinding.value, previewLook, previewStrength, activeTonePalette) {
         val binding = previewFilterBinding.value ?: return@LaunchedEffect
         if (previewLook == null) {
             binding.show(null)
         } else {
-            val effect = withContext(Dispatchers.Default) { CameraTone.buildPreview(previewLook, previewStrength) }
+            val effect = withContext(Dispatchers.Default) {
+                CameraTone.buildPreview(previewLook, previewStrength, activeTonePalette)
+            }
             binding.show(effect)
         }
     }
     val hasNonDefaultParams = manual || currentTier != 0 || selectedLook != CameraLook.original ||
+        !activeTonePalette.isNeutral ||
         gridEnabled || aspectSpec != AspectRatioSpec.RATIO_4_3 ||
         engineMode != CaptureEngineMode.STANDARD || flashMode != CameraFlashMode.OFF
 
@@ -1729,7 +1751,7 @@ private fun CameraContent(
             return
         }
         if (kind == CameraOptionKind.FILTER && exclusiveNightPolish) {
-            statusText = "10 秒夜景使用专用即梦蓝调"
+            statusText = "10 秒夜景使用专用即梦夜景精修"
             return
         }
         if (unifiedMode == CameraUnifiedMode.FAST &&
@@ -1854,8 +1876,10 @@ private fun CameraContent(
             CameraOptionKind.FILTER -> {
                 val style = styleChoices.getOrElse(index) { CameraLook.original }
                 selectedStyleId = style.id
-                val route = if (cloudFiltersAvailable) "云端" else "本地"
-                statusText = if (style == CameraLook.original) "已关闭滤镜" else "$route · ${style.label} · ${style.desc}"
+                if (activeOption != CameraOptionKind.FILTER) {
+                    val route = if (cloudFiltersAvailable) "云端" else "本地"
+                    statusText = if (style == CameraLook.original) "已关闭滤镜" else "$route · ${style.label} · ${style.desc}"
+                }
             }
             CameraOptionKind.ASPECT -> {
                 val chosen = AspectRatioSpec.entries.getOrElse(index) { AspectRatioSpec.RATIO_4_3 }
@@ -1947,23 +1971,27 @@ private fun CameraContent(
     // 智能构图完成放大后四周流光收缩到拍照按钮；按快门或重新构图后自动展开回屏幕四周
     val rimShrinkToShutter = aiImmersiveActive && !aiStageBusy && !capturing && guide.stage == GuideStage.READY
 
-    // 确认阶段的顺序选项条状态（从左到右：回滚 -> 换文案 -> 存配方 -> 就这么发 -> 重拍）
+    // 确认阶段的顺序选项条状态（从左到右：回滚 -> 换文案 -> 存配方 -> 保存相册/就这么发 -> 重拍）
     val rollbackCandidates = remember(
         activeAgentRun?.id,
         activeAgentRun?.snapshotPaths,
         activeAgentRun?.steps,
-        activeAgentRun?.outputPath
+        activeAgentRun?.outputPath,
+        activeAgentRun?.selectedLookId,
+        activeAgentRun?.upscaleTier
     ) { buildAiRollbackCandidates(activeAgentRun) }
     val canRollback = rollbackCandidates.size > 1
     val hasRecipe = activeAgentRun != null && agentOrchestrator.recipeSteps(activeAgentRun).isNotEmpty()
+    val autoPublishPref = SettingsManager.autoPublish
     val reviewActions = remember(
         activeAgentRun?.id,
         activeAgentRun?.status,
         activeAgentRun?.caption,
         activeAgentRun?.postId,
         canRollback,
-        hasRecipe
-    ) { buildAiReviewActions(activeAgentRun, canRollback, hasRecipe) }
+        hasRecipe,
+        autoPublishPref
+    ) { buildAiReviewActions(activeAgentRun, canRollback, hasRecipe, autoPublishDefault = autoPublishPref) }
     var selectedReviewAction by remember(activeAgentRun?.id, activeAgentRun?.status) {
         mutableStateOf(reviewActions.firstOrNull())
     }
@@ -1974,6 +2002,9 @@ private fun CameraContent(
     }
     var selectedRollbackPos by remember(activeAgentRun?.id, rollbackCandidates.size) {
         mutableIntStateOf((rollbackCandidates.size - 1).coerceAtLeast(0))
+    }
+    var selectedStepParam by remember(activeAgentRun?.id, selectedRollbackPos) {
+        mutableStateOf<AiStepParamOption?>(null)
     }
     var aiCaptionDraft by remember(activeAgentRun?.id, activeAgentRun?.caption) {
         mutableStateOf(activeAgentRun?.caption ?: "")
@@ -1989,12 +2020,15 @@ private fun CameraContent(
             paramsDrawerOpen = false
             zoomDialExpanded = false
             statusText = ""
-            if (engineMode != CaptureEngineMode.STANDARD || !coachEnabled.value || portraitMode || selectedStyleId != CameraLook.original.id) {
+            if (engineMode != CaptureEngineMode.STANDARD || !coachEnabled.value || portraitMode ||
+                selectedStyleId != CameraLook.original.id || !tonePalette.isNeutral) {
                 engineModeId = CaptureEngineMode.STANDARD.id
                 portraitMode = false
                 coachEnabled.value = true
                 SettingsManager.aiCoachEnabled = true
                 selectedStyleId = CameraLook.original.id
+                paletteTone = 0
+                paletteColor = 0
                 autoCaptureAdvisor.reset()
                 autoStandardPath = AutoStandardPath.SINGLE
                 resetCoach()
@@ -2024,12 +2058,36 @@ private fun CameraContent(
             aiCapturingForAgent = false
         }
     }
-    fun handleAgentPublish() {
+    fun handleAgentCommit(publishToCommunity: Boolean) {
         val r = agentRun ?: return
         val opts = agentOptions ?: return
-        pipelineScope.launch {
-            agentOrchestrator.publish(r, opts)
+        agentJob?.cancel()
+        agentJob = pipelineScope.launch {
+            if (opts.deferCloudCommit) {
+                agentOrchestrator.commit(
+                    run = r,
+                    options = opts,
+                    publishToCommunity = publishToCommunity,
+                    cacheDir = ctx.cacheDir,
+                    saveToGallery = { bmp, exif -> saveBitmap(ctx, bmp, exif) },
+                    saveJpegBytesToGallery = { bytes, prefix -> saveJpegBytesReturningUri(ctx, bytes, prefix)?.toString() }
+                )
+                photoRefreshTick++
+                if (r.status == AgentStatus.DONE) {
+                    val msg = if (r.savedOnly) {
+                        "即梦精修完成，已保存到相册（未发布）"
+                    } else {
+                        "即梦精修并已发布作品 #${r.postId ?: ""}"
+                    }
+                    Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                agentOrchestrator.publish(r, opts)
+            }
         }
+    }
+    fun handleAgentPublish() {
+        handleAgentCommit(publishToCommunity = true)
     }
     fun handleAgentRegenerateCaption() {
         val r = agentRun ?: return
@@ -2120,18 +2178,40 @@ private fun CameraContent(
         when (selectedReviewAction ?: reviewActions.firstOrNull()) {
             AiReviewAction.ROLLBACK -> {
                 val chosen = rollbackCandidates.getOrNull(selectedRollbackPos)
-                if (chosen != null && !chosen.isCurrentLatest) {
-                    pipelineScope.launch {
-                        val ok = agentOrchestrator.rollbackToAsync(r, chosen.stepIndex)
-                        if (ok) {
-                            Toast.makeText(ctx, "已回滚至「${chosen.label}」", Toast.LENGTH_SHORT).show()
-                            advanceToNextReviewAction()
-                        } else {
-                            Toast.makeText(ctx, "无法回滚到该步骤", Toast.LENGTH_SHORT).show()
+                val param = selectedStepParam
+                when {
+                    chosen == null -> advanceToNextReviewAction()
+                    chosen.stepIndex == -1 -> {
+                        pipelineScope.launch {
+                            val ok = agentOrchestrator.rollbackToAsync(r, -1)
+                            if (ok) {
+                                Toast.makeText(ctx, "已回滚至原图", Toast.LENGTH_SHORT).show()
+                                advanceToNextReviewAction()
+                            } else {
+                                Toast.makeText(ctx, "无法回滚至原图", Toast.LENGTH_SHORT).show()
+                            }
                         }
                     }
-                } else {
-                    advanceToNextReviewAction()
+                    param != null -> {
+                        val args = param.args
+                        val actionDesc = "${chosen.label} → ${param.label}"
+                        selectedStepParam = null
+                        agentJob?.cancel()
+                        agentJob = pipelineScope.launch {
+                            val ok = agentOrchestrator.rerunFromStep(
+                                run = r,
+                                stepIndex = chosen.stepIndex,
+                                overrideArgs = args,
+                                cacheDir = ctx.cacheDir
+                            )
+                            Toast.makeText(
+                                ctx,
+                                if (ok) "已重跑「$actionDesc」，后续步骤已保留" else "步骤重跑失败",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    }
+                    else -> advanceToNextReviewAction()
                 }
             }
             AiReviewAction.CAPTION -> {
@@ -2145,7 +2225,8 @@ private fun CameraContent(
                 handleAgentSaveRecipe()
                 advanceToNextReviewAction()
             }
-            AiReviewAction.PUBLISH -> handleAgentPublish()
+            AiReviewAction.SAVE_ONLY -> handleAgentCommit(publishToCommunity = false)
+            AiReviewAction.PUBLISH -> handleAgentCommit(publishToCommunity = true)
             AiReviewAction.RETAKE, AiReviewAction.NEXT_SHOT, AiReviewAction.DISCARD -> handleAgentDismiss()
             AiReviewAction.RESUME -> handleAgentResume()
             AiReviewAction.RETRY -> handleAgentRetry()
@@ -2159,15 +2240,152 @@ private fun CameraContent(
         }
         when (selectedReviewAction) {
             AiReviewAction.SAVE_RECIPE -> advanceToNextReviewAction()
-            AiReviewAction.PUBLISH -> {
-                val retake = reviewActions.firstOrNull { it == AiReviewAction.RETAKE }
-                if (retake != null) selectedReviewAction = retake else handleAgentDismiss()
-            }
-            AiReviewAction.RETAKE -> {
+            AiReviewAction.SAVE_ONLY -> {
                 val pub = reviewActions.firstOrNull { it == AiReviewAction.PUBLISH }
                 if (pub != null) selectedReviewAction = pub else handleAgentDismiss()
             }
+            AiReviewAction.PUBLISH -> {
+                val save = reviewActions.firstOrNull { it == AiReviewAction.SAVE_ONLY }
+                if (save != null) selectedReviewAction = save else handleAgentDismiss()
+            }
+            AiReviewAction.RETAKE -> {
+                val fallbackCommit = reviewActions.firstOrNull {
+                    it == if (autoPublishPref) AiReviewAction.PUBLISH else AiReviewAction.SAVE_ONLY
+                } ?: reviewActions.firstOrNull { it == AiReviewAction.SAVE_ONLY || it == AiReviewAction.PUBLISH }
+                if (fallbackCommit != null) selectedReviewAction = fallbackCommit else handleAgentDismiss()
+            }
             else -> handleAgentDismiss()
+        }
+    }
+
+    val filterStudioOpen = activeOption == CameraOptionKind.FILTER
+    val selectedStyleIndex = styleChoices.indexOf(selectedLook).coerceAtLeast(0)
+    val latestStyleIndex by rememberUpdatedState(selectedStyleIndex)
+    val latestStyleCount by rememberUpdatedState(styleChoices.size)
+    val filterAnimScope = rememberCoroutineScope()
+    // 顶部预览框定向滑动动画状态：拖动期同步写 rawDrag（零协程竞争），松手后单一 Job 接续滑入并必回正中 0f
+    val previewSlideAnim = remember { androidx.compose.animation.core.Animatable(0f) }
+    var previewAnimJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var previewRawDrag by remember { mutableFloatStateOf(0f) }
+    var paletteLiveScrollFraction by remember { mutableFloatStateOf(0f) }
+    var isPreviewDragging by remember { mutableStateOf(false) }
+    val previewDragForPalette = if (isPreviewDragging) previewRawDrag else 0f
+    val combinedPreviewFraction = when {
+        isPreviewDragging -> previewRawDrag
+        previewSlideAnim.isRunning -> previewSlideAnim.value
+        else -> paletteLiveScrollFraction
+    }
+    val filterShutterHolder = remember { arrayOf<(() -> Unit)?>(null) }
+    var sidePreviewSnapshot by remember { mutableStateOf<ImageBitmap?>(null) }
+    val prevLook = styleChoices.getOrNull(selectedStyleIndex - 1)
+    val nextLook = styleChoices.getOrNull(selectedStyleIndex + 1)
+    val lookMatrixCache = remember { mutableStateMapOf<String, FloatArray?>() }
+
+    LaunchedEffect(filterStudioOpen, previewView) {
+        if (!filterStudioOpen) {
+            sidePreviewSnapshot = null
+            paletteLiveScrollFraction = 0f
+            isPreviewDragging = false
+            previewRawDrag = 0f
+            previewAnimJob?.cancel()
+            previewSlideAnim.snapTo(0f)
+            return@LaunchedEffect
+        }
+        fun findTexture(node: android.view.View?): android.view.TextureView? {
+            if (node == null) return null
+            if (node is android.view.TextureView) return node
+            if (node is android.view.ViewGroup) {
+                for (i in 0 until node.childCount) findTexture(node.getChildAt(i))?.let { return it }
+            }
+            return null
+        }
+        while (true) {
+            val tex = findTexture(previewView)
+            if (tex != null && tex.isAvailable && tex.width > 0 && tex.height > 0) {
+                runCatching { tex.getBitmap(216, 288)?.asImageBitmap() }.getOrNull()?.let {
+                    sidePreviewSnapshot = it
+                }
+            }
+            kotlinx.coroutines.delay(180L)
+        }
+    }
+
+    // 预热当前及前后各 2 格滤镜的色彩矩阵，切换时侧边预览零闪烁
+    val matrixCacheSalt = "${previewStrength}_${activeTonePalette.tone}_${activeTonePalette.color}"
+    LaunchedEffect(filterStudioOpen, selectedStyleIndex, matrixCacheSalt) {
+        if (!filterStudioOpen) {
+            lookMatrixCache.clear()
+            return@LaunchedEffect
+        }
+        val window = ((selectedStyleIndex - 2).coerceAtLeast(0)..(selectedStyleIndex + 2).coerceAtMost(styleChoices.lastIndex))
+            .map { styleChoices[it] }
+        val computed = withContext(Dispatchers.Default) {
+            window.mapNotNull { look ->
+                val key = "${look.id}_$matrixCacheSalt"
+                if (lookMatrixCache.containsKey(key)) return@mapNotNull null
+                val mat = if (look == CameraLook.original && activeTonePalette.isNeutral) null
+                else CameraTone.buildPreview(look, previewStrength, activeTonePalette).matrix.array.copyOf()
+                key to mat
+            }
+        }
+        for ((k, v) in computed) lookMatrixCache[k] = v
+    }
+    val prevLookMatrix = prevLook?.let { lookMatrixCache["${it.id}_$matrixCacheSalt"] }
+    val nextLookMatrix = nextLook?.let { lookMatrixCache["${it.id}_$matrixCacheSalt"] }
+
+    fun animatePreviewSwitchTo(targetIndex: Int, fromDragOffset: Float? = null) {
+        val curIdx = latestStyleIndex
+        val count = latestStyleCount
+        val clamped = targetIndex.coerceIn(0, (count - 1).coerceAtLeast(0))
+        previewAnimJob?.cancel()
+        if (clamped == curIdx) {
+            previewAnimJob = filterAnimScope.launch {
+                if (fromDragOffset != null) previewSlideAnim.snapTo(fromDragOffset)
+                previewSlideAnim.animateTo(0f, spring(dampingRatio = 0.86f, stiffness = 460f))
+            }
+            return
+        }
+        val dir = if (clamped > curIdx) 1f else -1f
+        val startOffset = fromDragOffset?.let { it + dir } ?: (dir * 0.78f)
+        onSelectOptionItem(CameraOptionKind.FILTER, clamped)
+        previewAnimJob = filterAnimScope.launch {
+            previewSlideAnim.snapTo(startOffset.coerceIn(-1f, 1f))
+            previewSlideAnim.animateTo(0f, spring(dampingRatio = 0.86f, stiffness = 430f))
+        }
+    }
+
+    fun onFilterCarouselDrag(deltaPx: Float, spanPx: Float) {
+        if (!isPreviewDragging) {
+            previewAnimJob?.cancel()
+            previewRawDrag = 0f
+            isPreviewDragging = true
+        }
+        val curIdx = latestStyleIndex
+        val lastIdx = (latestStyleCount - 1).coerceAtLeast(0)
+        val raw = previewRawDrag + deltaPx / (spanPx * 0.52f).coerceAtLeast(1f)
+        val damped = when {
+            raw > 0f && curIdx == 0 -> raw * 0.24f
+            raw < 0f && curIdx >= lastIdx -> raw * 0.24f
+            else -> raw
+        }
+        previewRawDrag = damped.coerceIn(-0.95f, 0.95f)
+    }
+
+    fun onFilterCarouselDragEnd() {
+        val current = previewRawDrag
+        previewRawDrag = 0f
+        isPreviewDragging = false
+        val curIdx = latestStyleIndex
+        val lastIdx = (latestStyleCount - 1).coerceAtLeast(0)
+        val threshold = 0.20f
+        if (current > threshold && curIdx > 0) {
+            AppHaptics.detent(view)
+            animatePreviewSwitchTo(curIdx - 1, fromDragOffset = current)
+        } else if (current < -threshold && curIdx < lastIdx) {
+            AppHaptics.detent(view)
+            animatePreviewSwitchTo(curIdx + 1, fromDragOffset = current)
+        } else {
+            animatePreviewSwitchTo(curIdx, fromDragOffset = current)
         }
     }
 
@@ -2180,15 +2398,28 @@ private fun CameraContent(
         shrinkToShutter = rimShrinkToShutter
     )
     Box(
-        Modifier.fillMaxSize().then(aiEffect).background(Bg).padding(innerPadding)
-            .consumeWindowInsets(innerPadding).safeDrawingPadding()
+        Modifier.fillMaxSize().then(aiEffect).background(Bg)
     ) {
+        // 环境柔光背景铺满整屏（含状态栏与底部悬浮导航下方），消除顶部/底部色块硬分界
         CameraLight(cameraGlass)
+        Box(
+            Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .consumeWindowInsets(innerPadding)
+                .safeDrawingPadding()
+        ) {
         Column(
             Modifier.fillMaxSize(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // ==================== 1. 顶部栏（常规模式：闪光|参数|AI；沉浸 AI 模式：预览框外顶部文字/回滚步骤展开） ====================
+            // ==================== 1. 顶部栏（常规模式：闪光|参数|AI；沉浸 AI 模式：预览框外顶部文字；滤镜页：向上收起隐藏） ====================
+            AnimatedVisibility(
+                visible = !filterStudioOpen,
+                modifier = Modifier.zIndex(if (aiMotion.running) 10f else 0f),
+                enter = fadeIn(tween(180)) + expandVertically(tween(220), clip = false) + slideInVertically(tween(220)) { -it },
+                exit = fadeOut(tween(140)) + shrinkVertically(tween(200), clip = false) + slideOutVertically(tween(200)) { -it }
+            ) {
             if (aiImmersiveActive) {
                 val topPalette = AppColor
                 val topAccent = when {
@@ -2204,7 +2435,14 @@ private fun CameraContent(
                     else -> when (selectedReviewAction) {
                         AiReviewAction.CAPTION -> if (aiCaptionDraft.isNotBlank()) "文案 · 「$aiCaptionDraft」" else "可自定义输入或点 ✦ AI 生成文案"
                         AiReviewAction.SAVE_RECIPE -> "可保存 ${activeAgentRun?.let { agentOrchestrator.recipeSteps(it).size } ?: 0} 步处理配方 · 按 ✓ 存入"
-                        AiReviewAction.PUBLISH -> "准备发布 · 「${activeAgentRun?.caption?.ifBlank { "AI 成片" } ?: "AI 成片"}」"
+                        AiReviewAction.SAVE_ONLY -> {
+                            val lookName = activeAgentRun?.selectedLookLabel?.takeIf { it.isNotBlank() } ?: "智能精修"
+                            "仅保存不发布 · 确认后原图+「$lookName」交即梦处理"
+                        }
+                        AiReviewAction.PUBLISH -> {
+                            val lookName = activeAgentRun?.selectedLookLabel?.takeIf { it.isNotBlank() } ?: "智能精修"
+                            "确认发布 · 原图+「$lookName」交即梦精修并发布"
+                        }
                         AiReviewAction.RETAKE -> "放弃当前成片并重新构图拍摄"
                         else -> formatAiSingleLineStatus(activeAgentRun, false)
                     }
@@ -2216,7 +2454,14 @@ private fun CameraContent(
                     rollbackExpanded = isRollbackSelected,
                     rollbackCandidates = rollbackCandidates,
                     selectedRollbackPos = selectedRollbackPos,
-                    onSelectRollbackPos = { selectedRollbackPos = it }
+                    onSelectRollbackPos = {
+                        selectedRollbackPos = it
+                        selectedStepParam = null
+                    },
+                    selectedStepParamKey = selectedStepParam?.key,
+                    onSelectStepParam = { opt ->
+                        selectedStepParam = if (selectedStepParam?.key == opt.key) null else opt
+                    }
                 )
             } else {
                 CameraTopBarV2(
@@ -2229,7 +2474,12 @@ private fun CameraContent(
                     hdrPreference = hdrPreference,
                     hdrEffective = livePlan.hdrEffective,
                     resolutionTier = currentTier,
-                    filterLabel = selectedLook.takeIf { unifiedMode.allowsFilter && it != CameraLook.original }?.label,
+                    filterLabel = when {
+                        !unifiedMode.allowsFilter -> null
+                        selectedLook != CameraLook.original -> selectedLook.label
+                        !activeTonePalette.isNeutral -> "调色"
+                        else -> null
+                    },
                     aspectSpec = aspectSpec,
                     engineMode = engineMode,
                     evText = evText,
@@ -2257,30 +2507,193 @@ private fun CameraContent(
                     onOpenOption = ::openOptionSheet
                 )
             }
+            }
 
-            // ==================== 2. 较大圆角取景预览框 + 底部悬浮变焦（图 1 & 图 2） ====================
-            Box(
+            // 滤镜页顶部标题区：将滤镜名、描述与实时调色坐标移至预览框上方，填满顶部留白且不遮挡取景画面
+            AnimatedVisibility(
+                visible = filterStudioOpen,
+                enter = fadeIn(tween(180)) + expandVertically(tween(220)),
+                exit = fadeOut(tween(140)) + shrinkVertically(tween(180))
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 4.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        Text(
+                            text = selectedLook.label,
+                            color = Color.White,
+                            fontSize = 17.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+                            maxLines = 1
+                        )
+                        if (selectedLook != CameraLook.original) {
+                            Text(
+                                text = if (cloudFiltersAvailable) "即梦" else "本地",
+                                color = Color.White.copy(alpha = 0.78f),
+                                fontSize = 10.5.sp,
+                                fontWeight = androidx.compose.ui.text.font.FontWeight.Medium,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(Color.White.copy(alpha = 0.12f))
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            )
+                        }
+                        if (!tonePalette.isNeutral) {
+                            Text(
+                                text = tonePalette.summaryLabel(),
+                                color = Color(0xFFF47B20),
+                                fontSize = 11.5.sp,
+                                fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = selectedLook.desc,
+                        color = Color.White.copy(alpha = 0.56f),
+                        fontSize = 11.5.sp,
+                        maxLines = 1,
+                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            // ==================== 2. 较大圆角取景预览框 + 底部悬浮变焦（滤镜页切换为三联侧边滑动预览） ====================
+            val previewVertPad by animateDpAsState(
+                targetValue = if (filterStudioOpen) 6.dp else 4.dp,
+                animationSpec = tween(220),
+                label = "previewVertPad"
+            )
+            val previewHorizPad by animateDpAsState(
+                targetValue = if (filterStudioOpen) 0.dp else 8.dp,
+                animationSpec = tween(220),
+                label = "previewHorizPad"
+            )
+            BoxWithConstraints(
                 Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                    .padding(horizontal = previewHorizPad, vertical = previewVertPad)
+                    .pointerInput(filterStudioOpen) {
+                        if (!filterStudioOpen) return@pointerInput
+                        try {
+                            detectHorizontalDragGestures(
+                                onHorizontalDrag = { change, dragAmount ->
+                                    change.consume()
+                                    onFilterCarouselDrag(dragAmount, size.width.toFloat().coerceAtLeast(1f))
+                                },
+                                onDragEnd = { onFilterCarouselDragEnd() },
+                                onDragCancel = { onFilterCarouselDragEnd() }
+                            )
+                        } finally {
+                            if (isPreviewDragging) onFilterCarouselDragEnd()
+                        }
+                    },
                 contentAlignment = Alignment.Center
             ) {
+                val previewDensity = LocalDensity.current
+                val fullCenterW = minOf(maxWidth, maxHeight * 3f / 4f)
+                val studioCenterW = minOf(maxWidth * 0.76f, maxHeight * 3f / 4f)
+                val animatedCenterW by animateDpAsState(
+                    targetValue = if (filterStudioOpen) studioCenterW else fullCenterW,
+                    animationSpec = spring(dampingRatio = 0.84f, stiffness = 420f),
+                    label = "previewCenterWidth"
+                )
+                val animatedCenterH = animatedCenterW * 4f / 3f
+                val sideW = studioCenterW * 0.86f
+                val sideH = sideW * 4f / 3f
+                val previewGap = 12.dp
+                val previewStepPx = with(previewDensity) { (studioCenterW + previewGap).toPx() }
+                val sideOffsetPx = with(previewDensity) { (studioCenterW / 2f + sideW / 2f + previewGap).toPx() }
+                val previewDragPx = if (filterStudioOpen) combinedPreviewFraction * previewStepPx else 0f
+
+                if (filterStudioOpen && prevLook != null) {
+                    SideFilterPreviewCard(
+                        look = prevLook,
+                        snapshot = sidePreviewSnapshot,
+                        matrixArray = prevLookMatrix,
+                        alignRightEdge = true,
+                        onClick = {
+                            AppHaptics.detent(view)
+                            animatePreviewSwitchTo(selectedStyleIndex - 1)
+                        },
+                        modifier = Modifier
+                            .width(sideW)
+                            .height(sideH)
+                            .graphicsLayer {
+                                translationX = -sideOffsetPx + previewDragPx * 0.96f
+                                val boost = combinedPreviewFraction.coerceIn(0f, 1f)
+                                alpha = 0.72f + boost * 0.28f
+                                val sc = 0.92f + boost * 0.14f
+                                scaleX = sc
+                                scaleY = sc
+                            }
+                    )
+                }
+
+                if (filterStudioOpen && nextLook != null) {
+                    SideFilterPreviewCard(
+                        look = nextLook,
+                        snapshot = sidePreviewSnapshot,
+                        matrixArray = nextLookMatrix,
+                        alignRightEdge = false,
+                        onClick = {
+                            AppHaptics.detent(view)
+                            animatePreviewSwitchTo(selectedStyleIndex + 1)
+                        },
+                        modifier = Modifier
+                            .width(sideW)
+                            .height(sideH)
+                            .graphicsLayer {
+                                translationX = sideOffsetPx + previewDragPx * 0.96f
+                                val boost = (-combinedPreviewFraction).coerceIn(0f, 1f)
+                                alpha = 0.72f + boost * 0.28f
+                                val sc = 0.92f + boost * 0.14f
+                                scaleX = sc
+                                scaleY = sc
+                            }
+                    )
+                }
+
                 Box(
                     Modifier
-                        .aspectRatio(3f / 4f, matchHeightConstraintsFirst = true)
+                        .width(animatedCenterW)
+                        .height(animatedCenterH)
+                        .graphicsLayer {
+                            translationX = previewDragPx
+                            if (filterStudioOpen) {
+                                val dist = kotlin.math.abs(combinedPreviewFraction).coerceIn(0f, 1f)
+                                val sc = 1f - dist * 0.10f
+                                scaleX = sc
+                                scaleY = sc
+                                alpha = 1f - dist * 0.16f
+                            }
+                        }
                         .onGloballyPositioned { coords ->
                             viewfinderBounds = coords.boundsInRoot()
                         }
                         .testTag("cameraPreview")
-                        .clip(RoundedCornerShape(24.dp))
+                        .clip(RoundedCornerShape(if (filterStudioOpen) 22.dp else 24.dp))
                         .background(Color.Black)
-                        .border(0.8.dp, AppColor.stroke.copy(alpha = 0.65f), RoundedCornerShape(24.dp))
+                        .border(
+                            width = if (filterStudioOpen) 1.dp else 0.8.dp,
+                            color = if (filterStudioOpen) Color.White.copy(alpha = 0.30f) else AppColor.stroke.copy(alpha = 0.65f),
+                            shape = RoundedCornerShape(if (filterStudioOpen) 22.dp else 24.dp)
+                        )
                         .pointerInput(camera, previewView, activeOption, paramsDrawerOpen, zoomDialExpanded, capturing, aiStageBusy, aspectSpecId, lensId, portraitMode, boundForPortrait, portraitCropZoom) {
                             detectTapGestures(
                                 onTap = { offset ->
                                     if (aiStageBusy) return@detectTapGestures
-                                    if (activeOption != null || paramsDrawerOpen || zoomDialExpanded) {
+                                    if (activeOption == CameraOptionKind.FILTER) {
+                                        if (!capturing) triggerManualFocus(offset, lock = false)
+                                    } else if (activeOption != null || paramsDrawerOpen || zoomDialExpanded) {
                                         // 有抽屉/选项框/变焦盘展开时，首次点击先收起不误触对焦
                                         activeOption = null
                                         paramsDrawerOpen = false
@@ -2359,7 +2772,7 @@ private fun CameraContent(
                                     nightTierId = nextNight.id
                                     SettingsManager.nightTierId = nextNight.id
                                     statusText = if (nextNight == NightDurationMode.CLOUD_10S) {
-                                        "夜景 10s · 端云降噪后进行即梦蓝调"
+                                        "夜景 10s · 端云降噪后进行即梦夜景精修"
                                     } else {
                                         "夜景 3s · 全程本地采集融合显影"
                                     }
@@ -2368,7 +2781,7 @@ private fun CameraContent(
                         )
                     }
                     // 仅「拍照」模式显示自动触发路径微胶囊（偏暗稳景提示自动 HQ / 极暗提示快速夜景）
-                    if (!aiImmersiveActive && unifiedMode == CameraUnifiedMode.PHOTO &&
+                    if (!filterStudioOpen && !aiImmersiveActive && unifiedMode == CameraUnifiedMode.PHOTO &&
                         autoStandardPath != AutoStandardPath.SINGLE &&
                         !capturing && !bgFusionState.active && focusUiState == null
                     ) {
@@ -2423,7 +2836,7 @@ private fun CameraContent(
                         zoomDialExpanded -> 156.dp
                         else -> 64.dp
                     }
-                    if (needsAnalysis && !capturing && !aiStageBusy) {
+                    if (!filterStudioOpen && needsAnalysis && !capturing && !aiStageBusy) {
                         CoachOverlay(
                             guide = guide,
                             currentZoom = currentZoom,
@@ -2466,7 +2879,7 @@ private fun CameraContent(
                         pendingFilters > 0 -> "即梦处理中 · $pendingFilters"
                         else -> ""
                     }
-                    if (!aiImmersiveActive && (statusText.isNotEmpty() || savingHint.isNotEmpty())) {
+                    if (!aiImmersiveActive && !filterStudioOpen && (statusText.isNotEmpty() || savingHint.isNotEmpty())) {
                         Text(
                             statusText.ifEmpty { savingHint },
                             Modifier
@@ -2504,7 +2917,7 @@ private fun CameraContent(
                                 stateDescription = if (boundLensId == lensId && boundForPortrait) "主摄 · 模拟光圈" else "主摄切换中"
                             })
                         }
-                    } else if (!aiImmersiveActive && !capturing && !paramsDrawerOpen) {
+                    } else if (!filterStudioOpen && !aiImmersiveActive && !capturing && !paramsDrawerOpen) {
                         CameraZoomControlV2(
                             effectiveZoom = effectiveZoom,
                             focalMm = focalMm,
@@ -2535,6 +2948,18 @@ private fun CameraContent(
                         )
                     }
 
+                    // 滤镜页专属：预览框靠下方居中显示拍照快门按钮（滤镜名已移至预览框上方）
+                    if (filterStudioOpen) {
+                        FilterModeShutterButton(
+                            capturing = capturing,
+                            enabled = shutterEnabled,
+                            onClick = { filterShutterHolder[0]?.invoke() },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 14.dp)
+                        )
+                    }
+
                     // 沉浸 AI 模式：拍摄后的彩色网格颗粒像素动效 + 成片/回滚实时预览（顶部状态已移至预览框外）
                     if (aiStageBusy) {
                         AiPixelGridPreviewOverlay(
@@ -2549,15 +2974,38 @@ private fun CameraContent(
                 }
             }
 
-            // ==================== 3. 功能快速切换条 + 4. 快门控制行 ====================
+            // ==================== 3. 功能快速切换条 + 4. 快门控制行 / 滤镜调色盘卡片 ====================
             Column(
                 Modifier
                     .fillMaxWidth()
                     .testTag("cameraControls")
-                    .padding(top = 6.dp, bottom = 2.dp),
+                    .padding(top = if (filterStudioOpen) 2.dp else 6.dp, bottom = 2.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(if (filterStudioOpen) 0.dp else 4.dp)
             ) {
+                CameraTonePaletteCard(
+                    visible = filterStudioOpen,
+                    looks = styleChoices,
+                    selectedIndex = selectedStyleIndex,
+                    palette = tonePalette,
+                    strength = filterStrength,
+                    strengthEnabled = !cloudFiltersAvailable && selectedLook != CameraLook.original,
+                    previewDragFraction = previewDragForPalette,
+                    onLiveScrollFraction = { paletteLiveScrollFraction = it },
+                    onSelectLook = { idx -> onSelectOptionItem(CameraOptionKind.FILTER, idx) },
+                    onPaletteChange = { next ->
+                        paletteTone = next.tone
+                        paletteColor = next.color
+                    },
+                    onStrengthChange = { filterStrength = it },
+                    onReset = {
+                        paletteTone = 0
+                        paletteColor = 0
+                        filterStrength = 1f
+                    },
+                    onClose = { activeOption = null },
+                    modifier = Modifier.padding(bottom = 2.dp)
+                )
                 // 长按连拍进行中或后台落盘时显示的轻量进度胶囊（不占位，日常无多余按钮）
                 if (burst30State.active) {
                     val b30 = burst30State
@@ -2596,7 +3044,9 @@ private fun CameraContent(
                         guide.stage != GuideStage.LOW_DETAIL
                     val activeStepShort = when {
                         aiCapturingForAgent -> "采集画面"
-                        activeAgentRun?.status == AgentStatus.PUBLISHING -> "正在发布"
+                        activeAgentRun?.status == AgentStatus.PUBLISHING -> activeAgentRun.steps
+                            .lastOrNull { it.status == com.example.mpfor200.agent.StepStatus.RUNNING }?.title
+                            ?: if (activeAgentRun.savedOnly) "即梦精修保存" else "即梦精修发布"
                         else -> activeAgentRun?.steps?.firstOrNull { it.status == com.example.mpfor200.agent.StepStatus.RUNNING }?.title
                             ?: "AI 处理中"
                     }
@@ -2610,7 +3060,7 @@ private fun CameraContent(
                         selectedAction = selectedReviewAction,
                         onSelectAction = { selectedReviewAction = it }
                     )
-                } else {
+                } else if (!filterStudioOpen) {
                     Box(
                         Modifier.graphicsLayer {
                             alpha = if (aiFocusMode && aiMotion.running) (1f - aiMotion.frame.folded).coerceIn(0f, 1f) else 1f
@@ -2635,6 +3085,8 @@ private fun CameraContent(
                     hasActiveParams = hasNonDefaultParams,
                     aiImmersive = aiImmersiveActive,
                     shutterEnabled = shutterEnabled,
+                    hideForFilterStudio = filterStudioOpen,
+                    onBindShutter = { filterShutterHolder[0] = it },
                     aiImmersiveRow = { triggerShutter ->
                         AiImmersiveBottomRow(
                             aiMotion = aiMotion,
@@ -2894,12 +3346,12 @@ private fun CameraContent(
                             requestedTier = requestedTier,
                             hdrPreference = hdrPreference,
                             nightTier = nightDurationMode,
-                            autoStandardPath = if (isAutoPhotoMode) autoStandardPath else AutoStandardPath.SINGLE,
+                            autoStandardPath = if (isAutoPhotoMode && !aiFocusMode) autoStandardPath else AutoStandardPath.SINGLE,
                             capabilities = liveCapabilities,
                             manualExposure = manualExposure,
                             burst30Active = false,
                             subjectMoving = previewMotionTracker.localMotionScore > 0.18f,
-                            allowAutoDecision = isAutoPhotoMode
+                            allowAutoDecision = isAutoPhotoMode && !aiFocusMode
                         )
                         val snapTier = snapPlan.effectiveTier
                         val snapAspect = aspectSpec
@@ -2910,7 +3362,13 @@ private fun CameraContent(
                         val snapIso = isoValue
                         val snapEv = EV_OPTIONS.getOrNull(evIndex) ?: "0.0"
                         // 10 秒夜景已经有专用即梦阶段，避免同一张照片同时提交两套云端提示词。
-                        val snapStyle = CameraFilter.select(unifiedMode, selectedLook.id, cloudFiltersAvailable, filterStrength)
+                        val snapStyle = CameraFilter.select(
+                            unifiedMode,
+                            selectedLook.id,
+                            cloudFiltersAvailable,
+                            filterStrength,
+                            activeTonePalette
+                        )
                         val snapLensId = lensId
                         val runAgent = (aiFocusMode || aiRequested) && snapPlan.allowAgent && !snapStyle.cloud
                         if (runAgent) {
@@ -3906,7 +4364,8 @@ private fun CameraContent(
                         }
 
                         // ===== 6b. 标准模式自动决策（自动 HQ / 快速夜景，严格 1 秒出片预算；一旦发布不替换）=====
-                        if (snapEngine == CaptureEngineMode.STANDARD &&
+                        if (!aiFocusMode &&
+                            snapEngine == CaptureEngineMode.STANDARD &&
                             snapPlan.autoStandardPath != AutoStandardPath.SINGLE &&
                             snapTier == 0
                         ) {
@@ -4047,8 +4506,21 @@ private fun CameraContent(
                                     try {
                                         val result = withStyleSaveTurn(queuedStyle) {
                                             try {
-                                                // 几何无需改动且不做本地滤镜时，相机 JPEG 可以直接保存。
+                                                // 几何无需改动且不做本地滤镜时，相机 JPEG 可以直接保存；
+                                                // 沉浸 AI 模式延后到确认保存/发布后经即梦精修再落相册，避免重复写入原片。
                                                 if (fastSingleDirect) {
+                                                    if (aiFocusMode && runAgent) {
+                                                        val dec = ImageIo.decodeSampled(tempFile.absolutePath, maxEdge = 2560)
+                                                        if (dec != null) {
+                                                            val ori = fixOrientation(dec, tempFile.absolutePath)
+                                                            if (ori !== dec) dec.recycle()
+                                                            processed = ori
+                                                        }
+                                                        val nowOpen = android.os.SystemClock.elapsedRealtime()
+                                                        stdTracker.markOpenable(nowOpen, processed?.width ?: 0, processed?.height ?: 0)
+                                                        stdTracker.markFinalPublish(nowOpen, processed?.width ?: 0, processed?.height ?: 0)
+                                                        return@withStyleSaveTurn "AI 画面已采集"
+                                                    }
                                                     val prefix = if (stdUseUltraHdr) "IMG_HDR" else "IMG"
                                                     val savedUri = UltraHdrPipeline.saveUltraHdrFileDirect(ctx, tempFile, prefix)
                                                     val nowOpen = android.os.SystemClock.elapsedRealtime()
@@ -4151,6 +4623,13 @@ private fun CameraContent(
                                                 }
                                                 processed = finalBmp
 
+                                                if (aiFocusMode && runAgent) {
+                                                    val nowOpen = android.os.SystemClock.elapsedRealtime()
+                                                    stdTracker.markOpenable(nowOpen, finalBmp.width, finalBmp.height)
+                                                    stdTracker.markFinalPublish(nowOpen, finalBmp.width, finalBmp.height)
+                                                    return@withStyleSaveTurn "AI 画面已采集"
+                                                }
+
                                                 val savedUri = if (keptGainmap) {
                                                     UltraHdrPipeline.saveBitmapPreservingGainmap(ctx, finalBmp, "IMG_HDR")
                                                 } else {
@@ -4190,16 +4669,37 @@ private fun CameraContent(
 
                                         val baseBitmap = processed
                                         if (runAgent && baseBitmap != null && !baseBitmap.isRecycled) {
+                                            val defaultTier = when {
+                                                SettingsManager.multiFrameSuperRes && SettingsManager.superResolutionTargetMp == 200 -> "200MP"
+                                                SettingsManager.multiFrameSuperRes && SettingsManager.superResolutionTargetMp == 50 -> "50MP"
+                                                normalResolutionTier == 32 || SettingsManager.resolutionUpscale || SettingsManager.superResolution32 -> "32MP"
+                                                else -> "12MP"
+                                            }
+                                            val autoPublishEnabled = SettingsManager.autoPublish
+                                            val shouldGenerateCaption = if (aiFocusMode) {
+                                                autoPublishEnabled && SettingsManager.autoCaption
+                                            } else {
+                                                SettingsManager.autoCaption
+                                            }
                                             val options = AgentOptions(
-                                                style = PhotoStyle.ORIGINAL,
-                                                upscale = SettingsManager.resolutionUpscale,
-                                                caption = SettingsManager.autoCaption,
-                                                upload = true,
-                                                autoPublish = SettingsManager.autoPublish,
+                                                style = if (aiFocusMode) null else PhotoStyle.ORIGINAL,
+                                                upscale = if (aiFocusMode) defaultTier != "12MP" else SettingsManager.resolutionUpscale,
+                                                caption = shouldGenerateCaption,
+                                                upload = !aiFocusMode,
+                                                autoPublish = autoPublishEnabled,
                                                 maxEdge = 2560,
                                                 watermark = SettingsManager.watermarkEnabled,
                                                 watermarkText = UserManager.username,
-                                                userIntent = "把这张${snapStyle.label}风格的照片处理到最好并配文案"
+                                                userIntent = if (aiFocusMode) {
+                                                    if (autoPublishEnabled) "自动优化这张照片，由 DeepSeek 选择最适合的滤镜并配文案"
+                                                    else "自动优化这张照片，由 DeepSeek 选择最适合的滤镜"
+                                                } else {
+                                                    "把这张${snapStyle.label}风格的照片处理到最好并配文案"
+                                                },
+                                                autoSelectFilter = aiFocusMode,
+                                                deferCloudCommit = aiFocusMode,
+                                                defaultUpscaleTier = defaultTier,
+                                                autoCaptionOnPublish = SettingsManager.autoCaption
                                             )
                                             launchAgent(baseBitmap, options, snapShutter, snapIso, snapEv)
                                             processed = null // Agent 接管该位图
@@ -4296,18 +4796,15 @@ private fun CameraContent(
 
         // ==================== 图 4：点击顶部/宫格选项后的底部选择显示框 ====================
         val optKind = activeOption
-        val (optItems, optIndex) = if (optKind != null) buildOptionItems(optKind) else emptyList<CameraOptionItem>() to 0
+        val regularOptKind = optKind?.takeIf { it != CameraOptionKind.FILTER }
+        val (optItems, optIndex) = if (regularOptKind != null) buildOptionItems(regularOptKind) else emptyList<CameraOptionItem>() to 0
         CameraOptionBottomSheet(
-            kind = optKind,
+            kind = regularOptKind,
             items = optItems,
             selectedIndex = optIndex,
-            multiSelectedIndices = if (optKind == CameraOptionKind.GRID) multiSelectedGridIndices else null,
-            multiDisplayTitle = if (optKind == CameraOptionKind.GRID) gridMultiTitle else null,
-            filterStrength = filterStrength.takeIf {
-                optKind == CameraOptionKind.FILTER && !cloudFiltersAvailable && selectedLook != CameraLook.original
-            },
-            onFilterStrength = { filterStrength = it },
-            onSelect = { idx -> optKind?.let { onSelectOptionItem(it, idx) } },
+            multiSelectedIndices = if (regularOptKind == CameraOptionKind.GRID) multiSelectedGridIndices else null,
+            multiDisplayTitle = if (regularOptKind == CameraOptionKind.GRID) gridMultiTitle else null,
+            onSelect = { idx -> regularOptKind?.let { onSelectOptionItem(it, idx) } },
             onClose = { activeOption = null },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -4338,6 +4835,7 @@ private fun CameraContent(
                     onDismiss = ::handleAgentDismiss
                 )
             }
+        }
         }
     }
 }
@@ -7083,7 +7581,7 @@ private suspend fun runRouteBRawNightCapture(
             val expected = polishSourceHash
             if (adoptedCloud && savedLocalUri != null && expected != null) {
                 CloudCameraFilter.enqueueNight(ctx, savedLocalUri, expected)
-                finalMsg = "$finalMsg · 等待即梦蓝调"
+                finalMsg = "$finalMsg · 等待即梦夜景精修"
             } else if (retainSnapshot) {
                 finalMsg = "夜景写回失败，原片备份在 ${localSnapshot?.absolutePath}"
             }

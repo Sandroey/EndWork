@@ -11,6 +11,7 @@ import com.example.mpfor200.imaging.CameraFilter
 import com.example.mpfor200.imaging.CameraLook
 import com.example.mpfor200.imaging.CameraPrompts
 import com.example.mpfor200.imaging.CameraTone
+import com.example.mpfor200.imaging.CameraTonePalette
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.CameraEditRequest
 import java.io.File
@@ -45,8 +46,13 @@ internal object CloudCameraFilter {
     ) = enqueue(ctx, uri, PortraitRetouch.prompt(focalLength, aperture, focusedPlane), null,
         sourceHash = expectedSource, portrait = matte, token = token)
 
-    fun enqueueLook(ctx: Context, uri: String, look: CameraLook, motion: Motion?) =
-        enqueue(ctx, uri, CameraPrompts.forLook(look), motion, look = look)
+    fun enqueueLook(
+        ctx: Context,
+        uri: String,
+        look: CameraLook,
+        motion: Motion?,
+        palette: CameraTonePalette = CameraTonePalette.Neutral
+    ) = enqueue(ctx, uri, CameraPrompts.forLook(look), motion, look = look, palette = palette)
 
     private fun enqueue(
         ctx: Context,
@@ -56,6 +62,7 @@ internal object CloudCameraFilter {
         sourceHash: ByteArray? = null,
         look: CameraLook? = null,
         portrait: PortraitMatte? = null,
+        palette: CameraTonePalette = CameraTonePalette.Neutral,
         token: String? = ApiClient.tokenProvider()
     ) {
         val app = ctx.applicationContext
@@ -64,17 +71,17 @@ internal object CloudCameraFilter {
         scope.launch {
             val message = try {
                 check(!token.isNullOrBlank()) { "not logged in" }
-                process(app, Uri.parse(uriString), motion, { token == ApiClient.tokenProvider() }, sourceHash, look, portrait) {
+                process(app, Uri.parse(uriString), motion, { token == ApiClient.tokenProvider() }, sourceHash, look, portrait, palette) {
                     edit(it, prompt, token)
                 }
                 revision.update { it + 1 }
                 when {
                     portrait != null -> "即梦人像精修完成，已替换本地成片"
-                    night -> "10 秒夜景 · 即梦蓝调已替换本地成片"
+                    night -> "10 秒夜景 · 即梦夜景精修已替换本地成片"
                     else -> "即梦处理完成，已替换原片"
                 }
             } catch (e: Exception) {
-                Log.w("CloudFilter", "处理未完成：${e.javaClass.simpleName}")
+                Log.w("CloudFilter", "处理未完成：${e.javaClass.simpleName}: ${e.message}")
                 when {
                     portrait != null && token.isNullOrBlank() -> "云端人像精修需要登录，已保留本地成片"
                     token.isNullOrBlank() -> "云端滤镜需要登录，已保留原片"
@@ -115,6 +122,7 @@ internal object CloudCameraFilter {
         nightSourceHash: ByteArray? = null,
         look: CameraLook? = null,
         portrait: PortraitMatte? = null,
+        palette: CameraTonePalette = CameraTonePalette.Neutral,
         request: suspend (File) -> ByteArray
     ) {
         val resolver = ctx.contentResolver
@@ -131,7 +139,7 @@ internal object CloudCameraFilter {
             slots.withPermit {
                 check(stillAuthorized())
                 check(nightSourceHash == null || nightSourceHash.contentEquals(photoDigest(original.inputStream())))
-                render(original, reference, result, motion, nightSourceHash != null && portrait == null, look, portrait, request)
+                render(original, reference, result, motion, nightSourceHash != null && portrait == null, look, portrait, palette, request)
             }
 
             check(stillAuthorized())
@@ -156,6 +164,7 @@ internal object CloudCameraFilter {
         mergeNightTone: Boolean,
         look: CameraLook?,
         portrait: PortraitMatte?,
+        palette: CameraTonePalette,
         request: suspend (File) -> ByteArray
     ) {
         // 只上传静态画面，不发送定位、其他 EXIF 或实况视频。旋正后限制参考图大小。
@@ -195,6 +204,21 @@ internal object CloudCameraFilter {
             }
             verified.recycle()
         }
+        if (!palette.isNeutral) {
+            val graded = ImageDecoder.decodeBitmap(ImageDecoder.createSource(result)) { d, _, _ ->
+                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+            val tinted = try {
+                palette.applyToBitmap(graded)
+            } finally {
+                graded.recycle()
+            }
+            try {
+                result.outputStream().use { check(tinted.compress(Bitmap.CompressFormat.JPEG, 96, it)) }
+            } finally {
+                tinted.recycle()
+            }
+        }
         val exif = ExifInterface(original.absolutePath)
         val output = ExifInterface(result.absolutePath)
         for (tag in listOf(ExifInterface.TAG_DATETIME_ORIGINAL, ExifInterface.TAG_MAKE,
@@ -215,7 +239,7 @@ internal object CloudCameraFilter {
 }
 
 internal fun CameraFilter.onSaved(ctx: Context, uri: String?, motion: CloudCameraFilter.Motion? = null) {
-    if (cloud && uri != null) CloudCameraFilter.enqueueLook(ctx, uri, look, motion)
+    if (cloud && uri != null) CloudCameraFilter.enqueueLook(ctx, uri, look, motion, palette)
 }
 
 

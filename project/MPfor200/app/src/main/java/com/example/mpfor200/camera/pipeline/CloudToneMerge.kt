@@ -41,6 +41,37 @@ internal object CloudToneMerge {
             "model output changed photo structure"
         }
 
+        // 夜景精修以去噪、去彩点与去灰雾为核心，不能把含大量高频噪点的原图像素直接叠加回来。
+        // 校验结构一致后，保留即梦降噪后的干净画面并按原图尺寸对齐输出。
+        if (cameraLookId == null && portrait == null) {
+            var targetW = 0
+            var targetH = 0
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(original)) { decoder, info, _ ->
+                targetW = info.size.width
+                targetH = info.size.height
+                check(targetW.toLong() * targetH <= MAX_SOURCE_PIXELS)
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                decoder.setTargetSize(1, 1)
+            }.recycle()
+            val cleaned = ImageDecoder.decodeBitmap(ImageDecoder.createSource(edited)) { decoder, info, _ ->
+                check(info.size.width.toLong() * info.size.height in 100_000L..MAX_SOURCE_PIXELS)
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            }
+            val outputBmp = if (cleaned.width != targetW || cleaned.height != targetH) {
+                Bitmap.createScaledBitmap(cleaned, targetW, targetH, true).also {
+                    if (it !== cleaned) cleaned.recycle()
+                }
+            } else {
+                cleaned
+            }
+            try {
+                edited.outputStream().use { check(outputBmp.compress(Bitmap.CompressFormat.JPEG, 96, it)) }
+            } finally {
+                outputBmp.recycle()
+            }
+            return
+        }
+
         val interior = portrait?.let { portraitInterior(it, basePixels, width, height) }
         val toneMap = Array(3) { channel ->
             val shift = 16 - 8 * channel
@@ -151,7 +182,43 @@ internal object CloudToneMerge {
             smoothStep(cr, 129f, 138f) * (1f - smoothStep(cr, 173f, 198f))
     }
 
+    private fun smoothLuma(pixels: IntArray, width: Int, height: Int, radius: Int): IntArray {
+        val raw = IntArray(pixels.size) { luma(pixels[it]) }
+        if (radius <= 0) return raw
+        val tmp = IntArray(pixels.size)
+        for (y in 0 until height) {
+            val row = y * width
+            for (x in 0 until width) {
+                var sum = 0
+                var count = 0
+                for (dx in -radius..radius) {
+                    val nx = (x + dx).coerceIn(0, width - 1)
+                    sum += raw[row + nx]
+                    count++
+                }
+                tmp[row + x] = sum / count
+            }
+        }
+        val out = IntArray(pixels.size)
+        for (y in 0 until height) {
+            for (x in 0 until width) {
+                var sum = 0
+                var count = 0
+                for (dy in -radius..radius) {
+                    val ny = (y + dy).coerceIn(0, height - 1)
+                    sum += tmp[ny * width + x]
+                    count++
+                }
+                out[y * width + x] = sum / count
+            }
+        }
+        return out
+    }
+
     private fun sameStructure(a: IntArray, b: IntArray, width: Int, height: Int, strict: Boolean): Boolean {
+        // 夜景原片常含大量高感像素噪点，非严格模式先做 5x5 平滑再比对主结构梯度，避免正常降噪被误判为构图变化。
+        val lumaA = smoothLuma(a, width, height, if (strict) 0 else 2)
+        val lumaB = smoothLuma(b, width, height, if (strict) 0 else 2)
         val tileCount = if (strict) 5 else 1
         val dot = DoubleArray(tileCount * tileCount)
         val sourceEnergy = DoubleArray(dot.size)
@@ -159,10 +226,10 @@ internal object CloudToneMerge {
         val edgeCounts = IntArray(dot.size)
         for (y in 1 until height - 1) for (x in 1 until width - 1) {
             val i = y * width + x
-            val ax = luma(a[i + 1]) - luma(a[i - 1])
-            val ay = luma(a[i + width]) - luma(a[i - width])
-            val bx = luma(b[i + 1]) - luma(b[i - 1])
-            val by = luma(b[i + width]) - luma(b[i - width])
+            val ax = lumaA[i + 1] - lumaA[i - 1]
+            val ay = lumaA[i + width] - lumaA[i - width]
+            val bx = lumaB[i + 1] - lumaB[i - 1]
+            val by = lumaB[i + width] - lumaB[i - width]
             if (maxOf(abs(ax) + abs(ay), abs(bx) + abs(by)) < 18) continue
             val tile = (y * tileCount / height) * tileCount + x * tileCount / width
             edgeCounts[tile]++

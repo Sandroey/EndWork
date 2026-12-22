@@ -296,6 +296,23 @@ class AiPlanResponse(BaseModel):
     provider: str = "local"
 
 
+class AiRecommendFilterRequest(BaseModel):
+    """缩略图自动滤镜筛选请求：传轻量缩略图给 DeepSeek / 视觉大模型选最佳滤镜与微调提示词。"""
+
+    image_b64: str = ""
+    stats: dict = Field(default_factory=dict)
+    candidates: list[dict] = Field(default_factory=list)
+    intent: str = ""
+
+
+class AiRecommendFilterResponse(BaseModel):
+    look_id: str = "S14"
+    look_label: str = "清透日光"
+    reason: str = ""
+    tweak_prompt: str = ""
+    provider: str = "local"
+
+
 class MapPostResponse(BaseModel):
     id: int = 0
     latitude: float = 0.0
@@ -430,12 +447,14 @@ class AiSuperResRequest(BaseModel):
     注意这是"感知清晰度"方案，不是真实光学分辨率。
     """
 
-    image_urls: list[str] = Field(..., min_length=2, max_length=12)
+    image_urls: list[str] = Field(..., min_length=1, max_length=12)
     model: str = "espcn"          # espcn / fsrcnn / edsr / none(只用经典放大)
     target_mp: int = Field(50, ge=8, le=400)   # 目标像素数（百万）：50 / 200
     robust: bool = True           # False 则退化为等权平均（仅静态场景）
     sharpen: float = Field(0.0, ge=0.0, le=2.0)   # 融合后的 USM 强度
     quality: int = Field(92, ge=60, le=100)
+    exact_target_mp: bool = False # True 时按 target_mp 精确计算目标分辨率（适用于单帧即梦 4.7MP→50/200MP）
+    skip_polish: bool = False     # True 时跳过后端二次即梦精修（调用方已做过即梦滤镜精修）
 
 
 class AiSuperResResult(BaseModel):

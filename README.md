@@ -3,6 +3,8 @@
 **留白 MPfor200** —— 基于数字图像智能处理与智能 Agent 的移动端摄影社区
 Android（Kotlin / Jetpack Compose）· FastAPI · MySQL
 
+> 当前最新版本：**`v4.3`（Android `2.3.0` / `versionCode 14`）** · 后端 `pytest` **194 passed** · Android JVM 单测 **181 passed**（共 **375 passed, 0 failed**） · 更新日期：2026-12-22
+
 本工作区由 `D:\OSwork` 迁移而来（2026-11-20），只放毕业设计相关的东西；迁移明细见
 [迁移清单](docs/MIGRATION-20261120.md)。
 
@@ -35,6 +37,7 @@ D:\EndWork\
 │   ├── CHANGELOG-v4.1.md          v4.1 三层自适应 12.6MP Ultra HDR、端云协同 16-bit RAW 夜景与 CameraX 1.5.3 升级
 │   ├── CHANGELOG-v4.2.md          v4.2 统一底部滑动模式条、长按高速连拍、夜景 3s/10s 端云 v2、实况 1080P 流与两亿超清即梦精修
 │   ├── CHANGELOG-v4.2.1.md        v4.2.1（小版本）实时滤镜与云端调色链路、本地夜景精修、人像模拟景深/光圈控制与 AI 动效
+│   ├── CHANGELOG-v4.3.md          v4.3 沉浸 AI 拍摄与步骤级回滚重跑、哈苏风 2D 调色盘滤镜工作台、即梦夜景精修去噪与渲染/层级修复
 │   ├── 任务书-功能对照与实现状态.md
 │   ├── 09250815何博文 任务书.docx   课题任务书原件
 │   ├── *评审与改进方案 / *工程化整改方案 / 各专题实现说明
@@ -214,6 +217,11 @@ powershell -ExecutionPolicy Bypass -File .\restore.ps1
 | v3.9 全栈闭环 & 异步超分 & 导向滤波 | AI 页长按对比/保存/精修/发布、智能配色与方案持久化、多风格文案+展签、异步超分队列、自导向滤波+EXIF 完整回写 | 2026-12-14 18:50 |
 | E1–E6 自动化实验套件（`run_eval_suite.py`） | 画风护栏通过/拦截率 100%（4.53ms）、多帧融合 PSNR +7.86 dB、核心接口最高 p95 17.33 ms | 2026-12-14 18:47 |
 | 人像骨骼检测 & 背景场景配准 & 双端单测全量 | 后端 `pytest` **181 passed** · Android JVM 单测 **127 passed**（共 **308 passed, 0 failed**） | 2026-12-15 19:38 |
+| v4.0 相机重构 & 7 大计算摄影管线 | 120× 超长焦雷达、XPAN 65:24、FAST/HQ/夜景 ART/LiveArt/RAW 管线与暗房负片 AGSL 动效真机验收通过 | 2026-12-16 18:30 |
+| v4.1 Ultra HDR & 端云 16-bit RAW 夜景 | CameraX 1.5.3 升级、三层自适应 12.6MP Ultra HDR、端云协同 16-bit RAW 夜景真机实测通过 | 2026-12-17 20:00 |
+| v4.2 统一模式条 & 长按连拍 & 两亿超清精修 | 长按 30 连拍 ~13 张/秒（2.41s）、实况 1080P 硬件视频流、夜景 3s/10s 端云 v2 质检通过、后端 pytest 190 passed | 2026-12-18 22:00 |
+| v4.2.1 人像景深 & 实时滤镜 & AI 动效 | ML Kit 人像分割模拟 `35/50/85mm` 焦段与 `f/1.4~f/8.0` 光圈、实时滤镜与云端融合、AGSL AI 动效真机验收 | 2026-12-20 18:08 |
+| **v4.3 沉浸 AI 闭环 & 2D 调色盘 & 夜景精修** | 后端 `pytest` **194 passed** · Android JVM 单测 **181 passed**（共 **375 passed, 0 failed**）；真机录屏逐帧验收 AI 顶层动效、5 联调色盘零裁切切换与 Seedream 5.5 夜景去噪精修 | 2026-12-22 10:43 |
 
 > 后端现在仍在 8000 端口运行（从新路径启动）；日志在 `project\backend\uvicorn.*.log`。
 

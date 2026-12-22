@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import threading
 import time
 import uuid
@@ -36,6 +37,8 @@ from app.schemas import (
     AiEnhanceResponse,
     AiPlanRequest,
     AiPlanResponse,
+    AiRecommendFilterRequest,
+    AiRecommendFilterResponse,
 )
 from app.schemas import (  # noqa: F811 —— 教练相关 schema
     AestheticRequest,
@@ -558,6 +561,47 @@ def plan(
     )
 
 
+@router.post("/recommend-filter", response_model=AiRecommendFilterResponse)
+def recommend_filter_endpoint(
+    body: AiRecommendFilterRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """缩略图自动滤镜筛选：交给 DeepSeek / 视觉模型判断最适合的滤镜并生成即梦微调提示词。"""
+    start = time.time()
+    result, provider = llm.recommend_filter(
+        image_b64=body.image_b64,
+        stats=body.stats,
+        candidates=body.candidates,
+        intent=body.intent,
+    )
+    elapsed = int((time.time() - start) * 1000)
+
+    record = AiProcessRecord(
+        user_id=user.id,
+        process_type="recommend_filter",
+        params={
+            "look_id": result["look_id"],
+            "look_label": result["look_label"],
+            "has_image": bool((body.image_b64 or "").strip()),
+        },
+        result_text=f"{result['look_label']}：{result['reason']}"[:240],
+        api_provider=provider,
+        status="success",
+        duration_ms=elapsed,
+    )
+    db.add(record)
+    db.commit()
+
+    return AiRecommendFilterResponse(
+        look_id=result["look_id"],
+        look_label=result["look_label"],
+        reason=result["reason"],
+        tweak_prompt=result["tweak_prompt"],
+        provider=provider,
+    )
+
+
 # ==================== 现场教练 / 美学评分 ====================
 #
 # 这两条接口服务于"拍摄页实时引导"：相机每 3–5 秒调一次。
@@ -728,11 +772,11 @@ def _execute_superres(
         if on_stage is not None:
             on_stage(stage, progress, message)
 
-    if len(body.image_urls) < 2:
-        raise HTTPException(status_code=400, detail="至少需要 2 帧")
+    if len(body.image_urls) < 1:
+        raise HTTPException(status_code=400, detail="至少需要 1 帧")
 
     with _SR_SEMAPHORE:
-        _notify("loading", 15, f"正在解码 {len(body.image_urls)} 帧连拍图像…")
+        _notify("loading", 15, f"正在解码 {len(body.image_urls)} 帧图像…")
         paths = [_load_local(u) for u in body.image_urls]
         frames = []
         for p in paths:
@@ -753,22 +797,48 @@ def _execute_superres(
 
         start = time.time()
 
-        # ---- 1/2. 锐度门控 + 两级金字塔仿射配准 + 锚定抗鬼影融合 ----
-        _notify("fusing", 32, "锐度优选 + 仿射配准与多帧抗鬼影融合中…")
+        # ---- 1/2. 锐度门控 + 两级金字塔仿射配准 + 锚定抗鬼影融合（单帧模式直接进入学习型超分）----
         use_fast_bgr = multiframe.cv2 is not None
         try:
-            if use_fast_bgr:
-                fused = multiframe.fuse_to_bgr(
-                    frames, base_w, base_h,
-                    robust=body.robust,
-                    sharpen=body.sharpen,
-                )
+            if len(frames) == 1:
+                _notify("fusing", 32, "单帧即梦成片准备超清放大…")
+                if use_fast_bgr:
+                    single_bgr = multiframe.cv2.cvtColor(
+                        multiframe.np.asarray(frames[0]), multiframe.cv2.COLOR_RGB2BGR
+                    )
+                    fused = {
+                        "bgr": single_bgr,
+                        "frames": 1,
+                        "used_frames": 1,
+                        "dropped_frames": 0,
+                        "ref_index": 0,
+                        "scale": 2,
+                        "shifts": [(0.0, 0.0)],
+                    }
+                else:
+                    fused = {
+                        "image": frames[0].copy(),
+                        "frames": 1,
+                        "used_frames": 1,
+                        "dropped_frames": 0,
+                        "ref_index": 0,
+                        "scale": 2,
+                        "shifts": [(0.0, 0.0)],
+                    }
             else:
-                fused = multiframe.fuse(
-                    frames, base_w, base_h,
-                    robust=body.robust,
-                    sharpen=body.sharpen,
-                )
+                _notify("fusing", 32, "锐度优选 + 仿射配准与多帧抗鬼影融合中…")
+                if use_fast_bgr:
+                    fused = multiframe.fuse_to_bgr(
+                        frames, base_w, base_h,
+                        robust=body.robust,
+                        sharpen=body.sharpen,
+                    )
+                else:
+                    fused = multiframe.fuse(
+                        frames, base_w, base_h,
+                        robust=body.robust,
+                        sharpen=body.sharpen,
+                    )
         except multiframe.SuperResError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
@@ -807,7 +877,31 @@ def _execute_superres(
 
             # 亮度通道边缘自适应细节精修（零增噪、零色边、防白边晕环）
             _notify("refining", 80, "亮度通道多尺度边缘细节精修中…")
-            if body.target_mp > 60:
+            if body.exact_target_mp:
+                target_px = float(body.target_mp) * 1_000_000.0
+                scale_to_target = max(1.0, math.sqrt(target_px / max(1.0, float(base_w * base_h))))
+                dst_w = max(base_w, int(round(base_w * scale_to_target / 2.0)) * 2)
+                dst_h = max(base_h, int(round(base_h * scale_to_target / 2.0)) * 2)
+                sr50_bgr = multiframe.refine_luma_detail_bgr(
+                    sr50_bgr, strength=0.45, radius=1.05, noise_floor=14.0, halo_limit=15.0
+                )
+                sr_h, sr_w = sr50_bgr.shape[:2]
+                if (dst_w, dst_h) != (sr_w, sr_h):
+                    _notify("upscaling_target", 86, f"精准放大至 {body.target_mp}MP（{dst_w}×{dst_h}）…")
+                    final_bgr = cv2.resize(sr50_bgr, (dst_w, dst_h), interpolation=cv2.INTER_LANCZOS4)
+                    del sr50_bgr
+                    if dst_w * dst_h > 30_000_000:
+                        final_bgr = multiframe.refine_luma_detail_bgr(
+                            final_bgr,
+                            strength=0.40,
+                            radius=1.30,
+                            noise_floor=16.0,
+                            halo_limit=14.0,
+                            band_rows=1024,
+                        )
+                else:
+                    final_bgr = sr50_bgr
+            elif body.target_mp > 60:
                 sr50_bgr = multiframe.refine_luma_detail_bgr(
                     sr50_bgr, strength=0.45, radius=1.05, noise_floor=14.0, halo_limit=15.0
                 )
@@ -831,20 +925,29 @@ def _execute_superres(
                 del sr50_bgr
 
             out_h_px, out_w_px = final_bgr.shape[:2]
-            _notify("ai_polish", 90, "即梦 AI 画质通透精修中…")
-            jimeng_info = _apply_jimeng_hires_polish(final_bgr, body.target_mp)
-            if jimeng_info.get("applied"):
-                used_model = f"{used_model}+jimeng"
+            if body.skip_polish:
+                jimeng_info = {"applied": False, "reason": "skipped_by_caller"}
+            else:
+                _notify("ai_polish", 90, "即梦 AI 画质通透精修中…")
+                jimeng_info = _apply_jimeng_hires_polish(final_bgr, body.target_mp)
+                if jimeng_info.get("applied"):
+                    used_model = f"{used_model}+jimeng"
             _notify("saving", 95, "高像素成片高速单次编码落盘中…")
             stored = store_bgr_fast(final_bgr, quality=body.quality)
             del final_bgr
         else:
             jimeng_info = {"applied": False, "reason": "pillow_fallback"}
             base_img = fused["image"]
-            factor = 4 if body.target_mp > 60 else 2
-            final_img = base_img.resize(
-                (base_img.width * factor, base_img.height * factor), Image.LANCZOS
-            )
+            if body.exact_target_mp:
+                scale_to_target = max(1.0, math.sqrt(float(body.target_mp) * 1_000_000.0 / max(1.0, float(base_img.width * base_img.height))))
+                dst_w = max(base_img.width, int(round(base_img.width * scale_to_target / 2.0)) * 2)
+                dst_h = max(base_img.height, int(round(base_img.height * scale_to_target / 2.0)) * 2)
+                final_img = base_img.resize((dst_w, dst_h), Image.LANCZOS)
+            else:
+                factor = 4 if body.target_mp > 60 else 2
+                final_img = base_img.resize(
+                    (base_img.width * factor, base_img.height * factor), Image.LANCZOS
+                )
             out_w_px, out_h_px = final_img.width, final_img.height
             _notify("saving", 92, "高像素成片编码与落盘中…")
             stored = save_bytes(
@@ -913,9 +1016,9 @@ def submit_superres_job(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """异步提交 50MP/200MP 多帧超分任务，立即返回 job_id，客户端轮询阶段进度。"""
-    if len(body.image_urls) < 2:
-        raise HTTPException(status_code=400, detail="至少需要 2 帧")
+    """异步提交 50MP/200MP 多帧/单帧超分任务，立即返回 job_id，客户端轮询阶段进度。"""
+    if len(body.image_urls) < 1:
+        raise HTTPException(status_code=400, detail="至少需要 1 帧")
 
     job_id = uuid.uuid4().hex[:12]
     job_state = {

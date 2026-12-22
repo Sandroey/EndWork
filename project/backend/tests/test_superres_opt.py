@@ -127,3 +127,33 @@ def test_superres_50mp_and_200mp_endpoints_with_espcn(client, auth_headers):
     assert r200.status_code == 200, r200.text
     b200 = r200.json()
     assert b200["width"] == 640 and b200["height"] == 480
+
+
+def test_single_frame_exact_target_mp_superres(client, auth_headers):
+    """单帧即梦成片走 exact_target_mp + skip_polish，可精准放大到目标 MP 而不报错。"""
+    clean = _make_textured_bgr(320, 240)
+    buf = io.BytesIO()
+    Image.fromarray(cv2.cvtColor(clean, cv2.COLOR_BGR2RGB)).save(buf, "JPEG", quality=92)
+    up = client.post(
+        "/api/upload",
+        headers=auth_headers,
+        files={"file": ("jimeng_single.jpg", buf.getvalue(), "image/jpeg")},
+    )
+    assert up.status_code == 200
+    url = up.json()["url"]
+
+    resp = client.post(
+        "/api/ai/superres",
+        headers=auth_headers,
+        json={
+            "image_urls": [url],
+            "model": "none",
+            "target_mp": 8,
+            "exact_target_mp": True,
+            "skip_polish": True,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["frames"] == 1
+    assert 7.8 <= body["megapixels"] <= 8.2, body

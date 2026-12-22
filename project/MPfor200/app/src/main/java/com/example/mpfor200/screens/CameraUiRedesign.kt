@@ -1389,9 +1389,16 @@ internal fun CameraShutterRowV2(
     onToggleParams: () -> Unit,
     aiImmersive: Boolean = false,
     shutterEnabled: Boolean = true,
+    hideForFilterStudio: Boolean = false,
+    onBindShutter: (((() -> Unit)) -> Unit)? = null,
     aiImmersiveRow: (@Composable (onTriggerShutter: () -> Unit) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val currentOnShutterRef by rememberUpdatedState(onShutter)
+    androidx.compose.runtime.SideEffect {
+        onBindShutter?.invoke { currentOnShutterRef() }
+    }
+    if (hideForFilterStudio) return
     if (aiImmersive && aiImmersiveRow != null) {
         aiImmersiveRow(onShutter)
         return

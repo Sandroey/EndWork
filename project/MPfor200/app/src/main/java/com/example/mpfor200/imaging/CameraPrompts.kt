@@ -56,4 +56,15 @@ internal object CameraPrompts {
             "避免裁切扩图、新光源、附加文字与水印、彩色噪点和灰雾。${direction.avoid}"
         ).joinToString("\n\n")
     }
+
+    /** 将选定滤镜的预设提示词与 DeepSeek 针对本张画面的微调提示词整合，一并交给即梦处理。 */
+    fun combine(look: CameraLook, tweakPrompt: String): String {
+        val tweak = tweakPrompt.trim()
+        val base = if (look.id == CameraLook.original.id || look.id !in directions) {
+            "在原图基础上只做写实摄影后期画质优化：抑制暗部与纯色区域的噪点和彩色噪斑，去除灰雾与浑浊，让画面通透；轻微提升清晰度与层次，黑位扎实、白色干净、颜色不混浊。保持原构图、人物、物体位置、光线方向和色彩倾向，不重绘、不美化、不加颗粒、不加暗角。"
+        } else {
+            forLook(look)
+        }
+        return if (tweak.isEmpty()) base else "$base\n\n针对当前画面的精细微调：$tweak"
+    }
 }

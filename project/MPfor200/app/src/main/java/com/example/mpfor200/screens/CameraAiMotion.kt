@@ -59,6 +59,8 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ChevronLeft
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SkipNext
@@ -126,6 +128,7 @@ import coil.compose.AsyncImage
 import com.example.mpfor200.agent.AgentRun
 import com.example.mpfor200.agent.AgentStatus
 import com.example.mpfor200.agent.StepStatus
+import com.example.mpfor200.imaging.CameraLook
 import com.example.mpfor200.imaging.GuideStage
 import com.example.mpfor200.imaging.GuideState
 import com.example.mpfor200.ui.haptics.AppHaptics
@@ -606,15 +609,28 @@ internal fun formatAiSingleLineStatus(run: AgentRun?, preparing: Boolean): Strin
             }
         }
         AgentStatus.AWAITING_CONFIRM -> {
+            val lookTag = run.selectedLookLabel.takeIf { it.isNotBlank() }?.let { "「$it」" } ?: ""
             when {
-                run.caption.isNotBlank() -> "处理完成 · 「${run.caption}」"
+                run.caption.isNotBlank() -> "${if (lookTag.isNotEmpty()) "$lookTag · " else "处理完成 · "}「${run.caption}」"
+                lookTag.isNotEmpty() -> "$lookTag 预览就绪 · 确认后交即梦精修"
                 run.verdict != null -> "处理完成 · ${run.verdict?.title}"
                 run.delta != null -> "处理完成 · ${run.delta?.summary()}"
                 else -> "处理完成 · 请在下方选择操作"
             }
         }
-        AgentStatus.PUBLISHING -> "正在上传成品并发布作品…"
-        AgentStatus.DONE -> "已发布作品 #${run.postId ?: ""}"
+        AgentStatus.PUBLISHING -> {
+            val active = run.steps.lastOrNull {
+                it.status == StepStatus.RUNNING &&
+                    it.tool in setOf("jimeng_polish", "cloud_superres", "local_superres", "save_gallery", "upload", "publish")
+            }
+            if (active != null) {
+                val hint = active.reason.ifBlank { active.detail }.trim()
+                if (hint.isNotEmpty()) "${active.title} · $hint" else "${active.title}…"
+            } else {
+                if (run.savedOnly) "正在交即梦精修并保存到相册…" else "正在交即梦精修并发布作品…"
+            }
+        }
+        AgentStatus.DONE -> if (run.savedOnly) "已保存到相册（未发布）" else "已发布作品 #${run.postId ?: ""}"
         AgentStatus.FAILED -> "处理失败 · ${run.error?.take(28) ?: "可重试或从断点继续"}"
         AgentStatus.CANCELLED -> "已取消 AI 处理"
     }
@@ -625,6 +641,7 @@ internal enum class AiReviewAction(val label: String) {
     ROLLBACK("回滚"),
     CAPTION("换文案"),
     SAVE_RECIPE("存配方"),
+    SAVE_ONLY("保存相册"),
     PUBLISH("就这么发"),
     RETAKE("重拍"),
     NEXT_SHOT("再拍一张"),
@@ -633,39 +650,147 @@ internal enum class AiReviewAction(val label: String) {
     DISCARD("放弃")
 }
 
-/** 回滚步骤候选项（包含原图与每一步中间快照，供顶部展开列表与实时预览使用） */
+/** 某一步骤可重新执行时对应的可选参数芯片（如超分 12/32/50/200MP、滤镜切换、强度或跳过）。 */
+internal data class AiStepParamOption(
+    val key: String,
+    val label: String,
+    val args: Map<String, Any>,
+    val isCurrent: Boolean = false
+)
+
+/** 回滚与重跑步骤候选项（包含原图与全部可执行步骤，支持选中任意步并调整参数后无损重跑） */
 internal data class AiRollbackCandidate(
-    val stepIndex: Int, // -1 = 原图；>=0 = run.steps 下标
+    val stepIndex: Int, // -1 = 原图；>=2 = 可重跑步骤下标
+    val tool: String = "",
     val label: String,
     val detail: String,
     val imagePath: String?,
-    val isCurrentLatest: Boolean
+    val isCurrentLatest: Boolean,
+    val paramOptions: List<AiStepParamOption> = emptyList()
 )
 
-/** 从当前 AgentRun 构建全部可回滚状态（从原图到最新成品）。 */
+private val NON_RERUNNABLE_COMMIT_TOOLS = setOf("upload", "publish", "jimeng_polish", "cloud_superres", "local_superres", "save_gallery")
+
+private fun buildStepParamOptions(tool: String, run: AgentRun): List<AiStepParamOption> = when (tool) {
+    "auto_filter", "apply_filter" -> {
+        val curId = run.selectedLookId.ifBlank { CameraLook.original.id }
+        val allLooks = CameraLook.options(cloud = true)
+        val originalLook = CameraLook.original
+        val otherLooks = allLooks.filter { it.id != originalLook.id }
+        buildList {
+            add(
+                AiStepParamOption(
+                    key = "look_${originalLook.id}",
+                    label = originalLook.label,
+                    args = mapOf("look_id" to originalLook.id),
+                    isCurrent = curId == originalLook.id
+                )
+            )
+            if (tool == "auto_filter") {
+                add(
+                    AiStepParamOption(
+                        key = "look_re_recommend",
+                        label = "AI 重选",
+                        args = mapOf("re_recommend" to true),
+                        isCurrent = false
+                    )
+                )
+            }
+            otherLooks.forEach { look ->
+                add(
+                    AiStepParamOption(
+                        key = "look_${look.id}",
+                        label = look.label,
+                        args = mapOf("look_id" to look.id),
+                        isCurrent = look.id == curId
+                    )
+                )
+            }
+        }
+    }
+    "upscale" -> {
+        val cur = run.upscaleTier.uppercase().ifBlank { "12MP" }
+        listOf(
+            AiStepParamOption("tier_12MP", "12MP 原尺寸", mapOf("tier" to "12MP"), cur == "12MP"),
+            AiStepParamOption("tier_32MP", "32MP 超分", mapOf("tier" to "32MP", "scale" to 2), cur == "32MP"),
+            AiStepParamOption("tier_50MP", "50MP 云端", mapOf("tier" to "50MP"), cur == "50MP"),
+            AiStepParamOption("tier_200MP", "200MP 云端", mapOf("tier" to "200MP"), cur == "200MP")
+        )
+    }
+    "denoise" -> listOf(
+        AiStepParamOption("denoise_skip", "跳过", mapOf("skip" to true)),
+        AiStepParamOption("denoise_1", "轻度降噪", mapOf("level" to 1)),
+        AiStepParamOption("denoise_2", "标准降噪", mapOf("level" to 2)),
+        AiStepParamOption("denoise_3", "强力降噪", mapOf("level" to 3))
+    )
+    "auto_exposure" -> listOf(
+        AiStepParamOption("exp_skip", "跳过", mapOf("skip" to true)),
+        AiStepParamOption("exp_dark", "压暗氛围", mapOf("target_luma" to 0.38)),
+        AiStepParamOption("exp_std", "标准曝光", mapOf("target_luma" to 0.45)),
+        AiStepParamOption("exp_bright", "明亮通透", mapOf("target_luma" to 0.52))
+    )
+    "clahe" -> listOf(
+        AiStepParamOption("clahe_skip", "跳过", mapOf("skip" to true)),
+        AiStepParamOption("clahe_soft", "柔和反差", mapOf("strength" to 0.22)),
+        AiStepParamOption("clahe_std", "标准反差", mapOf("strength" to 0.38)),
+        AiStepParamOption("clahe_strong", "强局部层次", mapOf("strength" to 0.55))
+    )
+    "sharpen" -> listOf(
+        AiStepParamOption("sharp_skip", "跳过", mapOf("skip" to true)),
+        AiStepParamOption("sharp_soft", "轻柔锐化", mapOf("amount" to 0.35)),
+        AiStepParamOption("sharp_std", "标准锐化", mapOf("amount" to 0.65)),
+        AiStepParamOption("sharp_strong", "细节锐利", mapOf("amount" to 0.95))
+    )
+    "vignette" -> listOf(
+        AiStepParamOption("vig_skip", "跳过", mapOf("skip" to true)),
+        AiStepParamOption("vig_soft", "轻暗角", mapOf("strength" to 0.18)),
+        AiStepParamOption("vig_strong", "氛围暗角", mapOf("strength" to 0.32))
+    )
+    "auto_white_balance" -> listOf(
+        AiStepParamOption("wb_skip", "跳过", mapOf("skip" to true)),
+        AiStepParamOption("wb_rerun", "重新校准", emptyMap())
+    )
+    "watermark" -> listOf(
+        AiStepParamOption("wm_on", "开启水印", mapOf("enabled" to true)),
+        AiStepParamOption("wm_off", "关闭水印", mapOf("enabled" to false))
+    )
+    "caption" -> listOf(
+        AiStepParamOption("cap_rerun", "重新生成文案", emptyMap())
+    )
+    else -> emptyList()
+}
+
+/** 从当前 AgentRun 构建全部可选择/可重跑的步骤列表（含原图与每个可执行步骤及对应参数项）。 */
 internal fun buildAiRollbackCandidates(run: AgentRun?): List<AiRollbackCandidate> {
     if (run == null) return emptyList()
     val list = mutableListOf<AiRollbackCandidate>()
     if (!run.sourcePath.isNullOrBlank()) {
         list += AiRollbackCandidate(
             stepIndex = -1,
+            tool = "source",
             label = "原图",
             detail = "拍摄原始画面",
             imagePath = run.sourcePath,
             isCurrentLatest = false
         )
     }
-    run.snapshotPaths.forEachIndexed { idx, path ->
-        if (path.isNotBlank() && idx in run.steps.indices) {
-            val step = run.steps[idx]
-            list += AiRollbackCandidate(
-                stepIndex = idx,
-                label = "${idx + 1}.${step.title}",
-                detail = step.detail.ifBlank { step.reason },
-                imagePath = path,
-                isCurrentLatest = false
-            )
+    run.steps.forEachIndexed { idx, step ->
+        if (idx < 2 || step.tool in NON_RERUNNABLE_COMMIT_TOOLS) return@forEachIndexed
+        val snap = run.snapshotPaths.getOrNull(idx)?.takeIf { it.isNotBlank() }
+        val stepLabel = when (step.tool) {
+            "auto_filter", "apply_filter" -> if (run.selectedLookLabel.isNotBlank()) "滤镜·${run.selectedLookLabel}" else step.title
+            "upscale" -> "超分·${run.upscaleTier}"
+            else -> "${idx - 1}.${step.title}"
         }
+        list += AiRollbackCandidate(
+            stepIndex = idx,
+            tool = step.tool,
+            label = stepLabel,
+            detail = step.detail.ifBlank { step.reason },
+            imagePath = snap,
+            isCurrentLatest = false,
+            paramOptions = buildStepParamOptions(step.tool, run)
+        )
     }
     if (list.isEmpty()) return emptyList()
     val lastIdx = list.lastIndex
@@ -677,19 +802,31 @@ internal fun buildAiRollbackCandidates(run: AgentRun?): List<AiRollbackCandidate
     return list
 }
 
-/** 按从左到右的确认顺序构建上方滑动选项条动作列表。 */
+/**
+ * 按从左到右的确认顺序构建上方滑动选项条动作列表。
+ * 若设置中未开启自动发布（autoPublishDefault=false），默认先落到「保存相册（不发布）」；
+ * 开启自动发布偏好时默认先落到「就这么发」，两种模式均可在保存与发布间切换。
+ */
 internal fun buildAiReviewActions(
     run: AgentRun?,
     canRollback: Boolean,
-    hasRecipe: Boolean
+    hasRecipe: Boolean,
+    autoPublishDefault: Boolean = false
 ): List<AiReviewAction> {
     if (run == null) return emptyList()
     return when (run.status) {
         AgentStatus.AWAITING_CONFIRM -> buildList {
             if (canRollback) add(AiReviewAction.ROLLBACK)
-            if (run.caption.isNotBlank()) add(AiReviewAction.CAPTION)
+            // 仅当设置开启自动发布作品时才涉及文案流程；默认保存不发布不展示换文案
+            if (autoPublishDefault && run.caption.isNotBlank()) add(AiReviewAction.CAPTION)
             if (hasRecipe) add(AiReviewAction.SAVE_RECIPE)
-            if (run.postId == null) add(AiReviewAction.PUBLISH)
+            if (autoPublishDefault) {
+                if (run.postId == null) add(AiReviewAction.PUBLISH)
+                add(AiReviewAction.SAVE_ONLY)
+            } else {
+                add(AiReviewAction.SAVE_ONLY)
+                if (run.postId == null) add(AiReviewAction.PUBLISH)
+            }
             add(AiReviewAction.RETAKE)
         }
         AgentStatus.DONE -> listOf(AiReviewAction.NEXT_SHOT)
@@ -1062,6 +1199,8 @@ internal fun AiTopStatusBar(
     rollbackCandidates: List<AiRollbackCandidate>,
     selectedRollbackPos: Int,
     onSelectRollbackPos: (Int) -> Unit,
+    selectedStepParamKey: String? = null,
+    onSelectStepParam: (AiStepParamOption) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val palette = AppColor
@@ -1082,6 +1221,8 @@ internal fun AiTopStatusBar(
         if (rollbackExpanded && rollbackCandidates.isNotEmpty()) {
             val safePos = selectedRollbackPos.coerceIn(0, rollbackCandidates.lastIndex)
             val chosen = rollbackCandidates[safePos]
+            val selectedParam = chosen.paramOptions.firstOrNull { it.key == selectedStepParamKey }
+            val hasActionableRerun = chosen.stepIndex == -1 || selectedParam != null
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1097,10 +1238,10 @@ internal fun AiTopStatusBar(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = if (chosen.isCurrentLatest) {
-                            "当前成片（${safePos + 1}/${rollbackCandidates.size}）· ${chosen.label}"
-                        } else {
-                            "回滚目标（${safePos + 1}/${rollbackCandidates.size}）· ${chosen.label}"
+                        text = when {
+                            selectedParam != null -> "${chosen.label} → ${selectedParam.label}（后续步骤保留）"
+                            chosen.stepIndex == -1 -> "回滚至原图 · 放弃当前处理结果"
+                            else -> "步骤（${safePos + 1}/${rollbackCandidates.size}）· ${chosen.label}"
                         },
                         color = palette.textPrimary,
                         fontSize = 12.sp,
@@ -1111,12 +1252,17 @@ internal fun AiTopStatusBar(
                     )
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        text = if (chosen.isCurrentLatest) "按 ✓ 跳过" else "按 ✓ 回滚",
+                        text = when {
+                            chosen.stepIndex == -1 -> "按 ✓ 回原图"
+                            hasActionableRerun -> "按 ✓ 重跑"
+                            else -> "按 ✓ 下一步"
+                        },
                         color = accent,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium
                     )
                 }
+                // 第 1 行：全部步骤芯片（支持任意步选择）
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1149,6 +1295,43 @@ internal fun AiTopStatusBar(
                                 }
                                 .padding(horizontal = 10.dp, vertical = 4.dp)
                         )
+                    }
+                }
+                // 第 2 行：当前所选步骤的参数选项（如 12/32/50/200MP、所有滤镜、强度/跳过）
+                if (chosen.paramOptions.isNotEmpty()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        chosen.paramOptions.forEach { opt ->
+                            val picked = selectedStepParamKey == opt.key || (selectedStepParamKey == null && opt.isCurrent)
+                            val optBg = when {
+                                picked -> palette.accent.copy(alpha = if (palette.isDark) 0.30f else 0.18f)
+                                palette.isDark -> Color(0xFF1C1F27)
+                                else -> palette.backgroundElevated
+                            }
+                            val optBorder = if (picked) palette.accent.copy(alpha = 0.85f) else palette.stroke
+                            val optFg = if (picked) palette.accent else palette.textSecondary
+                            Text(
+                                text = opt.label,
+                                color = optFg,
+                                fontSize = 10.5.sp,
+                                fontWeight = if (picked) FontWeight.Bold else FontWeight.Medium,
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(optBg)
+                                    .border(0.75.dp, optBorder, CircleShape)
+                                    .clickable {
+                                        AppHaptics.lightTap(view)
+                                        onSelectStepParam(opt)
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 3.5.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -1489,14 +1672,15 @@ internal fun AiImmersiveBottomRow(
 
         // ==================== 左侧：动态上下文按钮 / 双按钮 / 输入框 ====================
         val leftModeKey = when {
-            isFraming -> "voice"
+            isFraming -> "none"
             isProcessing -> "cancel"
             isReviewing && selectedAction == AiReviewAction.ROLLBACK -> "rollback_pair"
             isReviewing && selectedAction == AiReviewAction.CAPTION -> "caption_input"
             isReviewing && selectedAction == AiReviewAction.SAVE_RECIPE -> "skip_recipe"
+            isReviewing && selectedAction == AiReviewAction.SAVE_ONLY -> "switch_to_publish"
+            isReviewing && selectedAction == AiReviewAction.PUBLISH -> "switch_to_save"
             isReviewing && selectedAction == AiReviewAction.RETAKE -> "back_to_publish"
-            isReviewing && selectedAction == AiReviewAction.NEXT_SHOT -> "voice"
-            else -> "cancel"
+            else -> "none"
         }
 
         Box(
@@ -1512,6 +1696,10 @@ internal fun AiImmersiveBottomRow(
                 label = "aiLeftDynamicSlot"
             ) { mode ->
                 when (mode) {
+                    "none" -> {
+                        Spacer(Modifier.size(1.dp))
+                    }
+
                     "voice" -> {
                         val active = coachVoiceEnabled
                         Box(
@@ -1655,6 +1843,42 @@ internal fun AiImmersiveBottomRow(
                                 bg = sideBg,
                                 border = sideBorder,
                                 tint = palette.textPrimary,
+                                sizeDp = 50,
+                                onClick = {
+                                    AppHaptics.lightTap(view)
+                                    onLeftSecondaryAction()
+                                }
+                            )
+                        }
+                    }
+
+                    "switch_to_publish" -> {
+                        Box(Modifier.padding(start = 8.dp)) {
+                            AiSmallCircleButton(
+                                icon = Icons.Rounded.CloudUpload,
+                                description = "切换为发布作品",
+                                enabled = true,
+                                bg = sideBg,
+                                border = sideBorder,
+                                tint = palette.accent,
+                                sizeDp = 50,
+                                onClick = {
+                                    AppHaptics.lightTap(view)
+                                    onLeftSecondaryAction()
+                                }
+                            )
+                        }
+                    }
+
+                    "switch_to_save" -> {
+                        Box(Modifier.padding(start = 8.dp)) {
+                            AiSmallCircleButton(
+                                icon = Icons.Rounded.Download,
+                                description = "切换为仅保存不发布",
+                                enabled = true,
+                                bg = sideBg,
+                                border = sideBorder,
+                                tint = palette.accent,
                                 sizeDp = 50,
                                 onClick = {
                                     AppHaptics.lightTap(view)

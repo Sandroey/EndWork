@@ -120,37 +120,85 @@ class CameraAiMotionTest {
             sourcePath = "/tmp/src.jpg"
             outputPath = "/tmp/final.jpg"
             caption = "城市微光"
+            selectedLookId = "S08"
+            selectedLookLabel = "富士胶片"
+            upscaleTier = "32MP"
             steps = listOf(
                 AgentStepResult(tool = "analyze", title = "分析画面", status = StepStatus.OK),
+                AgentStepResult(tool = "plan", title = "规划处理方案", status = StepStatus.OK),
                 AgentStepResult(tool = "denoise", title = "智能降噪", status = StepStatus.OK, detail = "去噪完成"),
-                AgentStepResult(tool = "tone", title = "影调增强", status = StepStatus.OK, detail = "拉升动态范围")
+                AgentStepResult(tool = "auto_filter", title = "AI 滤镜", status = StepStatus.OK, detail = "富士胶片"),
+                AgentStepResult(tool = "upscale", title = "超分辨率", status = StepStatus.OK, detail = "32MP 超分")
             )
-            snapshotPaths = listOf("", "/tmp/s1.jpg", "/tmp/s2.jpg")
+            snapshotPaths = listOf("", "", "/tmp/s2.jpg", "/tmp/s3.jpg", "/tmp/s4.jpg")
         }
 
         val candidates = buildAiRollbackCandidates(run)
-        assertEquals(3, candidates.size)
+        assertEquals(4, candidates.size)
         assertEquals(-1, candidates[0].stepIndex)
         assertEquals("原图", candidates[0].label)
         assertFalse(candidates[0].isCurrentLatest)
-        assertEquals(1, candidates[1].stepIndex)
-        assertEquals(2, candidates[2].stepIndex)
-        assertTrue(candidates[2].isCurrentLatest)
-        assertEquals("/tmp/final.jpg", candidates[2].imagePath)
+        assertEquals(2, candidates[1].stepIndex)
+        assertEquals("auto_filter", candidates[2].tool)
+        assertEquals("look_S01", candidates[2].paramOptions.first().key)
+        assertEquals("原图", candidates[2].paramOptions.first().label)
+        assertEquals("look_re_recommend", candidates[2].paramOptions[1].key)
+        assertTrue(candidates[2].paramOptions.any { it.key == "look_S08" && it.isCurrent })
+        assertTrue(candidates[2].paramOptions.size > 10)
+        assertEquals("upscale", candidates[3].tool)
+        assertEquals(listOf("tier_12MP", "tier_32MP", "tier_50MP", "tier_200MP"), candidates[3].paramOptions.map { it.key })
+        assertTrue(candidates[3].isCurrentLatest)
+        assertEquals("/tmp/final.jpg", candidates[3].imagePath)
 
-        val actions = buildAiReviewActions(run, canRollback = candidates.size > 1, hasRecipe = true)
+        // 未开启自动发布时，默认优先「保存相册（不发布）」且不涉及「换文案」流程
+        val defaultSaveActions = buildAiReviewActions(
+            run,
+            canRollback = candidates.size > 1,
+            hasRecipe = true,
+            autoPublishDefault = false
+        )
+        assertEquals(
+            listOf(
+                AiReviewAction.ROLLBACK,
+                AiReviewAction.SAVE_RECIPE,
+                AiReviewAction.SAVE_ONLY,
+                AiReviewAction.PUBLISH,
+                AiReviewAction.RETAKE
+            ),
+            defaultSaveActions
+        )
+        assertFalse(AiReviewAction.CAPTION in defaultSaveActions)
+
+        // 开启自动发布偏好时，默认优先「就这么发」但仍保留「保存相册」选项
+        val autoPublishActions = buildAiReviewActions(
+            run,
+            canRollback = candidates.size > 1,
+            hasRecipe = true,
+            autoPublishDefault = true
+        )
         assertEquals(
             listOf(
                 AiReviewAction.ROLLBACK,
                 AiReviewAction.CAPTION,
                 AiReviewAction.SAVE_RECIPE,
                 AiReviewAction.PUBLISH,
+                AiReviewAction.SAVE_ONLY,
                 AiReviewAction.RETAKE
             ),
-            actions
+            autoPublishActions
         )
 
+        // 验证预设提示词与微调提示词整合
+        val combined = com.example.mpfor200.imaging.CameraPrompts.combine(
+            com.example.mpfor200.imaging.CameraLook.at("S08"),
+            "压低右侧灯牌高光并保留暗部质感"
+        )
+        assertTrue(combined.contains("富士胶片"))
+        assertTrue(combined.contains("压低右侧灯牌高光并保留暗部质感"))
+
         run.status = AgentStatus.DONE
+        run.savedOnly = true
+        assertEquals("已保存到相册（未发布）", formatAiSingleLineStatus(run, preparing = false))
         assertEquals(listOf(AiReviewAction.NEXT_SHOT), buildAiReviewActions(run, canRollback = true, hasRecipe = true))
 
         run.status = AgentStatus.FAILED

@@ -72,6 +72,27 @@ data class AiPlanResponse(
     val expected: String = "",
     val provider: String = "local"
 )
+
+data class AiFilterCandidateDto(
+    val id: String,
+    val label: String,
+    val desc: String
+)
+
+data class AiRecommendFilterRequest(
+    val image_b64: String = "",
+    val stats: Map<String, Any> = emptyMap(),
+    val candidates: List<AiFilterCandidateDto> = emptyList(),
+    val intent: String = ""
+)
+
+data class AiRecommendFilterResponse(
+    val look_id: String = "S14",
+    val look_label: String = "清透日光",
+    val reason: String = "",
+    val tweak_prompt: String = "",
+    val provider: String = "local"
+)
 /** 相机端算好的量化特征（与后端 CoachFeatures 一一对应） */
 data class CoachFeatures(
     val subject_x: Float = 0.5f,
@@ -597,6 +618,13 @@ interface ApiService {
         @Body body: AiPlanRequest
     ): AiPlanResponse
 
+    /** 缩略图自动滤镜筛选（DeepSeek / 视觉模型选最适合滤镜并生成微调提示词） */
+    @POST("api/ai/recommend-filter")
+    suspend fun aiRecommendFilter(
+        @Header("Authorization") token: String? = null,
+        @Body body: AiRecommendFilterRequest
+    ): AiRecommendFilterResponse
+
     /** 多 agent 编排：取景框 + 风格 + 提示，一次拿全 */
     @POST("api/agent/compose")
     suspend fun agentCompose(
@@ -691,7 +719,9 @@ data class AiSuperResRequest(
     val target_mp: Int = 50,
     val robust: Boolean = true,
     val sharpen: Float = 0f,
-    val quality: Int = 92
+    val quality: Int = 92,
+    val exact_target_mp: Boolean = false,
+    val skip_polish: Boolean = false
 )
 
 data class AiSuperResResponse(

@@ -3,17 +3,17 @@
 > 基于**数字图像智能处理**与**智能 Agent**的移动端摄影社区
 > Android (Jetpack Compose) · FastAPI · MySQL
 
-![backend tests](https://img.shields.io/badge/backend_tests-185_passed-4ADE80)
-![android tests](https://img.shields.io/badge/android_jvm_tests-136_passed-4ADE80)
+![backend tests](https://img.shields.io/badge/backend_tests-194_passed-4ADE80)
+![android tests](https://img.shields.io/badge/android_jvm_tests-181_passed-4ADE80)
 ![android build](https://img.shields.io/badge/assembleDebug-BUILD_SUCCESSFUL-4ADE80)
-![api](https://img.shields.io/badge/API-v4.0-00D2FC)
+![version](https://img.shields.io/badge/Release-v4.3_(Android_2.3.0)-00D2FC)
 
 | 项 | 说明 |
 |---|---|
-| 组成 | `backend/`（FastAPI + Dockerfile）+ `database/`（MySQL DDL）+ `MPfor200/`（Android）+ `docker-compose.yml` |
-| 验证状态 | 后端 `pytest` **185 passed** · Android JVM **136 passed**（共 **321 passed**）· `assembleDebug` 通过 · 真机（motorola edge 70 / Android 16）实测 |
+| 组成 | `backend/`（FastAPI + Dockerfile）+ `database/`（MySQL DDL）+ `MPfor200/`（Android `2.3.0`）+ `docker-compose.yml` |
+| 验证状态 | 后端 `pytest` **194 passed** · Android JVM **181 passed**（共 **375 passed**）· `assembleDebug` 通过 · 真机（motorola edge 70 / Android 16）实测 |
 | 评测数据 | `backend/tools/run_eval_suite.py` 一键生成 E1–E6 论文实验 CSV 与 `backend/eval_results/summary.md` |
-| 文档 | 仓库顶层 `docs/`（架构、各版本变更清单 `CHANGELOG-v3 ~ v4.0`、评审、截图） |
+| 文档 | 仓库顶层 `docs/`（架构、各版本变更清单 `CHANGELOG-v3 ~ v4.3`、评审、截图） |
 
 ---
 
@@ -29,7 +29,7 @@
 | **智能 Agent** | 把「拍摄→修图→滤镜→超分→文案→上传→发布」做成**有状态、可中断、可回滚、可解释**的任务流水线；LLM 只负责规划，执行交给确定性工具 | `agent/AgentOrchestrator.kt`、`agent/AgentTools.kt` |
 
 实现细节见 [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md)，
-历次改造清单见 [`docs/CHANGELOG-v3.md`](../docs/CHANGELOG-v3.md)、[`docs/CHANGELOG-v3.1.md`](../docs/CHANGELOG-v3.1.md)、[`docs/CHANGELOG-v3.5.md`](../docs/CHANGELOG-v3.5.md)、[`docs/CHANGELOG-v3.7.md`](../docs/CHANGELOG-v3.7.md)、[`docs/CHANGELOG-v3.8.md`](../docs/CHANGELOG-v3.8.md)、[`docs/CHANGELOG-v3.9.md`](../docs/CHANGELOG-v3.9.md)、[`docs/CHANGELOG-v4.0.md`](../docs/CHANGELOG-v4.0.md)。
+历次改造清单见 [`docs/CHANGELOG-v3.md`](../docs/CHANGELOG-v3.md)、[`docs/CHANGELOG-v3.1.md`](../docs/CHANGELOG-v3.1.md)、[`docs/CHANGELOG-v3.5.md`](../docs/CHANGELOG-v3.5.md)、[`docs/CHANGELOG-v3.7.md`](../docs/CHANGELOG-v3.7.md)、[`docs/CHANGELOG-v3.8.md`](../docs/CHANGELOG-v3.8.md)、[`docs/CHANGELOG-v3.9.md`](../docs/CHANGELOG-v3.9.md)、[`docs/CHANGELOG-v4.0.md`](../docs/CHANGELOG-v4.0.md)、[`docs/CHANGELOG-v4.1.md`](../docs/CHANGELOG-v4.1.md)、[`docs/CHANGELOG-v4.2.md`](../docs/CHANGELOG-v4.2.md)、[`docs/CHANGELOG-v4.2.1.md`](../docs/CHANGELOG-v4.2.1.md)、[`docs/CHANGELOG-v4.3.md`](../docs/CHANGELOG-v4.3.md)。
 
 ---
 
@@ -43,15 +43,20 @@
 - **发布作品**：相册选图 → 套风格 → 写文案（可一键 AI）→ 定位 → 发布
 - 我的作品 / 我的收藏 / 资料编辑 / 改密码
 
-**拍摄、计算摄影引擎与实时人像/构图引导**
-- **全新相机 UI 与 120× 超长焦变焦**：顶部可变参数胶囊 + 底部悬浮变焦药丸 + `0.5× ~ 120× (13MM ~ 3120MM)` 对数半圆弧刻度盘（含 6ms 棘轮微震与主焦段磁吸）+ ≥10× 右上角画中画定位雷达 + 磨砂 3×3 参数面板与底部选项框
+**拍摄、计算摄影引擎、滤镜工作台与沉浸 AI 拍摄**
+- **统一底部滑动模式条与 120× 超长焦变焦**：底部一体化滑动模式条（`RAW · HQ · 两亿超清 · 夜景 · 一瞬闪拍 · [拍照] · 智能构图 · 人像 · 实况`）+ 顶部可变参数胶囊与独立 HDR/画幅开关 + `0.5× ~ 120× (13MM ~ 3120MM)` 对数半圆弧刻度盘（含 6ms 棘轮微震与主焦段磁吸）+ ≥10× 右上角画中画定位雷达
+- **哈苏风 2D 调色盘滤镜工作台（v4.3）**：支持 `明暗 × 色彩深浅` 二维调色盘实时 `ColorMatrix` 预览与端云提示词同步；打开滤镜自动隐藏顶栏并切换为**三联侧边露边预览**，底部卡片集成 `极轻 / 标准 / 明显` 模式条与 **5 联 1:1 正方形无裁切单组件变形轮播**，上下预览与下方调色盘 1:1 双向跟手联动
+- **沉浸 AI 拍摄与步骤级回滚重跑闭环（v4.3）**：开启 AI 触发顶层发光下落球、彩色像素网格与边缘流光快门收缩 AGSL 动效；接入云端优先智能构图、DeepSeek 自动滤镜筛选（`POST /api/ai/recommend-filter`）与任意步骤芯片回滚/单步换参重跑，确认后按「即梦精修 → 延迟 12/32/50/200MP 超分 → 补压水印 → 保存相册/可选发布」闭环输出
 - **画幅系统（含 XPAN 65:24）**：支持 `4:3 / 65:24 XPAN / 3:2 / 1:1 / 16:9 / FULL` 实时暗幕取景遮罩、无拉伸中心裁切与可选同步保留未裁切原图
-- **五大端侧计算摄影引擎**：FAST 非阻塞极速连拍（有界队列 + 110ms 快门帘）、HQ 多帧 4-DOF 相似变换抗鬼影融合 + Starlet À Trous 空洞小波精修、夜景 ART 流式线性光累加 + Reinhard-Knee 高光滚降、LiveArt 动态照片（3s 环形缓冲 + CDF 影调同步 + Google Motion Photo XMP/MP4 封装）、HQ RAW 16-bit DNG 探测与线性域局部 HDR
-- **暗房负片显影 AGSL 动效**：Android 13+ 原生 `RuntimeShader` 胶片底片液态扫光 + 中性灰过渡 + 330ms 阻尼弹簧飞入相册缩略图，配套 HQ 五柱微光 HUD 与夜景 ART 倒计时双晕圆环
-- 手动参数：快门、ISO、曝光补偿（真正下发到 Camera2 `CaptureRequest`）；8 种影调滤镜；构图辅助线 + 主体追踪与云端多 Agent 构图复核
+- **全套端云计算摄影引擎**：
+  - **三层自适应 12.6MP Ultra HDR**：支持硬件 Gainmap HDR 拍摄与独立顶部开关控制；
+  - **一瞬闪拍**：单点低延迟抓拍 + 长按快门 ~13 张/秒高速流水线连拍（最多 30 张，松手即停）；
+  - **夜景 3s / 10s 端云 v2 + 即梦夜景精修**：3s 全程本地，10s 端云 16-bit Sub-PNG 线性域去彩斑与质检回写，并支持针对低饱和/高彩噪夜景重构的即梦 Seedream 5.5 洁净去噪精修；
+  - **人像模拟景深**：ML Kit 人像分割支持等效 `35mm / 50mm / 85mm` 焦段与 `f/1.4 ~ f/8.0` 连续光圈虚化及商业精修；
+  - **实况 1080P 硬件视频流**：CameraX `VideoCapture` + 硬件 `MediaCodec` 环形预录，零重编码封装标准 Google Motion Photo；
+  - **两亿超清（50MP / 200MP）**：最高优先级模式隔离 + 多帧锐度优选配准融合 + ESPCN 学习型超分 + 即梦 Seedream 5.5 条带频域通透精修（支持 `exact_target_mp` 与 `skip_polish`）
 - **实时人像骨骼检测与场景配准**：接入 ML Kit 骨骼点检测（`PreviewPoseDetector`）与背景角点场景配准（`SceneRegistration`），结合候选姿势筛选（`PoseRecommendation`）与云端三 Agent 协同（`mode="both"`），人物进出画面后仍可稳定锚定原物理站位
-- 50MP / 200MP 异步多帧超分队列（接入锐度优选首帧重排 + `POST /api/ai/superres/jobs` + 阶段进度轮询 + `Semaphore(1)` 防 OOM）
-- GPS 定位 + 逆地理编码打卡
+- 手动参数：快门、ISO、曝光补偿（真正下发到 Camera2 `CaptureRequest`）；GPS 定位 + 逆地理编码打卡
 
 **AI 修图闭环、智能配色与图文展签排版**
 - **AI 修图页出片闭环**：自然语言修图 + 画风红线拦截 + 长按对比原图 + 保存相册（遵循水印开关）+ 送专业精修回流 + 一键带图发布 + 最近 20 轮会话轻量持久化
@@ -111,11 +116,11 @@
 
 | 层 | 选型 |
 |---|---|
-| 客户端 | Kotlin · Jetpack Compose · Material3 · CameraX 1.4.2 + Camera2Interop · 高德 3D 地图 |
+| 客户端 | Kotlin · Jetpack Compose · Material3 · CameraX 1.5.3 + Camera2Interop · ML Kit（人像分割/骨骼检测）· 高德 3D 地图 |
 | 网络 | Retrofit 2.9 + Moshi + OkHttp（含统一鉴权拦截器） |
 | 服务端 | Python 3.12 · FastAPI · SQLAlchemy 2.0 · MySQL 8 · JWT(HS256) + bcrypt |
-| 图像算法 | 端侧纯算法实现（无模型依赖）；上传侧用 Pillow |
-| 大模型 | 任意 OpenAI 兼容端点（DashScope / GLM / DeepSeek / Ollama），可缺省 |
+| 图像算法 | 端侧纯算法 + AGSL `RuntimeShader`；云端 OpenCV 4.11（多帧配准融合/16-bit RAW 夜景/ESPCN）+ Pillow |
+| 大模型 | DeepSeek / 视觉模型（规划与滤镜筛选）+ 火山方舟即梦 Seedream 5.5（图像精修），支持任意 OpenAI 兼容端点且可缺省降级 |
 | 构建 | Gradle 9.4.1 · AGP 9.2.1 · compileSdk 37 · minSdk 28 · JDK 17+（实测 21） |
 
 ---
@@ -148,7 +153,7 @@ D:\EndWork\                    工作区根（本仓库根，文档在 ../docs�
     │   │   │   └── llm.py          大模型接入 + 确定性本地兜底
     │   │   └── routers/          auth · users · posts · search · upload · ai · agents
     │   ├── static/uploads/       上传落盘目录（运行时生成）
-    │   └── tests/                pytest（144 用例）
+    │   └── tests/                pytest（194 用例）
     │
     ├── database/
     │   ├── schema.sql            ★ 数据库结构的唯一真相
@@ -266,7 +271,7 @@ pytest -v                             # 也可 cd .. 后在 project/ 下直接 p
 ```
 
 - 自动创建 `mpfor200_pytest` 测试库，不会污染正式库
-- 144 个用例覆盖认证 / 作品 / 社交 / 搜索与城市归属 / 上传 / 地图视口 / 审核 / AI / Agent
+- 194 个用例覆盖认证 / 作品 / 社交 / 搜索与城市归属 / 上传 / 地图视口 / 审核 / AI / 滤镜推荐 / 多帧超分 / 16-bit RAW 夜景 / Agent
 - 大模型未配置时全部走本地规则，**断网也能全绿**
 
 ---

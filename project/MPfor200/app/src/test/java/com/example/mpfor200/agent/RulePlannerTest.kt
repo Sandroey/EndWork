@@ -89,4 +89,32 @@ class RulePlannerTest {
     fun oneTapEnhanceIsRegisteredInAgentTools() {
         assertTrue("one_tap_enhance 应接入 AgentTools 注册表", "one_tap_enhance" in AgentTools.ids())
     }
+
+    @Test
+    fun normalizeImagePlanStripsDuplicateUpscaleAndTailManagedTools() {
+        val orchestrator = AgentOrchestrator()
+        val raw = listOf(
+            AgentPlanStep("analyze", emptyMap(), "重复分析"),
+            AgentPlanStep("denoise", mapOf("level" to 2), "降噪"),
+            AgentPlanStep("denoise", mapOf("level" to 1), "重复降噪"),
+            AgentPlanStep("apply_filter", mapOf("style" to "胶片"), "旧滤镜"),
+            AgentPlanStep("sharpen", mapOf("amount" to 0.6), "锐化"),
+            AgentPlanStep("upscale", mapOf("scale" to 2), "LLM 塞入的超分"),
+            AgentPlanStep("caption", emptyMap(), "LLM 塞入的文案"),
+            AgentPlanStep("watermark", emptyMap(), "LLM 塞入的水印")
+        )
+        val normalized = orchestrator.normalizeImagePlan(
+            raw,
+            AgentOptions(
+                autoSelectFilter = true,
+                deferCloudCommit = true,
+                caption = false,
+                defaultUpscaleTier = "12MP"
+            )
+        )
+        assertEquals(
+            listOf("denoise", "auto_filter", "sharpen"),
+            normalized.map { it.tool }
+        )
+    }
 }

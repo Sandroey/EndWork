@@ -447,3 +447,51 @@ def test_soft_delete_preserves_uploaded_file(client, auth_headers, sample_jpeg):
     assert client.delete(f"/api/posts/{post['id']}", headers=auth_headers).status_code == 200
     filename = up["url"].rsplit("/", 1)[-1]
     assert (UPLOAD_DIR / filename).is_file()
+
+
+def test_recommend_filter_endpoint_uses_thumbnail_and_guards_style_drift(client, auth_headers, sample_jpeg, monkeypatch):
+    """缩略图自动滤镜筛选接口应返回合法候选 look_id、整合微调提示词，并拦截含改画风词的微调文本。"""
+    import base64
+    from app.services import llm
+
+    thumb_b64 = base64.b64encode(sample_jpeg).decode()
+    candidates = [
+        {"id": "S01", "label": "原图", "desc": "保留原始色彩"},
+        {"id": "S08", "label": "富士胶片", "desc": "青绿层次 · 克制蓝色"},
+        {"id": "S14", "label": "清透日光", "desc": "明亮清透 · 自然暖光"},
+    ]
+
+    # 1. 模拟 DeepSeek / 视觉模型返回合法滤镜 + 正常写实微调词
+    monkeypatch.setattr(llm, "LLM_ENABLED", True)
+    monkeypatch.setattr(
+        llm,
+        "chat_json",
+        lambda *a, **kw: '{"look_id":"S08","reason":"绿植与通透日光适合富士胶片","tweak_prompt":"压住高光并保留暗部植被层次"}',
+    )
+    resp = client.post(
+        "/api/ai/recommend-filter",
+        headers=auth_headers,
+        json={"image_b64": thumb_b64, "stats": {"mean_luma": 0.48}, "candidates": candidates},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["look_id"] == "S08"
+    assert data["look_label"] == "富士胶片"
+    assert "高光" in data["tweak_prompt"]
+
+    # 2. 若大模型吐出画风漂移词（如赛博朋克），自动回退为安全写实微调词
+    monkeypatch.setattr(
+        llm,
+        "chat_json",
+        lambda *a, **kw: '{"look_id":"S14","reason":"光线均衡","tweak_prompt":"改成赛博朋克动漫风"}',
+    )
+    resp2 = client.post(
+        "/api/ai/recommend-filter",
+        headers=auth_headers,
+        json={"image_b64": thumb_b64, "stats": {"mean_luma": 0.48}, "candidates": candidates},
+    )
+    assert resp2.status_code == 200
+    data2 = resp2.json()
+    assert data2["look_id"] == "S14"
+    assert "赛博朋克" not in data2["tweak_prompt"]
+    assert "动漫" not in data2["tweak_prompt"]

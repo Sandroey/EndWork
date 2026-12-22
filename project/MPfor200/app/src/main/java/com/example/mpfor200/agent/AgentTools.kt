@@ -1,7 +1,11 @@
 package com.example.mpfor200.agent
 
 import android.graphics.Bitmap
+import android.util.Base64
 import com.example.mpfor200.imaging.AutoEnhancer
+import com.example.mpfor200.imaging.CameraLook
+import com.example.mpfor200.imaging.CameraPrompts
+import com.example.mpfor200.imaging.CameraTone
 import com.example.mpfor200.imaging.FilterProcessor
 import com.example.mpfor200.imaging.HistogramMatcher
 import com.example.mpfor200.imaging.ImageAnalyzer
@@ -14,6 +18,8 @@ import com.example.mpfor200.imaging.ToneOps
 import com.example.mpfor200.imaging.Upscaler
 import com.example.mpfor200.server.AiCaptionRequest
 import com.example.mpfor200.server.AiChatRequest
+import com.example.mpfor200.server.AiFilterCandidateDto
+import com.example.mpfor200.server.AiRecommendFilterRequest
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.PostCreateRequest
 import kotlinx.coroutines.CancellationException
@@ -55,6 +61,7 @@ object AgentTools {
         override val argsDoc = """{"target_luma": 0.35~0.55}"""
 
         override suspend fun run(ctx: ToolContext, args: Map<String, Any>): ToolOutcome {
+            if (args["skip"] == true) return ToolOutcome.Skip("已手动跳过自动曝光")
             val stats = ctx.stats ?: ImageAnalyzer.analyze(ctx.current)
             val target = (args["target_luma"] as? Number)?.toFloat() ?: 0.45f
             val gamma = AutoEnhancer.gammaForLuma(stats.meanLuma, target)
@@ -81,6 +88,7 @@ object AgentTools {
         override val description = "灰度世界假设，修正整体色偏"
 
         override suspend fun run(ctx: ToolContext, args: Map<String, Any>): ToolOutcome {
+            if (args["skip"] == true) return ToolOutcome.Skip("已手动跳过白平衡")
             val stats = ctx.stats ?: ImageAnalyzer.analyze(ctx.current)
             if (!stats.isColorCast) {
                 return ToolOutcome.Skip("色偏 ${fmt(stats.colorCast)} 在容差内")
@@ -106,6 +114,7 @@ object AgentTools {
         override val argsDoc = """{"level": 1~3}"""
 
         override suspend fun run(ctx: ToolContext, args: Map<String, Any>): ToolOutcome {
+            if (args["skip"] == true) return ToolOutcome.Skip("已手动跳过降噪")
             val stats = ctx.stats ?: ImageAnalyzer.analyze(ctx.current)
             val level = (args["level"] as? Number)?.toInt()
                 ?: when {
@@ -133,6 +142,7 @@ object AgentTools {
         override val argsDoc = """{"strength": 0~1}"""
 
         override suspend fun run(ctx: ToolContext, args: Map<String, Any>): ToolOutcome {
+            if (args["skip"] == true) return ToolOutcome.Skip("已手动跳过局部对比度")
             val stats = ctx.stats ?: ImageAnalyzer.analyze(ctx.current)
             val strength = (args["strength"] as? Number)?.toFloat()
                 ?: if (stats.isHighContrast) 0.5f else 0.3f
@@ -156,6 +166,7 @@ object AgentTools {
         override val argsDoc = """{"amount": 0.3~1.2}"""
 
         override suspend fun run(ctx: ToolContext, args: Map<String, Any>): ToolOutcome {
+            if (args["skip"] == true) return ToolOutcome.Skip("已手动跳过锐化")
             val stats = ctx.stats ?: ImageAnalyzer.analyze(ctx.current)
             var amount = (args["amount"] as? Number)?.toFloat()
                 ?: when {
@@ -177,6 +188,101 @@ object AgentTools {
         }
     }
 
+    /**
+     * AI 自动滤镜选择：
+     *  - 首次运行：把轻量 512px 缩略图交给 DeepSeek / 视觉模型筛选最适合的 CameraLook 滤镜并生成微调提示词；
+     *  - 步骤重跑：当 args["look_id"] 显式指定了其他滤镜时，直接切换该滤镜并重新整合即梦提示词；
+     *  - 预览阶段只做端侧近似预览，绝不在此阶段上传原图或调用即梦（即梦一律延后到确认保存/发布后执行）。
+     */
+    object AutoFilter : AgentTool {
+        override val id = "auto_filter"
+        override val title = "AI 滤镜"
+        override val description = "缩略图交由 DeepSeek 筛选最适合的滤镜并整合即梦精修提示词"
+        override val argsDoc = """{"look_id": "S08", "tweak_prompt": "..."}"""
+
+        override suspend fun run(ctx: ToolContext, args: Map<String, Any>): ToolOutcome {
+            val forceRecommend = args["re_recommend"] == true
+            val explicitLookId = if (forceRecommend) "" else (args["look_id"] as? String)?.trim().orEmpty()
+            val existingTweak = (args["tweak_prompt"] as? String)?.trim().orEmpty()
+
+            var look: CameraLook
+            var reason: String
+            var tweakPrompt: String
+            var provider = "manual"
+
+            if (explicitLookId.isNotEmpty()) {
+                look = CameraLook.at(explicitLookId)
+                // 手动选「原图」时清空之前滤镜的调色微调词，确保即梦只做纯净画质精修
+                tweakPrompt = if (look == CameraLook.original) "" else existingTweak
+                reason = if (look == CameraLook.original) "已切换为原图，仅做画质优化" else "手动切换为「${look.label}」"
+            } else {
+                val stats = ctx.stats ?: ImageAnalyzer.analyze(ctx.current)
+                val candidates = CameraLook.options(cloud = true).map {
+                    AiFilterCandidateDto(id = it.id, label = it.label, desc = it.desc)
+                }
+                val thumbB64 = runCatching {
+                    val bytes = ImageIo.compressToJpeg(ctx.original, maxEdge = 512, quality = 80)
+                    Base64.encodeToString(bytes, Base64.NO_WRAP)
+                }.getOrDefault("")
+                val remote = try {
+                    ApiClient.api.aiRecommendFilter(
+                        body = AiRecommendFilterRequest(
+                            image_b64 = thumbB64,
+                            stats = stats.toMap(),
+                            candidates = candidates,
+                            intent = (args["intent"] as? String).orEmpty()
+                        )
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Exception) {
+                    null
+                }
+                if (remote != null) {
+                    look = CameraLook.at(remote.look_id)
+                    reason = remote.reason.ifBlank { look.desc }
+                    tweakPrompt = remote.tweak_prompt.trim()
+                    provider = remote.provider.ifBlank { "deepseek" }
+                } else {
+                    val suggested = AutoEnhancer.suggestStyle(stats)
+                    look = CameraLook.fromLegacyIndex(PhotoStyle.ALL.indexOf(suggested))
+                    reason = "离线规则匹配「${look.label}」"
+                    tweakPrompt = "抑制暗部噪点与灰雾，保留自然光影层次与清晰质感。"
+                    provider = "local"
+                }
+            }
+
+            val combinedPrompt = CameraPrompts.combine(look, tweakPrompt)
+            val previewBmp = if (look != CameraLook.original && !look.cloudOnly) {
+                runCatching { CameraTone.render(ctx.current, look, 1f) }.getOrNull()
+            } else null
+
+            val noteText = when {
+                look == CameraLook.original -> "「原图」· 确认后交即梦做画质精修"
+                look.cloudOnly -> "「${look.label}」（云端专属）· $reason"
+                else -> "「${look.label}」· $reason"
+            }
+            val metricsText = buildString {
+                append(if (provider == "manual") "已切换滤镜" else "DeepSeek($provider)")
+                if (tweakPrompt.isNotBlank()) append(" · 微调已整合")
+                append(" · 待确认后交即梦")
+            }
+
+            return ToolOutcome.Success(
+                newImage = previewBmp,
+                note = noteText,
+                metrics = metricsText,
+                data = mapOf(
+                    "look_id" to look.id,
+                    "look_label" to look.label,
+                    "filter_reason" to reason,
+                    "tweak_prompt" to tweakPrompt,
+                    "jimeng_prompt" to combinedPrompt
+                )
+            )
+        }
+    }
+
     /** 套滤镜（确定性调色） */
     object ApplyFilter : AgentTool {
         override val id = "apply_filter"
@@ -185,6 +291,38 @@ object AgentTools {
         override val argsDoc = """{"style": "通透", "strength": 0~1}"""
 
         override suspend fun run(ctx: ToolContext, args: Map<String, Any>): ToolOutcome {
+            val explicitLookId = (args["look_id"] as? String)?.trim().orEmpty()
+            if (explicitLookId.isNotEmpty()) {
+                val look = CameraLook.at(explicitLookId)
+                val combinedPrompt = CameraPrompts.combine(look, "")
+                if (look == CameraLook.original) {
+                    return ToolOutcome.Success(
+                        note = "「原图」· 保留原始色彩",
+                        metrics = "已切换为原图",
+                        data = mapOf(
+                            "look_id" to look.id,
+                            "look_label" to look.label,
+                            "filter_reason" to "保留原始色彩",
+                            "tweak_prompt" to "",
+                            "jimeng_prompt" to combinedPrompt
+                        )
+                    )
+                }
+                val previewBmp = if (!look.cloudOnly) {
+                    runCatching { CameraTone.render(ctx.current, look, 1f) }.getOrNull()
+                } else null
+                return ToolOutcome.Success(
+                    newImage = previewBmp,
+                    note = "「${look.label}」",
+                    metrics = look.desc,
+                    data = mapOf(
+                        "look_id" to look.id,
+                        "look_label" to look.label,
+                        "filter_reason" to look.desc,
+                        "jimeng_prompt" to combinedPrompt
+                    )
+                )
+            }
             val styleName = (args["style"] as? String) ?: ctx.preferredStyle?.label
             val style = if (styleName.isNullOrBlank()) {
                 AutoEnhancer.suggestStyle(ctx.stats ?: ImageAnalyzer.analyze(ctx.current))
@@ -241,6 +379,7 @@ object AgentTools {
         override val argsDoc = """{"strength": 0~0.6}"""
 
         override suspend fun run(ctx: ToolContext, args: Map<String, Any>): ToolOutcome {
+            if (args["skip"] == true) return ToolOutcome.Skip("已手动跳过暗角")
             val strength = (args["strength"] as? Number)?.toFloat() ?: 0.25f
             if (strength <= 0.02f) return ToolOutcome.Skip("不需要暗角")
             val newImage = mapPixels(ctx.current) { pix, w, h ->
@@ -254,26 +393,64 @@ object AgentTools {
         }
     }
 
-    /** 超分 */
+    /** 超分（支持 12MP 原分辨率 / 32MP 端侧超分 / 50MP & 200MP 确认后云端超分） */
     object Upscale : AgentTool {
         override val id = "upscale"
         override val title = "超分辨率"
-        override val description = "Lanczos3 重采样 + 补偿锐化，输出分辨率翻倍"
-        override val argsDoc = """{"scale": 2}"""
+        override val description = "支持 12MP 原图、32MP 端侧超分或 50MP/200MP 云端超分"
+        override val argsDoc = """{"scale": 2, "tier": "32MP|50MP|200MP|12MP"}"""
 
         override suspend fun run(ctx: ToolContext, args: Map<String, Any>): ToolOutcome {
-            val scale = (args["scale"] as? Number)?.toInt() ?: 2
+            val rawTier = (args["tier"] as? String)?.trim()?.uppercase().orEmpty()
+            val tier = when (rawTier) {
+                "12MP", "SKIP", "NONE" -> "12MP"
+                "32MP" -> "32MP"
+                "50MP" -> "50MP"
+                "200MP" -> "200MP"
+                else -> if (args["skip"] == true) "12MP" else "32MP"
+            }
+            if (tier == "12MP") {
+                return ToolOutcome.Success(
+                    note = "保持原分辨率（12MP）",
+                    metrics = "${ctx.current.width}×${ctx.current.height}",
+                    data = mapOf("upscale_tier" to "12MP")
+                )
+            }
+            if (tier == "50MP" || tier == "200MP") {
+                return ToolOutcome.Success(
+                    note = "已选 $tier 云端超分（确认保存/发布后在即梦精修图上执行）",
+                    metrics = "目标 $tier · 待确认后执行",
+                    data = mapOf("upscale_tier" to tier)
+                )
+            }
+            // 延迟提交模式（AI 沉浸拍摄）：先记录 32MP 档位，待确认后在即梦滤镜精修图上做条带 32MP 超分，
+            // 既避免预览期 128MB 位图 OOM，也防止即梦出图把分辨率打回 4.7MP。
+            if (args["defer_upscale"] == true) {
+                return ToolOutcome.Success(
+                    note = "已选 32MP 超分（确认保存/发布后在即梦精修图上执行）",
+                    metrics = "目标 32MP · 待确认后执行",
+                    data = mapOf("upscale_tier" to "32MP")
+                )
+            }
             val srcW = ctx.current.width
             val srcH = ctx.current.height
-            // 超过这个尺寸就别再放大了，内存会炸
-            if (srcW * scale * srcH * scale > 40_000_000) {
-                return ToolOutcome.Skip("原图已足够大（${srcW}×${srcH}），跳过超分")
+            if (srcW.toLong() * srcH.toLong() >= 28_000_000L) {
+                return ToolOutcome.Success(
+                    note = "原图已达高像素（${srcW}×${srcH}）",
+                    metrics = "${srcW}×${srcH}",
+                    data = mapOf("upscale_tier" to "32MP")
+                )
             }
-            val out = Upscaler.upscaleSuper(ctx.current, scale)
+            val (dw, dh) = Upscaler.targetSize(srcW, srcH, 32f)
+            val needBytes = Upscaler.estimatePeakBytes(srcW, srcH, dw, dh)
+            val budget = Runtime.getRuntime().maxMemory() * 7L / 10L
+            val targetMp = if (needBytes <= budget) 32f else 20f
+            val out = Upscaler.upscaleSuperTo(ctx.current, targetMp)
             return ToolOutcome.Success(
                 newImage = out,
-                note = "超分 ×$scale",
-                metrics = "${srcW}×${srcH} → ${out.width}×${out.height}"
+                note = "32MP 条带超分",
+                metrics = "${srcW}×${srcH} → ${out.width}×${out.height}",
+                data = mapOf("upscale_tier" to "32MP")
             )
         }
     }
@@ -445,7 +622,7 @@ object AgentTools {
 
     val ALL: List<AgentTool> = listOf(
         Analyze, OneTapEnhance, AutoExposure, AutoWhiteBalance, Denoise, LocalContrast,
-        Sharpen, ApplyFilter, MatchStyle, Vignette, Upscale,
+        Sharpen, AutoFilter, ApplyFilter, MatchStyle, Vignette, Upscale,
         Caption, Upload, Publish, Chat
     )
 
