@@ -52,7 +52,7 @@ private val LBorder: Color @Composable get() = AppColor.stroke
 private val LMuted: Color @Composable get() = AppColor.textMuted
 private val LLight: Color @Composable get() = AppColor.textSecondary
 private val LWhite: Color @Composable get() = AppColor.textPrimary
-class LoginActivity : ComponentActivity() {
+class LoginActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()

@@ -91,7 +91,7 @@ private const val FAVORITE_PAGE_SIZE = 20
  * 取消后本地立即摘除，并广播 [PostInteractions] / [FavoriteManager]，
  * 首页卡片和详情页的书签状态会同步，不会出现"收藏页没了、首页还亮着"。
  */
-class MyFavoritesActivity : ComponentActivity() {
+class MyFavoritesActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()

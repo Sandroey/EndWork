@@ -39,7 +39,7 @@ import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
-class UserInfoActivity : ComponentActivity() {
+class UserInfoActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {

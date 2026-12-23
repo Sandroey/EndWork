@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.LocalDensity
 fun SweepRing(
     frame: SweepFrame,
     modifier: Modifier = Modifier,
+    durationMs: Int = WaveSpec.DURATION_MS,
     onFinished: () -> Unit
 ) {
     val density = LocalDensity.current.density
@@ -54,7 +55,7 @@ fun SweepRing(
     LaunchedEffect(frame) {
         // 让新页面先完成一次布局和绘制，再起波；否则环里露出的是没排版的内容
         withFrameNanos { }
-        progress.animateTo(1f, tween(WaveSpec.DURATION_MS, easing = LinearEasing))
+        progress.animateTo(1f, tween(durationMs, easing = LinearEasing))
         onFinished()
     }
 
@@ -78,11 +79,21 @@ fun SweepRing(
 @Composable
 fun SweepHost(
     initialFrame: SweepFrame? = null,
+    externalFrame: SweepFrame? = null,
+    durationMs: Int = WaveSpec.DURATION_MS,
     modifier: Modifier = Modifier,
     onFinished: () -> Unit = {},
     content: @Composable () -> Unit
 ) {
     var frame by remember { mutableStateOf(initialFrame) }
+
+    LaunchedEffect(externalFrame) {
+        if (externalFrame != null) {
+            val prev = frame
+            frame = externalFrame
+            if (prev != null && prev !== externalFrame) prev.recycle()
+        }
+    }
 
     LaunchedEffect(Unit) {
         if (frame != null) return@LaunchedEffect
@@ -99,6 +110,7 @@ fun SweepHost(
                 key(current) {
                     SweepRing(
                         frame = current,
+                        durationMs = durationMs,
                         onFinished = {
                             // 先通知外面（通常是把窗口背景从旧截图换成页面色），再回收位图
                             onFinished()

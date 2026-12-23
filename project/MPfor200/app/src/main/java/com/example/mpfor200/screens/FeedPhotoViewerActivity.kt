@@ -173,7 +173,7 @@ private data class ViewerPostMeta(
  *       4. 暗色药丸/圆形交互栏（回复 / 收藏 / 点赞 / 保存原图 / 分享）
  *       5. 底部暗色回复胶囊（当前用户头像 + 「发布你的回复」 + 展开详情按钮）
  */
-class FeedPhotoViewerActivity : ComponentActivity() {
+class FeedPhotoViewerActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
 
     companion object {
         private const val EXTRA_URLS = "extra_urls"

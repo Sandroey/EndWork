@@ -42,7 +42,7 @@ import java.io.File
  * 为什么结果写成临时文件而不是回传 Bitmap：
  *   一张 4096px 的图接近 64MB，走 Intent 会触发 TransactionTooLargeException。
  */
-class PhotoEditorActivity : ComponentActivity() {
+class PhotoEditorActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
 
     companion object {
         const val EXTRA_IMAGE_URI = "image_uri"

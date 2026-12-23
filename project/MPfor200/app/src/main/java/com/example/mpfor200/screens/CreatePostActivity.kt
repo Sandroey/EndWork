@@ -114,7 +114,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
  * 这个页面提供最传统也最可靠的路径：
  *   相册选图 → 套风格（可选）→ 写文案（可一键 AI）→ 定位（可编辑）→ 发布
  */
-class CreatePostActivity : ComponentActivity() {
+class CreatePostActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
 
     companion object {
         const val RESULT_POST_ID = "result_post_id"

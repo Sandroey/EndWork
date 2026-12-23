@@ -73,7 +73,7 @@ import kotlinx.coroutines.withContext
  * 看不到他/她还拍过什么。社交产品的核心是"顺着人找到内容"，
  * 这条路径断了，"关注"这个动作也就没什么价值。
  */
-class UserProfileActivity : ComponentActivity() {
+class UserProfileActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
 
     companion object {
         const val EXTRA_USER_ID = "extra_user_id"

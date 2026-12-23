@@ -81,7 +81,7 @@ import java.io.File
  * 相册网格从 [PhotoLibrary] 读取照片，
  * 这样能拿到 [GalleryPhoto]（含宽高、尺寸等），喂给同一个大图浏览页。
  */
-class GalleryActivity : ComponentActivity() {
+class GalleryActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {

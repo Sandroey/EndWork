@@ -50,7 +50,7 @@ import java.net.UnknownHostException
  * 版面、配色、玻璃全在 UI 层，所以详情页可以按帖子"一帖一版"，
  * 而网络逻辑仍然只有一份。
  */
-class FeedPostDetailActivity : ComponentActivity() {
+class FeedPostDetailActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
 
     companion object {
         const val EXTRA_POST_ID = "extra_post_id"

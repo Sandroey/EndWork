@@ -224,7 +224,7 @@ private val EV_VALUES: List<Float> = EV_OPTIONS.map { it.toFloat() }
 
 /** 默认档必须落在 0.0EV —— 改造前默认下标是 0，等于一进相机就欠曝两档。 */
 private val EV_DEFAULT_INDEX: Int = EV_OPTIONS.indexOf("0.0").coerceAtLeast(0)
-class CameraActivity : ComponentActivity() {
+class CameraActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SettingsManager.init(this)

@@ -5,6 +5,9 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.lifecycleScope
 import com.example.mpfor200.navigation.AppNavState
 import com.example.mpfor200.navigation.AppRoot
@@ -12,6 +15,8 @@ import com.example.mpfor200.screens.FeedPostDetailActivity
 import com.example.mpfor200.tools.FavoriteManager
 import com.example.mpfor200.tools.FollowManager
 import com.example.mpfor200.tools.UserManager
+import com.example.mpfor200.ui.glass.sweep.SweepFrame
+import com.example.mpfor200.ui.glass.sweep.SweepHost
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -30,6 +35,7 @@ class MainActivity : ComponentActivity() {
 
     private val navState = AppNavState()
     private var needRefresh = false
+    private var returnSweepFrame by mutableStateOf<SweepFrame?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -68,7 +74,13 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             NegativeSpaceTheme {
-                AppRoot(navState)
+                SweepHost(
+                    externalFrame = returnSweepFrame,
+                    durationMs = 1150,
+                    onFinished = { returnSweepFrame = null }
+                ) {
+                    AppRoot(navState)
+                }
             }
         }
     }
@@ -80,9 +92,12 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        // 从 AI 页回来：放开转场闸门，并回收没人消费掉的快照
+        // 从 AI 页回来：放开转场闸门，接管 AI 页返回的对称水波纹，并回收没人消费掉的入场快照
         com.example.mpfor200.ui.glass.sweep.SweepLaunch.release()
         com.example.mpfor200.ui.glass.sweep.SweepHandoff.clear()
+        com.example.mpfor200.ui.glass.sweep.SweepHandoff.takeReturn()?.let { frame ->
+            returnSweepFrame = frame
+        }
         if (needRefresh && UserManager.isLoggedIn) {
             needRefresh = false
             lifecycleScope.launch(Dispatchers.IO) {

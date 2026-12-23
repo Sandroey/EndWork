@@ -89,7 +89,7 @@ import com.example.mpfor200.ui.theme.Space
  * 而且各家 ROM 的选择器长相差异极大（MIUI 会跳到相册 App）。
  * 自建页能保证「选图 → 看大图 → 确认」是一条连贯的链路。
  */
-class PhotoPickerActivity : ComponentActivity() {
+class PhotoPickerActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
 
     companion object {
         /** 最多可选 9 张 —— 和后端发布校验用的是同一个上限 */

@@ -53,7 +53,7 @@ private val DMuted: Color @Composable get() = AppColor.textMuted
 private val DLight: Color @Composable get() = AppColor.textSecondary
 private val DBright: Color @Composable get() = AppColor.textPrimary
 private val DWhite: Color @Composable get() = AppColor.textPrimary
-class PhotoDetailActivity : ComponentActivity() {
+class PhotoDetailActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()

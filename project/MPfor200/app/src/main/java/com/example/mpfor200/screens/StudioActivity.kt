@@ -94,7 +94,7 @@ import kotlin.math.sqrt
  *
  * 入口：发布页"调色盘 / 构图"。返回时把处理后的图交回发布页，后续照常上传发布。
  */
-class StudioActivity : ComponentActivity() {
+class StudioActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
 
     companion object {
         const val EXTRA_URI = "extra_uri"

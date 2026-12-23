@@ -44,9 +44,38 @@ object SweepHandoff {
     @Volatile
     private var pending: SweepFrame? = null
 
+    @Volatile
+    private var pendingReturn: SweepFrame? = null
+
+    /** 记录最近一次进 AI 页时的波源坐标与起始半径，返回时对称地从同一点起波 */
+    @Volatile
+    var lastOrigin: Offset? = null
+        private set
+
+    @Volatile
+    var lastStartRadius: Float = 0f
+        private set
+
     fun put(frame: SweepFrame) {
         pending?.recycle()
         pending = frame
+        lastOrigin = frame.origin
+        lastStartRadius = frame.startRadius
+    }
+
+    /** AI 页返回时存入离场帧，由宿主 MainActivity 恢复首帧接管播放水波纹 */
+    fun putReturn(frame: SweepFrame) {
+        pendingReturn?.recycle()
+        pendingReturn = frame
+    }
+
+    fun takeReturn(): SweepFrame? {
+        val frame = pendingReturn ?: return null
+        pendingReturn = null
+        return if (frame.isExpired()) {
+            frame.recycle()
+            null
+        } else frame
     }
 
     /** 取走并清空；过期或不存在都返回 null */

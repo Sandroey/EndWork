@@ -94,7 +94,7 @@ private val SLight: Color @Composable get() = AppColor.textSecondary
 private val SWhite: Color @Composable get() = AppColor.textPrimary
 private val SAccent: Color @Composable get() = AppColor.accent
 
-class SettingsActivity : ComponentActivity() {
+class SettingsActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SettingsManager.init(this)

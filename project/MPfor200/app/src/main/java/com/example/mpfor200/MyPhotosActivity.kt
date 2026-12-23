@@ -92,7 +92,7 @@ private const val PERSONAL_PAGE_SIZE = 20
  *   · 滑到底自动翻页，作品多的账号不会只看得到前 20 条；
  *   · 每条多一个删除按钮，二次确认后调 DELETE /api/posts/{id}，成功后本地摘掉。
  */
-class MyPhotosActivity : ComponentActivity() {
+class MyPhotosActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
