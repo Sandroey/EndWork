@@ -63,7 +63,7 @@ from app.schemas import (  # noqa: F811 —— 多帧超分 & 端云夜景 RAW
 )
 from app.services import agent_edit
 from app.services import coach as coach_service
-from app.services import genimg, learned_sr, multiframe, raw_night, style_guard
+from app.services import genimg, learned_sr, multiframe, photo_assistant, raw_night, style_guard
 from app.services import llm
 from app.services.images import save_bytes, store_bgr_fast, store_image
 
@@ -370,7 +370,12 @@ def agent_edit_endpoint(
     """
     started = time.time()
     try:
-        result = agent_edit.run(body.instruction, body.image_url, model=body.model)
+        result = agent_edit.run(
+            body.instruction,
+            body.image_url,
+            model=body.model,
+            engine=body.engine,
+        )
     except agent_edit.AgentEditError as exc:
         elapsed = int((time.time() - started) * 1000)
         rec_status = "rejected" if exc.code in ("reject", "drift") else "failed"
@@ -382,6 +387,7 @@ def agent_edit_endpoint(
                     input_url=body.image_url,
                     params={
                         "instruction": body.instruction,
+                        "engine": body.engine,
                         "code": exc.code,
                         "plan": exc.plan,
                         **(exc.detail or {}),
@@ -395,7 +401,13 @@ def agent_edit_endpoint(
             db.commit()
         except Exception:  # noqa: BLE001
             db.rollback()
-        status = {"not_found": 404, "invalid": 400, "reject": 422, "drift": 422}.get(exc.code, 502)
+        status = {
+            "not_found": 404,
+            "invalid": 400,
+            "reject": 422,
+            "drift": 422,
+            "unavailable": 503,
+        }.get(exc.code, 502)
         raise HTTPException(
             status_code=status,
             detail={"message": str(exc), "code": exc.code, "plan": exc.plan, **exc.detail},
@@ -505,22 +517,42 @@ def chat(
     db: Session = Depends(get_db),
 ):
     start = time.time()
-    text, provider = llm.reply(body.message, image_url=body.image_url)
+    result = photo_assistant.chat_with_dot(
+        db=db,
+        message=body.message,
+        history=[item.model_dump() for item in body.history],
+        context_summary=body.context_summary,
+        latitude=body.latitude,
+        longitude=body.longitude,
+        location_name=body.location_name,
+        local_date=body.local_date,
+        image_url=body.image_url,
+        location_attempted=body.location_attempted,
+        location_error=body.location_error,
+    )
     elapsed = int((time.time() - start) * 1000)
 
-    record = AiProcessRecord(
-        user_id=user.id,
-        process_type="chat",
-        input_url=body.image_url,
-        result_text=text,
-        api_provider=provider,
-        status="success",
-        duration_ms=elapsed,
-    )
-    db.add(record)
-    db.commit()
+    # 仅在完成本轮回答（非中途请求客户端工具）时落库审计记录
+    if not result.get("need_client_tool"):
+        record = AiProcessRecord(
+            user_id=user.id,
+            process_type="chat",
+            input_url=body.image_url,
+            result_text=result["reply"][:1000],
+            params={
+                "compressed": result["compressed"],
+                "refused_off_topic": result["refused_off_topic"],
+                "actions": [a["target"] for a in result["actions"]],
+                "tools_used": result.get("tools_used", []),
+            },
+            api_provider=result["provider"],
+            status="success",
+            duration_ms=elapsed,
+        )
+        db.add(record)
+        db.commit()
 
-    return AiChatResponse(reply=text, provider=provider)
+    return AiChatResponse(**result)
 
 
 @router.post("/plan", response_model=AiPlanResponse)

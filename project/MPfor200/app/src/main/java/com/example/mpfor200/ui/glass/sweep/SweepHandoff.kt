@@ -139,6 +139,64 @@ object SweepLaunch {
 }
 
 /**
+ * 计算 AI 页退场水波纹的起波点与初始半径（窗口坐标 px）。
+ *  - 侧边手势退出：贴紧触发侧边缘（左侧 x=0 / 右侧 x=width），y 对齐手指侧滑纵坐标；
+ *  - 左上角返回按钮退出：以按钮中心为圆心、按钮半径为初始半径；
+ *  - 兜底（物理/三键返回等无位置事件）：沿用最近入场起波点或左下角默认位置。
+ */
+object SweepReturnOrigin {
+    const val EDGE_LEFT = 0
+    const val EDGE_RIGHT = 1
+
+    fun forEdgeGesture(
+        swipeEdge: Int,
+        touchY: Float,
+        windowWidth: Int,
+        windowHeight: Int,
+        density: Float
+    ): Pair<Offset, Float> {
+        val w = windowWidth.coerceAtLeast(1).toFloat()
+        val h = windowHeight.coerceAtLeast(1).toFloat()
+        val x = if (swipeEdge == EDGE_RIGHT) w else 0f
+        val y = if (touchY.isFinite() && touchY > 0f) {
+            touchY.coerceIn(0f, h)
+        } else {
+            h * 0.5f
+        }
+        val radius = (14f * density).coerceAtLeast(1f)
+        return Offset(x, y) to radius
+    }
+
+    fun forBackButton(
+        buttonCenter: Offset?,
+        buttonRadius: Float,
+        windowWidth: Int,
+        windowHeight: Int,
+        density: Float
+    ): Pair<Offset, Float> {
+        val w = windowWidth.coerceAtLeast(1).toFloat()
+        val h = windowHeight.coerceAtLeast(1).toFloat()
+        val center = buttonCenter
+            ?.takeIf { it.x.isFinite() && it.y.isFinite() && (it.x > 0f || it.y > 0f) }
+            ?.let { Offset(it.x.coerceIn(0f, w), it.y.coerceIn(0f, h)) }
+            ?: Offset(39f * density, 72f * density)
+        val radius = buttonRadius.takeIf { it.isFinite() && it > 0f } ?: (21f * density)
+        return center to radius
+    }
+
+    fun forFallback(
+        lastEntryOrigin: Offset?,
+        lastEntryRadius: Float,
+        windowHeight: Int,
+        density: Float
+    ): Pair<Offset, Float> {
+        val origin = lastEntryOrigin ?: Offset(48f * density, windowHeight - 56f * density)
+        val radius = lastEntryRadius.takeIf { it > 0f } ?: (26f * density)
+        return origin to radius
+    }
+}
+
+/**
  * 找到宿主 Activity。Compose 的 LocalContext 有时是 ContextWrapper 而不是 Activity 本身，
  * 而 PixelCopy 必须要一个真窗口。
  */

@@ -27,15 +27,65 @@ data class RegisterRequest(
 
 data class PasswordRequest(val oldPassword: String, val newPassword: String)
 
+data class AiChatHistoryItem(
+    val role: String = "user",
+    val content: String = ""
+)
+
 data class AiChatRequest(
     val message: String,
     val image_url: String = "",
-    val image_stats: Map<String, Any>? = null
+    val image_stats: Map<String, Any>? = null,
+    val history: List<AiChatHistoryItem> = emptyList(),
+    val context_summary: String = "",
+    val latitude: Double? = null,
+    val longitude: Double? = null,
+    val location_name: String = "",
+    val local_date: String = "",
+    val location_attempted: Boolean = false,
+    val location_error: String = ""
+)
+
+data class AiChatAction(
+    val type: String = "navigate",
+    val target: String = "",
+    val label: String = "",
+    val subtitle: String = "",
+    val extra: String = ""
+)
+
+data class AiNearbySpot(
+    val name: String = "",
+    val distance_km: Double? = null,
+    val post_count: Int = 0,
+    val styles: List<String> = emptyList(),
+    val tip: String = ""
+)
+
+data class AiAstronomyBrief(
+    val date: String = "",
+    val city: String = "",
+    val sunrise: String = "",
+    val sunset: String = "",
+    val golden_hour: String = "",
+    val blue_hour: String = "",
+    val sunset_azimuth: String = "",
+    val moon_phase: String = "",
+    val upcoming_events: List<String> = emptyList()
 )
 
 data class AiChatResponse(
     val reply: String = "",
-    val provider: String = "local"
+    val provider: String = "local",
+    val context_summary: String = "",
+    val compressed: Boolean = false,
+    val refused_off_topic: Boolean = false,
+    val actions: List<AiChatAction> = emptyList(),
+    val nearby_spots: List<AiNearbySpot> = emptyList(),
+    val astronomy: AiAstronomyBrief? = null,
+    val need_client_tool: String = "",
+    val tool_reason: String = "",
+    val tools_used: List<String> = emptyList()
 )
 
 data class AiCaptionRequest(
@@ -782,7 +832,8 @@ data class CameraEditResult(val output_url: String)
 data class AgentEditRequest(
     val image_url: String,
     val instruction: String,
-    val model: String = "auto"
+    val model: String = "auto",
+    val engine: String = "auto"
 )
 
 /** agent 规划结果：字段随 action 变化，用默认值兜住 */

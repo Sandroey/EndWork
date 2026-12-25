@@ -96,6 +96,7 @@ class MainActivity : ComponentActivity() {
         com.example.mpfor200.ui.glass.sweep.SweepLaunch.release()
         com.example.mpfor200.ui.glass.sweep.SweepHandoff.clear()
         com.example.mpfor200.ui.glass.sweep.SweepHandoff.takeReturn()?.let { frame ->
+            returnSweepFrame?.recycle()
             returnSweepFrame = frame
         }
         if (needRefresh && UserManager.isLoggedIn) {

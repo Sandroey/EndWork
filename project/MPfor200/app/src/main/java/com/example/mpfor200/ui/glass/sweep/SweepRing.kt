@@ -60,6 +60,7 @@ fun SweepRing(
     }
 
     Canvas(modifier.fillMaxSize()) {
+        if (frame.sharp.isRecycled || frame.near.isRecycled || frame.far.isRecycled) return@Canvas
         val p = progress.value
         painter.prepare(p)
 
@@ -85,26 +86,18 @@ fun SweepHost(
     onFinished: () -> Unit = {},
     content: @Composable () -> Unit
 ) {
-    var frame by remember { mutableStateOf(initialFrame) }
-
-    LaunchedEffect(externalFrame) {
-        if (externalFrame != null) {
-            val prev = frame
-            frame = externalFrame
-            if (prev != null && prev !== externalFrame) prev.recycle()
-        }
-    }
+    var ownFrame by remember { mutableStateOf(initialFrame) }
+    val current = externalFrame ?: ownFrame
 
     LaunchedEffect(Unit) {
-        if (frame != null) return@LaunchedEffect
+        if (current != null) return@LaunchedEffect
         // 兜底：按下时没抓到（比如手点得太快），这里再等等
-        if (SweepLaunch.isBusy()) frame = SweepHandoff.await(700)
+        if (SweepLaunch.isBusy()) ownFrame = SweepHandoff.await(700)
     }
 
     Box(modifier.fillMaxSize()) {
         content()
 
-        val current = frame
         if (current != null) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 key(current) {
@@ -114,7 +107,7 @@ fun SweepHost(
                         onFinished = {
                             // 先通知外面（通常是把窗口背景从旧截图换成页面色），再回收位图
                             onFinished()
-                            frame = null
+                            if (ownFrame === current) ownFrame = null
                             current.recycle()
                         }
                     )
@@ -122,7 +115,7 @@ fun SweepHost(
             } else {
                 // 没有 RuntimeShader 的机器：不播，直接放行（和网页无 WebGL2 时的降级一致）
                 LaunchedEffect(current) {
-                    frame = null
+                    if (ownFrame === current) ownFrame = null
                     current.recycle()
                     onFinished()
                 }

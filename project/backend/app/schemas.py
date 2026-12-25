@@ -93,11 +93,27 @@ class PostUpdateRequest(BaseModel):
     ai_caption: str | None = None
 
 
+class AiChatHistoryItem(BaseModel):
+    role: str = "user"  # user / assistant
+    content: str = ""
+
+
 class AiChatRequest(BaseModel):
     message: str
     image_url: str = ""
     # 可选：把端侧分析结果一起带上来，让 LLM 的规划更准
     image_stats: dict | None = None
+    # Dot 单窗连续对话：近期消息与自动压缩后的早期上下文摘要
+    history: list[AiChatHistoryItem] = Field(default_factory=list)
+    context_summary: str = ""
+    # 可选：用户当前位置与本地日期，用于附近打卡地分析与日落/天象推算
+    latitude: float | None = None
+    longitude: float | None = None
+    location_name: str = ""
+    local_date: str = ""
+    # 端云协同工具调用状态：由 Agent 触发定位工具后，端侧回传结果时置 True
+    location_attempted: bool = False
+    location_error: str = ""
 
 
 class AiEnhanceRequest(BaseModel):
@@ -271,9 +287,53 @@ class FollowResponse(BaseModel):
     followed: bool = False
 
 
+class AiChatAction(BaseModel):
+    """对话回复附带的端内快捷跳转动作（如直达设置页、相机页、切换到任务模式、搜索地点）。"""
+
+    type: str = "navigate"  # navigate / switch_mode / search_place
+    target: str = ""        # settings / camera / create_post / photo_editor / gallery / my_photos / my_favorites / user_info / search / ai_task
+    label: str = ""
+    subtitle: str = ""
+    extra: str = ""
+
+
+class AiNearbySpot(BaseModel):
+    """附近打卡地推荐条目。"""
+
+    name: str = ""
+    distance_km: float | None = None
+    post_count: int = 0
+    styles: list[str] = Field(default_factory=list)
+    tip: str = ""
+
+
+class AiAstronomyBrief(BaseModel):
+    """当日日出日落 / 黄金时刻 / 月相与近期天象简报。"""
+
+    date: str = ""
+    city: str = ""
+    sunrise: str = ""
+    sunset: str = ""
+    golden_hour: str = ""
+    blue_hour: str = ""
+    sunset_azimuth: str = ""
+    moon_phase: str = ""
+    upcoming_events: list[str] = Field(default_factory=list)
+
+
 class AiChatResponse(BaseModel):
     reply: str = ""
     provider: str = "local"
+    context_summary: str = ""
+    compressed: bool = False
+    refused_off_topic: bool = False
+    actions: list[AiChatAction] = Field(default_factory=list)
+    nearby_spots: list[AiNearbySpot] = Field(default_factory=list)
+    astronomy: AiAstronomyBrief | None = None
+    # 端云协同 Agent 工具调用协议：非空时表示 Agent 请求客户端执行对应工具（如 get_user_location）并回传结果
+    need_client_tool: str = ""
+    tool_reason: str = ""
+    tools_used: list[str] = Field(default_factory=list)
 
 
 class AiEnhanceResponse(BaseModel):
@@ -415,6 +475,8 @@ class AgentEditRequest(BaseModel):
     image_url: str = Field(..., min_length=1)
     instruction: str = Field(..., min_length=1, max_length=1000)
     model: str = "auto"
+    # auto: 兼容旧行为（调色走本地 LUT）；jimeng: 任务模式一律生成优化提示词交由即梦处理
+    engine: str = "auto"
 
 
 class AgentEditResponse(BaseModel):

@@ -26,7 +26,7 @@ from app.services import color_grade, genimg, llm, style_guard
 
 logger = logging.getLogger(__name__)
 
-VALID_ACTIONS = {"grade", "erase", "add", "recolor", "reject"}
+VALID_ACTIONS = {"grade", "erase", "add", "recolor", "enhance", "reject"}
 
 # 本地兜底用：指令关键词 → 动作
 _ERASE_WORDS = ("去掉", "删掉", "删除", "擦除", "移除", "抹掉", "去除", "消除", "p掉", "P掉")
@@ -238,21 +238,179 @@ def _to_bytes(img: Image.Image) -> bytes:
     return buf.getvalue()
 
 
-def run(instruction: str, image_url: str, *, model: str = "auto") -> dict:
-    """执行一条自然语言编辑指令，返回结果与过程信息。"""
+_JIMENG_OPTIMIZER_PROMPT = """你是摄影社区「留白」的写实摄影修图提示词工程师与合规审核员。
+用户会提供一张真实照片（可能附带缩略图）和一句修改要求。你要完成两件事：
+
+一、严格执行【写实摄影红线审核】：
+- 任何涉及改变「画风」或「画面材质/媒介」从而脱离真实光学摄影风格的请求，必须判为不通过（action="reject"）：
+  例如：卡通/动漫/漫画/二次元/插画/手绘/油画/水彩/水墨/素描/彩铅/版画/壁画/宫崎骏/吉卜力/皮克斯/新海诚/
+  赛博朋克霓虹画风/像素风/低多边形/3D渲染/C4D/Blender/盲盒/手办/黏土/毛绒/毛毡/针织/刺绣/剪纸/折纸/乐高/
+  把人物或物体变成陶瓷/塑料/木雕/石膏/大理石雕塑/玻璃雕塑等非真实材质。
+- 允许的写实修改包括：
+  1) 画面内容调整（擦除路人/杂物、自然添加真实元素、更换天空/云层、局部物体换色但保持原有真实材质）；
+  2) 真实摄影光影与影调调整（提亮暗部、压低过曝、胶片色调、青橙影调、日落暖光、通透质感、去雾去噪、皮肤自然修饰、景深虚化等）。
+
+二、通过审核后，自动生成一条高质量的【即梦（Seedream）中文修图提示词】：
+- 具体、可执行、保留原图主体结构与视角；
+- 明确说明改动区域、目标效果、光影方向一致、边缘自然过渡、真实材质纹理与相机光学质感；
+- 长度 40~140 字，不要出现任何会诱发插画化或风格化的词汇。
+
+只输出 JSON，不要 markdown 代码块或额外说明：
+{
+  "action": "erase|add|recolor|grade|enhance|reject",
+  "target": "改动的对象或区域（如：背景路人 / 天空与整体光影）",
+  "edit_prompt": "仅非 reject 时填写：优化后的即梦中文修图提示词",
+  "reason": "仅 reject 时填写：明确说明涉及何种材质或画风变化、为何脱离写实风格",
+  "reply": "给用户看的一句话自然回复，中文，不超过 45 字"
+}"""
+
+
+def make_jimeng_plan(instruction: str, image_url: str = "") -> dict:
+    """任务模式专用：严格审核画风/材质红线 + 自动生成优化后的即梦修图提示词。"""
+    text = (instruction or "").strip()
+    if not text:
+        raise AgentEditError("instruction 不能为空", code="invalid")
+
+    hit = style_guard.detect_style_intent(text)
+    if hit:
+        return _reject(
+            f"请求涉及画面材质或画风变化（命中「{hit}」），已脱离写实摄影风格",
+            f"审核不通过：「{hit}」涉及画面材质或画风变化，脱离写实摄影风格，无法执行",
+        )
+    if len(text) > 1000:
+        raise AgentEditError("指令过长（上限 1000 字）", code="invalid")
+
+    raw = None
+    if llm.is_available():
+        try:
+            user_parts: list[dict] = [{"type": "text", "text": f"用户修改要求：{text}"}]
+            img_part = llm.image_part(image_url) if image_url else None
+            if img_part:
+                user_parts.append(img_part)
+            raw = llm.chat_json(
+                [
+                    {"role": "system", "content": _JIMENG_OPTIMIZER_PROMPT},
+                    {"role": "user", "content": user_parts if img_part else f"用户修改要求：{text}"},
+                ],
+                model=llm.LLM_VISION_MODEL if img_part else llm.LLM_CHAT_MODEL,
+                max_tokens=550,
+                temperature=0.15,
+            )
+        except llm.LlmUnavailable as exc:
+            logger.warning("即梦提示词优化调用大模型失败，走本地优化兜底: %s", exc)
+
+    plan = _extract_json(raw) if raw else None
+    if not plan:
+        plan = _local_jimeng_plan(text)
+        plan["source"] = "local"
+    else:
+        plan["source"] = "llm"
+
+    return _normalize_jimeng_plan(plan, text)
+
+
+def _local_jimeng_plan(instruction: str) -> dict:
+    """无 LLM 时的确定性即梦提示词优化兜底。"""
+    text = instruction.strip()
+    if any(w in text for w in _ERASE_WORDS):
+        return {
+            "action": "erase",
+            "target": text,
+            "edit_prompt": (
+                f"依据真实照片执行局部无痕消除：{text}。用周边真实环境纹理、透视线条与自然光影无缝补齐被消除区域，"
+                "保持画面其余主体、构图、景深与原始摄影质感完全不变"
+            ),
+            "reply": "已优化消除提示词，交由即梦无痕处理中",
+        }
+    if any(w in text for w in _ADD_WORDS):
+        return {
+            "action": "add",
+            "target": text,
+            "edit_prompt": (
+                f"在原始真实照片中自然融合新增内容：{text}。保证新增物体的比例透视、受光方向、阴影软硬程度、色温与镜头景深"
+                "和原图完全统一，保持真实光学摄影质感"
+            ),
+            "reply": "已优化融合提示词，交由即梦写实生成中",
+        }
+    if any(w in text for w in _COLOR_WORDS):
+        return {
+            "action": "recolor",
+            "target": text,
+            "edit_prompt": (
+                f"在原始真实照片上进行自然写实的色彩调整：{text}。保留物体原有材质纹理、高光反射与暗部层次，"
+                "颜色过渡真实自然，不破坏其他区域色彩与整体摄影质感"
+            ),
+            "reply": "已优化调色提示词，交由即梦写实处理中",
+        }
+    return {
+        "action": "enhance",
+        "target": "整体画面与光影",
+        "edit_prompt": (
+            f"在原始真实照片基础上按要求进行写实摄影精修：{text}。保留原构图、人物五官、物体材质与空间关系，"
+            "优化曝光层次、色彩通透度与光影质感，保持自然真实的相机直出观感"
+        ),
+        "reply": "已自动生成优化提示词并交由即梦处理",
+    }
+
+
+def _normalize_jimeng_plan(plan: dict, instruction: str) -> dict:
+    action = str(plan.get("action") or "").strip().lower()
+    if action not in VALID_ACTIONS:
+        action = "enhance"
+
+    if action == "reject":
+        reason = str(plan.get("reason") or "").strip() or "该请求涉及画面材质或画风变化，脱离写实摄影风格"
+        reply = str(plan.get("reply") or "").strip() or f"审核不通过：{reason}"
+        return {
+            "action": "reject",
+            "reason": reason,
+            "reply": reply,
+            "source": plan.get("source", "llm"),
+        }
+
+    prompt = str(plan.get("edit_prompt") or "").strip()
+    if not prompt:
+        prompt = _local_jimeng_plan(instruction)["edit_prompt"]
+
+    leak = style_guard.detect_style_intent(prompt)
+    if leak:
+        return _reject(
+            f"生成的编辑指令夹带非写实材质/画风词「{leak}」",
+            "审核不通过：该改动涉及画面材质或画风变化，脱离写实风格，已拒绝执行",
+        )
+
+    return {
+        "action": action,
+        "target": str(plan.get("target") or "").strip() or "画面局部与光影",
+        "edit_prompt": prompt,
+        "preset": str(plan.get("preset") or ""),
+        "strength": float(plan.get("strength", 0.0) or 0.0),
+        "reason": "",
+        "reply": str(plan.get("reply") or "").strip() or "已生成优化提示词并完成即梦写实精修",
+        "source": plan.get("source", "llm"),
+    }
+
+
+def run(instruction: str, image_url: str, *, model: str = "auto", engine: str = "auto") -> dict:
+    """执行一条自然语言编辑指令，返回结果与过程信息。
+
+    engine="jimeng"（任务模式）：所有通过写实审核的请求一律自动生成优化提示词交由即梦（Seedream）处理；
+    engine="auto"（兼容旧行为）：调色走本地确定性 LUT，内容改动走即梦。
+    """
     if not image_url:
         raise AgentEditError("image_url 不能为空", code="invalid")
 
     path, ref_bytes = load_original(image_url)
-    plan = make_plan(instruction)
+    use_jimeng_only = str(engine or "auto").strip().lower() == "jimeng"
+    plan = make_jimeng_plan(instruction, image_url) if use_jimeng_only else make_plan(instruction)
 
     if plan["action"] == "reject":
-        raise AgentEditError(plan.get("reason", "拒绝执行"), plan=plan, code="reject")
+        raise AgentEditError(plan.get("reason", "审核不通过：该请求脱离写实摄影风格"), plan=plan, code="reject")
 
     started = time.time()
 
-    # ---------- 调色：本地确定性处理，不经过生成模型 ----------
-    if plan["action"] == "grade":
+    # ---------- 兼容旧模式：调色走本地确定性处理 ----------
+    if not use_jimeng_only and plan["action"] == "grade":
         with Image.open(path) as raw:
             raw.load()
             original = raw.convert("RGB")
@@ -273,7 +431,10 @@ def run(instruction: str, image_url: str, *, model: str = "auto") -> dict:
             "input_url": image_url,
         }
 
-    # ---------- 内容编辑：Seedream 图生图 ----------
+    # ---------- 任务模式 / 内容编辑：优化提示词交由即梦（Seedream）处理 ----------
+    if not genimg.is_available():
+        raise AgentEditError("即梦图像服务未配置（缺少 ARK_API_KEY）", plan=plan, code="unavailable")
+
     prompt = f"{plan['edit_prompt']}；{style_guard.PRESERVE_SUFFIX}"
     result = genimg.generate(prompt, model=model, image_url=image_url)
 
@@ -281,7 +442,7 @@ def run(instruction: str, image_url: str, *, model: str = "auto") -> dict:
     retried = False
 
     if not check["passed"]:
-        logger.warning("首次出图判定画风漂移，用加固指令重试一次: %s", check["reasons"])
+        logger.warning("首次出图判定画风/材质漂移，用加固写实指令重试一次: %s", check["reasons"])
         retried = True
         strict_prompt = f"{plan['edit_prompt']}；{style_guard.STRICT_SUFFIX}"
         result = genimg.generate(strict_prompt, model=model, image_url=image_url)
@@ -289,7 +450,7 @@ def run(instruction: str, image_url: str, *, model: str = "auto") -> dict:
 
     if not check["passed"]:
         raise AgentEditError(
-            "生成结果被判定为画风漂移，已丢弃",
+            "审核不通过：生成结果偏离真实摄影材质/画风，已自动拦截",
             plan=plan,
             detail={"style_check": check, "retried": retried},
             code="drift",
@@ -299,11 +460,13 @@ def run(instruction: str, image_url: str, *, model: str = "auto") -> dict:
         im.load()
         generated = im.convert("RGB")
 
+    notes = [f"即梦优化提示词：{plan['edit_prompt']}"] if use_jimeng_only else []
+
     return {
         "plan": plan,
         "image": generated,
         "raw": result["raw"],
-        "notes": [],
+        "notes": notes,
         "provider": "volcengine-ark",
         "model": result["model"],
         "duration_ms": int((time.time() - started) * 1000),

@@ -28,6 +28,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -99,6 +101,8 @@ import com.kyant.backdrop.catalog.components.LiquidBottomTab
 import com.kyant.backdrop.catalog.components.LiquidBottomTabs
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
@@ -108,16 +112,27 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.example.mpfor200.GalleryActivity
 import com.example.mpfor200.LoginActivity
+import com.example.mpfor200.MyFavoritesActivity
+import com.example.mpfor200.MyPhotosActivity
+import com.example.mpfor200.SettingsActivity
+import com.example.mpfor200.UserInfoActivity
 import com.example.mpfor200.imaging.ImageIo
 import com.example.mpfor200.imaging.Watermark
+import com.example.mpfor200.screens.CameraActivity
 import com.example.mpfor200.screens.CreatePostActivity
 import com.example.mpfor200.screens.FeedPhotoViewerActivity
+import com.example.mpfor200.screens.FeedSearchActivity
 import com.example.mpfor200.screens.editor.PhotoEditorActivity
 import com.example.mpfor200.screens.gallery.PhotoPickerActivity
 import com.example.mpfor200.server.AgentEditRequest
 import com.example.mpfor200.server.AgentPlan
+import com.example.mpfor200.server.AiChatAction
+import com.example.mpfor200.server.AiChatHistoryItem
+import com.example.mpfor200.server.AiChatRequest
 import com.example.mpfor200.server.ApiClient
+import com.example.mpfor200.tools.LocationHelper
 import com.example.mpfor200.tools.SettingsManager
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.theme.AppColor
@@ -126,7 +141,11 @@ import com.example.mpfor200.ui.theme.Motion
 import com.example.mpfor200.ui.theme.Radius
 import com.example.mpfor200.ui.theme.Space
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import kotlin.math.cos
+import kotlin.math.min
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -167,11 +186,12 @@ private data class AiTurn(
 )
 
 private val ACTION_LABELS = mapOf(
-    "grade" to "色调调整",
-    "erase" to "擦除",
-    "add" to "添加元素",
-    "recolor" to "局部换色",
-    "reject" to "未执行",
+    "grade" to "即梦影调",
+    "enhance" to "即梦精修",
+    "erase" to "即梦消除",
+    "add" to "即梦添加",
+    "recolor" to "即梦换色",
+    "reject" to "审核不通过",
     "error" to "出错了"
 )
 
@@ -193,22 +213,32 @@ private val CONTINUE_SUGGESTIONS = listOf(
 @Composable
 fun AiEditScreen(
     initialUri: Uri? = null,
-    onBack: () -> Unit
+    onBack: (origin: Offset?, startRadius: Float) -> Unit
 ) {
     val ctx = LocalContext.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
 
-    /** 本地选中的图（还没上传时用来预览） */
+    /** 任务模式：本地选中的图（还没上传时用来预览） */
     var pickedUri by remember { mutableStateOf<Uri?>(null) }
     /** 原图上传后的服务端地址 */
     var uploadedUrl by remember { mutableStateOf("") }
     /** 当前可编辑的图：通常是上一张的结果 */
     var currentUrl by remember { mutableStateOf("") }
     var turns by remember { mutableStateOf(listOf<AiTurn>()) }
+
+    /** 聊天模式（Dot 单窗连续对话 + 自动压缩上下文） */
+    var chatTurns by remember { mutableStateOf(listOf<DotChatTurn>()) }
+    var chatSummary by remember { mutableStateOf("") }
+    var chatCompressedUpTo by remember { mutableStateOf(0) }
+    var userLat by remember { mutableStateOf<Double?>(null) }
+    var userLng by remember { mutableStateOf<Double?>(null) }
+    var userLocationLabel by remember { mutableStateOf(UserManager.location) }
+    var lastLocateTimeMs by remember { mutableStateOf(0L) }
+
     var input by remember { mutableStateOf("") }
-    var mode by remember { mutableStateOf(AiMode.Chat) }
+    var mode by remember { mutableStateOf(if (initialUri != null) AiMode.Task else AiMode.Chat) }
     var busy by remember { mutableStateOf(false) }
     var actionBusy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
@@ -227,16 +257,29 @@ fun AiEditScreen(
         ?.let { ApiClient.resolveImageUrl(it) }
         ?: pickedUri?.toString()
 
+    // 定位改为按需触发：仅当用户问到附近打卡地、路线或日落/天象时才在 sendChat 中获取 GPS，
+    // 避免普通问答、器材咨询、软件设置或礼貌回复触发不必要的定位。
+
     // 新的一轮进来就滚到底
-    LaunchedEffect(turns.size, busy) {
-        if (turns.isNotEmpty()) {
-            listState.animateScrollToItem((turns.size * 2 + if (busy) 1 else 0).coerceAtLeast(1))
+    LaunchedEffect(mode, turns.size, chatTurns.size, busy) {
+        val count = if (mode == AiMode.Chat) chatTurns.size else turns.size
+        if (count > 0) {
+            listState.animateScrollToItem((count * 2 + if (busy) 1 else 0).coerceAtLeast(1))
         }
     }
 
-    // 入口初始化：外部带图进来直接开新会话；否则尝试恢复上次未重置的会话
+    // 入口初始化：恢复聊天单窗上下文与任务模式会话；外部带图进来直接进入任务模式
     LaunchedEffect(initialUri) {
+        if (!sessionReady) {
+            val savedChat = withContext(Dispatchers.IO) { DotChatSessionStore.load(ctx) }
+            if (savedChat != null) {
+                chatSummary = savedChat.summary
+                chatCompressedUpTo = savedChat.compressedUpTo
+                chatTurns = savedChat.turns
+            }
+        }
         if (initialUri != null) {
+            mode = AiMode.Task
             pickedUri = initialUri
             uploadedUrl = ""
             currentUrl = ""
@@ -254,7 +297,7 @@ fun AiEditScreen(
         sessionReady = true
     }
 
-    // 会话变动后自动轻量持久化，避免切出 AI 页后作品与历史立即丢失
+    // 任务会话自动持久化
     LaunchedEffect(sessionReady, pickedUri, uploadedUrl, currentUrl, turns) {
         if (!sessionReady) return@LaunchedEffect
         val pStr = pickedUri?.toString().orEmpty()
@@ -267,14 +310,67 @@ fun AiEditScreen(
         }
     }
 
-    fun resetAll() {
-        pickedUri = null
-        uploadedUrl = ""
-        currentUrl = ""
-        turns = emptyList()
+    // 聊天单窗会话与压缩记忆自动持久化
+    LaunchedEffect(sessionReady, chatSummary, chatCompressedUpTo, chatTurns) {
+        if (!sessionReady) return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            if (chatSummary.isBlank() && chatTurns.isEmpty()) {
+                DotChatSessionStore.clear(ctx)
+            } else {
+                DotChatSessionStore.save(ctx, chatSummary, chatCompressedUpTo, chatTurns)
+            }
+        }
+    }
+
+    fun resetCurrentMode() {
         input = ""
         status = ""
-        AiSessionStore.clear(ctx)
+        if (mode == AiMode.Chat) {
+            chatTurns = emptyList()
+            chatSummary = ""
+            chatCompressedUpTo = 0
+            DotChatSessionStore.clear(ctx)
+            toast(ctx, "已开启新的摄影对话")
+        } else {
+            pickedUri = null
+            uploadedUrl = ""
+            currentUrl = ""
+            turns = emptyList()
+            AiSessionStore.clear(ctx)
+            toast(ctx, "已重置当前修图任务")
+        }
+    }
+
+    val editorPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
+        val first = result.data
+            ?.getStringArrayListExtra(PhotoPickerActivity.EXTRA_SELECTED_URIS)
+            ?.firstOrNull()
+            ?: return@rememberLauncherForActivityResult
+        ctx.startActivity(
+            Intent(ctx, PhotoEditorActivity::class.java).apply {
+                putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI, first)
+            }
+        )
+    }
+
+    fun handleChatAction(action: AiChatAction) {
+        AppHaptics.tap(view)
+        when (action.target) {
+            "settings" -> ctx.startActivity(Intent(ctx, SettingsActivity::class.java))
+            "camera" -> ctx.startActivity(Intent(ctx, CameraActivity::class.java))
+            "ai_task" -> mode = AiMode.Task
+            "photo_editor" -> editorPicker.launch(PhotoPickerActivity.intent(ctx, maxCount = 1))
+            "create_post" -> ctx.startActivity(Intent(ctx, CreatePostActivity::class.java))
+            "search" -> ctx.startActivity(Intent(ctx, FeedSearchActivity::class.java))
+            "gallery" -> ctx.startActivity(Intent(ctx, GalleryActivity::class.java))
+            "my_photos" -> ctx.startActivity(Intent(ctx, MyPhotosActivity::class.java))
+            "my_favorites" -> ctx.startActivity(Intent(ctx, MyFavoritesActivity::class.java))
+            "user_info" -> ctx.startActivity(Intent(ctx, UserInfoActivity::class.java))
+            else -> ctx.startActivity(Intent(ctx, SettingsActivity::class.java))
+        }
     }
 
     val picker = rememberLauncherForActivityResult(
@@ -426,7 +522,123 @@ fun AiEditScreen(
         }
     }
 
-    fun send(raw: String) {
+    fun sendChat(raw: String) {
+        val text = raw.trim()
+        if (text.isEmpty() || busy) return
+        if (!UserManager.isLoggedIn) {
+            needLogin = true
+            toast(ctx, "登录后才能使用 AI 助手")
+            return
+        }
+        input = ""
+        busy = true
+        status = "正在思考…"
+        scope.launch {
+            try {
+                // 仅发送压缩水位线之后的近期对话 + 自动压缩后的记忆摘要
+                val recentWindow = chatTurns.drop(chatCompressedUpTo.coerceIn(0, chatTurns.size))
+                val historyPayload = buildList {
+                    recentWindow.forEach { t ->
+                        if (t.userText.isNotBlank()) add(AiChatHistoryItem("user", t.userText))
+                        if (t.reply.isNotBlank() && !t.failed) add(AiChatHistoryItem("assistant", t.reply))
+                    }
+                }
+                val localDateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+                // 第 1 步：直接交给 Agent 决策，不靠前端关键词猜是否需要定位
+                var resp = withContext(Dispatchers.IO) {
+                    ApiClient.api.chatWithAi(
+                        token = "Bearer ${UserManager.token}",
+                        body = AiChatRequest(
+                            message = text,
+                            history = historyPayload,
+                            context_summary = chatSummary,
+                            local_date = localDateStr,
+                            location_attempted = false
+                        )
+                    )
+                }
+
+                // 第 2 步：若 Agent 主动发起手机定位工具调用，由端侧执行 GPS 并把结果回传给 Agent 继续推理
+                if (resp.need_client_tool == "get_user_location") {
+                    status = resp.tool_reason.ifBlank { "AI 正在调用手机定位…" }
+                    var locError = ""
+                    val now = System.currentTimeMillis()
+                    val cacheFresh = userLat != null && userLng != null && (now - lastLocateTimeMs <= 3 * 60_000L)
+                    if (!cacheFresh) {
+                        if (!LocationHelper.hasPermission(ctx)) {
+                            locError = "未授予定位权限"
+                        } else {
+                            val fix = LocationHelper.locateDetailed(ctx, timeoutMs = 4500L)
+                            if (fix != null && !fix.isCoarse) {
+                                userLat = fix.latitude
+                                userLng = fix.longitude
+                                lastLocateTimeMs = now
+                                val geo = LocationHelper.reverseGeocode(ctx, fix.latitude, fix.longitude)
+                                if (geo.isNotBlank()) userLocationLabel = geo
+                            } else {
+                                locError = "暂时未获取到 GPS 定位信号"
+                            }
+                        }
+                    }
+                    status = if (userLat != null) "已定位到当前位置，正在计算…" else "正在思考…"
+                    resp = withContext(Dispatchers.IO) {
+                        ApiClient.api.chatWithAi(
+                            token = "Bearer ${UserManager.token}",
+                            body = AiChatRequest(
+                                message = text,
+                                history = historyPayload,
+                                context_summary = chatSummary,
+                                latitude = userLat,
+                                longitude = userLng,
+                                location_name = userLocationLabel,
+                                local_date = localDateStr,
+                                location_attempted = true,
+                                location_error = locError
+                            )
+                        )
+                    }
+                }
+
+                if (resp.compressed && resp.context_summary.isNotBlank()) {
+                    chatSummary = resp.context_summary
+                    // 后端保留最近 2 轮（4 条消息）原话，其余纳入记忆摘要
+                    chatCompressedUpTo = (chatTurns.size - 2).coerceAtLeast(0)
+                } else if (resp.context_summary.isNotBlank()) {
+                    chatSummary = resp.context_summary
+                }
+                chatTurns = chatTurns + DotChatTurn(
+                    userText = text,
+                    reply = resp.reply.ifBlank { "我在听，可以再具体说说你想拍什么。" },
+                    provider = resp.provider,
+                    refusedOffTopic = resp.refused_off_topic,
+                    failed = false,
+                    actions = resp.actions,
+                    nearbySpots = resp.nearby_spots,
+                    astronomy = resp.astronomy,
+                    toolsUsed = resp.tools_used
+                )
+            } catch (e: HttpException) {
+                val detail = ApiClient.parseAgentError(e.response()?.errorBody()?.string())
+                chatTurns = chatTurns + DotChatTurn(
+                    userText = text,
+                    reply = detail?.message?.ifBlank { null } ?: "请求失败（HTTP ${e.code()}），请稍后再试",
+                    failed = true
+                )
+            } catch (e: Exception) {
+                chatTurns = chatTurns + DotChatTurn(
+                    userText = text,
+                    reply = "网络不太顺畅：${e.message ?: "请检查网络后重试"}",
+                    failed = true
+                )
+            } finally {
+                busy = false
+                status = ""
+            }
+        }
+    }
+
+    fun sendTask(raw: String) {
         val text = raw.trim()
         if (text.isEmpty() || busy) return
         if (!UserManager.isLoggedIn) {
@@ -435,7 +647,7 @@ fun AiEditScreen(
             return
         }
         if (!hasImage) {
-            toast(ctx, "先选一张照片")
+            toast(ctx, "请先点击左下角 + 添加一张照片")
             return
         }
         input = ""
@@ -453,18 +665,22 @@ fun AiEditScreen(
                         }
                     }
                 }
-                status = "正在理解你的描述…"
+                status = "正在审核写实风格、优化提示词并交由即梦处理…"
                 val resp = withContext(Dispatchers.IO) {
                     ApiClient.api.agentEdit(
                         token = "Bearer ${UserManager.token}",
-                        body = AgentEditRequest(image_url = baseUrl, instruction = text)
+                        body = AgentEditRequest(
+                            image_url = baseUrl,
+                            instruction = text,
+                            engine = "jimeng"
+                        )
                     )
                 }
                 status = ""
                 if (resp.output_url.isNotBlank()) currentUrl = resp.output_url
                 turns = turns + AiTurn(
                     instruction = text,
-                    reply = resp.reply.ifBlank { "处理完成" },
+                    reply = resp.reply.ifBlank { "即梦处理完成" },
                     action = resp.action,
                     outputUrl = resp.output_url,
                     plan = resp.plan,
@@ -481,8 +697,8 @@ fun AiEditScreen(
                 val reply = when (code) {
                     "reject" -> detail?.plan?.reply
                         ?: detail?.message
-                        ?: "这个改法不行，只能改内容和色调"
-                    "drift" -> "这次改动的幅度太大，结果没过画风校验，已经丢弃"
+                        ?: "审核不通过：该请求涉及画面材质或画风变化，脱离写实摄影风格"
+                    "drift" -> "审核不通过：即梦生成结果偏离真实摄影材质或画风，已自动拦截"
                     else -> detail?.message ?: "请求失败（HTTP ${e.code()}）"
                 }
                 turns = turns + AiTurn(
@@ -516,6 +732,10 @@ fun AiEditScreen(
                 status = ""
             }
         }
+    }
+
+    fun send(raw: String) {
+        if (mode == AiMode.Chat) sendChat(raw) else sendTask(raw)
     }
 
     // 顶栏和输入坞要"真的"磨砂掉下面的内容：把列表录进 LayerBackdrop，两条玻璃直接采样它。
@@ -554,64 +774,103 @@ fun AiEditScreen(
                 ),
                 verticalArrangement = Arrangement.spacedBy(Space.m)
             ) {
-            if (turns.isEmpty() && !busy) {
-                item { AiEmptyHero(hasImage = hasImage) }
-            }
-
-            if (displayModel != null) {
-                item {
-                    AiSourceCard(
-                        model = displayModel,
-                        isResult = currentUrl.isNotBlank(),
-                        canQuickPublish = pickedUri != null && currentUrl.isBlank(),
-                        onPick = {
-                            AppHaptics.tap(view)
-                            picker.launch(PhotoPickerActivity.intent(ctx, maxCount = 1))
-                        },
-                        onQuickPublish = {
-                            pickedUri?.let { uri ->
-                                AppHaptics.tap(view)
-                                ctx.startActivity(CreatePostActivity.intent(ctx, uri))
-                            }
-                        },
-                        onOpen = {
-                            val url = displayModel.toString()
-                            if (url.isNotBlank()) {
-                                AppHaptics.tap(view)
-                                ctx.startActivity(
-                                    FeedPhotoViewerActivity.intent(ctx, listOf(url), 0)
-                                )
-                            }
+                if (mode == AiMode.Chat) {
+                    if (chatSummary.isNotBlank()) {
+                        item { DotMemoryBanner(summary = chatSummary) }
+                    }
+                    if (chatTurns.isEmpty() && !busy) {
+                        item {
+                            DotChatEmptyHero(
+                                username = UserManager.username,
+                                locationLabel = userLocationLabel,
+                                onQuickPrompt = { prompt -> sendChat(prompt) }
+                            )
                         }
-                    )
+                    }
+                    items(chatTurns) { cTurn ->
+                        TurnUserBubble(cTurn.userText)
+                        DotChatAiBlock(
+                            turn = cTurn,
+                            onActionClick = { act -> handleChatAction(act) },
+                            onSpotClick = { _ ->
+                                AppHaptics.tap(view)
+                                ctx.startActivity(Intent(ctx, FeedSearchActivity::class.java))
+                            }
+                        )
+                    }
+                } else {
+                    if (turns.isEmpty() && !busy) {
+                        item {
+                            AiEmptyHero(
+                                hasImage = hasImage,
+                                onPickImage = {
+                                    AppHaptics.tap(view)
+                                    picker.launch(PhotoPickerActivity.intent(ctx, maxCount = 1))
+                                },
+                                onQuickPrompt = { prompt -> sendTask(prompt) }
+                            )
+                        }
+                    }
+
+                    if (displayModel != null) {
+                        item {
+                            AiSourceCard(
+                                model = displayModel,
+                                isResult = currentUrl.isNotBlank(),
+                                canQuickPublish = pickedUri != null && currentUrl.isBlank(),
+                                onPick = {
+                                    AppHaptics.tap(view)
+                                    picker.launch(PhotoPickerActivity.intent(ctx, maxCount = 1))
+                                },
+                                onQuickPublish = {
+                                    pickedUri?.let { uri ->
+                                        AppHaptics.tap(view)
+                                        ctx.startActivity(CreatePostActivity.intent(ctx, uri))
+                                    }
+                                },
+                                onOpen = {
+                                    val url = displayModel.toString()
+                                    if (url.isNotBlank()) {
+                                        AppHaptics.tap(view)
+                                        ctx.startActivity(
+                                            FeedPhotoViewerActivity.intent(ctx, listOf(url), 0)
+                                        )
+                                    }
+                                }
+                            )
+                        }
+                    }
+
+                    items(turns) { turn ->
+                        TurnUserBubble(turn.instruction)
+                        TurnAiCard(
+                            turn = turn,
+                            originalModel = originalModel,
+                            actionBusy = actionBusy,
+                            onOpenImage = { url ->
+                                ctx.startActivity(FeedPhotoViewerActivity.intent(ctx, listOf(url), 0))
+                            },
+                            onSaveToGallery = { url -> saveResultToGallery(url) },
+                            onEditInEditor = { url -> sendResultToEditor(url) },
+                            onPublish = { url, summary -> publishResult(url, summary) }
+                        )
+                    }
+                }
+
+                if (busy) {
+                    item { AiBusyCard(status.ifBlank { "正在处理…" }) }
                 }
             }
-
-            items(if (mode == AiMode.Chat) turns else turns.filter { it.plan != null }) { turn ->
-                TurnUserBubble(turn.instruction)
-                TurnAiCard(
-                    turn = turn,
-                    originalModel = originalModel,
-                    actionBusy = actionBusy,
-                    onOpenImage = { url ->
-                        ctx.startActivity(FeedPhotoViewerActivity.intent(ctx, listOf(url), 0))
-                    },
-                    onSaveToGallery = { url -> saveResultToGallery(url) },
-                    onEditInEditor = { url -> sendResultToEditor(url) },
-                    onPublish = { url, summary -> publishResult(url, summary) }
-                )
-            }
-
-            if (busy) {
-                item { AiBusyCard(status.ifBlank { "正在处理…" }) }
-            }
-        }
         }
 
         AiTopBar(
             onBack = onBack,
-            onReset = { resetAll() },
-            canReset = hasImage || turns.isNotEmpty(),
+            onReset = { resetCurrentMode() },
+            canReset = if (mode == AiMode.Chat) {
+                chatTurns.isNotEmpty() || chatSummary.isNotBlank()
+            } else {
+                hasImage || turns.isNotEmpty()
+            },
             modifier = Modifier.align(Alignment.TopCenter)
         )
 
@@ -628,7 +887,11 @@ fun AiEditScreen(
             pickedModel = pickedUri?.toString(),
             onPickImage = { picker.launch(PhotoPickerActivity.intent(ctx, maxCount = 1)) },
             onClearImage = {
-                resetAll()
+                pickedUri = null
+                uploadedUrl = ""
+                currentUrl = ""
+                turns = emptyList()
+                AiSessionStore.clear(ctx)
             },
             onSend = { send(input) },
             onLogin = { ctx.startActivity(Intent(ctx, LoginActivity::class.java)) }
@@ -642,11 +905,14 @@ fun AiEditScreen(
 
 @Composable
 private fun AiTopBar(
-    onBack: () -> Unit,
+    onBack: (origin: Offset?, startRadius: Float) -> Unit,
     onReset: () -> Unit,
     canReset: Boolean,
     modifier: Modifier = Modifier
 ) {
+    var backCenter by remember { mutableStateOf(Offset.Zero) }
+    var backRadius by remember { mutableStateOf(0f) }
+
     // 严格照 Gemini：左返回圆片 · 标题+灰色模型名 · 右用户头像；整条不铺底，浮在内容上
     Row(
         modifier
@@ -658,10 +924,17 @@ private fun AiTopBar(
         Box(
             Modifier
                 .size(42.dp)
+                .onGloballyPositioned { coords ->
+                    val bounds = coords.boundsInWindow()
+                    backCenter = bounds.center
+                    backRadius = min(bounds.width, bounds.height) / 2f
+                }
                 .clip(CircleShape)
                 .background(AppColor.surfaceRaised)
                 .border(0.7.dp, AppColor.stroke.copy(alpha = 0.6f), CircleShape)
-                .clickable(onClick = onBack),
+                .clickable {
+                    onBack(backCenter.takeIf { it != Offset.Zero }, backRadius)
+                },
             contentAlignment = Alignment.Center
         ) {
             Icon(
@@ -700,30 +973,93 @@ private fun AiTopBar(
 // 空状态：说明能做什么 + 示例
 // ============================================================
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AiEmptyHero(hasImage: Boolean) {
-    // 严格照参考图：正中一颗星、下面一句大字，别的什么都没有
+private fun AiEmptyHero(
+    hasImage: Boolean,
+    onPickImage: () -> Unit,
+    onQuickPrompt: (String) -> Unit
+) {
     Column(
         Modifier
             .fillMaxWidth()
-            .padding(top = 96.dp),
+            .padding(top = if (hasImage) 24.dp else 64.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
         Icon(
             Icons.Rounded.AutoAwesome,
             contentDescription = null,
             tint = AppColor.accent,
-            modifier = Modifier.size(60.dp)
+            modifier = Modifier.size(if (hasImage) 44.dp else 56.dp)
         )
-        Spacer(Modifier.height(Space.xxl))
+        Spacer(Modifier.height(Space.l))
         Text(
-            text = if (hasImage) "这张照片，想怎么改？" else "尽管吩咐，剩下的交给我",
+            text = if (hasImage) "这张照片，想怎么改？" else "即梦写实修图任务",
             color = AppColor.textPrimary,
-            fontSize = 30.sp,
-            lineHeight = 40.sp,
+            fontSize = if (hasImage) 24.sp else 28.sp,
+            lineHeight = 36.sp,
             fontWeight = FontWeight.Medium,
             textAlign = TextAlign.Center
         )
+        Spacer(Modifier.height(Space.xs))
+        Text(
+            text = "自动生成优化提示词交由即梦处理 · 严格保持真实摄影质感\n涉及画面材质或画风变化、脱离写实的请求将不予通过",
+            color = AppColor.textMuted,
+            fontSize = FontSize.caption,
+            lineHeight = 19.sp,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(Space.xl))
+        if (!hasImage) {
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(percent = 50))
+                    .background(AppColor.accentSoft)
+                    .border(0.8.dp, AppColor.accent.copy(alpha = 0.4f), RoundedCornerShape(percent = 50))
+                    .clickable(onClick = onPickImage)
+                    .padding(horizontal = 22.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Rounded.AddPhotoAlternate,
+                    contentDescription = null,
+                    tint = AppColor.accent,
+                    modifier = Modifier.size(19.dp)
+                )
+                Spacer(Modifier.width(Space.s))
+                Text(
+                    text = "添加图片开始修改",
+                    color = AppColor.accent,
+                    fontSize = FontSize.body,
+                    fontWeight = FontWeight.Medium
+                )
+            }
+        } else {
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                TASK_QUICK_PROMPTS.forEach { prompt ->
+                    Box(
+                        Modifier
+                            .clip(RoundedCornerShape(percent = 50))
+                            .background(AppColor.backgroundElevated.copy(alpha = if (AppColor.isDark) 0.76f else 0.88f))
+                            .border(0.7.dp, AppColor.stroke.copy(alpha = 0.55f), RoundedCornerShape(percent = 50))
+                            .clickable { onQuickPrompt(prompt) }
+                            .padding(horizontal = 14.dp, vertical = 9.dp)
+                    ) {
+                        Text(
+                            text = prompt,
+                            color = AppColor.textPrimary,
+                            fontSize = FontSize.caption,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1148,23 +1484,26 @@ private fun ResultActionPill(
     }
 }
 
-/** 把计划摊开给用户看：预设、强度、改动说明、拒绝原因 */
+/** 把计划摊开给用户看：优化后的即梦提示词、目标对象、拒绝原因 */
 @Composable
 private fun PlanRows(plan: AgentPlan, action: String) {
     val rows = buildList {
         when (action) {
-            "grade" -> {
-                if (plan.preset.isNotBlank()) add("预设" to plan.preset)
-                if (plan.strength > 0.0) add("强度" to "${(plan.strength * 100).toInt()}%")
+            "reject" -> {
+                if (plan.reason.isNotBlank()) add("原因" to plan.reason)
             }
-            "erase", "add", "recolor" -> {
+            else -> {
                 if (plan.target.isNotBlank()) add("对象" to plan.target)
-                if (plan.edit_prompt.isNotBlank()) add("改动" to plan.edit_prompt)
+                if (plan.edit_prompt.isNotBlank()) {
+                    add("提示词" to plan.edit_prompt)
+                } else {
+                    if (plan.preset.isNotBlank()) add("预设" to plan.preset)
+                    if (plan.strength > 0.0) add("强度" to "${(plan.strength * 100).toInt()}%")
+                }
             }
-            "reject" -> if (plan.reason.isNotBlank()) add("原因" to plan.reason)
         }
         if (plan.source.isNotBlank()) {
-            add("规划" to if (plan.source == "llm") "大模型理解" else "本地规则兜底")
+            add("审核" to if (plan.source == "llm") "写实通过 · 大模型优化" else if (plan.source == "guard") "写实红线拦截" else "本地规则优化")
         }
     }
     if (rows.isEmpty()) return
@@ -1182,7 +1521,7 @@ private fun PlanRows(plan: AgentPlan, action: String) {
                     text = label,
                     color = AppColor.textMuted,
                     fontSize = FontSize.caption,
-                    modifier = Modifier.width(38.dp)
+                    modifier = Modifier.width(46.dp)
                 )
                 Text(
                     text = value,
@@ -1324,7 +1663,7 @@ private fun AiInputDock(
                     )
                     Spacer(Modifier.width(Space.m))
                     Text(
-                        text = "登录后就能用 AI 修图",
+                        text = "登录后即可使用 AI 聊天与即梦修图",
                         color = AppColor.accent,
                         fontSize = FontSize.body,
                         fontWeight = FontWeight.Medium,
@@ -1355,49 +1694,57 @@ private fun AiInputDock(
                     .padding(start = Space.l, end = Space.m),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // 左侧：选图 / 已选缩略图
-                if (pickedModel == null) {
-                    Box(
-                        Modifier
-                            .size(44.dp)
-                            .clip(CircleShape)
-                            .clickable(enabled = !busy, onClick = onPickImage),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            Icons.Rounded.Add,
-                            contentDescription = "选择照片",
-                            tint = AppColor.textPrimary,
-                            modifier = Modifier.size(30.dp)
-                        )
-                    }
-                } else {
-                    Box(Modifier.padding(end = Space.xs)) {
-                        AsyncImage(
-                            model = pickedModel,
-                            contentDescription = "已选照片",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .size(40.dp)
-                                .clip(RoundedCornerShape(Radius.s))
-                        )
+                // 左侧：仅「任务」模式显示选图 / 已选缩略图；「聊天」模式保持 Dot 极简纯对话输入条
+                if (mode == AiMode.Task) {
+                    if (pickedModel == null) {
                         Box(
                             Modifier
-                                .align(Alignment.TopEnd)
-                                .size(16.dp)
+                                .size(44.dp)
                                 .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.6f))
-                                .clickable(enabled = !busy, onClick = onClearImage),
+                                .clickable(enabled = !busy, onClick = onPickImage),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                Icons.Rounded.Close,
-                                contentDescription = "移除",
-                                tint = Color.White,
-                                modifier = Modifier.size(11.dp)
+                                Icons.Rounded.Add,
+                                contentDescription = "选择照片",
+                                tint = AppColor.textPrimary,
+                                modifier = Modifier.size(30.dp)
                             )
                         }
+                    } else {
+                        Box(Modifier.padding(end = Space.xs)) {
+                            AsyncImage(
+                                model = pickedModel,
+                                contentDescription = "已选照片",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(Radius.s))
+                            )
+                            Box(
+                                Modifier
+                                    .align(Alignment.TopEnd)
+                                    .size(16.dp)
+                                    .clip(CircleShape)
+                                    .background(Color.Black.copy(alpha = 0.6f))
+                                    .clickable(enabled = !busy, onClick = onClearImage),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Close,
+                                    contentDescription = "移除",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                            }
+                        }
                     }
+                }
+
+                val placeholderText = when {
+                    mode == AiMode.Chat -> "问路线、日落天象、器材或软件设置…"
+                    pickedModel == null -> "先点左侧 + 加照片，再说怎么改…"
+                    else -> "描述你想怎么修改这张照片…"
                 }
 
                 Box(
@@ -1408,9 +1755,11 @@ private fun AiInputDock(
                 ) {
                     if (value.isEmpty()) {
                         Text(
-                            text = "描述你想怎么改…",
+                            text = placeholderText,
                             color = AppColor.textDisabled,
-                            fontSize = 17.sp
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     BasicTextField(

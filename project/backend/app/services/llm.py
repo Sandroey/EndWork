@@ -73,19 +73,80 @@ def _post_chat(payload: dict, timeout: float | None = None) -> str:
 
     try:
         data = resp.json()
-        return data["choices"][0]["message"]["content"]
+        content = data["choices"][0]["message"]["content"]
+    except (ValueError, KeyError, IndexError) as exc:
+        raise LlmUnavailable(f"响应格式异常: {resp.text[:200]}") from exc
+    if not isinstance(content, str) or not content.strip():
+        raise LlmUnavailable("模型返回空白内容")
+    return content
+
+
+def chat(
+    messages: list[dict],
+    model: str | None = None,
+    temperature: float = 0.7,
+    max_tokens: int | None = None,
+) -> str:
+    payload: dict = {
+        "model": model or LLM_CHAT_MODEL,
+        "messages": messages,
+        "temperature": temperature,
+    }
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    return _post_chat(payload)
+
+
+def chat_with_tools(
+    messages: list[dict],
+    tools: list[dict],
+    model: str | None = None,
+    temperature: float = 0.45,
+    max_tokens: int = 850,
+    timeout: float | None = None,
+) -> dict:
+    """调用支持 OpenAI-compatible Function Calling 的对话接口，返回完整 assistant message。"""
+    if not LLM_ENABLED:
+        raise LlmUnavailable("LLM 未配置（LLM_BASE_URL / LLM_API_KEY 为空）")
+
+    chosen_model = model or LLM_CHAT_MODEL
+    payload: dict = {
+        "model": chosen_model,
+        "messages": messages,
+        "tools": tools,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if LLM_DISABLE_REASONING and ("deepseek" in chosen_model.lower() or "reasoner" in chosen_model.lower()):
+        payload.setdefault("reasoning_effort", "none")
+
+    url = f"{LLM_BASE_URL}/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {LLM_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    try:
+        resp = requests.post(
+            url, headers=headers, json=payload,
+            timeout=timeout if timeout else LLM_TIMEOUT,
+        )
+    except requests.RequestException as exc:
+        raise LlmUnavailable(f"网络异常: {exc}{network_hint(str(exc))}") from exc
+
+    if resp.status_code >= 400:
+        raise LlmUnavailable(f"HTTP {resp.status_code}: {resp.text[:200]}")
+
+    try:
+        data = resp.json()
+        msg = data["choices"][0]["message"]
     except (ValueError, KeyError, IndexError) as exc:
         raise LlmUnavailable(f"响应格式异常: {resp.text[:200]}") from exc
 
-
-def chat(messages: list[dict], model: str | None = None, temperature: float = 0.7) -> str:
-    return _post_chat(
-        {
-            "model": model or LLM_CHAT_MODEL,
-            "messages": messages,
-            "temperature": temperature,
-        }
-    )
+    content = msg.get("content") or ""
+    tool_calls = msg.get("tool_calls") or []
+    if not tool_calls and (not isinstance(content, str) or not content.strip()):
+        raise LlmUnavailable("模型返回空白内容")
+    return msg
 
 
 def chat_json(

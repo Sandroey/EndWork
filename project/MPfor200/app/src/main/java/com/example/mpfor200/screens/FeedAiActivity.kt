@@ -6,6 +6,7 @@ import android.graphics.drawable.ColorDrawable
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
+import androidx.activity.BackEventCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
@@ -17,6 +18,7 @@ import com.example.mpfor200.screens.ai.AiEditScreen
 import com.example.mpfor200.ui.glass.sweep.SweepCapture
 import com.example.mpfor200.ui.glass.sweep.SweepHandoff
 import com.example.mpfor200.ui.glass.sweep.SweepHost
+import com.example.mpfor200.ui.glass.sweep.SweepReturnOrigin
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import com.example.mpfor200.ui.theme.ThemeRuntime
@@ -29,6 +31,9 @@ class FeedAiActivity : ComponentActivity() {
     }
 
     private var rippleFinishStarted = false
+    private var edgeGestureActive = false
+    private var edgeSwipeEdge = BackEventCompat.EDGE_LEFT
+    private var edgeTouchY = -1f
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -40,10 +45,44 @@ class FeedAiActivity : ComponentActivity() {
                 R.anim.transition_none
             )
         }
-        // 系统返回与左上角返回按钮统一触发水波纹退场，不走普通页面的模糊覆盖转场
+        // 系统侧滑返回：记录侧滑边缘与纵坐标，松手时从对应侧边位置扩散水波纹；
+        // 非侧滑系统返回则走默认起波点，不走普通页面的模糊覆盖转场。
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+            override fun handleOnBackStarted(backEvent: BackEventCompat) {
+                edgeGestureActive = true
+                edgeSwipeEdge = backEvent.swipeEdge
+                edgeTouchY = backEvent.touchY
+            }
+
+            override fun handleOnBackProgressed(backEvent: BackEventCompat) {
+                edgeGestureActive = true
+                edgeSwipeEdge = backEvent.swipeEdge
+                edgeTouchY = backEvent.touchY
+            }
+
+            override fun handleOnBackCancelled() {
+                edgeGestureActive = false
+                edgeTouchY = -1f
+            }
+
             override fun handleOnBackPressed() {
-                finish()
+                if (edgeGestureActive) {
+                    val decor = window?.decorView
+                    val w = decor?.width?.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+                    val h = decor?.height?.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+                    val (origin, radius) = SweepReturnOrigin.forEdgeGesture(
+                        swipeEdge = edgeSwipeEdge,
+                        touchY = edgeTouchY,
+                        windowWidth = w,
+                        windowHeight = h,
+                        density = resources.displayMetrics.density
+                    )
+                    edgeGestureActive = false
+                    edgeTouchY = -1f
+                    finishWithRipple(origin, radius)
+                } else {
+                    finish()
+                }
             }
         })
         // 仅新进入 AI 时换色。旋转屏幕或系统恢复任务时沿用当前色相。
@@ -72,7 +111,21 @@ class FeedAiActivity : ComponentActivity() {
                     AiEditScreen(
                         initialUri = intent.getStringExtra(EXTRA_IMAGE_URI)
                             ?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() },
-                        onBack = { finish() }
+                        onBack = { buttonCenter, buttonRadius ->
+                            edgeGestureActive = false
+                            edgeTouchY = -1f
+                            val decor = window?.decorView
+                            val w = decor?.width?.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+                            val h = decor?.height?.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels
+                            val (origin, radius) = SweepReturnOrigin.forBackButton(
+                                buttonCenter = buttonCenter,
+                                buttonRadius = buttonRadius,
+                                windowWidth = w,
+                                windowHeight = h,
+                                density = resources.displayMetrics.density
+                            )
+                            finishWithRipple(origin, radius)
+                        }
                     )
                 }
             }
@@ -80,6 +133,10 @@ class FeedAiActivity : ComponentActivity() {
     }
 
     override fun finish() {
+        finishWithRipple(origin = null, startRadius = 0f)
+    }
+
+    private fun finishWithRipple(origin: Offset?, startRadius: Float) {
         if (rippleFinishStarted || isFinishing || isDestroyed || isTaskRoot || isChangingConfigurations ||
             Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
         ) {
@@ -94,8 +151,16 @@ class FeedAiActivity : ComponentActivity() {
 
         rippleFinishStarted = true
         val density = resources.displayMetrics.density
-        val origin = SweepHandoff.lastOrigin ?: Offset(48f * density, decor.height - 56f * density)
-        val radius = SweepHandoff.lastStartRadius.takeIf { it > 0f } ?: (26f * density)
+        val (resolvedOrigin, resolvedRadius) = if (origin != null && startRadius > 0f) {
+            origin to startRadius
+        } else {
+            SweepReturnOrigin.forFallback(
+                lastEntryOrigin = SweepHandoff.lastOrigin,
+                lastEntryRadius = SweepHandoff.lastStartRadius,
+                windowHeight = decor.height,
+                density = density
+            )
+        }
         val isDark = when (ThemeRuntime.mode) {
             ThemeRuntime.DARK -> true
             ThemeRuntime.LIGHT -> false
@@ -103,7 +168,7 @@ class FeedAiActivity : ComponentActivity() {
                 android.content.res.Configuration.UI_MODE_NIGHT_YES
         }
 
-        SweepCapture.capture(this, origin, radius, isDark) { frame ->
+        SweepCapture.capture(this, resolvedOrigin, resolvedRadius, isDark) { frame ->
             if (frame != null) {
                 SweepHandoff.putReturn(frame)
             }
