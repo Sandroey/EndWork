@@ -68,7 +68,6 @@ import androidx.compose.material.icons.rounded.Publish
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -101,6 +100,13 @@ import com.kyant.backdrop.catalog.components.LiquidBottomTab
 import com.kyant.backdrop.catalog.components.LiquidBottomTabs
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.CancellationException
+import com.example.mpfor200.screens.FeedPostDetailActivity
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
@@ -111,7 +117,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.mpfor200.ui.effects.MosaicImage
 import coil.compose.AsyncImage
+import com.example.mpfor200.ui.effects.GazeHost
+import com.example.mpfor200.ui.effects.Ghost
+import com.example.mpfor200.ui.effects.ThinkingOrb
 import com.example.mpfor200.GalleryActivity
 import com.example.mpfor200.LoginActivity
 import com.example.mpfor200.MyFavoritesActivity
@@ -214,11 +224,18 @@ private val CONTINUE_SUGGESTIONS = listOf(
 fun AiEditScreen(
     initialUri: Uri? = null,
     onBack: (origin: Offset?, startRadius: Float) -> Unit
+) = GazeHost { AiWorkspace(initialUri, onBack) }
+
+@Composable
+private fun AiWorkspace(
+    initialUri: Uri?,
+    onBack: (Offset?, Float) -> Unit
 ) {
     val ctx = LocalContext.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    val guide = remember { GuideSession() }
 
     /** 任务模式：本地选中的图（还没上传时用来预览） */
     var pickedUri by remember { mutableStateOf<Uri?>(null) }
@@ -227,9 +244,12 @@ fun AiEditScreen(
     /** 当前可编辑的图：通常是上一张的结果 */
     var currentUrl by remember { mutableStateOf("") }
     var turns by remember { mutableStateOf(listOf<AiTurn>()) }
+    // 只有刚生成的结果强制播放一次。恢复旧对话和滚回历史图片沿用普通加载策略。
+    var freshResult by remember { mutableStateOf<AiTurn?>(null) }
 
     /** 聊天模式（Dot 单窗连续对话 + 自动压缩上下文） */
     var chatTurns by remember { mutableStateOf(listOf<DotChatTurn>()) }
+    var streamingTurn by remember { mutableStateOf<DotChatTurn?>(null) }
     var chatSummary by remember { mutableStateOf("") }
     var chatCompressedUpTo by remember { mutableStateOf(0) }
     var userLat by remember { mutableStateOf<Double?>(null) }
@@ -260,12 +280,22 @@ fun AiEditScreen(
     // 定位改为按需触发：仅当用户问到附近打卡地、路线或日落/天象时才在 sendChat 中获取 GPS，
     // 避免普通问答、器材咨询、软件设置或礼貌回复触发不必要的定位。
 
-    // 新的一轮进来就滚到底
-    LaunchedEffect(mode, turns.size, chatTurns.size, busy) {
-        val count = if (mode == AiMode.Chat) chatTurns.size else turns.size
-        if (count > 0) {
-            listState.animateScrollToItem((count * 2 + if (busy) 1 else 0).coerceAtLeast(1))
-        }
+    // 只跟随最新一条。向上翻历史时不抢滚动，滑回底部后恢复跟随。
+    val density = LocalDensity.current
+    var topHeight by remember { mutableStateOf(0.dp) }
+    var dockHeight by remember { mutableStateOf(0.dp) }
+    var follow by remember { mutableStateOf(true) }
+    val dragging by listState.interactionSource.collectIsDraggedAsState()
+    LaunchedEffect(dragging) {
+        if (dragging) follow = false else if (!listState.canScrollForward) follow = true
+    }
+    LaunchedEffect(mode, sessionReady) { follow = true }
+    LaunchedEffect(busy) { if (busy) follow = true }
+    LaunchedEffect(mode, chatTurns.size, turns.size, busy, streamingTurn, dockHeight, topHeight, follow) {
+        if (!follow || dragging || (chatTurns.isEmpty() && turns.isEmpty() && !busy)) return@LaunchedEffect
+        withFrameNanos { }
+        val count = listState.layoutInfo.totalItemsCount
+        if (count > 0) listState.scrollToItem(count - 1)
     }
 
     // 入口初始化：恢复聊天单窗上下文与任务模式会话；外部带图进来直接进入任务模式
@@ -323,6 +353,8 @@ fun AiEditScreen(
     }
 
     fun resetCurrentMode() {
+        guide.stop()
+        freshResult = null
         input = ""
         status = ""
         if (mode == AiMode.Chat) {
@@ -358,18 +390,30 @@ fun AiEditScreen(
 
     fun handleChatAction(action: AiChatAction) {
         AppHaptics.tap(view)
+        guide.stop()
+        manualShortcut(action)?.let {
+            guide.open(it, false)
+            return
+        }
+        if (action.type == "prepare" && action.target == "camera") {
+            val preset = CapturePreset.entries.firstOrNull { it.key == action.extra }
+            if (preset == null) toast(ctx, "当前版本暂不支持这个拍摄预设")
+            else ctx.startActivity(Intent(ctx, CameraActivity::class.java).putExtra("capturePreset", preset.key))
+            return
+        }
         when (action.target) {
+            "map", "local_map" -> guide.open(AppShortcut.Map, false)
             "settings" -> ctx.startActivity(Intent(ctx, SettingsActivity::class.java))
             "camera" -> ctx.startActivity(Intent(ctx, CameraActivity::class.java))
             "ai_task" -> mode = AiMode.Task
             "photo_editor" -> editorPicker.launch(PhotoPickerActivity.intent(ctx, maxCount = 1))
             "create_post" -> ctx.startActivity(Intent(ctx, CreatePostActivity::class.java))
-            "search" -> ctx.startActivity(Intent(ctx, FeedSearchActivity::class.java))
+            "search" -> ctx.startActivity(Intent(ctx, FeedSearchActivity::class.java).putExtra("query", action.extra))
             "gallery" -> ctx.startActivity(Intent(ctx, GalleryActivity::class.java))
             "my_photos" -> ctx.startActivity(Intent(ctx, MyPhotosActivity::class.java))
             "my_favorites" -> ctx.startActivity(Intent(ctx, MyFavoritesActivity::class.java))
             "user_info" -> ctx.startActivity(Intent(ctx, UserInfoActivity::class.java))
-            else -> ctx.startActivity(Intent(ctx, SettingsActivity::class.java))
+            else -> toast(ctx, "这个入口暂不可用，请更新应用后重试")
         }
     }
 
@@ -525,6 +569,42 @@ fun AiEditScreen(
     fun sendChat(raw: String) {
         val text = raw.trim()
         if (text.isEmpty() || busy) return
+        guide.stop()
+        if (!sessionReady) return
+        val shortcut = appShortcutFor(text)
+        val preset = capturePresetFor(text)
+        if (shortcut != null || preset != null) {
+            input = ""
+            mode = AiMode.Chat
+            val action = preset?.action() ?: requireNotNull(shortcut).let {
+                AiChatAction(type = "app_shortcut", target = if (it == AppShortcut.Map) "map" else "settings",
+                    label = it.title, subtitle = "前往${it.path}", extra = it.name)
+            }
+            val answer = preset?.advice ?: requireNotNull(shortcut).let {
+                when (it) {
+                    AppShortcut.Map -> "可以从首页进入本地地图，查看社区实拍机位。"
+                    AppShortcut.Settings -> "我找到了设置入口。"
+                    else -> "可以在「${it.path}」中${it.title}。"
+                }
+            }
+            val pending = DotChatTurn(text, "", toolsUsed = listOf("意图识别", if (preset == null) "查找入口" else "匹配拍摄预设"))
+            streamingTurn = pending
+            busy = true
+            status = "正在准备入口…"
+            val generation = guide.generation
+            scope.launch {
+                try {
+                    revealDotText(answer) { streamingTurn = pending.copy(reply = it) }
+                    chatTurns = chatTurns + pending.copy(reply = answer, actions = listOf(action))
+                    if (shortcut != null && guide.generation == generation) guide.offer(shortcut)
+                } finally {
+                    streamingTurn = null
+                    busy = false
+                    status = ""
+                }
+            }
+            return
+        }
         if (!UserManager.isLoggedIn) {
             needLogin = true
             toast(ctx, "登录后才能使用 AI 助手")
@@ -533,6 +613,7 @@ fun AiEditScreen(
         input = ""
         busy = true
         status = "正在思考…"
+        streamingTurn = DotChatTurn(userText = text, reply = "")
         scope.launch {
             try {
                 // 仅发送压缩水位线之后的近期对话 + 自动压缩后的记忆摘要
@@ -545,19 +626,20 @@ fun AiEditScreen(
                 }
                 val localDateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
 
-                // 第 1 步：直接交给 Agent 决策，不靠前端关键词猜是否需要定位
-                var resp = withContext(Dispatchers.IO) {
-                    ApiClient.api.chatWithAi(
-                        token = "Bearer ${UserManager.token}",
-                        body = AiChatRequest(
-                            message = text,
-                            history = historyPayload,
-                            context_summary = chatSummary,
-                            local_date = localDateStr,
-                            location_attempted = false
-                        )
-                    )
+                val request = AiChatRequest(message = text, history = historyPayload,
+                    context_summary = chatSummary, local_date = localDateStr)
+                suspend fun ask(body: AiChatRequest) = streamDotReply("Bearer ${UserManager.token}", body) { kind, value ->
+                    val current = streamingTurn ?: return@streamDotReply
+                    when (kind) {
+                        "text" -> streamingTurn = current.copy(reply = value)
+                        "status" -> status = value
+                        "tool" -> {
+                            streamingTurn = current.copy(toolsUsed = (current.toolsUsed + value).distinct())
+                            status = "正在整理结果…"
+                        }
+                    }
                 }
+                var resp = ask(request)
 
                 // 第 2 步：若 Agent 主动发起手机定位工具调用，由端侧执行 GPS 并把结果回传给 Agent 继续推理
                 if (resp.need_client_tool == "get_user_location") {
@@ -582,22 +664,13 @@ fun AiEditScreen(
                         }
                     }
                     status = if (userLat != null) "已定位到当前位置，正在计算…" else "正在思考…"
-                    resp = withContext(Dispatchers.IO) {
-                        ApiClient.api.chatWithAi(
-                            token = "Bearer ${UserManager.token}",
-                            body = AiChatRequest(
-                                message = text,
-                                history = historyPayload,
-                                context_summary = chatSummary,
-                                latitude = userLat,
-                                longitude = userLng,
-                                location_name = userLocationLabel,
-                                local_date = localDateStr,
-                                location_attempted = true,
-                                location_error = locError
-                            )
-                        )
-                    }
+                    resp = ask(request.copy(
+                        latitude = userLat.takeIf { locError.isBlank() },
+                        longitude = userLng.takeIf { locError.isBlank() },
+                        location_name = userLocationLabel,
+                        location_attempted = true,
+                        location_error = locError
+                    ))
                 }
 
                 if (resp.compressed && resp.context_summary.isNotBlank()) {
@@ -616,8 +689,10 @@ fun AiEditScreen(
                     actions = resp.actions,
                     nearbySpots = resp.nearby_spots,
                     astronomy = resp.astronomy,
-                    toolsUsed = resp.tools_used
+                    toolsUsed = (streamingTurn?.toolsUsed.orEmpty() + resp.tools_used).distinct()
                 )
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: HttpException) {
                 val detail = ApiClient.parseAgentError(e.response()?.errorBody()?.string())
                 chatTurns = chatTurns + DotChatTurn(
@@ -632,6 +707,7 @@ fun AiEditScreen(
                     failed = true
                 )
             } finally {
+                streamingTurn = null
                 busy = false
                 status = ""
             }
@@ -678,7 +754,7 @@ fun AiEditScreen(
                 }
                 status = ""
                 if (resp.output_url.isNotBlank()) currentUrl = resp.output_url
-                turns = turns + AiTurn(
+                val completed = AiTurn(
                     instruction = text,
                     reply = resp.reply.ifBlank { "即梦处理完成" },
                     action = resp.action,
@@ -690,6 +766,8 @@ fun AiEditScreen(
                     rejected = resp.action == "reject",
                     failed = false
                 )
+                freshResult = completed.takeIf { it.outputUrl.isNotBlank() }
+                turns = turns + completed
             } catch (e: HttpException) {
                 status = ""
                 val detail = ApiClient.parseAgentError(e.response()?.errorBody()?.string())
@@ -735,7 +813,7 @@ fun AiEditScreen(
     }
 
     fun send(raw: String) {
-        if (mode == AiMode.Chat) sendChat(raw) else sendTask(raw)
+        if (mode == AiMode.Chat || (!hasImage && (appShortcutFor(raw) != null || capturePresetFor(raw) != null))) sendChat(raw) else sendTask(raw)
     }
 
     // 顶栏和输入坞要"真的"磨砂掉下面的内容：把列表录进 LayerBackdrop，两条玻璃直接采样它。
@@ -764,14 +842,8 @@ fun AiEditScreen(
 
             LazyColumn(
                 state = listState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(
-                    start = Space.l,
-                    end = Space.l,
-                    // 顶栏和输入坞是浮在内容上的，内容要自己让出位置
-                    top = 116.dp,
-                    bottom = 188.dp
-                ),
+                modifier = Modifier.fillMaxSize().padding(top = topHeight, bottom = dockHeight).clipToBounds(),
+                contentPadding = PaddingValues(horizontal = Space.l, vertical = Space.m),
                 verticalArrangement = Arrangement.spacedBy(Space.m)
             ) {
                 if (mode == AiMode.Chat) {
@@ -790,11 +862,16 @@ fun AiEditScreen(
                     items(chatTurns) { cTurn ->
                         TurnUserBubble(cTurn.userText)
                         DotChatAiBlock(
-                            turn = cTurn,
+                            turn = if (guide.pending != null && cTurn === chatTurns.lastOrNull())
+                                cTurn.copy(actions = emptyList()) else cTurn,
                             onActionClick = { act -> handleChatAction(act) },
-                            onSpotClick = { _ ->
+                            onSpotClick = { spot ->
                                 AppHaptics.tap(view)
-                                ctx.startActivity(Intent(ctx, FeedSearchActivity::class.java))
+                                guide.stop()
+                                val id = spot.post_id
+                                val destination = if (id != null && id > 0) FeedPostDetailActivity.intent(ctx, id)
+                                    else Intent(ctx, FeedSearchActivity::class.java).putExtra("query", spot.name)
+                                ctx.startActivity(destination)
                             }
                         )
                     }
@@ -816,6 +893,8 @@ fun AiEditScreen(
                         item {
                             AiSourceCard(
                                 model = displayModel,
+                                generating = busy,
+                                revealResult = freshResult?.outputUrl == currentUrl,
                                 isResult = currentUrl.isNotBlank(),
                                 canQuickPublish = pickedUri != null && currentUrl.isBlank(),
                                 onPick = {
@@ -845,6 +924,8 @@ fun AiEditScreen(
                         TurnUserBubble(turn.instruction)
                         TurnAiCard(
                             turn = turn,
+                            revealResult = turn === freshResult,
+                            onRevealed = { if (freshResult === turn) freshResult = null },
                             originalModel = originalModel,
                             actionBusy = actionBusy,
                             onOpenImage = { url ->
@@ -857,31 +938,40 @@ fun AiEditScreen(
                     }
                 }
 
-                if (busy) {
-                    item { AiBusyCard(status.ifBlank { "正在处理…" }) }
+                if (busy && mode == AiMode.Task) item { AiBusyCard(status.ifBlank { "正在处理…" }) }
+                streamingTurn?.let { turn ->
+                    item {
+                        TurnUserBubble(turn.userText)
+                        DotChatAiBlock(turn, onActionClick = {}, onSpotClick = {}, progress = status)
+                    }
                 }
             }
         }
 
         AiTopBar(
             onBack = onBack,
+            working = busy,
             onReset = { resetCurrentMode() },
-            canReset = if (mode == AiMode.Chat) {
+            canReset = if (busy) false else if (mode == AiMode.Chat) {
                 chatTurns.isNotEmpty() || chatSummary.isNotBlank()
             } else {
                 hasImage || turns.isNotEmpty()
             },
-            modifier = Modifier.align(Alignment.TopCenter)
+            modifier = Modifier.align(Alignment.TopCenter).onSizeChanged {
+                topHeight = with(density) { it.height.toDp() }
+            }
         )
 
         AiInputDock(
             backdrop = aiBackdrop,
-            modifier = Modifier.align(Alignment.BottomCenter),
+            guide = guide,
+            modifier = Modifier.align(Alignment.BottomCenter).onSizeChanged {
+                dockHeight = with(density) { it.height.toDp() }
+            },
             mode = mode,
-            onModeChange = { mode = it },
-            onVoice = { toast(ctx, "语音输入还没接入") },
+            onModeChange = { if (mode != it && !busy) { guide.stop(); mode = it } },
             value = input,
-            onValueChange = { input = it },
+            onValueChange = { if (guide.pending != null) guide.stop(); input = it },
             busy = busy,
             needLogin = needLogin,
             pickedModel = pickedUri?.toString(),
@@ -896,6 +986,13 @@ fun AiEditScreen(
             onSend = { send(input) },
             onLogin = { ctx.startActivity(Intent(ctx, LoginActivity::class.java)) }
         )
+        GuideHost(guide) { message ->
+            val last = chatTurns.lastOrNull()
+            if (last?.actions?.firstOrNull()?.type == "app_shortcut") {
+                chatTurns = chatTurns.dropLast(1) + last.copy(reply = message, actions = if (message.startsWith("已完成")) emptyList() else last.actions)
+            }
+            toast(ctx, message)
+        }
     }
 }
 
@@ -906,6 +1003,7 @@ fun AiEditScreen(
 @Composable
 private fun AiTopBar(
     onBack: (origin: Offset?, startRadius: Float) -> Unit,
+    working: Boolean,
     onReset: () -> Unit,
     canReset: Boolean,
     modifier: Modifier = Modifier
@@ -945,8 +1043,8 @@ private fun AiTopBar(
             )
         }
 
-        Spacer(Modifier.width(Space.m))
-
+        Spacer(Modifier.weight(1f))
+        Ghost(Modifier.size(51.dp), working, label = "Dot 小幽灵")
         Spacer(Modifier.weight(1f))
 
         // 头像：取用户名首字母；点一下等于"重新开始"（原来的按钮藏在这里）
@@ -1103,6 +1201,8 @@ private fun CapabilityRow(title: String, desc: String) {
 @Composable
 private fun AiSourceCard(
     model: Any,
+    generating: Boolean,
+    revealResult: Boolean,
     isResult: Boolean,
     canQuickPublish: Boolean,
     onPick: () -> Unit,
@@ -1123,9 +1223,11 @@ private fun AiSourceCard(
                     .background(AppColor.placeholder)
                     .clickable(onClick = onOpen)
             ) {
-                AsyncImage(
+                MosaicImage(
                     model = model,
                     contentDescription = "当前编辑的图片",
+                    generating = generating,
+                    revealResult = revealResult,
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1207,8 +1309,8 @@ private fun TurnUserBubble(text: String) {
             Modifier
                 .widthIn(max = 300.dp)
                 .clip(RoundedCornerShape(26.dp))
-                .background(AppColor.accentSoft)
-                .padding(horizontal = 18.dp, vertical = 13.dp)
+                .background(AppColor.accent.copy(alpha = if (AppColor.isDark) .21f else .12f))
+                .padding(horizontal = 16.dp, vertical = 11.dp)
         ) {
             Text(
                 text = text,
@@ -1223,6 +1325,8 @@ private fun TurnUserBubble(text: String) {
 @Composable
 private fun TurnAiCard(
     turn: AiTurn,
+    revealResult: Boolean,
+    onRevealed: () -> Unit,
     originalModel: Any?,
     actionBusy: Boolean,
     onOpenImage: (String) -> Unit,
@@ -1333,9 +1437,11 @@ private fun TurnAiCard(
                             )
                         }
                 ) {
-                    AsyncImage(
+                    MosaicImage(
                         model = resolvedOut,
                         contentDescription = "处理结果",
+                        revealResult = revealResult,
+                        onSettled = { onRevealed() },
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -1546,11 +1652,7 @@ private fun AiBusyCard(status: String) {
             Modifier.padding(Space.l),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            CircularProgressIndicator(
-                color = AppColor.accent,
-                strokeWidth = 2.dp,
-                modifier = Modifier.size(18.dp)
-            )
+            ThinkingOrb(Modifier.size(44.dp))
             Spacer(Modifier.width(Space.m))
             Text(status, color = AppColor.textSecondary, fontSize = FontSize.body)
         }
@@ -1561,7 +1663,7 @@ private fun AiBusyCard(status: String) {
 // 底部输入坞（Gemini 那种"一个圆角输入条 + 建议"）
 // ============================================================
 
-/** 底部「聊天 / 任务」两个视图 */
+/** 底部「聊天 / 工作」两个视图 */
 internal enum class AiMode { Chat, Task }
 
 @Composable
@@ -1590,7 +1692,7 @@ private fun ModeSwitch(
         modifier = Modifier.width(180.dp)
     ) {
         ModeTab("聊天", mode == AiMode.Chat) { onChange(AiMode.Chat) }
-        ModeTab("任务", mode == AiMode.Task) { onChange(AiMode.Task) }
+        ModeTab("工作", mode == AiMode.Task) { onChange(AiMode.Task) }
     }
 }
 
@@ -1616,6 +1718,7 @@ private fun RowScope.ModeTab(
 @Composable
 private fun AiInputDock(
     backdrop: LayerBackdrop,
+    guide: GuideSession,
     value: String,
     onValueChange: (String) -> Unit,
     busy: Boolean,
@@ -1627,9 +1730,15 @@ private fun AiInputDock(
     onClearImage: () -> Unit,
     onSend: () -> Unit,
     onLogin: () -> Unit,
-    onVoice: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val ctx = LocalContext.current
+    val voice = rememberVoiceInput(mode, enabled = !busy && !needLogin && guide.visit == null,
+        onStart = { guide.stop() }) { transcript ->
+        val draft = value + transcript
+        if (draft.length > 300) toast(ctx, "输入最多 300 字，超出的语音内容未添加")
+        onValueChange(draft.take(300))
+    }
     // 底部：聊天/任务 分段 + 一颗大胶囊（严格照 Gemini 图二）
     Column(
         modifier
@@ -1639,6 +1748,7 @@ private fun AiInputDock(
             .imePadding(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
+            GuideOffer(guide)
             if (!needLogin) {
                 // 聊天 / 任务：药丸玻璃开关，滑块是另一颗小玻璃，弹簧滑过去
                 ModeSwitch(backdrop = backdrop, mode = mode, onChange = onModeChange)
@@ -1687,6 +1797,10 @@ private fun AiInputDock(
                 isDark = AppColor.isDark,
                 modifier = Modifier.fillMaxWidth()
             ) {
+            if (voice.active) {
+                VoiceCaptureBar(voice)
+                return@LiquidGlassSurface
+            }
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -1694,7 +1808,7 @@ private fun AiInputDock(
                     .padding(start = Space.l, end = Space.m),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // 左侧：仅「任务」模式显示选图 / 已选缩略图；「聊天」模式保持 Dot 极简纯对话输入条
+                // 工作模式保留选图与缩略图，语音识别后仍由用户确认发送。
                 if (mode == AiMode.Task) {
                     if (pickedModel == null) {
                         Box(
@@ -1713,7 +1827,7 @@ private fun AiInputDock(
                         }
                     } else {
                         Box(Modifier.padding(end = Space.xs)) {
-                            AsyncImage(
+                            MosaicImage(
                                 model = pickedModel,
                                 contentDescription = "已选照片",
                                 contentScale = ContentScale.Crop,
@@ -1776,6 +1890,7 @@ private fun AiInputDock(
                     )
                 }
 
+                if (!busy) VoiceStartButton(voice)
                 val enabled = value.isNotBlank() && !busy
                 val alpha by animateFloatAsState(if (enabled) 1f else 0.30f, label = "send_alpha")
                 val dockView = LocalView.current
@@ -1791,11 +1906,7 @@ private fun AiInputDock(
                     contentAlignment = Alignment.Center
                 ) {
                     if (busy) {
-                        CircularProgressIndicator(
-                            color = AppColor.accent,
-                            strokeWidth = 2.dp,
-                            modifier = Modifier.size(20.dp)
-                        )
+                        ThinkingOrb(Modifier.size(30.dp))
                     } else {
                         Icon(
                             Icons.Rounded.Send,

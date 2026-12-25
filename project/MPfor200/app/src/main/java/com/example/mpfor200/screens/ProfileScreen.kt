@@ -55,6 +55,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.mpfor200.ui.effects.MosaicImage
 import coil.compose.AsyncImage
 import com.example.mpfor200.GalleryActivity
 import com.example.mpfor200.LoginActivity
@@ -549,7 +550,7 @@ private fun ProfilePost(
             Spacer(modifier = Modifier.height(16.dp))
 
             // 帖子主图
-            AsyncImage(
+            MosaicImage(
                 model = ApiClient.resolveImageUrl(post.image_url),
                 contentDescription = post.description,
                 contentScale = ContentScale.Crop,
@@ -612,7 +613,7 @@ private fun MyPostRow(post: PostItem, onClick: () -> Unit) {
                 .padding(12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            AsyncImage(
+            MosaicImage(
                 model = ApiClient.resolveImageUrl(post.thumbnail_url.ifEmpty { post.image_url }),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,

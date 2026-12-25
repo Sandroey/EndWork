@@ -58,6 +58,7 @@ import com.example.mpfor200.server.AiAstronomyBrief
 import com.example.mpfor200.server.AiChatAction
 import com.example.mpfor200.server.AiNearbySpot
 import com.example.mpfor200.ui.theme.AppColor
+import com.example.mpfor200.ui.effects.ThinkingOrb
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.Radius
 import com.example.mpfor200.ui.theme.Space
@@ -132,6 +133,7 @@ internal object DotChatSessionStore {
                                         put(
                                             JSONObject().apply {
                                                 put("name", s.name)
+                                                s.post_id?.let { put("post_id", it) }
                                                 if (s.distance_km != null) put("distance_km", s.distance_km)
                                                 put("post_count", s.post_count)
                                                 put("styles", JSONArray(s.styles))
@@ -209,6 +211,7 @@ internal object DotChatSessionStore {
                         add(
                             AiNearbySpot(
                                 name = s.optString("name", ""),
+                                post_id = s.optInt("post_id", 0).takeIf { it > 0 },
                                 distance_km = if (s.has("distance_km") && !s.isNull("distance_km")) {
                                     s.optDouble("distance_km")
                                 } else null,
@@ -439,7 +442,8 @@ internal fun DotMemoryBanner(summary: String) {
 internal fun DotChatAiBlock(
     turn: DotChatTurn,
     onActionClick: (AiChatAction) -> Unit,
-    onSpotClick: (AiNearbySpot) -> Unit
+    onSpotClick: (AiNearbySpot) -> Unit,
+    progress: String? = null
 ) {
     val badgeColor = when {
         turn.failed -> AppColor.danger
@@ -447,29 +451,48 @@ internal fun DotChatAiBlock(
         else -> AppColor.accent
     }
     Column(Modifier.fillMaxWidth().padding(vertical = Space.xs)) {
-        if (turn.toolsUsed.isNotEmpty() && !turn.refusedOffTopic && !turn.failed) {
-            Row(
-                Modifier
-                    .clip(RoundedCornerShape(percent = 50))
-                    .background(AppColor.accent.copy(alpha = 0.12f))
-                    .padding(horizontal = Space.s, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    Icons.Rounded.AutoAwesome,
-                    contentDescription = null,
-                    tint = AppColor.accent,
-                    modifier = Modifier.size(12.dp)
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = "已调用工具：${turn.toolsUsed.joinToString(" · ")}",
-                    color = AppColor.accent,
-                    fontSize = FontSize.micro,
-                    fontWeight = FontWeight.Medium
-                )
+        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp, bottom = 6.dp)) {
+            if (progress != null) ThinkingOrb(Modifier.size(24.dp))
+            else Icon(Icons.Rounded.AutoAwesome, null, tint = badgeColor, modifier = Modifier.size(15.dp))
+            Spacer(Modifier.width(6.dp))
+            Text("Dot", color = AppColor.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            if (progress != null) {
+                Spacer(Modifier.width(8.dp))
+                Text(if (turn.reply.isBlank()) progress else "正在回答…",
+                    color = AppColor.textSecondary, fontSize = 12.sp)
             }
-            Spacer(Modifier.height(Space.xs))
+        }
+        if (turn.toolsUsed.isNotEmpty() && !turn.refusedOffTopic && !turn.failed) {
+            var expanded by remember { mutableStateOf(false) }
+            Column(Modifier.clip(RoundedCornerShape(14.dp))
+                .background(AppColor.backgroundElevated.copy(alpha = .68f))
+                .clickable { expanded = !expanded }.padding(horizontal = 12.dp, vertical = 7.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("已调用 · " + turn.toolsUsed.joinToString("  /  "), color = AppColor.textSecondary,
+                        fontSize = 12.sp, modifier = Modifier.weight(1f, fill = false))
+                    Spacer(Modifier.width(4.dp))
+                    Icon(if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        if (expanded) "收起工具" else "查看工具", tint = AppColor.textSecondary, modifier = Modifier.size(16.dp))
+                }
+                AnimatedVisibility(expanded) {
+                    Column(Modifier.padding(top = 5.dp)) {
+                        turn.toolsUsed.forEach { name ->
+                            val detail = when (name) {
+                                "意图识别" -> "识别了拍摄或应用操作需求"
+                                "匹配拍摄预设" -> "准备拍摄参数，点卡片后生效"
+                                "查找入口", "页面直达" -> "匹配应用内的功能入口"
+                                "承接上轮建议" -> "根据上一条提议继续回答"
+                                "天文推算" -> "按日期和地点计算日出、日落与蓝调时间"
+                                "附近打卡地" -> "检索社区已公开的实拍作品"
+                                "手机定位" -> "获取当前拍摄位置"
+                                else -> "已返回结果"
+                            }
+                            Text("·  $name  $detail", color = AppColor.textSecondary, fontSize = 12.sp, lineHeight = 19.sp)
+                        }
+                    }
+                }
+            }
+            Spacer(Modifier.height(7.dp))
         }
 
         if (turn.refusedOffTopic || turn.failed) {
@@ -497,12 +520,22 @@ internal fun DotChatAiBlock(
             Spacer(Modifier.height(Space.xs))
         }
 
-        Text(
-            text = turn.reply,
-            color = AppColor.textPrimary,
-            fontSize = 15.5.sp,
-            lineHeight = 25.sp
-        )
+        val messages = remember(turn.reply) { dotParagraphs(turn.reply) }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            messages.forEachIndexed { index, paragraph ->
+                val tail = index == messages.lastIndex
+                Text(
+                    text = paragraph,
+                    color = AppColor.textPrimary,
+                    fontSize = 15.sp,
+                    lineHeight = 23.sp,
+                    modifier = Modifier.padding(end = 18.dp)
+                        .clip(RoundedCornerShape(if (index == 0) 18.dp else 6.dp, 18.dp, 18.dp, if (tail) 18.dp else 6.dp))
+                        .background(AppColor.backgroundElevated.copy(alpha = if (AppColor.isDark) .89f else .81f))
+                        .padding(horizontal = 15.dp, vertical = 11.dp)
+                )
+            }
+        }
 
         turn.astronomy?.let { astro ->
             Spacer(Modifier.height(Space.m))
@@ -623,7 +656,7 @@ private fun NearbySpotsCard(
             )
             Spacer(Modifier.width(6.dp))
             Text(
-                text = "附近社区实拍打卡地",
+                text = "社区实拍机位",
                 color = AppColor.textPrimary,
                 fontSize = FontSize.caption,
                 fontWeight = FontWeight.SemiBold
@@ -645,7 +678,7 @@ private fun NearbySpotsCard(
                         color = AppColor.textPrimary,
                         fontSize = FontSize.caption,
                         fontWeight = FontWeight.Medium,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     if (spot.tip.isNotBlank()) {
@@ -678,7 +711,7 @@ private fun ChatActionCard(
         Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(Radius.l))
-            .background(AppColor.accentSoft.copy(alpha = if (AppColor.isDark) 0.32f else 0.72f))
+            .background(AppColor.backgroundElevated.copy(alpha = .91f))
             .border(0.7.dp, AppColor.accent.copy(alpha = 0.35f), RoundedCornerShape(Radius.l))
             .clickable(onClick = onClick)
             .padding(horizontal = Space.m, vertical = 11.dp),
@@ -729,6 +762,7 @@ private fun iconForActionTarget(target: String): ImageVector = when (target) {
     "settings" -> Icons.Rounded.Settings
     "camera" -> Icons.Rounded.CameraAlt
     "ai_task" -> Icons.Rounded.AutoAwesome
+    "map", "local_map" -> Icons.Rounded.LocationOn
     "photo_editor" -> Icons.Rounded.Tune
     "create_post" -> Icons.Rounded.Publish
     "search" -> Icons.Rounded.Explore

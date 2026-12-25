@@ -111,6 +111,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import com.example.mpfor200.ui.effects.MosaicImage
 import coil.compose.AsyncImage
 import com.example.mpfor200.LoginActivity
 import com.example.mpfor200.screens.gallery.ZoomablePhoto
@@ -828,7 +829,7 @@ private fun FeedPhotoViewer(
                                             }
                                         }
                                 ) {
-                                    AsyncImage(
+                                    MosaicImage(
                                         model = thumbModel,
                                         contentDescription = "第 ${idx + 1} 张",
                                         contentScale = ContentScale.Crop,

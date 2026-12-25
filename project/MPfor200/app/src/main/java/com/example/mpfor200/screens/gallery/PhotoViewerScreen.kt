@@ -78,7 +78,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import com.example.mpfor200.ui.effects.MosaicImage
 import com.example.mpfor200.tools.GalleryPhoto
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -234,6 +234,12 @@ private fun PhotoViewerContent(
             val photo = photos[page]
             ZoomablePhoto(
                 model = photo.uri,
+                sizeHint = if (photo.hasSize) {
+                    val width = photo.width.toFloat()
+                    val height = photo.height.toFloat()
+                    if (photo.rotation % 180 != 0) androidx.compose.ui.geometry.Size(height, width)
+                    else androidx.compose.ui.geometry.Size(width, height)
+                } else androidx.compose.ui.geometry.Size.Unspecified,
                 currentPage = page == pagerState.currentPage,
                 contentDescription = photo.name,
                 onScaleChanged = { if (page == pagerState.currentPage) currentScale = it },
@@ -481,7 +487,7 @@ private fun ThumbStripItem(
                 onClick = onClick
             )
     ) {
-        AsyncImage(
+        MosaicImage(
             model = photo.uri,
             contentDescription = photo.name,
             contentScale = ContentScale.Crop,

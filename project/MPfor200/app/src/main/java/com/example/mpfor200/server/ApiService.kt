@@ -59,7 +59,8 @@ data class AiNearbySpot(
     val distance_km: Double? = null,
     val post_count: Int = 0,
     val styles: List<String> = emptyList(),
-    val tip: String = ""
+    val tip: String = "",
+    val post_id: Int? = null
 )
 
 data class AiAstronomyBrief(
@@ -644,6 +645,13 @@ interface ApiService {
     ): CommentItem
 
     // ---------- AI / Agent ----------
+    @Streaming
+    @POST("api/ai/chat/stream")
+    fun streamDot(
+        @Header("Authorization") token: String,
+        @Body body: AiChatRequest
+    ): retrofit2.Call<okhttp3.ResponseBody>
+
     @POST("api/ai/chat")
     suspend fun chatWithAi(
         @Header("Authorization") token: String? = null,
@@ -955,6 +963,13 @@ object ApiClient {
     }
 
     val api: ApiService by lazy { retrofit.create(ApiService::class.java) }
+
+    // BODY 日志会先把整段流读完，也不应记录用户对话。
+    internal val streamingApi: ApiService by lazy {
+        val http = client.newBuilder().apply { interceptors().removeAll { it is HttpLoggingInterceptor } }.build()
+        retrofit.newBuilder().client(http).build().create(ApiService::class.java)
+    }
+    internal val chatAdapter by lazy { moshi.adapter(AiChatResponse::class.java) }
 
     /**
      * 按字节下载一个服务端地址（不经过 Bitmap）。

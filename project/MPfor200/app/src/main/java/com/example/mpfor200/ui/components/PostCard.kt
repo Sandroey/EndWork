@@ -51,6 +51,7 @@ import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.mpfor200.ui.effects.MosaicImage
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.compose.rememberAsyncImagePainter
@@ -286,7 +287,7 @@ fun PostCard(
                             )
                         }
                 ) {
-                    AsyncImage(
+                    MosaicImage(
                         model = ApiClient.thumbnailOf(images[page]),
                         contentDescription = post.description.ifBlank { "作品" },
                         contentScale = ContentScale.Crop,

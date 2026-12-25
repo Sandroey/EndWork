@@ -458,12 +458,11 @@ private fun GlassRoundButton(
             }
     ) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = icon,
-                contentDescription = label,
-                tint = if (accented) AppColor.accent else AppColor.textPrimary,
-                modifier = Modifier.size(23.dp)
-            )
+            if (accented) {
+                com.example.mpfor200.ui.effects.Ghost(Modifier.size(37.dp), label = label)
+            } else {
+                Icon(icon, contentDescription = label, tint = AppColor.textPrimary, modifier = Modifier.size(23.dp))
+            }
         }
     }
 }

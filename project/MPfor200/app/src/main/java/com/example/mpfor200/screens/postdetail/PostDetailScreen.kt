@@ -108,6 +108,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.mpfor200.ui.effects.MosaicImage
 import coil.compose.AsyncImage
 import com.example.mpfor200.screens.FeedPhotoViewerActivity
 import com.example.mpfor200.server.ApiClient
@@ -1187,7 +1188,7 @@ private fun ThreadMediaStrip(
                                 )
                             }
                     ) {
-                        AsyncImage(
+                        MosaicImage(
                             model = ApiClient.resolveImageUrl(page.url),
                             contentDescription = "作品照片 ${index + 1}",
                             contentScale = ContentScale.Crop,
@@ -1229,7 +1230,7 @@ private fun ThreadMediaStrip(
                         )
                     }
             ) {
-                AsyncImage(
+                MosaicImage(
                     model = ApiClient.resolveImageUrl(page.url),
                     contentDescription = "作品照片",
                     contentScale = ContentScale.Crop,

@@ -69,6 +69,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.mpfor200.tools.SettingsManager
+import com.example.mpfor200.screens.ai.GuidedVisit
+import com.example.mpfor200.screens.ai.AppShortcut
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import kotlinx.coroutines.delay
 import com.example.mpfor200.ui.glass.AmbientStyle
 import com.example.mpfor200.ui.glass.DynamicAmbientBackground
 import com.example.mpfor200.ui.glass.LiquidGlassSelectPopup
@@ -108,7 +113,7 @@ class SettingsActivity : com.example.mpfor200.ui.transition.TransitionActivity()
 }
 
 @Composable
-private fun SettingsContent(onBack: () -> Unit) {
+internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
     var loaded by remember { mutableStateOf(false) }
 
     // 拍摄与出片核心偏好
@@ -126,6 +131,47 @@ private fun SettingsContent(onBack: () -> Unit) {
     var themeSnapJolt by remember { mutableFloatStateOf(0f) }
     var themeMorphActive by remember { mutableStateOf(false) }
     val settingsBackdrop = rememberLayerBackdrop()
+    val watermarkTarget = remember { BringIntoViewRequester() }
+    val targetingMark = visit?.command?.watermark != null || visit?.command == AppShortcut.MarkMenu
+    val targetingTheme = visit?.command?.theme != null || visit?.command == AppShortcut.ThemeMenu
+    fun setWatermark(value: Boolean) {
+        watermarkEnabled = value
+        SettingsManager.watermarkEnabled = value
+    }
+    fun setTheme(value: String) {
+        ThemeRuntime.set(value)
+        showThemePicker = false
+    }
+    LaunchedEffect(visit) {
+        if (visit == null) return@LaunchedEffect
+        delay(480)
+        if (visit.stopped) return@LaunchedEffect
+        val command = visit.command
+        if (targetingMark) watermarkTarget.bringIntoView()
+        if (!visit.automatic && targetingTheme) showThemePicker = true
+        if (!visit.automatic) return@LaunchedEffect
+        visit.status = command.title
+        when {
+            command == AppShortcut.Settings || command == AppShortcut.MarkMenu -> visit.finish(true)
+            command == AppShortcut.ThemeMenu -> {
+                showThemePicker = true
+                visit.finish(true)
+            }
+            command.theme != null -> {
+                showThemePicker = true
+                delay(1100)
+                if (visit.stopped) return@LaunchedEffect
+                setTheme(command.theme)
+                visit.finish(ThemeRuntime.mode == command.theme && SettingsManager.themeMode == command.theme)
+            }
+            command.watermark != null -> {
+                delay(800)
+                if (visit.stopped) return@LaunchedEffect
+                setWatermark(command.watermark)
+                visit.finish(SettingsManager.watermarkEnabled == command.watermark)
+            }
+        }
+    }
 
     val themeOptions = remember {
         listOf(
@@ -224,6 +270,7 @@ private fun SettingsContent(onBack: () -> Unit) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .background(if (targetingTheme) AppColor.accentSoft else Color.Transparent)
                             .clickable(remember { MutableInteractionSource() }, null) {
                                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 showThemePicker = !showThemePicker
@@ -273,11 +320,11 @@ private fun SettingsContent(onBack: () -> Unit) {
                     ToggleRow(
                         title = "署名水印",
                         subtitle = "出片时在右下角压上「留白」与账号名，随图幅等比",
-                        checked = watermarkEnabled
-                    ) {
-                        watermarkEnabled = it
-                        SettingsManager.watermarkEnabled = it
-                    }
+                        checked = watermarkEnabled,
+                        modifier = Modifier.bringIntoViewRequester(watermarkTarget)
+                            .background(if (targetingMark) AppColor.accentSoft else Color.Transparent),
+                        onChange = ::setWatermark
+                    )
                     Divider()
                     ToggleRow(
                         title = "自动记录拍摄地点",
@@ -338,10 +385,7 @@ private fun SettingsContent(onBack: () -> Unit) {
             selectedValue = ThemeRuntime.mode,
             selectedLabel = ThemeRuntime.label(),
             selectedIcon = currentThemeIcon,
-            onSelect = { mode ->
-                ThemeRuntime.set(mode)
-                showThemePicker = false
-            },
+            onSelect = ::setTheme,
             onToggleTrigger = {
                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 showThemePicker = !showThemePicker
@@ -424,10 +468,11 @@ private fun ToggleRow(
     title: String,
     subtitle: String,
     checked: Boolean,
+    modifier: Modifier = Modifier,
     onChange: (Boolean) -> Unit
 ) {
     Row(
-        Modifier
+        modifier
             .fillMaxWidth()
             .padding(horizontal = 18.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically

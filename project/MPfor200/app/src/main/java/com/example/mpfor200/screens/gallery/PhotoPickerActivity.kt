@@ -67,7 +67,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
-import coil.compose.AsyncImage
+import com.example.mpfor200.ui.effects.MosaicImage
 import com.example.mpfor200.tools.GalleryPhoto
 import com.example.mpfor200.tools.PhotoDayGroup
 import com.example.mpfor200.tools.PhotoLibrary
@@ -337,7 +337,7 @@ private fun PhotoPickerScreen(
                                     indication = null
                                 ) { selectedUris.removeAt(i) }
                         ) {
-                            AsyncImage(
+                            MosaicImage(
                                 model = Uri.parse(selectedUris[i]),
                                 contentDescription = null,
                                 contentScale = ContentScale.Crop,
@@ -473,7 +473,7 @@ private fun PhotoCell(
                 )
             }
     ) {
-        AsyncImage(
+        MosaicImage(
             model = photo.uri,
             contentDescription = photo.name,
             contentScale = ContentScale.Crop,

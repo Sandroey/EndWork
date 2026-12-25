@@ -13,6 +13,7 @@ class FeedSearchActivity : com.example.mpfor200.ui.transition.TransitionActivity
         setContent {
             NegativeSpaceTheme {
                 FeedSearchScreen(
+                    initialQuery = intent.getStringExtra("query").orEmpty().trim().take(100),
                     onBack = { finish() }
                 )
             }

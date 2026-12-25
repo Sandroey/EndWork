@@ -1,0 +1,21 @@
+Offline Mandarin speech recognition
+
+sherpa-onnx v1.12.20, k2-fsa contributors (Apache License 2.0)
+https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.12.20
+Android archive SHA-256
+e3905b1258b577d8d374db798618602ceaaff5805cbf9b356ab25267cd98144d
+
+Streaming Zipformer Chinese 14M, 2023-02-23 (Apache License 2.0)
+https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23
+https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-streaming-zipformer-zh-14M-2023-02-23.tar.bz2
+Original model archive SHA-256
+2cbd71b640d9c37d3784f29367333a4577b0398b62e9deeed418170b081cba8b
+
+The int8 encoder, decoder and joiner are the unmodified epoch-99-avg-1 files with shortened names.
+The token list is unmodified. The app provides a separate photography glossary (phrases.txt).
+Test-only 16 kHz PCM samples use the audio payloads of test_wavs/0.wav and test_wavs/1.wav.
+See sherpa-LICENSE.txt for the Apache License.
+
+ONNX Runtime, Microsoft Corporation (MIT License)
+https://github.com/microsoft/onnxruntime
+See ort-LICENSE.txt.

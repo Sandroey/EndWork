@@ -232,7 +232,16 @@ class CameraActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
         enableEdgeToEdge()
         setContent {
             NegativeSpaceTheme {
-                CameraScreen(PaddingValues())
+                val style = intent.getIntExtra("cameraStyleIndex", -1)
+                com.example.mpfor200.ui.effects.GazeHost {
+                    CameraScreen(PaddingValues(), initialStyleIndex = style, styleRequestToken = if (style >= 0) 1 else 0,
+                        initialMode = when (intent.getStringExtra("capturePreset")) {
+                            "night" -> CameraUnifiedMode.NIGHT
+                            "portrait" -> CameraUnifiedMode.PORTRAIT
+                            "fast" -> CameraUnifiedMode.FAST
+                            else -> CameraUnifiedMode.PHOTO
+                        })
+                }
             }
         }
     }
@@ -244,6 +253,7 @@ fun CameraScreen(
     initialStyleIndex: Int = -1,
     /** 请求序号：同一个滤镜连点两次也要能重新应用 */
     styleRequestToken: Int = 0,
+    initialMode: CameraUnifiedMode = CameraUnifiedMode.PHOTO,
     /** 沉浸 AI 拍摄模式开关回调，用于同步隐藏/恢复外层底部导航栏 */
     onImmersiveModeChanged: (Boolean) -> Unit = {}
 ) {
@@ -270,7 +280,7 @@ fun CameraScreen(
         }
     }
     if (hasPermission) {
-        CameraContent(innerPadding, initialStyleIndex, styleRequestToken, onImmersiveModeChanged)
+        CameraContent(innerPadding, initialStyleIndex, styleRequestToken, initialMode, onImmersiveModeChanged)
     } else {
         Box(
             Modifier
@@ -294,6 +304,7 @@ private fun CameraContent(
     innerPadding: PaddingValues,
     initialStyleIndex: Int = -1,
     styleRequestToken: Int = 0,
+    initialMode: CameraUnifiedMode = CameraUnifiedMode.PHOTO,
     onImmersiveModeChanged: (Boolean) -> Unit = {}
 ) {
     val ctx = LocalContext.current
@@ -334,7 +345,7 @@ private fun CameraContent(
     var focusUiState by remember { mutableStateOf<CameraFocusUiState?>(null) }
     var focusToken by remember { mutableIntStateOf(0) }
     var focusResetJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    var portraitMode by rememberSaveable { mutableStateOf(false) }
+    var portraitMode by rememberSaveable { mutableStateOf(initialMode == CameraUnifiedMode.PORTRAIT) }
     var apertureStrength by key("portrait-aperture-slider") { rememberSaveable { mutableFloatStateOf(PortraitAperture.F28.strength) } }
     val portraitAperture = PortraitAperture(apertureStrength)
     var portraitFocalName by rememberSaveable { mutableStateOf(PortraitFocalLength.FULL_BODY.name) }
@@ -398,7 +409,7 @@ private fun CameraContent(
     var aspectSpecId by rememberSaveable { mutableStateOf(AspectRatioSpec.RATIO_4_3.id) }
     val aspectSpec = AspectRatioSpec.fromId(aspectSpecId)
     var keepOriginal by rememberSaveable { mutableStateOf(false) }
-    var engineModeId by rememberSaveable { mutableStateOf(CaptureEngineMode.STANDARD.id) }
+    var engineModeId by rememberSaveable { mutableStateOf(initialMode.engineMode.id) }
     val engineMode = CaptureEngineMode.fromId(engineModeId)
     var hdrPreference by rememberSaveable { mutableStateOf(SettingsManager.hdrPreference) }
     val captureFx = remember { CaptureFxController() }
@@ -417,7 +428,10 @@ private fun CameraContent(
     val autoCaptureAdvisor = remember { AutoCaptureAdvisor() }
     var autoStandardPath by remember { mutableStateOf(AutoStandardPath.SINGLE) }
     var lensReadyAtMs by remember { mutableLongStateOf(0L) }
-    var nightTierId by rememberSaveable { mutableStateOf(SettingsManager.nightTierId) }
+    // Dot 只为本次拍摄预置本地夜景，不覆盖常用档位，也不触发拍摄。
+    var nightTierId by rememberSaveable { mutableStateOf(
+        if (initialMode == CameraUnifiedMode.NIGHT) NightDurationMode.LOCAL_3S.id else SettingsManager.nightTierId
+    ) }
     val nightDurationMode = NightDurationMode.fromStored(nightTierId)
     var liveBracketCapture by remember { mutableStateOf(LiveBracketCaptureState()) }
     var bgFusionState by remember { mutableStateOf(BackgroundFusionState()) }
@@ -435,7 +449,7 @@ private fun CameraContent(
     var agentJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
     // ===== 智能构图 =====
-    val coachEnabled = remember { mutableStateOf(SettingsManager.aiCoachEnabled) }
+    val coachEnabled = remember { mutableStateOf(initialMode == CameraUnifiedMode.PHOTO && SettingsManager.aiCoachEnabled) }
     val coachVoice = remember { mutableStateOf(SettingsManager.aiCoachVoice) }
     var guide by remember { mutableStateOf(GuideState()) }
     // 手选倍率独立于本次自动构图。连拍结束或重构图后不在上次结果上继续放大。
@@ -1966,7 +1980,7 @@ private fun CameraContent(
     )
     val aiStageBusy = aiProcessing || aiReviewing
     val shutterEnabled = !aiStageBusy
-    val prewarmedPixelShader = rememberAiPixelGridShader(aiFocusMode)
+    val prewarmedPixelShader = com.example.mpfor200.ui.effects.rememberMosaicShader(aiFocusMode)
 
     // 智能构图完成放大后四周流光收缩到拍照按钮；按快门或重新构图后自动展开回屏幕四周
     val rimShrinkToShutter = aiImmersiveActive && !aiStageBusy && !capturing && guide.stage == GuideStage.READY

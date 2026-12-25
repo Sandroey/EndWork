@@ -43,6 +43,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.mpfor200.ui.effects.MosaicImage
 import coil.compose.AsyncImage
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.PostItem
@@ -236,7 +237,7 @@ fun UserProfileScreen(
                                     .background(AppColor.placeholder)
                                     .clickable { onOpenPost(post.id) }
                             ) {
-                                AsyncImage(
+                                MosaicImage(
                                     model = ApiClient.resolveImageUrl(
                                         post.thumbnail_url.ifBlank { post.image_url }
                                     ),

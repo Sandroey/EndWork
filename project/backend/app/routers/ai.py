@@ -9,6 +9,8 @@
 """
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import math
 import threading
@@ -19,6 +21,7 @@ from pathlib import Path
 from typing import Callable
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi.responses import StreamingResponse
 from PIL import Image, ImageEnhance, ImageFilter
 from sqlalchemy.orm import Session, sessionmaker
 from starlette.concurrency import run_in_threadpool
@@ -516,9 +519,66 @@ def chat(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    return _run_chat(body, user.id, db)
+
+
+@router.post("/chat/stream")
+async def chat_stream(
+    body: AiChatRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    # 流式请求复用普通对话的鉴权、处理和审计。工作线程独立持有会话，断开后不再发起下一轮工具调用。
+    make_session = sessionmaker(bind=db.get_bind())
+    user_id = user.id
+    db.close()
+
+    async def events():
+        loop = asyncio.get_running_loop()
+        queue = asyncio.Queue()
+        stopped = threading.Event()
+
+        def emit(kind: str, value):
+            if stopped.is_set():
+                raise InterruptedError("聊天已中止")
+            loop.call_soon_threadsafe(queue.put_nowait, (kind, value))
+
+        def run():
+            try:
+                with make_session() as session:
+                    response = _run_chat(body, user_id, session, emit)
+                    emit("done", response.model_dump())
+            except InterruptedError:
+                pass
+            except Exception:
+                logging.getLogger(__name__).exception("Dot streaming failed")
+                if not stopped.is_set():
+                    emit("error", "本次回答中断，请重试")
+
+        task = asyncio.create_task(asyncio.to_thread(run))
+        try:
+            while True:
+                try:
+                    kind, value = await asyncio.wait_for(queue.get(), timeout=12)
+                except asyncio.TimeoutError:
+                    yield b"\n"
+                    continue
+                yield (json.dumps({"kind": kind, "value": value}, ensure_ascii=False) + "\n").encode()
+                if kind in ("done", "error"):
+                    break
+        finally:
+            stopped.set()
+            task.cancel()
+
+    return StreamingResponse(events(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"})
+
+
+def _run_chat(body: AiChatRequest, user_id: int, db: Session, emit=None):
     start = time.time()
     result = photo_assistant.chat_with_dot(
         db=db,
+        emit=emit,
         message=body.message,
         history=[item.model_dump() for item in body.history],
         context_summary=body.context_summary,
@@ -535,7 +595,7 @@ def chat(
     # 仅在完成本轮回答（非中途请求客户端工具）时落库审计记录
     if not result.get("need_client_tool"):
         record = AiProcessRecord(
-            user_id=user.id,
+            user_id=user_id,
             process_type="chat",
             input_url=body.image_url,
             result_text=result["reply"][:1000],

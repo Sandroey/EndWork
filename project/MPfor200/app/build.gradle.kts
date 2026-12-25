@@ -69,9 +69,14 @@ android {
         compose = true
         buildConfig = true
     }
+    androidResources.noCompress += "onnx"
+    // Kotlin 仅链接 JNI 与 ONNX Runtime，去掉独立 C/C++ 接口，保留所有处理器架构。
+    packaging.jniLibs.excludes += setOf("**/libsherpa-onnx-c-api.so", "**/libsherpa-onnx-cxx-api.so")
 }
 
 dependencies {
+    // 手机端流式中文识别。模型及许可证位于 src/main/assets/speech-zh。
+    implementation(files("libs/sherpa-onnx-1.12.20.aar"))
     implementation(libs.androidx.compose.animation)
     implementation(libs.androidx.compose.bom)
     implementation(platform(libs.androidx.compose.bom))

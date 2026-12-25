@@ -15,6 +15,7 @@ import json
 import logging
 import re
 from pathlib import Path
+from typing import Callable
 
 import requests
 
@@ -97,6 +98,47 @@ def chat(
     return _post_chat(payload)
 
 
+def _read_tool_stream(response: requests.Response, on_text: Callable[[str], None]) -> dict:
+    """合并流中的工具参数。只转发正文，模型的内部推理字段不进入界面或记录。"""
+    text = ""
+    calls: dict[int, dict] = {}
+    finished = False
+    try:
+        for raw in response.iter_lines(chunk_size=1):
+            if not raw.startswith(b"data:"):
+                continue
+            data = raw[5:].strip()
+            if data == b"[DONE]":
+                finished = True
+                break
+            packet = json.loads(data)
+            if packet.get("error"):
+                raise LlmUnavailable("上游生成中断")
+            choices = packet.get("choices") or []
+            if not choices:
+                continue
+            choice = choices[0]
+            delta = choice.get("delta") or {}
+            finished |= bool(choice.get("finish_reason"))
+            for item in delta.get("tool_calls") or []:
+                entry = calls.setdefault(int(item.get("index", 0)), {
+                    "type": "function", "id": "", "function": {"name": "", "arguments": ""}
+                })
+                if item.get("id"):
+                    entry["id"] = item["id"]
+                for key in ("name", "arguments"):
+                    entry["function"][key] += (item.get("function") or {}).get(key) or ""
+            if delta.get("content"):
+                text += delta["content"]
+                if not calls:
+                    on_text(text)
+    except (ValueError, TypeError, AttributeError, IndexError) as exc:
+        raise LlmUnavailable("无法读取对话流") from exc
+    if not finished or not (calls or text.strip()):
+        raise LlmUnavailable("对话流未正常结束")
+    return {"role": "assistant", "content": text, "tool_calls": [calls[i] for i in sorted(calls)]}
+
+
 def chat_with_tools(
     messages: list[dict],
     tools: list[dict],
@@ -104,6 +146,7 @@ def chat_with_tools(
     temperature: float = 0.45,
     max_tokens: int = 850,
     timeout: float | None = None,
+    on_text: Callable[[str], None] | None = None,
 ) -> dict:
     """调用支持 OpenAI-compatible Function Calling 的对话接口，返回完整 assistant message。"""
     if not LLM_ENABLED:
@@ -126,6 +169,18 @@ def chat_with_tools(
         "Content-Type": "application/json",
     }
     try:
+        if on_text is not None:
+            with requests.post(url, headers=headers, json={**payload, "stream": True},
+                               timeout=timeout or LLM_TIMEOUT, stream=True) as response:
+                if response.ok:
+                    if "application/json" in response.headers.get("content-type", "").lower():
+                        try:
+                            return response.json()["choices"][0]["message"]
+                        except (ValueError, KeyError, IndexError) as exc:
+                            raise LlmUnavailable("上游未返回有效消息") from exc
+                    return _read_tool_stream(response, on_text)
+                if response.status_code not in (400, 422):
+                    raise LlmUnavailable(f"HTTP {response.status_code}")
         resp = requests.post(
             url, headers=headers, json=payload,
             timeout=timeout if timeout else LLM_TIMEOUT,

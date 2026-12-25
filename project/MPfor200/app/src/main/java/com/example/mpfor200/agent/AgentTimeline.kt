@@ -35,7 +35,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import com.example.mpfor200.ui.effects.MosaicImage
 import java.io.File
 
 /**
@@ -361,7 +361,7 @@ private fun CompareTile(
                 )
         ) {
             if (!filePath.isNullOrBlank()) {
-                AsyncImage(
+                MosaicImage(
                     model = File(filePath),
                     contentDescription = label,
                     contentScale = ContentScale.Crop,

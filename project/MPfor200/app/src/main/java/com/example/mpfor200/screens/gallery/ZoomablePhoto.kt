@@ -28,7 +28,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import coil.compose.AsyncImage
+import com.example.mpfor200.ui.effects.MosaicImage
 import coil.request.ImageRequest
 import coil.size.Precision
 import coil.size.Scale
@@ -72,6 +72,7 @@ fun ZoomablePhoto(
     onVerticalDragCancel: () -> Unit,
     onTap: () -> Unit,
     currentPage: Boolean = true,
+    sizeHint: Size = Size.Unspecified,
     imageModifier: Modifier = Modifier,
     modifier: Modifier = Modifier
 ) {
@@ -185,8 +186,9 @@ fun ZoomablePhoto(
                 },
             contentAlignment = Alignment.Center
         ) {
-            AsyncImage(
+            MosaicImage(
                 model = request,
+                sizeHint = sizeHint,
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Fit,
                 onSuccess = { intrinsicSize = it.painter.intrinsicSize },

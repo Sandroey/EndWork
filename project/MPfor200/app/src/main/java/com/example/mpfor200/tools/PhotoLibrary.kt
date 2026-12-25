@@ -32,7 +32,8 @@ data class GalleryPhoto(
     val latitude: Double? = null,
     val longitude: Double? = null,
     /** 所在相册（bucket），用于将来按相册筛选 */
-    val bucket: String = ""
+    val bucket: String = "",
+    val rotation: Int = 0
 ) {
     val hasSize: Boolean get() = width > 0 && height > 0
     val megapixels: String
@@ -88,6 +89,7 @@ object PhotoLibrary {
             MediaStore.Images.Media.DATE_ADDED,
             MediaStore.Images.Media.DATE_TAKEN,
             MediaStore.Images.Media.WIDTH,
+            MediaStore.Images.Media.ORIENTATION,
             MediaStore.Images.Media.HEIGHT
         )
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -120,6 +122,7 @@ object PhotoLibrary {
                 val addedC = c.getColumnIndex(MediaStore.Images.Media.DATE_ADDED)
                 val takenC = c.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
                 val wC = c.getColumnIndex(MediaStore.Images.Media.WIDTH)
+                val rotationC = c.getColumnIndex(MediaStore.Images.Media.ORIENTATION)
                 val hC = c.getColumnIndex(MediaStore.Images.Media.HEIGHT)
                 val sizeC = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     c.getColumnIndex(MediaStore.Images.Media.SIZE)
@@ -141,6 +144,7 @@ object PhotoLibrary {
                         name = if (nameC >= 0) c.getString(nameC) ?: "IMG" else "IMG",
                         takenAt = if (taken > 0) taken else added,
                         width = if (wC >= 0) c.getInt(wC) else 0,
+                        rotation = if (rotationC >= 0) c.getInt(rotationC) else 0,
                         height = if (hC >= 0) c.getInt(hC) else 0,
                         sizeBytes = if (sizeC >= 0) c.getLong(sizeC) else 0L,
                         latitude = if (latC >= 0) c.getDouble(latC).takeIf { !it.isNaN() } else null,

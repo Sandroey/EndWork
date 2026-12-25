@@ -67,7 +67,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
-import coil.compose.AsyncImage
+import com.example.mpfor200.ui.effects.MosaicImage
 import com.example.mpfor200.imaging.CardLayout
 import com.example.mpfor200.imaging.FilterProcessor
 import com.example.mpfor200.imaging.ImageIo
@@ -725,7 +725,7 @@ fun CreatePostScreen(
                                 )
                                 .clickable { currentIndex = index }
                         ) {
-                            AsyncImage(
+                            MosaicImage(
                                 model = drafts[index].uri,
                                 contentDescription = "第 ${index + 1} 张",
                                 contentScale = ContentScale.Crop,

@@ -120,7 +120,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
-import coil.compose.AsyncImage
+import com.example.mpfor200.ui.effects.MosaicImage
 import com.example.mpfor200.camera.config.AspectRatioSpec
 import com.example.mpfor200.camera.config.CameraUnifiedMode
 import com.example.mpfor200.camera.config.CaptureEngineMode
@@ -519,12 +519,12 @@ internal fun CameraTopBarV2(
                 onToggleAi()
             })
         ) {
-            Text(
-                text = if (portraitMode) "云" else "AI",
-                color = if (aiEnabled) palette.accent else palette.textPrimary,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.ExtraBold
-            )
+            if (portraitMode) {
+                Text("云", color = if (aiEnabled) palette.accent else palette.textPrimary,
+                    fontSize = 14.sp, fontWeight = FontWeight.ExtraBold)
+            } else {
+                com.example.mpfor200.ui.effects.Ghost(Modifier.size(32.dp), working = aiEnabled)
+            }
         }
     }
 }
@@ -1476,7 +1476,7 @@ internal fun CameraShutterRowV2(
             contentAlignment = Alignment.Center
         ) {
             if (latestPhotoUri != null) {
-                AsyncImage(
+                MosaicImage(
                     model = coil.request.ImageRequest.Builder(view.context)
                         .data(latestPhotoUri)
                         .memoryCacheKey("$latestPhotoUri#$filterRevision")

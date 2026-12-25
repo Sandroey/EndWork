@@ -129,6 +129,7 @@ import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.mpfor200.ui.effects.MosaicImage
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.compose.rememberAsyncImagePainter
@@ -1090,9 +1091,12 @@ private fun FeedPostCard(
 }
 
 @Composable
-private fun LocalFeed(
+internal fun LocalFeed(
     modifier: Modifier = Modifier,
     backdrop: LayerBackdrop,
+    autoLocate: Boolean = true,
+    onMapReady: () -> Unit = {},
+    onMarkersAvailable: ((Boolean) -> Unit)? = null,
     /** 从首页卡片点地址进来时，要定位到的那条作品 */
     focusPostId: Long? = null,
     onFocusConsumed: () -> Unit = {},
@@ -1191,6 +1195,7 @@ private fun LocalFeed(
                 )
             }
             mapPosts = result
+            onMarkersAvailable?.invoke(true)
             // 保留当前选中的帖子：相机为选中点做动画/用户拖动时，
             // 帖子可能短暂离开视口，直接清掉会让卡片突然消失。
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -1199,7 +1204,10 @@ private fun LocalFeed(
             // 「地图数据加载失败：StandaloneCoroutine was cancelled」，纯属误报。
             throw e
         } catch (e: Exception) {
-            Toast.makeText(context, "地图数据加载失败：${e.message}", Toast.LENGTH_SHORT).show()
+            withContext(Dispatchers.Main.immediate) {
+                if (onMarkersAvailable != null) onMarkersAvailable(false)
+                else Toast.makeText(context, "地图已打开，作品点位暂时无法加载", Toast.LENGTH_SHORT).show()
+            }
         }
     }
 
@@ -1207,7 +1215,7 @@ private fun LocalFeed(
         loading = true
         // 先定位，拿当前所在区作为初始视口（约 ±0.06 度 ≈ 6~7 公里，正好一个区）
         // 定不到才退回全国范围，避免开图是一片空白的大陆
-        val fix = com.example.mpfor200.tools.LocationHelper.locateDetailed(context, timeoutMs = 5000L)
+        val fix = if (autoLocate) com.example.mpfor200.tools.LocationHelper.locateDetailed(context, timeoutMs = 5000L) else null
         if (fix != null && !fix.isCoarse) {
             myLat = fix.latitude
             myLng = fix.longitude
@@ -1235,7 +1243,7 @@ private fun LocalFeed(
 
     // 进入本地页：默认选中离当前定位最近的帖子，并展开底部卡片
     LaunchedEffect(mapPosts, loading) {
-        if (loading || didAutoSelect || mapPosts.isEmpty()) return@LaunchedEffect
+        if (!autoLocate || loading || didAutoSelect || mapPosts.isEmpty()) return@LaunchedEffect
         val loc = LocationHelper.locateOnce(context)
         val nearest = if (loc != null) {
             mapPosts.minByOrNull { post ->
@@ -1267,6 +1275,7 @@ private fun LocalFeed(
         ) {
             LocalMap(
                 modifier = Modifier.fillMaxSize(),
+                onReady = onMapReady,
                 posts = mapPosts,
                 selectedPost = selectedPost,
                 onMarkerClick = { selectedPost = it },
@@ -1492,6 +1501,7 @@ private fun mapPin(colors: AppPalette, width: Int): Bitmap {
 @Composable
 private fun LocalMap(
     modifier: Modifier = Modifier,
+    onReady: () -> Unit,
     posts: List<MapPostResponse>,
     selectedPost: MapPostResponse?,
     onMarkerClick: (MapPostResponse) -> Unit,
@@ -1646,6 +1656,7 @@ private fun LocalMap(
             }
             mapContainer.addView(mapView)
             val map = mapView.map
+            map.setOnMapLoadedListener { onReady() }
 
             // ===== 关键：拖动/缩放地图结束后，按新的可视范围拉取点位 =====
             // 旧实现只在地图初始化时拉一次全表，拖动地图什么都不会发生。
@@ -1905,7 +1916,7 @@ private fun LocalPostSheet(
                             }
                         }
                 ) {
-                    AsyncImage(
+                    MosaicImage(
                         model = ApiClient.thumbnailOf(raw),
                         contentDescription = null,
                         modifier = Modifier.fillMaxSize(),
@@ -2135,7 +2146,7 @@ private fun writeSearchHistory(prefs: android.content.SharedPreferences, list: L
 }
 
 @Composable
-internal fun FeedSearchScreen(onBack: () -> Unit) {
+internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("mpfor200_search", Context.MODE_PRIVATE) }
     val keyboard = LocalSoftwareKeyboardController.current
@@ -2143,7 +2154,7 @@ internal fun FeedSearchScreen(onBack: () -> Unit) {
     val token = UserManager.token
     val interactions = rememberFeedInteractions(token)
 
-    var query by rememberSaveable { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf(initialQuery) }
     var searchType by rememberSaveable { mutableStateOf("综合") }
     var selectedCity by rememberSaveable { mutableStateOf<String?>(null) }
     var history by remember { mutableStateOf(readSearchHistory(prefs)) }

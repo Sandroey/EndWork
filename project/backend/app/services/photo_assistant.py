@@ -17,6 +17,7 @@ import logging
 import math
 import re
 from collections import Counter, defaultdict
+from typing import Callable
 
 from sqlalchemy.orm import Session
 
@@ -232,15 +233,19 @@ _APP_FEATURES_GUIDE = """「留白（NEGATIVE SPACE）」App 真实页面与设�
    - 底部滑动模式条支持：普通、夜景（支持 3s/10s 端云 RAW 夜景）、实况（1080P Live）、人像（模拟光圈景深与焦段）、AI（沉浸式 AI 构图与即梦闭环）、50MP / 200MP 多帧超分；
    - 点击滤镜图标可打开 2D 调色盘（支持「极轻 / 标准 / 明显」强度与左右滑动同步预览）；
    - 支持主摄 / 超广角切换、实时构图教练提示与水平仪。
-3. 【AI 修图 · 任务模式（target="ai_task"）】路径：本页底部开关切到「任务」
+3. 【AI 修图 · 工作模式（target="ai_task"）】路径：本页底部开关切到「工作」
+   - 「聊天」和「工作」都可以点输入框右侧麦克风，授权后用普通话口述。手机离线识别，文字可编辑，确认后手动发送。
    - 点击输入框左侧「+」添加照片，输入修改需求，自动生成优化提示词交由即梦处理并返回对比图（严格守写实红线，改变画面材质或画风将拒绝）。
 4. 【专业精修编辑器（target="photo_editor"）】路径：选图后进入专业精修，支持曝光/对比/高光/阴影/HSL/曲线/锐化/颗粒等实时滑杆调节。
 5. 【探索与地点搜索（target="search"）】路径：首页顶部搜索栏，可按城市、打卡地或风格检索社区作品。
 6. 【发布作品（target="create_post"）】路径：底部导航右侧「+」按钮，支持 1~9 张图发布、自动读取 EXIF 参数与 AI 生成文案。
-7. 【相册 / 我的作品 / 我的收藏 / 个人资料】分别对应 target="gallery"、"my_photos"、"my_favorites"、"user_info"。"""
+7. 【相册 / 我的作品 / 我的收藏 / 个人资料】分别对应 target="gallery"、"my_photos"、"my_favorites"、"user_info"。
+8. 【本地地图（target="map"）】首页顶部地图图标可进入本地地图，查看作品点位。
+仅推荐跳转入口。主题、水印和地图的自动操作由客户端倒计时执行，不要在回复里声称操作已完成。"""
 
 # ── 意图识别词表 ──
 _PHOTO_DOMAIN_KEYWORDS = (
+    "本地地图", "作品地图", "语音输入", "工作模式",
     "拍", "摄影", "相机", "镜头", "单反", "微单", "卡片机", "手机摄影", "焦段", "光圈", "快门", "iso", "曝光",
     "构图", "白平衡", "测光", "景深", "虚化", "对焦", "防抖", "raw", "hdr", "慢门", "长曝光", "延时", "人像",
     "风光", "街拍", "扫街", "纪实", "夜景", "星空", "银河", "星轨", "日出", "日落", "落日", "夕阳", "黄昏", "晚霞", "朝霞", "蓝调",
@@ -304,6 +309,10 @@ _GEAR_KEYWORDS = (
 
 _SETTING_ACTIONS: tuple[tuple[tuple[str, ...], dict], ...] = (
     (
+        ("打开地图", "地图入口", "地图在哪", "本地地图", "作品地图", "进入地图"),
+        {"type": "navigate", "target": "map", "label": "打开本地地图", "subtitle": "查看社区作品点位"},
+    ),
+    (
         ("水印", "署名", "主题", "深色", "浅色", "夜间模式", "暗黑模式", "云端滤镜", "本地滤镜",
          "云端处理", "本地处理", "记录地点", "拍摄地点", "gps", "自动发布", "清理缓存", "清除缓存",
          "缓存", "离线模拟", "诊断面板", "软件设置", "怎么设置", "设置在哪", "设置里"),
@@ -315,8 +324,8 @@ _SETTING_ACTIONS: tuple[tuple[tuple[str, ...], dict], ...] = (
         {"type": "navigate", "target": "camera", "label": "打开相机拍摄", "subtitle": "夜景 · 调色盘 · 人像 · 200MP"},
     ),
     (
-        ("修图", "改图", "p图", "去路人", "擦除", "换背景", "即梦修图", "任务模式", "添加图片"),
-        {"type": "switch_mode", "target": "ai_task", "label": "切换到「任务」修图", "subtitle": "添加图片并交给即梦写实处理"},
+        ("修图", "改图", "p图", "去路人", "擦除", "换背景", "即梦修图", "任务模式", "工作模式", "添加图片"),
+        {"type": "switch_mode", "target": "ai_task", "label": "切换到「工作」修图", "subtitle": "添加图片并输入或口述需求"},
     ),
     (
         ("专业精修", "调参数", "曲线", "hsl", "手动修图", "编辑器"),
@@ -351,7 +360,8 @@ _SETTING_ACTIONS: tuple[tuple[tuple[str, ...], dict], ...] = (
 _ACTION_CATALOG: dict[str, dict] = {
     "settings": {"type": "navigate", "target": "settings", "label": "前往设置页", "subtitle": "主题 · 水印 · 云端滤镜 · GPS · 缓存"},
     "camera": {"type": "navigate", "target": "camera", "label": "打开相机拍摄", "subtitle": "夜景 · 调色盘 · 人像 · 200MP"},
-    "ai_task": {"type": "switch_mode", "target": "ai_task", "label": "切换到「任务」修图", "subtitle": "添加图片交由即梦写实修改"},
+    "ai_task": {"type": "switch_mode", "target": "ai_task", "label": "切换到「工作」修图", "subtitle": "添加图片并输入或口述需求"},
+    "map": {"type": "navigate", "target": "map", "label": "打开本地地图", "subtitle": "查看社区作品点位"},
     "photo_editor": {"type": "navigate", "target": "photo_editor", "label": "打开专业精修", "subtitle": "曝光 · 曲线 · HSL 精细调色"},
     "create_post": {"type": "navigate", "target": "create_post", "label": "去发布作品", "subtitle": "上传多图与自动 EXIF 记录"},
     "search": {"type": "navigate", "target": "search", "label": "去探索更多打卡地", "subtitle": "查看同城实拍与机位参考"},
@@ -609,6 +619,7 @@ def find_nearby_spots(
             Post.longitude,
             Post.style,
             Post.view_count,
+            Post.id,
         )
         .filter(Post.status == "approved", Post.deleted_at.is_(None))
         .order_by(Post.view_count.desc(), Post.id.desc())
@@ -616,10 +627,10 @@ def find_nearby_spots(
         .all()
     )
 
-    city_short = city.rstrip("市")
+    target_city = places.normalize_city_name(city)
     grouped: dict[str, dict] = defaultdict(lambda: {"dists": [], "count": 0, "likes": 0, "styles": Counter()})
 
-    for loc_name, plat, plng, style, likes in rows:
+    for loc_name, plat, plng, style, likes, post_id in rows:
         name = (loc_name or "").strip()
         if not name:
             continue
@@ -631,12 +642,15 @@ def find_nearby_spots(
         if has_coord:
             dist = _haversine_km(lat, lng, float(plat), float(plng))
 
-        in_city = (city_short and city_short in name) or (
-            places.resolve_post_city(name, plat, plng) == city
-        )
-        # 保留 80km 内或同城作品
-        if (dist is not None and dist <= 80.0) or in_city:
+        post_city = places.resolve_post_city(name, plat, plng)
+        # 已知行政归属时只取同城，避免把“泰州市…南京师范大学”算作南京实拍。
+        if target_city and post_city:
+            matches = post_city == target_city
+        else:
+            matches = dist is not None and dist <= 80.0
+        if matches:
             entry = grouped[name]
+            entry.setdefault("post_id", post_id)
             if dist is not None:
                 entry["dists"].append(dist)
             entry["count"] += 1
@@ -648,16 +662,17 @@ def find_nearby_spots(
     for name, info in grouped.items():
         min_dist = round(min(info["dists"]), 1) if info["dists"] else None
         top_styles = [s for s, _ in info["styles"].most_common(2)]
-        score = info["count"] * 2.5 + info["likes"] * 0.4 - (min_dist or 15.0) * 0.15
+        score = info["count"] * 2.5 + info["likes"] * 0.4 - (min_dist if min_dist is not None else 15.0) * 0.15
         tip_parts = []
         if top_styles:
             tip_parts.append(f"社区常拍「{'/'.join(top_styles)}」影调")
         if min_dist is not None:
-            tip_parts.append(f"距你约 {min_dist} km")
+            tip_parts.append(f"距参考点约 {min_dist:g} km" if min_dist >= .1 else "参考点附近")
         ranked.append((
             score,
             {
                 "name": name,
+                "post_id": info["post_id"],
                 "distance_km": min_dist,
                 "post_count": info["count"],
                 "styles": top_styles,
@@ -820,6 +835,66 @@ def is_clearly_off_topic(message: str, recent_history: list[dict], context_summa
     return False
 
 
+def _destination(text: str) -> str | None:
+    # 地址识别保留原有的路名、学校等排除规则。行程里的目的地优先于出发城市。
+    for part in reversed(re.split(r"前往|去往|飞往|去|到|打算在|想在|位于|目的地是|[，,。\s]", text)):
+        city = places.extract_city_from_text(part)
+        if city:
+            return city
+    return places.extract_city_from_text(text)
+
+
+def accepted_offer(message: str, history: list[dict]) -> str:
+    """只承接紧邻的提议，不把感谢、历史确认或“收到”当作请求。"""
+    answer = _PUNCT_STRIP_RE.sub("", message.lower())
+    if answer not in {"好", "好的", "好啊", "好呀", "好吧", "行", "可以", "可以的", "是的",
+                      "没问题", "ok", "okay", "嗯", "嗯嗯", "要", "需要", "继续", "就这样", "按你说的来"}:
+        return ""
+    if not history or history[-1]["role"] != "assistant":
+        return ""
+    last = history[-1]["content"].strip()
+    proposal = re.split(r"[。！？!?\n]", last.rstrip("。！？!?～ "))[-1].strip()
+    if re.search(r"要不要|是否需要|需不需要|想不想|需要我|我可以|我帮你|我来|要我|想让我|要帮你|要继续|可以帮你|(?:要|帮|想).*[吗呢]|可以吗", proposal):
+        return proposal[:300]
+    return ""
+
+
+# 仅返回可预览的白名单动作。模型没有执行权限，设备上的手动点击才会打开拍摄页。
+_INTENTS = {
+    "night": ("camera", "进入夜景拍摄", "本地 3 秒档 · 自动曝光 · 关闭闪光灯"),
+    "portrait": ("camera", "进入人像拍摄", "人像模式 · 主摄 · 自动曝光"),
+    "fast": ("camera", "进入抓拍模式", "抓拍模式 · 自动曝光"),
+    "dark": ("settings", "切换到深色模式", "设置 · 外观"),
+    "light": ("settings", "切换到浅色模式", "设置 · 外观"),
+    "mark_on": ("settings", "开启署名水印", "设置 · 署名水印"),
+    "mark_off": ("settings", "关闭署名水印", "设置 · 署名水印"),
+    "map": ("map", "打开本地地图", "查看社区作品点位"),
+}
+
+
+def resolve_app_intent(message: str, suggestion: str = "") -> dict | None:
+    if re.search(r"别|不想|不需要|不要|不用|不拍|不切换|不打开|不改|无法|打不开|取消操作|去水印|去掉水印|修图|这张图|这张照片", message):
+        return None
+    intent = suggestion
+    if not intent:
+        for pattern, name in (
+            (r"(?:拍|夜景模式|相机|取景).*?(?:夜景|夜色|夜空|星空|灯轨|夜拍)|夜景模式|夜景怎么拍", "night"),
+            (r"拍(?:摄)?(?:一组|一张|个)?人像|人像模式", "portrait"),
+            (r"抓拍模式|抓拍运动", "fast"),
+            (r"(?:想要?|切换到?|改成|打开|使用)(?:深色|暗色|暗黑)(?:模式|主题|界面)", "dark"),
+            (r"(?:想要?|切换到?|改成|打开|使用)浅色(?:模式|主题|界面)", "light"),
+            (r"(?:开启|打开|启用)(?:署名)?水印", "mark_on"),
+            (r"(?:关闭|关掉|停用)(?:署名)?水印", "mark_off"),
+        ):
+            if re.search(pattern, message):
+                intent = name
+                break
+    if intent not in _INTENTS:
+        return None
+    target, label, subtitle = _INTENTS[intent]
+    return dict(type="prepare", target=target, label=label, subtitle=subtitle, extra=intent)
+
+
 def detect_app_actions(message: str, llm_targets: list[str] | None = None) -> list[dict]:
     """根据用户问题与模型建议生成端内可点击跳转动作（去重，最多 3 个）。"""
     low = (message or "").lower()
@@ -860,6 +935,17 @@ def _needs_gear(message: str) -> bool:
 # ==================== Agent 工具定义（OpenAI Function Calling）====================
 
 _AGENT_TOOLS: list[dict] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "resolve_app_intent",
+            "description": "根据用户明确的拍摄需求或应用设置偏好判断意图，准备一张跳转卡。仅作建议，不能宣称已执行。夜景与深色界面是不同需求。否定、修图、含糊的需求不调用。",
+            "parameters": {
+                "type": "object", "properties": {"intent": {"type": "string", "enum": list(_INTENTS)}},
+                "required": ["intent"], "additionalProperties": False,
+            },
+        },
+    },
     {
         "type": "function",
         "function": {
@@ -939,7 +1025,7 @@ _AGENT_TOOLS: list[dict] = [
                         "items": {
                             "type": "string",
                             "enum": [
-                                "settings", "camera", "ai_task", "photo_editor",
+                                "settings", "camera", "map", "ai_task", "photo_editor",
                                 "create_post", "search", "gallery", "my_photos",
                                 "my_favorites", "user_info",
                             ],
@@ -1035,6 +1121,8 @@ _DOT_SYSTEM_PROMPT = """你是「留白」摄影 App 里的专属 AI 摄影 Agen
 5. **「留白」软件设置与教程**：严格依据下方【App 真实页面与设置路径】给出清晰开启步骤，并调用 `suggest_app_navigation` 附上端内直达按钮。
 
 【工具使用原则】：
+- 用户说想拍夜景、人像、抓拍或需要特定外观时，优先调用 resolve_app_intent，给出可点的预设和简短说明。只提供建议，由用户点选，不会自动拍照。
+- 当用户肯定上轮具体建议时，直接完成刚才提议的内容。沿用已指定的目的地和日期，不能用当前 GPS 替换。
 - 只要用户问“今天/明天/后天什么时候日落/落日/日出/有流星雨/月食”或“附近哪拍好看/帮我规划附近路线”且未指明城市，**立即调用 `get_user_location`**；拿到城市与坐标后再调用 `get_astronomy_forecast`（注意正确填写 `date_offset_days`：今天=0、明天=1、后天=2）和/或 `search_nearby_spots`。
 - 如果用户已经指明城市（如“南京明天落日几点”），无需调 `get_user_location`，直接调 `get_astronomy_forecast(city="南京市", date_offset_days=1)`。
 - 如果工具返回 `ok: false`（如用户未授予定位权限），礼貌说明并请用户告诉所在城市。
@@ -1044,7 +1132,7 @@ _DOT_SYSTEM_PROMPT = """你是「留白」摄影 App 里的专属 AI 摄影 Agen
 - **重要例外**：对于用户的礼貌回应、确认、感谢、寒暄或承接追问（例如「好」「好的」「OK」「收到」「明白了」「谢谢」「你好」「再详细说说」「还有别的吗」等），**绝对不是无关问题**！像朋友一样简短自然回应即可，绝不要写 `[OFF_TOPIC]`。
 
 【输出格式要求】：
-- 直接输出干净自然的中文正文（控制在 380 字以内），**不要使用 `**`、`###` 等 Markdown 符号**，可用自然分段与 `·` 要点。"""
+- 先给一句直达结论，再按主题分成短消息，消息间空一行。不要展示内部推理。直接输出干净自然的中文正文（控制在 380 字以内），**不要使用 `**`、`###` 等 Markdown 符号**，可用自然分段与 `·` 要点。"""
 
 _META_ACTION_RE = re.compile(r"\[ACTION:([a-zA-Z0-9_,\s]+)\]")
 _META_OFF_TOPIC_RE = re.compile(r"\[OFF_TOPIC\]")
@@ -1081,6 +1169,11 @@ def _local_dot_reply(
     low = (message or "").lower()
     show_astro = _needs_astronomy(message)
     show_spots = _needs_spots(message)
+
+    if "语音输入" in low or "工作模式" in low:
+        return "「聊天」和「工作」都能语音输入。点输入框右侧的麦克风，允许录音后说普通话，手机会离线转成文字。确认或编辑后再点发送。", False, False, False
+    if any(a["target"] == "map" for a in actions) and not show_spots:
+        return "点首页顶部的地图图标可查看本地作品点位，也可以点下方卡片直接进入。", False, False, False
 
     # 1. 软件设置教程
     if actions and any(
@@ -1160,7 +1253,7 @@ def _local_dot_reply(
     if any(kw in low for kw in ("修图", "改图", "去路人", "擦除", "换色", "调色")):
         return (
             "如果想直接对照片做写实修改（去路人、加元素、改局部颜色或优化光影），"
-            "可以点下方按钮切到「任务」模式上传照片，我会自动生成优化提示词交给即梦处理。",
+            "可以点下方按钮切到「工作」上传照片，我会自动生成优化提示词交给即梦处理。",
             False,
             False,
             False,
@@ -1203,6 +1296,7 @@ def chat_with_dot(
     image_url: str = "",
     location_attempted: bool = False,
     location_error: str = "",
+    emit: Callable[[str, object], None] | None = None,
 ) -> dict:
     """执行一轮 Dot 摄影 Agent 对话：
     自动上下文压缩 + 原生 Function Calling（按需调用手机定位 / 天文推算 / 社区打卡地 / 页面直达）+ 领域守护。
@@ -1223,11 +1317,14 @@ def chat_with_dot(
             "tools_used": [],
         }
 
+    if emit:
+        emit("status", "正在思考…")
     # 1. 自动上下文压缩
     updated_summary, recent_history, compressed = maybe_compress_context(history or [], context_summary)
 
     # 2. 纯礼貌回应 / 确认 / 感谢 / 寒暄：直接友好回应，不误拒、不触发任何工具
-    social_reply = classify_social_reply(text)
+    offer = accepted_offer(text, recent_history)
+    social_reply = None if offer else classify_social_reply(text)
     if social_reply is not None:
         return {
             "reply": social_reply,
@@ -1268,9 +1365,29 @@ def chat_with_dot(
     spots_out: list[dict] = []
     tools_used: list[str] = []
 
+    # 目的地优先于设备位置。简短确认沿用最近一次指定的城市。
+    prior = next((m["content"] for m in reversed(recent_history) if m["role"] == "user"), "")
+    destination = _destination(text)
+    if offer:
+        destination = _destination(offer) or _destination(prior) or _destination(recent_history[-1]["content"])
+    intent_text = offer.removeprefix("要不要") if offer else text
+    prepared = resolve_app_intent(intent_text)
+
+    def _on_text(content: str) -> None:
+        # 上游可能在结尾分片输出旧版控制标记，永远不要把这些标记画在界面上。
+        visible = re.sub(r"\[[^\]]*$", "", content)
+        cleaned = _parse_plain_dot_output(visible)[0].replace("**", "").rstrip("*")
+        if emit and cleaned:
+            emit("text", cleaned)
+
     def _record_tool(label: str) -> None:
         if label not in tools_used:
             tools_used.append(label)
+            if emit:
+                emit("tool", label)
+
+    if prepared:
+        _record_tool("意图识别")
 
     # 4. 真实 Agent Tool-Calling 循环（DeepSeek 自主决定是否调用手机定位 / 天文 / 打卡地 / 跳转）
     if llm.is_available():
@@ -1287,11 +1404,17 @@ def chat_with_dot(
         for item in recent_history[-6:]:
             messages.append({"role": item["role"], "content": item["content"]})
 
-        user_parts: list[dict] = [{"type": "text", "text": text}]
+        request_text = text
+        if offer:
+            request_text += "。请直接落实上一条建议，结合之前的要求给出结果，别再问一次。"
+            _record_tool("承接上轮建议")
+        if destination:
+            request_text += f"（本次拍摄目的地为{destination}）"
+        user_parts: list[dict] = [{"type": "text", "text": request_text}]
         img_part = llm.image_part(image_url) if image_url else None
         if img_part:
             user_parts.append(img_part)
-        messages.append({"role": "user", "content": user_parts if img_part else text})
+        messages.append({"role": "user", "content": user_parts if img_part else request_text})
 
         try:
             for _step in range(4):
@@ -1301,6 +1424,7 @@ def chat_with_dot(
                     model=llm.LLM_VISION_MODEL if img_part else llm.LLM_CHAT_MODEL,
                     temperature=0.45,
                     max_tokens=850,
+                    **({"on_text": _on_text} if emit else {}),
                 )
                 tool_calls = assistant_msg.get("tool_calls") or []
                 if not tool_calls:
@@ -1316,6 +1440,9 @@ def chat_with_dot(
                         provider = llm.PROVIDER
                     break
 
+                if emit:
+                    emit("text", "")
+                    emit("status", "正在调用工具…")
                 # 若任一工具需要当前手机定位且客户端尚未执行定位，立即挂起交由手机端采集 GPS
                 for tc in tool_calls:
                     fn = tc.get("function") or {}
@@ -1329,10 +1456,10 @@ def chat_with_dot(
 
                     need_gps_now = False
                     if fn_name == "get_user_location":
-                        if not _has_valid_gps(latitude, longitude) and not location_attempted:
+                        if not destination and not _has_valid_gps(latitude, longitude) and not location_attempted:
                             need_gps_now = True
                     elif fn_name in ("get_astronomy_forecast", "search_nearby_spots"):
-                        city_arg = str(fn_args.get("city") or "").strip()
+                        city_arg = destination or str(fn_args.get("city") or "").strip()
                         if not city_arg and not _has_valid_gps(latitude, longitude) and not location_attempted:
                             if not places.extract_city_from_text(text):
                                 need_gps_now = True
@@ -1373,8 +1500,16 @@ def chat_with_dot(
                         fn_args = {}
 
                     tool_result: dict
-                    if fn_name == "get_user_location":
-                        if _has_valid_gps(latitude, longitude):
+                    if fn_name == "resolve_app_intent":
+                        choice = resolve_app_intent(intent_text, str(fn_args.get("intent") or ""))
+                        if choice:
+                            prepared = prepared or choice
+                            _record_tool("意图识别")
+                        tool_result = {"ok": bool(choice), "suggestion": prepared, "executed": False}
+                    elif fn_name == "get_user_location":
+                        if destination:
+                            tool_result = {"ok": True, "source": "destination", "city": destination}
+                        elif _has_valid_gps(latitude, longitude):
                             resolved = _resolve_city_coords(
                                 "", latitude, longitude, location_name, updated_summary
                             )
@@ -1404,7 +1539,7 @@ def chat_with_dot(
                             }
 
                     elif fn_name == "get_astronomy_forecast":
-                        city_arg = str(fn_args.get("city") or "").strip()
+                        city_arg = destination or str(fn_args.get("city") or "").strip()
                         try:
                             offset_days = max(-7, min(30, int(fn_args.get("date_offset_days", 0) or 0)))
                         except (TypeError, ValueError):
@@ -1429,7 +1564,7 @@ def chat_with_dot(
                             tool_result = {"ok": True, **astro_out}
 
                     elif fn_name == "search_nearby_spots":
-                        city_arg = str(fn_args.get("city") or "").strip()
+                        city_arg = destination or str(fn_args.get("city") or "").strip()
                         try:
                             limit = max(1, min(6, int(fn_args.get("limit", 4) or 4)))
                         except (TypeError, ValueError):
@@ -1482,9 +1617,11 @@ def chat_with_dot(
 
     # 5. 离线 / 无大模型兜底（保证断网与单元测试全部可用）
     if not reply_text:
-        want_astro = _needs_astronomy(text)
-        want_spots = _needs_spots(text)
-        mentioned_city = places.extract_city_from_text(text)
+        fallback_text = f"{prior}。{offer}" if offer else text
+        planning_trip = bool(destination and re.search("想去|前往|路线|行程|外拍|打卡|机位", fallback_text))
+        want_astro = _needs_astronomy(fallback_text) or planning_trip
+        want_spots = _needs_spots(fallback_text) or planning_trip
+        mentioned_city = destination
         want_location = want_astro or want_spots or bool(mentioned_city)
 
         city = ""
@@ -1492,20 +1629,42 @@ def chat_with_dot(
         spots_local: list[dict] = []
         if want_location:
             city, lat, lng, _ = _resolve_user_location(
-                text, latitude, longitude, location_name, updated_summary
+                destination or fallback_text, latitude, longitude, location_name, updated_summary
             )
             if want_astro or want_spots:
-                offset = _infer_date_offset(text)
+                offset = _infer_date_offset(fallback_text)
                 long_horizon = any(kw in text for kw in ("月食", "月全食", "日食", "日全食", "日环食", "流星", "天象"))
                 astro_local = compute_astronomy_brief(
                     city, lat, lng, today + dt.timedelta(days=offset), include_long_horizon=long_horizon
                 )
-                spots_local = find_nearby_spots(db, city, lat, lng, limit=5)
+                if want_spots:
+                    spots_local = find_nearby_spots(db, city, lat, lng, limit=5)
 
-        local_actions = detect_app_actions(text)
+        local_actions = detect_app_actions(fallback_text)
         reply_text, refused_off_topic, show_astro, show_spots = _local_dot_reply(
-            text, astro_local, spots_local, local_actions, city
+            fallback_text, astro_local, spots_local, local_actions, city
         )
+        if offer and re.search("路线|行程|外拍计划|排进|时间表", offer):
+            place = re.sub(r"^(?:要不要|是否需要|需要|想不想|要)?(?:我)?(?:帮你)?(?:把|将)?", "", offer)
+            place = re.split("排进|排到|安排进|加进|列入|安排到|加入", place)[0][:32]
+            subject = place if place and len(place) < len(offer) and "路线" not in place else (destination or "这次外拍")
+            reply_text = (f"那就把{subject}安排在傍晚，按日落时间倒推。\n\n"
+                          "日落前 60 分钟 · 到场踩点，先拍一组广角环境照，定好第二个机位。\n\n"
+                          "日落前 20 分钟 · 回到主机位，锁住高光，等天空和灯光亮度接近。\n\n"
+                          "日落后 20–40 分钟 · 切到夜景模式，拍完主画面再补倒影和局部。")
+            refused_off_topic = False
+            show_astro = bool(astro_local and destination)
+            show_spots = bool(spots_local and destination)
+        elif planning_trip and astro_local and not show_astro:
+            reply_text = (f"在{city}拍摄，可以把日落前后留给主机位。当天日落约 {astro_local['sunset']}，"
+                          f"蓝调时段为 {astro_local['blue_hour']}。\n\n你想拍城市天际线、自然风景，还是人像？")
+            refused_off_topic, show_astro, show_spots = False, True, True
+        elif offer and refused_off_topic:
+            reply_text = "我们接着刚才的建议来。你希望我先细化哪一部分？"
+            refused_off_topic = False
+        elif prepared and prepared["target"] == "camera" and not show_astro and not show_spots:
+            reply_text = f"可以试试{prepared['subtitle']}。点下方卡片进入取景，构图后再按快门。"
+            refused_off_topic = False
         if show_astro and astro_local is not None and not refused_off_topic:
             astro_out = {k: v for k, v in astro_local.items() if not k.startswith("_")}
         if show_spots and spots_local and not refused_off_topic:
@@ -1513,6 +1672,17 @@ def chat_with_dot(
         provider = "local"
 
     actions = [] if refused_off_topic else detect_app_actions(text, llm_action_targets)
+    if not refused_off_topic and prepared:
+        actions = [prepared] + [a for a in actions if a["target"] != prepared["target"]][:2]
+    for action in actions:
+        if action["target"] == "search" and destination:
+            action["extra"] = destination
+            action["label"] = f"探索{destination}实拍"
+    if provider == "local":
+        if astro_out:
+            _record_tool("天文推算")
+        if spots_out:
+            _record_tool("附近打卡地")
 
     return {
         "reply": reply_text,

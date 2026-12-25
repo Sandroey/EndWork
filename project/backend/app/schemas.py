@@ -301,6 +301,7 @@ class AiNearbySpot(BaseModel):
     """附近打卡地推荐条目。"""
 
     name: str = ""
+    post_id: int | None = None
     distance_km: float | None = None
     post_count: int = 0
     styles: list[str] = Field(default_factory=list)

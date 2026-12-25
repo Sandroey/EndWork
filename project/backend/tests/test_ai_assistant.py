@@ -43,6 +43,16 @@ class TestAstronomyAndCompression:
 
 
 class TestChatApi:
+    def test_map_and_voice_have_matching_client_destinations(self) -> None:
+        for question, target, label in [
+            ("本地地图在哪里", "map", "地图"),
+            ("如何使用语音输入", "ai_task", "工作"),
+        ]:
+            actions = photo_assistant.detect_app_actions(question, [target, target])
+            assert [it["target"] for it in actions] == [target]
+            reply = photo_assistant._local_dot_reply(question, None, [], actions, "")[0]
+            assert label in reply and label in actions[0]["label"]
+
     def test_chat_off_topic_politely_refuses(self, client, auth_headers, monkeypatch) -> None:
         monkeypatch.setattr(llm, "LLM_ENABLED", False)
         resp = client.post(

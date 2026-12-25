@@ -21,7 +21,6 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -125,6 +124,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.example.mpfor200.ui.effects.MosaicImage
 import com.example.mpfor200.agent.AgentRun
 import com.example.mpfor200.agent.AgentStatus
 import com.example.mpfor200.agent.StepStatus
@@ -136,10 +136,7 @@ import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.AppPalette
 import kotlinx.coroutines.launch
 import java.io.File
-import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.sin
 import kotlin.random.Random
 
 // Agent 创建后还会准备定位等输入。自 IDLE 起一直亮到关闭面板，取消则立即开始淡出。
@@ -859,21 +856,9 @@ internal fun formatAiFramingStatus(guide: GuideState, currentZoom: Float): Strin
     }
 }
 
-/** 预先编译并缓存彩色像素网格着色器，消除按下快门首帧的 AGSL 编译卡顿。 */
-@Composable
-internal fun rememberAiPixelGridShader(active: Boolean): RuntimeShader? {
-    val seed = AppColor.accent
-    val hardware = LocalView.current.isHardwareAccelerated
-    return remember(active, hardware, seed) {
-        if (active && hardware && Build.VERSION.SDK_INT >= 33) {
-            aiShader(AI_PIXEL_GRID, seed)
-        } else null
-    }
-}
-
 /**
  * 沉浸 AI 模式预览框覆盖层：
- *  - 处理期间：展示带深邃彩色极光背景的高级网格颗粒像素动效（预热 AGSL 着色器，0ms 首帧无卡顿）；
+ *  - 处理期间：展示随主题色流动的像素马赛克；
  *  - 处理完成：像素网格丝滑消散，在原预览框内直接呈现 AI 成片，长按可对比原图；
  *  - 回滚选步期间：实时预览选中的任意历史步骤画面。
  */
@@ -891,30 +876,18 @@ internal fun AiPixelGridPreviewOverlay(
     val visible = active || hasResult || (run != null && run.status != AgentStatus.IDLE)
     if (!visible) return
 
-    val gridAlpha by animateFloatAsState(
-        targetValue = if (active) 1f else 0f,
-        animationSpec = tween(durationMillis = if (active) 200 else 520),
-        label = "aiPixelGridAlpha"
-    )
     var peekingBefore by remember(run?.id) { mutableStateOf(false) }
 
-    val displayPath = remember(run?.outputPath, run?.sourcePath, previewOverridePath, peekingBefore) {
-        when {
-            peekingBefore -> run?.sourcePath ?: run?.outputPath
-            !previewOverridePath.isNullOrBlank() -> previewOverridePath
-            else -> run?.outputPath ?: run?.sourcePath
-        }
-    }
+    val displayPath = previewOverridePath?.takeIf { it.isNotBlank() } ?: run?.outputPath ?: run?.sourcePath
+    val image = remember(displayPath, active) { displayPath?.let(::File)?.takeIf { it.isFile } }
+    var decoded by remember(image, active) { mutableStateOf<Boolean?>(null) }
 
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(
-                if (active && displayPath == null) Color(0xFF0A0C12).copy(alpha = 0.24f * gridAlpha)
-                else Color(0xFF0A0C12)
-            )
+            .background(Color(0xFF0A0C12))
             .then(
-                if (hasResult && run?.sourcePath != null && (run.outputPath != null || !previewOverridePath.isNullOrBlank())) {
+                if (hasResult && decoded == true && run?.sourcePath != null && (run.outputPath != null || !previewOverridePath.isNullOrBlank())) {
                     Modifier.pointerInput(run.id) {
                         awaitEachGesture {
                             awaitFirstDown(requireUnconsumed = false)
@@ -930,29 +903,28 @@ internal fun AiPixelGridPreviewOverlay(
             )
             .testTag("aiPreviewStage")
     ) {
-        // 底层实拍 / 成片图像：处理期间柔暗衬底，完成后丝滑露出清晰成片
-        if (displayPath != null && File(displayPath).exists()) {
-            AsyncImage(
-                model = File(displayPath),
-                contentDescription = if (peekingBefore) "原图" else "AI 处理结果",
-                contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .alpha(if (active) 0.30f else 1f)
-            )
+        MosaicImage(
+            model = image,
+            contentDescription = if (active) "AI 正在处理照片" else "AI 处理结果",
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+            generating = active,
+            revealResult = previewOverridePath == null,
+            prewarmedShader = prewarmedShader,
+            onSettled = { decoded = it }
+        )
+        if (!active && decoded == false) {
+            Text("照片暂时无法显示", Modifier.align(Alignment.Center), color = Color.White)
         }
-
-        // 高级彩色网格颗粒像素动效层
-        if (gridAlpha > 0.005f) {
-            AiColorfulPixelGridLayer(
-                alpha = gridAlpha,
-                prewarmedShader = prewarmedShader,
-                modifier = Modifier.fillMaxSize()
+        if (peekingBefore && !active && run?.sourcePath != null) {
+            AsyncImage(
+                model = File(run.sourcePath!!), contentDescription = "原图",
+                contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize()
             )
         }
 
         // 回滚实时预览轻标签
-        if (hasResult && !previewOverrideLabel.isNullOrBlank() && gridAlpha < 0.05f) {
+        if (hasResult && !previewOverrideLabel.isNullOrBlank() && decoded == true) {
             Text(
                 text = previewOverrideLabel,
                 color = Color.White.copy(alpha = 0.92f),
@@ -969,7 +941,7 @@ internal fun AiPixelGridPreviewOverlay(
         }
 
         // 处理完成后的轻提示（长按对比原图）
-        if (hasResult && run?.sourcePath != null && gridAlpha < 0.05f) {
+        if (hasResult && run?.sourcePath != null && decoded == true) {
             Text(
                 text = if (peekingBefore) "原图" else "长按对比原图",
                 color = Color.White.copy(alpha = 0.88f),
@@ -986,204 +958,6 @@ internal fun AiPixelGridPreviewOverlay(
         }
     }
 }
-
-@Composable
-private fun AiColorfulPixelGridLayer(
-    alpha: Float,
-    prewarmedShader: RuntimeShader?,
-    modifier: Modifier = Modifier
-) {
-    val phase by rememberInfiniteTransition(label = "aiPixelGridClock").animateFloat(
-        initialValue = 0f,
-        targetValue = 62.83185f, // 20 * PI，无缝长周期
-        animationSpec = infiniteRepeatable(tween(24_000, easing = LinearEasing)),
-        label = "aiPixelGridTime"
-    )
-    val seed = AppColor.accent
-    val hardware = LocalView.current.isHardwareAccelerated
-    val agslShader = remember(prewarmedShader, hardware, seed) {
-        prewarmedShader ?: if (hardware && Build.VERSION.SDK_INT >= 33) {
-            aiShader(AI_PIXEL_GRID, seed)
-        } else null
-    }
-    val agslBrush = remember(agslShader) { agslShader?.let { ShaderBrush(it) } }
-
-    Canvas(modifier = modifier.graphicsLayer { this.alpha = alpha }) {
-        if (size.width <= 1f || size.height <= 1f) return@Canvas
-        if (agslShader != null && agslBrush != null && Build.VERSION.SDK_INT >= 33) {
-            agslShader.setFloatUniform("extent", size.width, size.height)
-            agslShader.setFloatUniform("params", phase, density, alpha, 7.6f)
-            drawRect(brush = agslBrush)
-        } else {
-            drawFallbackPixelGrid(phase, density, seed)
-        }
-    }
-}
-
-private fun DrawScope.drawFallbackPixelGrid(time: Float, density: Float, seed: Color) {
-    // 多彩极光渐变底色
-    drawRect(
-        brush = Brush.linearGradient(
-            colors = listOf(
-                Color(0xFF151936),
-                lerp(Color(0xFF2855D8), seed, 0.22f),
-                Color(0xFF19B5A8),
-                Color(0xFF7B4AE2),
-                Color(0xFFCC4B8C)
-            ),
-            start = Offset(0f, 0f),
-            end = Offset(size.width, size.height)
-        ),
-        alpha = 0.88f
-    )
-    val cellPx = 12.dp.toPx()
-    val gap = 1.4.dp.toPx()
-    val cols = (size.width / cellPx).toInt().coerceIn(8, 42)
-    val rows = (size.height / cellPx).toInt().coerceIn(8, 56)
-    val stepX = size.width / cols
-    val stepY = size.height / rows
-    val corner = CornerRadius(2.4.dp.toPx(), 2.4.dp.toPx())
-    val palette = listOf(
-        Color(0xFF4C8DFF),
-        Color(0xFF2CE6C8),
-        Color(0xFFA77BFF),
-        Color(0xFFFF6EA9),
-        Color(0xFFFFBE5C)
-    )
-    for (r in 0 until rows) {
-        for (c in 0 until cols) {
-            val h = ((c * 73856093) xor (r * 19349663)) and 0xFFFF
-            val offset = (h / 65535f) * 6.283f
-            val wave = 0.5f + 0.5f * sin(time * 2.2f - (c * 0.22f + r * 0.18f) + offset * 0.5f)
-            val shimmer = 0.5f + 0.5f * cos(time * 1.6f + offset)
-            val energy = (0.28f + 0.52f * wave * shimmer).coerceIn(0.12f, 0.96f)
-            val tint = palette[(h + (c + r) / 3) % palette.size]
-            val lit = if (wave > 0.90f && shimmer > 0.84f) lerp(tint, Color.White, 0.72f) else tint
-            drawRoundRect(
-                color = lit.copy(alpha = energy * 0.72f),
-                topLeft = Offset(c * stepX + gap * 0.5f, r * stepY + gap * 0.5f),
-                size = Size((stepX - gap).coerceAtLeast(1f), (stepY - gap).coerceAtLeast(1f)),
-                cornerRadius = corner
-            )
-        }
-    }
-}
-
-/**
- * 高级感彩色极光 + 晶格颗粒像素 AGSL 着色器：
- *  1. 底层为缓慢游走的深邃多彩极光流场（钴蓝 / 碧青 / 紫罗兰 / 玫金 / 暖琥珀）；
- *  2. 顶层切分为精致微圆角晶格像素矩阵，每个颗粒拥有独立相位呼吸、对角线神经光浪扫掠与稀疏珍珠白高光闪烁；
- *  3. 四周轻柔暗角与斜向玻璃光泽，呈现高定光学重塑质感而非廉价彩虹噪点。
- */
-private const val AI_PIXEL_GRID = """
-uniform float2 extent;
-uniform float4 params; // x=time, y=density, z=alpha, w=cellDp
-layout(color) uniform half4 seed;
-
-float hash21(float2 p) {
-    p = fract(p * float2(123.34, 456.21));
-    p += dot(p, p + 45.32);
-    return fract(p.x * p.y);
-}
-
-float sdRoundBox(float2 p, float2 b, float r) {
-    float2 q = abs(p) - b + r;
-    return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - r;
-}
-
-// 归一化流光彩色极光场：各色带柔和交融但绝不互相叠成灰白
-float3 auroraField(float2 uv, float t) {
-    float2 q = uv;
-    q.x += 0.16 * sin(uv.y * 3.1 + t * 0.55) + 0.08 * cos((uv.x + uv.y) * 4.2 - t * 0.38);
-    q.y += 0.16 * cos(uv.x * 2.8 - t * 0.48) + 0.08 * sin((uv.x - uv.y) * 3.8 + t * 0.42);
-
-    float3 cSapphire = float3(0.14, 0.38, 0.98);
-    float3 cCyan     = float3(0.06, 0.84, 0.82);
-    float3 cViolet   = float3(0.54, 0.24, 0.98);
-    float3 cMagenta  = float3(0.96, 0.26, 0.64);
-    float3 cCoral    = float3(0.99, 0.58, 0.26);
-
-    float2 p1 = float2(0.20 + 0.18 * sin(t * 0.46), 0.22 + 0.16 * cos(t * 0.39));
-    float2 p2 = float2(0.82 + 0.15 * cos(t * 0.42), 0.26 + 0.18 * sin(t * 0.35));
-    float2 p3 = float2(0.24 + 0.18 * cos(t * 0.37), 0.80 + 0.14 * sin(t * 0.50));
-    float2 p4 = float2(0.78 + 0.16 * sin(t * 0.54), 0.78 + 0.15 * cos(t * 0.44));
-    float2 p5 = float2(0.52 + 0.22 * sin(t * 0.31 + 1.1), 0.50 + 0.20 * cos(t * 0.41));
-
-    float w1 = exp(-dot(q - p1, q - p1) * 4.6) + 0.04;
-    float w2 = exp(-dot(q - p2, q - p2) * 4.4) + 0.04;
-    float w3 = exp(-dot(q - p3, q - p3) * 4.5) + 0.04;
-    float w4 = exp(-dot(q - p4, q - p4) * 4.6) + 0.04;
-    float w5 = exp(-dot(q - p5, q - p5) * 5.2) + 0.03;
-    float wSum = w1 + w2 + w3 + w4 + w5;
-
-    float3 col = (cSapphire * w1 + cCyan * w2 + cViolet * w3 + cMagenta * w4 + mix(cCoral, seed.rgb, 0.25) * w5) / wSum;
-    // 适度拉升色彩纯度，保持宝石般通透的彩色层次
-    float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
-    return clamp(mix(float3(luma), col, 1.24), 0.0, 1.0);
-}
-
-half4 main(float2 p) {
-    float t = params.x;
-    float density = max(params.y, 1.0);
-    float cellPx = max(params.w * density, 8.0);
-    float2 uv = p / max(extent, float2(1.0));
-
-    // 细腻晶格颗粒坐标
-    float2 cellId = floor(p / cellPx);
-    float2 local = (fract(p / cellPx) - 0.5) * cellPx;
-    float2 cellUv = (cellId + 0.5) * cellPx / max(extent, float2(1.0));
-
-    float rnd = hash21(cellId);
-    float rnd2 = hash21(cellId + float2(19.7, 37.3));
-    float rnd3 = hash21(cellId + float2(71.3, 13.1));
-
-    // 流动彩色极光背景 + 单颗粒微色偏（产生珠光折射颗粒感）
-    float3 bgAurora = auroraField(uv, t);
-    float3 cellAurora = auroraField(cellUv + (float2(rnd, rnd2) - 0.5) * 0.055, t);
-
-    // 有机神经光团与双斜向柔浪：形成明暗有致的呼吸感，避免整片发白
-    float2 drift = cellUv + float2(0.12 * sin(t * 0.45 + cellUv.y * 3.0), 0.12 * cos(t * 0.40 + cellUv.x * 3.0));
-    float wave1 = 0.5 + 0.5 * sin((drift.x * 0.78 + drift.y * 1.12) * 8.2 - t * 2.2 + rnd * 1.6);
-    float wave2 = 0.5 + 0.5 * cos((drift.x * 1.05 - drift.y * 0.72) * 6.8 + t * 1.6 + rnd2 * 2.2);
-    float breathe = 0.5 + 0.5 * sin(t * (1.1 + rnd3 * 1.8) + rnd2 * 6.28318);
-    float cluster = pow(wave1 * 0.58 + wave2 * 0.42, 1.35);
-
-    // 稀疏星钻白光颗粒（仅 ~3.5% 高峰颗粒轻盈闪耀，高级克制）
-    float sparkPulse = pow(0.5 + 0.5 * sin(t * (2.4 + rnd2 * 2.6) + rnd * 47.0), 9.0);
-    float spark = smoothstep(0.74, 0.99, rnd) * sparkPulse;
-
-    // 精致微圆角颗粒像素（缝隙纤细深邃，无廉价金属斜边）
-    float gap = 1.15 * density;
-    float halfTile = max(cellPx * 0.5 - gap * 0.5, 1.0);
-    float cornerR = min(halfTile * 0.38, 2.2 * density);
-    float sdf = sdRoundBox(local, float2(halfTile), cornerR);
-    float tileMask = 1.0 - smoothstep(-0.65, 0.65, sdf);
-
-    // 颗粒内部柔和核心微光（中心略透亮、边缘收紧）
-    float coreGlow = 1.0 - smoothstep(0.0, halfTile * 1.25, length(local));
-    float tileLum = 0.36 + 0.78 * cluster * (0.52 + 0.48 * breathe) + 0.14 * coreGlow;
-
-    // 组合晶格颗粒颜色：高饱和彩色发光粒子 + 克制星点高光
-    float3 tileCol = cellAurora * tileLum;
-    tileCol += (cellAurora * 0.45 + float3(0.55, 0.62, 0.75)) * (spark * 0.85);
-    tileCol = mix(tileCol, float3(0.96, 0.98, 1.0), clamp(spark * 0.65, 0.0, 0.72));
-
-    // 深邃彩色暗底缝隙：背景本身保持清晰流动的彩色渐变
-    float3 groutCol = bgAurora * 0.28 + float3(0.025, 0.032, 0.065);
-    float3 col = mix(groutCol, tileCol, tileMask);
-
-    // 极轻柔的斜向丝绒光扫 + 四周电影暗角
-    float sweepPos = fract(t * 0.11) * 1.9 - 0.45;
-    float sheen = exp(-pow((uv.x * 0.7 + uv.y * 0.6 - sweepPos), 2.0) * 22.0);
-    col += (bgAurora * 0.5 + float3(0.5)) * (sheen * 0.16 * tileMask);
-    float2 centered = uv - 0.5;
-    float vignette = 1.0 - dot(centered, centered) * 0.52;
-    col *= clamp(vignette, 0.62, 1.04);
-
-    float outAlpha = 0.88;
-    return half4(col * outAlpha, outAlpha);
-}
-"""
 
 /**
  * 预览框外顶部栏（取代原顶部栏与顶部 AI 按钮）：

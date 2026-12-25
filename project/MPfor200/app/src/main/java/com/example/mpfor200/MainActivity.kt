@@ -79,7 +79,7 @@ class MainActivity : ComponentActivity() {
                     durationMs = 1150,
                     onFinished = { returnSweepFrame = null }
                 ) {
-                    AppRoot(navState)
+                    com.example.mpfor200.ui.effects.GazeHost { AppRoot(navState) }
                 }
             }
         }

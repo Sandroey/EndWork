@@ -55,7 +55,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import coil.compose.AsyncImage
+import com.example.mpfor200.ui.effects.MosaicImage
 import com.example.mpfor200.screens.FeedAiActivity
 import com.example.mpfor200.screens.StudioActivity
 import com.example.mpfor200.screens.editor.PhotoEditorActivity
@@ -255,7 +255,7 @@ private fun GalleryContent(onBack: () -> Unit) {
                                         viewerIndex = index
                                     }
                             ) {
-                                AsyncImage(
+                                MosaicImage(
                                     model = photo.uri,
                                     contentDescription = photo.name,
                                     contentScale = ContentScale.Crop,
