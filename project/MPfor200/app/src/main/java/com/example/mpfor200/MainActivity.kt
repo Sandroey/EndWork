@@ -5,6 +5,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -12,6 +13,7 @@ import androidx.lifecycle.lifecycleScope
 import com.example.mpfor200.navigation.AppNavState
 import com.example.mpfor200.navigation.AppRoot
 import com.example.mpfor200.screens.FeedPostDetailActivity
+import com.example.mpfor200.screens.auth.processColdStartLoginGate
 import com.example.mpfor200.tools.FavoriteManager
 import com.example.mpfor200.tools.FollowManager
 import com.example.mpfor200.tools.UserManager
@@ -36,6 +38,11 @@ class MainActivity : ComponentActivity() {
     private val navState = AppNavState()
     private var needRefresh = false
     private var returnSweepFrame by mutableStateOf<SweepFrame?>(null)
+    private var coldWelcomePending by mutableStateOf(false)
+    private val coldWelcomeLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        // Guest, system Back or successful auth all return to the existing app root. No replay.
+        coldWelcomePending = false
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -50,6 +57,13 @@ class MainActivity : ComponentActivity() {
         }
 
         UserManager.init(this)
+        val launchIntent = intent
+        coldWelcomePending = processColdStartLoginGate.shouldPrompt(
+            freshCreation = savedInstanceState == null,
+            launcherEntry = launchIntent != null && launchIntent.action == Intent.ACTION_MAIN &&
+                launchIntent.hasCategory(Intent.CATEGORY_LAUNCHER),
+            loggedIn = UserManager.isLoggedIn
+        )
         com.example.mpfor200.server.ApiClient.offlineCheck = {
             com.example.mpfor200.tools.PerfTelemetry.simulateOffline
         }
@@ -74,13 +88,23 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             NegativeSpaceTheme {
-                SweepHost(
-                    externalFrame = returnSweepFrame,
-                    durationMs = 1150,
-                    onFinished = { returnSweepFrame = null }
-                ) {
-                    com.example.mpfor200.ui.effects.GazeHost { AppRoot(navState) }
+                if (!coldWelcomePending) {
+                    SweepHost(
+                        externalFrame = returnSweepFrame,
+                        durationMs = 1150,
+                        onFinished = { returnSweepFrame = null }
+                    ) {
+                        com.example.mpfor200.ui.effects.GazeHost { AppRoot(navState) }
+                    }
                 }
+            }
+        }
+        if (coldWelcomePending) {
+            // Reuse the existing welcome/login screen, not a new layout or an account gate.
+            try {
+                coldWelcomeLauncher.launch(Intent(this, LoginActivity::class.java))
+            } catch (_: Exception) {
+                coldWelcomePending = false
             }
         }
     }
