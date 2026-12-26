@@ -3,17 +3,17 @@
 > 基于**数字图像智能处理**与**智能 Agent**的移动端摄影社区
 > Android (Jetpack Compose) · FastAPI · MySQL
 
-![backend tests](https://img.shields.io/badge/backend_tests-194_passed-4ADE80)
-![android tests](https://img.shields.io/badge/android_jvm_tests-181_passed-4ADE80)
+![backend tests](https://img.shields.io/badge/backend_tests-236_passed-4ADE80)
+![android tests](https://img.shields.io/badge/android_jvm_tests-207_passed-4ADE80)
 ![android build](https://img.shields.io/badge/assembleDebug-BUILD_SUCCESSFUL-4ADE80)
-![version](https://img.shields.io/badge/Release-v4.3_(Android_2.3.0)-00D2FC)
+![version](https://img.shields.io/badge/Release-v4.4_(Android_2.4.0)-00D2FC)
 
 | 项 | 说明 |
 |---|---|
-| 组成 | `backend/`（FastAPI + Dockerfile）+ `database/`（MySQL DDL）+ `MPfor200/`（Android `2.3.0`）+ `docker-compose.yml` |
-| 验证状态 | 后端 `pytest` **194 passed** · Android JVM **181 passed**（共 **375 passed**）· `assembleDebug` 通过 · 真机（motorola edge 70 / Android 16）实测 |
+| 组成 | `backend/`（FastAPI + Dockerfile）+ `database/`（MySQL DDL）+ `MPfor200/`（Android `2.4.0`）+ `docker-compose.yml` |
+| 验证状态 | 后端 `pytest` **236 passed** · Android JVM **207 passed**（共 **443 passed**）· `assembleDebug` 通过 · 真机（motorola edge 70）实测 |
 | 评测数据 | `backend/tools/run_eval_suite.py` 一键生成 E1–E6 论文实验 CSV 与 `backend/eval_results/summary.md` |
-| 文档 | 仓库顶层 `docs/`（架构、各版本变更清单 `CHANGELOG-v3 ~ v4.3`、评审、截图） |
+| 文档 | 仓库顶层 `docs/`（架构、各版本变更清单 `CHANGELOG-v3 ~ v4.4`、评审、截图） |
 
 ---
 
@@ -29,7 +29,7 @@
 | **智能 Agent** | 把「拍摄→修图→滤镜→超分→文案→上传→发布」做成**有状态、可中断、可回滚、可解释**的任务流水线；LLM 只负责规划，执行交给确定性工具 | `agent/AgentOrchestrator.kt`、`agent/AgentTools.kt` |
 
 实现细节见 [`docs/ARCHITECTURE.md`](../docs/ARCHITECTURE.md)，
-历次改造清单见 [`docs/CHANGELOG-v3.md`](../docs/CHANGELOG-v3.md)、[`docs/CHANGELOG-v3.1.md`](../docs/CHANGELOG-v3.1.md)、[`docs/CHANGELOG-v3.5.md`](../docs/CHANGELOG-v3.5.md)、[`docs/CHANGELOG-v3.7.md`](../docs/CHANGELOG-v3.7.md)、[`docs/CHANGELOG-v3.8.md`](../docs/CHANGELOG-v3.8.md)、[`docs/CHANGELOG-v3.9.md`](../docs/CHANGELOG-v3.9.md)、[`docs/CHANGELOG-v4.0.md`](../docs/CHANGELOG-v4.0.md)、[`docs/CHANGELOG-v4.1.md`](../docs/CHANGELOG-v4.1.md)、[`docs/CHANGELOG-v4.2.md`](../docs/CHANGELOG-v4.2.md)、[`docs/CHANGELOG-v4.2.1.md`](../docs/CHANGELOG-v4.2.1.md)、[`docs/CHANGELOG-v4.3.md`](../docs/CHANGELOG-v4.3.md)。
+历次改造清单见 [`docs/CHANGELOG-v3.md`](../docs/CHANGELOG-v3.md)、[`docs/CHANGELOG-v3.1.md`](../docs/CHANGELOG-v3.1.md)、[`docs/CHANGELOG-v3.5.md`](../docs/CHANGELOG-v3.5.md)、[`docs/CHANGELOG-v3.7.md`](../docs/CHANGELOG-v3.7.md)、[`docs/CHANGELOG-v3.8.md`](../docs/CHANGELOG-v3.8.md)、[`docs/CHANGELOG-v3.9.md`](../docs/CHANGELOG-v3.9.md)、[`docs/CHANGELOG-v4.0.md`](../docs/CHANGELOG-v4.0.md)、[`docs/CHANGELOG-v4.1.md`](../docs/CHANGELOG-v4.1.md)、[`docs/CHANGELOG-v4.2.md`](../docs/CHANGELOG-v4.2.md)、[`docs/CHANGELOG-v4.2.1.md`](../docs/CHANGELOG-v4.2.1.md)、[`docs/CHANGELOG-v4.3.md`](../docs/CHANGELOG-v4.3.md)、[`docs/CHANGELOG-v4.4.md`](../docs/CHANGELOG-v4.4.md)。
 
 ---
 
@@ -47,6 +47,8 @@
 - **统一底部滑动模式条与 120× 超长焦变焦**：底部一体化滑动模式条（`RAW · HQ · 两亿超清 · 夜景 · 一瞬闪拍 · [拍照] · 智能构图 · 人像 · 实况`）+ 顶部可变参数胶囊与独立 HDR/画幅开关 + `0.5× ~ 120× (13MM ~ 3120MM)` 对数半圆弧刻度盘（含 6ms 棘轮微震与主焦段磁吸）+ ≥10× 右上角画中画定位雷达
 - **哈苏风 2D 调色盘滤镜工作台（v4.3）**：支持 `明暗 × 色彩深浅` 二维调色盘实时 `ColorMatrix` 预览与端云提示词同步；打开滤镜自动隐藏顶栏并切换为**三联侧边露边预览**，底部卡片集成 `极轻 / 标准 / 明显` 模式条与 **5 联 1:1 正方形无裁切单组件变形轮播**，上下预览与下方调色盘 1:1 双向跟手联动
 - **沉浸 AI 拍摄与步骤级回滚重跑闭环（v4.3）**：开启 AI 触发顶层发光下落球、彩色像素网格与边缘流光快门收缩 AGSL 动效；接入云端优先智能构图、DeepSeek 自动滤镜筛选（`POST /api/ai/recommend-filter`）与任意步骤芯片回滚/单步换参重跑，确认后按「即梦精修 → 延迟 12/32/50/200MP 超分 → 补压水印 → 保存相册/可选发布」闭环输出
+- **取景实时视觉识别与文档扫描（v4.4）**：ML Kit 条码、中文文字、人脸、前置人脸网格实时识别，按画幅/变焦/前摄镜像对齐坐标；独立文档模式支持多页扫描、相册导入、JPEG 保存与 PDF 导出；补齐前置镜头切换与成片本机标签索引
+- **Agent 步骤质量门禁与降幅重试（v4.4）**：`StepQualityGate` + `applyImageStep` 以进入本步的版本为基线，缺测/非法统计 fail-closed；仅当降幅重试分数不低于原图且噪声不升才采用，否则保留工作图并释放候选 Bitmap
 - **画幅系统（含 XPAN 65:24）**：支持 `4:3 / 65:24 XPAN / 3:2 / 1:1 / 16:9 / FULL` 实时暗幕取景遮罩、无拉伸中心裁切与可选同步保留未裁切原图
 - **全套端云计算摄影引擎**：
   - **三层自适应 12.6MP Ultra HDR**：支持硬件 Gainmap HDR 拍摄与独立顶部开关控制；
@@ -102,9 +104,9 @@
 - 人在回路：处理完停在确认点，不自动发布（除非用户显式开启）
 - 时间线 UI：每步耗时、前后对比图、可换文案、可重试、可取消
 
-**AI 助手**
-- 首页悬浮面板：可输入、消息流、4 个快捷指令、键盘发送
-- 后端走大模型，未配置时自动降级为本地规则
+**Dot 摄影助手**
+- 单窗多轮连续对话与自动上下文压缩；按需 GPS、Function Calling 工具、真实天象推算、附近机位、器材问答与 App 设置直达；`/api/ai/chat/stream` NDJSON 流式输出，未配置模型时自动降级本地规则
+- Android 聊天/任务双模式、独立会话持久化、流式回复、离线中文语音输入（sherpa-onnx Streaming Zipformer）；主题/水印/设置/地图/拍摄预置的引导式快捷操作，以及幽灵、注视与 AGSL 马赛克动效
 
 **地图**
 - 高德 3D 地图，按**当前可视区域**增量拉取点位（拖动地图即加载新点）
@@ -116,7 +118,7 @@
 
 | 层 | 选型 |
 |---|---|
-| 客户端 | Kotlin · Jetpack Compose · Material3 · CameraX 1.5.3 + Camera2Interop · ML Kit（人像分割/骨骼检测）· 高德 3D 地图 |
+| 客户端 | Kotlin · Jetpack Compose · Material3 · CameraX 1.5.3 + Camera2Interop · ML Kit（人像分割/骨骼/条码/中文 OCR/人脸网格/标签/文档扫描）· sherpa-onnx 1.12.20 离线中文语音 · 高德 3D 地图 |
 | 网络 | Retrofit 2.9 + Moshi + OkHttp（含统一鉴权拦截器） |
 | 服务端 | Python 3.12 · FastAPI · SQLAlchemy 2.0 · MySQL 8 · JWT(HS256) + bcrypt |
 | 图像算法 | 端侧纯算法 + AGSL `RuntimeShader`；云端 OpenCV 4.11（多帧配准融合/16-bit RAW 夜景/ESPCN）+ Pillow |
@@ -153,7 +155,7 @@ D:\EndWork\                    工作区根（本仓库根，文档在 ../docs�
     │   │   │   └── llm.py          大模型接入 + 确定性本地兜底
     │   │   └── routers/          auth · users · posts · search · upload · ai · agents
     │   ├── static/uploads/       上传落盘目录（运行时生成）
-    │   └── tests/                pytest（194 用例）
+    │   └── tests/                pytest（236 用例）
     │
     ├── database/
     │   ├── schema.sql            ★ 数据库结构的唯一真相
@@ -271,7 +273,7 @@ pytest -v                             # 也可 cd .. 后在 project/ 下直接 p
 ```
 
 - 自动创建 `mpfor200_pytest` 测试库，不会污染正式库
-- 194 个用例覆盖认证 / 作品 / 社交 / 搜索与城市归属 / 上传 / 地图视口 / 审核 / AI / 滤镜推荐 / 多帧超分 / 16-bit RAW 夜景 / Agent
+- 236 个用例覆盖认证 / 作品 / 社交 / 搜索与城市归属 / 上传 / 地图视口 / 审核 / AI（含 Dot 助手流式对话与工具调用）/ 滤镜推荐 / 多帧超分 / 16-bit RAW 夜景 / Agent
 - 大模型未配置时全部走本地规则，**断网也能全绿**
 
 ---

@@ -3,7 +3,8 @@
 **留白 MPfor200** —— 基于数字图像智能处理与智能 Agent 的移动端摄影社区
 Android（Kotlin / Jetpack Compose）· FastAPI · MySQL
 
-> 当前最新版本：**`v4.3`（Android `2.3.0` / `versionCode 14`）** · 后端 `pytest` **194 passed** · Android JVM 单测 **181 passed**（共 **375 passed, 0 failed**） · 更新日期：2026-12-22
+> 当前最新版本：**`v4.4`（Android `2.4.0` / `versionCode 15`）** · 后端 `pytest` **236 passed** · Android JVM 单测 **207 passed**（共 **443 passed, 0 failed**） · 更新日期：2026-12-26
+> GitHub Releases：[v4.4](https://github.com/Sandroey/EndWork/releases/tag/v4.4) · [全部版本](https://github.com/Sandroey/EndWork/releases)
 
 本工作区由 `D:\OSwork` 迁移而来（2026-11-20），只放毕业设计相关的东西；迁移明细见
 [迁移清单](docs/MIGRATION-20261120.md)。
@@ -38,6 +39,10 @@ D:\EndWork\
 │   ├── CHANGELOG-v4.2.md          v4.2 统一底部滑动模式条、长按高速连拍、夜景 3s/10s 端云 v2、实况 1080P 流与两亿超清即梦精修
 │   ├── CHANGELOG-v4.2.1.md        v4.2.1（小版本）实时滤镜与云端调色链路、本地夜景精修、人像模拟景深/光圈控制与 AI 动效
 │   ├── CHANGELOG-v4.3.md          v4.3 沉浸 AI 拍摄与步骤级回滚重跑、哈苏风 2D 调色盘滤镜工作台、即梦夜景精修去噪与渲染/层级修复
+│   ├── CHANGELOG-v4.4.md          v4.4 Dot 流式摄影助手与离线语音、取景视觉识别/文档扫描、Agent 步骤质量门禁
+│   ├── PHOTOGRAPHY-AGENT-PLAN.md  摄影 Agent 闭环与优化联合开发计划
+│   ├── baseline-android.md        Android 取景入口基线与降幅重试验证（C00/C01）
+│   ├── 工作报告\                  产品 / 前端 / 后端 / Agent / 测试 / 架构 / 集成交付工作报告
 │   ├── 任务书-功能对照与实现状态.md
 │   ├── 09250815何博文 任务书.docx   课题任务书原件
 │   ├── *评审与改进方案 / *工程化整改方案 / 各专题实现说明
@@ -222,6 +227,7 @@ powershell -ExecutionPolicy Bypass -File .\restore.ps1
 | v4.2 统一模式条 & 长按连拍 & 两亿超清精修 | 长按 30 连拍 ~13 张/秒（2.41s）、实况 1080P 硬件视频流、夜景 3s/10s 端云 v2 质检通过、后端 pytest 190 passed | 2026-12-18 22:00 |
 | v4.2.1 人像景深 & 实时滤镜 & AI 动效 | ML Kit 人像分割模拟 `35/50/85mm` 焦段与 `f/1.4~f/8.0` 光圈、实时滤镜与云端融合、AGSL AI 动效真机验收 | 2026-12-20 18:08 |
 | **v4.3 沉浸 AI 闭环 & 2D 调色盘 & 夜景精修** | 后端 `pytest` **194 passed** · Android JVM 单测 **181 passed**（共 **375 passed, 0 failed**）；真机录屏逐帧验收 AI 顶层动效、5 联调色盘零裁切切换与 Seedream 5.5 夜景去噪精修 | 2026-12-22 10:43 |
+| **v4.4 Dot 助手 & 离线语音 & 取景识别 & Agent 质量门禁** | 后端 `pytest` **236 passed** · Android JVM 单测 **207 passed**（共 **443 passed, 0 failed**）；`assembleDebug` 通过；真机基线与降幅重试见 [baseline-android.md](docs/baseline-android.md)，详见 [CHANGELOG-v4.4.md](docs/CHANGELOG-v4.4.md) | 2026-12-26 19:32 |
 
 > 后端现在仍在 8000 端口运行（从新路径启动）；日志在 `project\backend\uvicorn.*.log`。
 
