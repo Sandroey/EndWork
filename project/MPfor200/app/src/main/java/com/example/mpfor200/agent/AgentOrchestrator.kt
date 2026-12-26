@@ -1168,73 +1168,36 @@ class AgentOrchestrator {
                     run.markStep(index) { it.copy(detail = "重试第 $attempt 次…") }
                 }
 
-                val result = outcome
+                val success = outcome as? ToolOutcome.Success
+                val hasNewImage = success?.newImage != null && success.newImage !== ctx.current
+                val result = if (success != null && hasNewImage) {
+                    withContext(Dispatchers.Default) {
+                        if (spec.tool in REFLECTABLE_TOOLS) {
+                            applyImageStep(ctx, success) { previous ->
+                                reflectedInRun = true
+                                tool.run(ctx, dampenArgs(spec.tool, spec.args, previous))
+                            }
+                        } else {
+                            applyImageStep(ctx, success)
+                        }
+                    }
+                } else outcome
                 val cost = System.currentTimeMillis() - stepStart
                 when (result) {
                     is ToolOutcome.Success -> {
-                        var finalResult = result
-                        var reflectionTag = ""
-                        val newImage = result.newImage
-                        if (newImage != null && newImage !== ctx.current) {
-                            val prevStats = ctx.stats
-                            val newStats = withContext(Dispatchers.Default) { ImageAnalyzer.analyze(newImage) }
-                            val degraded = prevStats != null &&
-                                spec.tool in REFLECTABLE_TOOLS &&
-                                (
-                                    newStats.qualityScore < prevStats.qualityScore - 4 ||
-                                        (spec.tool != "denoise" && newStats.noise > prevStats.noise + 0.015f)
-                                    )
-                            if (degraded && prevStats != null) {
-                                reflectedInRun = true
-                                // 触发最小反思自修正闭环：保留原 ctx.current，按降幅参数重跑一次
-                                val dampened = dampenArgs(spec.tool, spec.args, prevStats)
-                                val retryOutcome = runCatching {
-                                    withContext(Dispatchers.Default) { tool.run(ctx, dampened) }
-                                }.getOrNull() as? ToolOutcome.Success
-                                val retryBmp = retryOutcome?.newImage
-                                if (retryBmp != null && retryBmp !== ctx.current) {
-                                    val retryStats = withContext(Dispatchers.Default) { ImageAnalyzer.analyze(retryBmp) }
-                                    if (retryStats.qualityScore >= prevStats.qualityScore - 2 ||
-                                        retryStats.qualityScore > newStats.qualityScore
-                                    ) {
-                                        newImage.recycle()
-                                        val old = ctx.current
-                                        if (old !== ctx.original) old.recycle()
-                                        ctx.current = retryBmp
-                                        ctx.stats = retryStats
-                                        snapshot(ctx, run, index)
-                                        finalResult = retryOutcome
-                                        reflectionTag = "触发反思自修正：降幅重跑（质量 ${prevStats.qualityScore}→${retryStats.qualityScore}）"
-                                    } else {
-                                        // 降幅后仍劣化：自动撤销该步，回退至本步前画面
-                                        newImage.recycle()
-                                        retryBmp.recycle()
-                                        reflectionTag = "触发反思自修正：检测到画质回退，已自动撤销该步"
-                                    }
-                                } else {
-                                    newImage.recycle()
-                                    reflectionTag = "触发反思自修正：检测到画质回退，已自动撤销该步"
-                                }
-                            } else {
-                                val old = ctx.current
-                                if (old !== ctx.original) old.recycle()
-                                ctx.current = newImage
-                                ctx.stats = newStats
-                                snapshot(ctx, run, index)
-                            }
-                        } else if (spec.tool in setOf("auto_filter", "apply_filter", "upscale")) {
+                        if (hasNewImage || spec.tool in setOf("auto_filter", "apply_filter", "upscale")) {
                             snapshot(ctx, run, index)
                         }
-                        applyToolData(finalResult, run)
+                        applyToolData(result, run)
                         // 首次 DeepSeek 推荐完滤镜后锁定到当前计划中，避免重跑前序步骤（如降噪/曝光）时重复请求并改变滤镜
                         if (spec.tool == "auto_filter") {
                             val planPos = index - 2
                             if (planPos in currentPlan.indices) {
-                                val lockedLookId = finalResult.data["look_id"]?.toString()?.takeIf { it.isNotBlank() }
+                                val lockedLookId = result.data["look_id"]?.toString()?.takeIf { it.isNotBlank() }
                                 if (lockedLookId != null) {
                                     val nextArgs = currentPlan[planPos].args.toMutableMap()
                                     nextArgs["look_id"] = lockedLookId
-                                    nextArgs["tweak_prompt"] = finalResult.data["tweak_prompt"]?.toString().orEmpty()
+                                    nextArgs["tweak_prompt"] = result.data["tweak_prompt"]?.toString().orEmpty()
                                     nextArgs.remove("re_recommend")
                                     val updatedPlan = currentPlan.toMutableList()
                                     updatedPlan[planPos] = currentPlan[planPos].copy(args = nextArgs)
@@ -1243,21 +1206,17 @@ class AgentOrchestrator {
                             }
                         }
                         val detail = buildString {
-                            append(finalResult.note)
-                            if (finalResult.metrics.isNotBlank()) {
+                            append(result.note)
+                            if (result.metrics.isNotBlank()) {
                                 if (isNotEmpty()) append("  ·  ")
-                                append(finalResult.metrics)
-                            }
-                            if (reflectionTag.isNotBlank()) {
-                                if (isNotEmpty()) append("\n")
-                                append(reflectionTag)
+                                append(result.metrics)
                             }
                         }
                         run.markStep(index) {
                             it.copy(
                                 status = StepStatus.OK,
                                 detail = detail,
-                                metrics = finalResult.metrics,
+                                metrics = result.metrics,
                                 durationMs = cost
                             )
                         }
@@ -1266,7 +1225,7 @@ class AgentOrchestrator {
                     is ToolOutcome.Skip -> {
                         snapshot(ctx, run, index)
                         run.markStep(index) {
-                            it.copy(status = StepStatus.SKIPPED, detail = result.reason, durationMs = cost)
+                            it.copy(status = StepStatus.SKIPPED, detail = result.reason, metrics = "", durationMs = cost)
                         }
                     }
 

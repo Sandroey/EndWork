@@ -1,12 +1,12 @@
 # 留白 · 摄影 Agent 闭环与优化联合开发计划
 
-**毕业设计**　《基于智能图像处理与智能Agent的移动应用设计与实现》
+**毕业设计**　《基于智能图像处理和智能Agent的移动应用开发与实现》
 
-**执行伙伴**　Codex × Gemini　｜　**计划版本**　v1.0　｜　**当前阶段**　M0 待启动
+**决策与审批**　何先生　｜　**执行团队**　Dot 产品经理 + 六岗位工程团队　｜　**计划版本**　v1.0（历史） / 协作版 v1.1（2026-12-26）　｜　**当前阶段**　M0 进行中，C00/C01 历史自测待交叉验证
 
 **第一交付物**　一条可在断网情况下走通、能解释选择并允许回退的夜市摄影任务。
 
-> 本文是两位开发者共用的工作清单。先读第 1、2 节，再按第 5 节认领任务。每次交接更新第 9 节。文中的新类名、接口扩展、排期和阈值均为设计建议。只有附上实现和验证证据后，才把对应项勾为完成。
+> 本文是何先生与 Dot 项目团队共用的唯一执行计划与协作看板，由 Dot 产品经理统一维护。先读第 1、2 节，再按第 5 节认领任务。每次交接更新第 9 节。文中的新类名、接口扩展、排期和阈值均为设计建议。只有附上实现和验证证据后，才把对应项勾为完成。
 
 **快速定位**　[双方分工](#2-双方分工与第一轮交接) · [执行规则](#4-两端先对齐的数据与执行规则) · [工程工作包](#5-工程工作包) · [验收清单](#6-验收清单) · [实验方案](#7-实验方案与论文证据) · [交接看板](#9-协作看板与交接)
 
@@ -39,6 +39,8 @@
 
 ## 2. 双方分工与第一轮交接
 
+> 本节原 Codex × Gemini 的分工与首轮派发为 v1.0 历史依据；自 2026-12-26 起的责任人、审批与工作边界以 2.3 节为准，保留原工作包编号和交接历史。
+
 建议按代码边界分工，双方都对最终成片负责。下表为拟议分配，尚未收到 Gemini 的认领或评审结果。
 
 | 工作范围 | 主责 | 评审方 | 修改边界 |
@@ -51,7 +53,7 @@
 
 ### 2.1 开工前先做这三件事
 
-1. **固定双方看到的版本。** 本次审阅基点为 `5d66158` 加工作区改动。前置镜头与 ML Kit 等改动中含未跟踪源码。仅复制这个提交会漏掉功能。记录提交号、修改文件、未跟踪文件与必要测试资源，双方核对同一份源码快照。保留已有修改，排除密钥、原始人像、设备日志和本地数据库。
+1. **固定双方看到的版本。** 初审时为 `5d66158` 加工作区改动。前置镜头、ML Kit 及原计划已进入 `a990ac3`，以该提交作为 [Android 基线](baseline-android.md)。后续交接记录提交号、修改文件、未跟踪文件与必要测试资源。保留已有修改，排除密钥、原始人像、设备日志和本地数据库。
 2. **约定写入范围。** 建议采用两个独立工作分支或工作目录。共享目录时先在文末写认领项和文件范围，交叉改动由主责合入。涉及接口变更先提交样例，兼容旧调用后再分别接线。
 3. **先跑离线样例。** Codex 用本地假数据完成一次任务从建卡到保存的穿行。Gemini 用相同样例完成结构校验、事件去重和失败统计。两边无须等待真实模型、相机素材或外部服务才能开工。
 
@@ -65,6 +67,25 @@
 
 > 阅读本计划，先执行 G00、G01 和 G02。核对现有 FastAPI 规划、摄影助手和审计记录，按第 4 节起草 v1 跨端样例与校验，覆盖仅本地、允许云处理、用户中途改目标、重复及乱序事件。先交付可离线运行的测试，不调用真实付费模型，不修改 Android 文件。指出协议中有歧义的字段，并给出兼容方案。
 
+### 2.3 当前团队治理与授权边界（协作版 v1.1，2026-12-26）
+
+何先生为最高决策者、最终审阅与批准人。Dot 作为产品经理，在已授权小范围内负责方向、优先级、任务拆解与派发、进度、验收与风险说明；不代替何先生作重大决策。由 PM 独占本计划的串行更新，工程师提交工作包、测试证据和待审事项，由 PM 写入第 9 节。六岗位依以下范围工作，不同时编辑同一文件；跨岗位改动由架构师提出边界方案、PM 分派唯一责任人。
+
+| 岗位 | 主责与边界 |
+|---|---|
+| 前端 UI 工程师 | Android 页面、导航、相机/结果交互与动画，维护已有功能和可用性；不擅改后端契约 |
+| 后端开发工程师 | FastAPI 功能、兼容接口、事件与数据处理，隔离测试数据库；与 Agent 工程师协作，数据库迁移与重大 API 改动须先审 |
+| Agent 开发工程师 | 端云意图、任务状态、约束/权限、拍摄与处理规划、质量门控、纠错及降级；与后端、前端按契约交付 |
+| 架构师 | 系统架构、依赖和接口兼容性、工作包拆解、跨端契约与技术协调；重大方案提交 PM 汇总给何先生审批 |
+| 测试工程师 | 独立用例、测试代码、复现失败、回归与跨端验收，问题反馈主责工程师；如实区分静态、单测、模拟、真机、人工结果 |
+| 集成与交付工程师 | 核对 Git 基点、隔离工作树、变更清单、交叉审阅、测试与回退证据、交付待审材料；不得自行合并、推送、开 PR 或发布 |
+
+**模型要求**　后续工程任务优先 GPT-6.3 Astra Ultra（实际可用时），不得低于 GPT-6.2 Astra Max。本次 GPT-6.3 Astra Ultra 启动因当前账户不支持未成功；六岗位首轮只读接管按 GPT-6.2 Astra Ultra 完成，不因此声称已执行更高模型或本地编码验证。
+
+**Git 与审批**　保持现有未提交改动、未跟踪文件和已知工作树。小且可逆、明确边界的工作包可由 PM 派发，使用独立本地分支/工作树、明确文件与小步本地 commit，写入前核对当前分支、HEAD、索引、未提交与未跟踪项；工作树只继承所选提交，不假设继承用户的未提交内容，不把已有 dirty 混进自主提交，不用全量暂存、stash/reset/clean 或覆盖原工作区。涉及重大产品方向、结构架构、跨端 API/契约、数据库迁移、权限/隐私、真实服务费用等改动，先说明影响、风险、验证和回退方案，由何先生批准后实施。任何分支合并（包括本地）、向 GitHub 推送、创建 PR、发布均须针对本次具体动作独立审批：记录源/目标分支及 SHA、diff、测试证据和回退；批准合并不等于批准推送或发布。失败保留分支与证据，未获批准不合入、不推送、不重写历史。
+
+**付费服务硬约束**　即梦真实接口费用较贵，真实即梦或其他付费模型/服务调用仅由何先生主动手测；团队自动化测试与验收默认使用 fake transport（假传输）、stub/mock、合成或本地脱敏样本，禁止后台重试、兜底调用、真实图像/定位外发或主动触发任何付费服务。测试配置先确认真实服务禁用，文档严格区分替身通过、真机本地验证和用户手动真实接口结果。仅本机任务的零外发测试覆盖创建、切页、取消、离线恢复、重启、跨轮次迟到回包和所有后台补传/审计尝试；发现任一外发请求则失败。
+
 ## 3. 现状与改造依据
 
 路径均相对仓库根目录。下文用 **A/** 代表 `project/MPfor200/app/src/main/java/com/example/mpfor200/`，用 **B/** 代表 `project/backend/app/`。函数名比行号更适合跨版本定位。
@@ -74,7 +95,7 @@
 | [聊天与相机跳转](../project/MPfor200/app/src/main/java/com/example/mpfor200/screens/ai/AiEditScreen.kt) | `capturePreset` 主要传递模式名，偏好与限制容易丢失 | C02、G03 增加任务 ID 和可确认的结构化意图 |
 | [相机主流程](../project/MPfor200/app/src/main/java/com/example/mpfor200/screens/CameraScreen.kt) 和 [拍摄决策](../project/MPfor200/app/src/main/java/com/example/mpfor200/camera/pipeline/CapturePlan.kt) | 沉浸 AI 会重设部分拍摄状态。普通自动决策在该路径受到限制 | C03、C04 让两条路径共用现场观测与决策，保留现有硬件和外发限制 |
 | [取景识别](../project/MPfor200/app/src/main/java/com/example/mpfor200/screens/vision/CameraVisionUi.kt) 和 [本机标签](../project/MPfor200/app/src/main/java/com/example/mpfor200/screens/vision/PhotoLabels.kt) | 识别主要服务界面，保存后的标签尚未形成后续规划依据 | C03、C05 分开使用拍前观测和拍后标签，避免拿旧照片的结果指导本次快门 |
-| [端侧编排器](../project/MPfor200/app/src/main/java/com/example/mpfor200/agent/AgentOrchestrator.kt) | 已有规则、规划、重试、快照和断点。初次规划场景字段为空，部分重试可能接受仍明显退步的结果 | C01、C06、G03 添加目标与区域上下文，统一比较原图、上一步和重试候选 |
+| [端侧编排器](../project/MPfor200/app/src/main/java/com/example/mpfor200/agent/AgentOrchestrator.kt) | C01 已按上一步评分和噪声复核降幅重试。初次规划场景字段仍为空，尚无区域损伤判断 | C06、G03 添加目标与区域上下文，统一比较原图、上一步和重试候选 |
 | [夜景质量检查](../project/MPfor200/app/src/main/java/com/example/mpfor200/camera/pipeline/NightQualityGate.kt) | 已能拒绝部分劣质云端结果，当前集中在特定夜景路径 | C05、C06 复用有效检查，补充人脸、文字和用户目标的判据 |
 | [服务端规划与审计](../project/backend/app/routers/ai.py) | 等待确认阶段可能记为成功，同一次运行又可在保存或发布后上报。输入输出 URL 也可能相同 | C07、G02 将阶段事件、版本与任务结果分开记录 |
 | [取景请求](../project/MPfor200/app/src/main/java/com/example/mpfor200/imaging/FrameAnalyzer.kt) 与 [协调器](../project/backend/app/agents/coordinator.py) | 手机主要发送 `portrait` 或 `compose`，三角色并行并非所有实拍路径的固定行为 | G04 记录真实调用和采用情况，按已验证分支写论文 |
@@ -153,10 +174,12 @@
 
 ### M0 · 第 1–2 个工作日，建立基线
 
-- [ ] **C00 · Android 基线**　记录当前工作区快照、构建参数、机型、镜头、网络、分辨率和温度。运行现有单测与无快门回归，留存前后摄、超广角和更多面板结果。收集普通拍照与 AI 入口的实际路径和耗时，写入 `baseline-android.md`。
+- [x] **C00 · Android 基线**　[版本、环境、镜头回归与入口计时](baseline-android.md)。基线 201 项单测、16 项真机无快门回归通过。普通取景、进入 AI、退出 AI 各测 5 轮，中位数为 1065、1967、1252 ms。未测拍后时延。
 - [ ] **G00 · 后端与实验基线**　核查 `B/routers/ai.py`、`B/services/photo_assistant.py`、`B/agents/coordinator.py`、`project/backend/tools/`。列出每项实验实际调用的模型、规则、图片来源和统计分母。单测使用独立测试库，保留原有 E1–E6 数据，写入 `baseline-backend.md`。
 - [ ] **G01 · v1 契约**　依赖 G00。给出第 4 节的字段表、合法与非法样例、旧请求兼容样例、隐私矩阵与预期决策。Codex 用同一批样例做 Kotlin 解析。两端对缺失值、冲突权限和未知工具得出相同结论。
-- [ ] **C01 · 先修现有降幅重试**　依赖 C00。把 `A/agent/AgentOrchestrator.kt` 的接受条件提为纯函数。比较重试结果与处理前的合格版本。构造 80 → 60 → 65、80 → 60 → 81、噪声恶化、评价不可用四类测试。第一种必须回退，第二种仅在无其他损伤时接受。这些数字是测试输入。
+- [x] **C01 · 先修现有降幅重试**　依赖 C00。[纯函数](../project/MPfor200/app/src/main/java/com/example/mpfor200/agent/StepQualityGate.kt) 与[实测结果](baseline-android.md#3-c01-降幅重试)已就绪。80 → 60 → 65 保留 80，80 → 60 → 81 在噪声合格时采用 81。噪声超限或评价不可用时保留上一步。分数来自测试输入。
+
+> 2026-12-26 接管备注：保留 C00/C01 原勾选和历史自测数据（见原交接与 baseline-android.md）；其状态是「历史自测、待独立交叉验证」，不是本团队最终验收。本次未实跑任何测试；G00/G01 待办，C02 未启动。
 
 **M0 出口**　双方能用同一份样例解释期望行为，已有缺陷能够通过测试复现。保存基线版本和未解决问题。
 
@@ -205,7 +228,7 @@
 
 ## 6. 验收清单
 
-每项记录版本、设备、输入编号、预期、实测、通过情况和证据路径。下表全部是待验收条件。
+每项记录版本、设备、输入编号、预期、实测、通过情况和证据路径。自测结果与双方验收分开记录。
 
 | 编号 | 操作 | 可判定的通过标准 | 主验 |
 |---|---|---|---|
@@ -215,7 +238,7 @@
 | V04 | 同一组帧分别要求人物清楚与保留拖影 | 两者决策或权重有可解释差异，静态保护区要求都生效 | J02 |
 | V05 | 前后摄、0.5×、人像、横竖画幅切换 | 预览恢复，框与主体对齐，不残留旧镜头数据，不自动触发快门 | C03 |
 | V06 | 设备缺少 RAW、网络超时或模型输出非法参数 | 执行兼容计划，显示实际路径，已有成片可读且不重复保存 | G03 |
-| V07 | 重试比分从 80 到 60 再到 65 | 拒绝两次劣化，选回 80 对应版本，有原因记录 | C01 |
+| V07 | 重试比分从 80 到 60 再到 65 | 拒绝两次劣化，选回 80 对应版本，有原因记录 | C01 · [自测通过](baseline-android.md#3-c01-降幅重试)，待复核 |
 | V08 | 候选降噪明显但招牌错字或人脸重影 | 拒绝自动采用或要求人工复核，低置信度不报告已验证 | C06 |
 | V09 | 用户说“再暖一点”，旧云端结果稍后返回 | 新修订保留其余限制，旧结果无法篡改当前版本 | C07 |
 | V10 | 在处理期间退出、恢复或取消 | 从最后有效步骤恢复，取消后不再开始后续请求，原图仍可回退 | C07 |
@@ -314,7 +337,7 @@ python -m pytest tests -q
 
 | 阶段 | Codex | Gemini | 共同出口 | 状态 |
 |---|---|---|---|---|
-| M0 | C00、C01 | G00、G01 | 基线、协议样例、回退反例 | 待认领 |
+| M0 | C00、C01 已自测 | G00、G01 | 基线、协议样例、回退反例 | 进行中，Android 待交叉验证 |
 | M1 | C02 | G02、G03 | J01 离线本地任务 | 待开始 |
 | M2 | C03、C04 | G04 | J02 目标与现场决策对照 | 待开始 |
 | M3 | C05、C06、C07 | G05 | 候选比较、纠错和审计可回放 | 待开始 |
@@ -333,4 +356,259 @@ python -m pytest tests -q
 | 交给对方复核的具体步骤 | 待填 |
 | 下一项可立即开始的工作 | 待填 |
 
-**当前下一步**　Codex 认领 C00，Gemini 认领 G00。同步工作区快照后，优先交换 `local_market.json` 的成功、拒绝外发和用户改口三个版本。
+### 2026-12-26 · Codex 交接 C00、C01
+
+| 交接字段 | 本轮结果 |
+|---|---|
+| 分支与范围 | `codex/m0-android-baseline-retry`，基于 `a990ac3`。共 6 个 Kotlin 文件和 2 份文档，见[清单](baseline-android.md#1-版本与环境)。本轮未暂存、未提交，待用户审阅后由 DeepSeek 提交 |
+| 行为与兼容性 | 降幅重试仅与进入本步时的图比较。拒绝时保留工作图和统计，步骤标为跳过并写入原因。后端、数据库和接口未改动 |
+| 验证与失败记录 | [复现命令和证据](baseline-android.md#4-复现与证据)。最终 207 项单测、23 项真机回归和 1 项独立入口计时全部通过。前两次探针定位超时已记录。旧条件能复现 V07 误收 |
+| 风险与回退 | 只检查全图评分与噪声，区域评价留至 C05、C06。原图与前一步合格图不被劣化候选覆盖。未实拍或验证真实云端任务 |
+| 复核步骤 | 复跑 `StepQualityGateTest` 和 `ImageStepDeviceTest`，核对 65 分和噪声超限时保留原图、无额外损伤的 81 分图被采用、评价缺失时不替换。对照 5 轮入口原始值重算中位数 |
+
+**当前下一步**　G00、G01 由用户另行安排。收到 G01 样例后，Codex 用 Kotlin 交叉验证 `local_market.json` 的成功、拒绝外发和用户改口三个版本，再共同确认 M0 出口。C02 尚未启动。
+
+
+### 2026-12-26 · Dot 项目团队接管（协作版 v1.1，本次最新安排）
+
+| 交接字段 | 本轮结果 |
+|---|---|
+| 基线与原工作状态 | 远端已核对 `a990ac3`，正式本地目录 `H:/MP_down/EndWork` 的 HEAD 亦为该 SHA，当前分支 `codex/m0-android-baseline-retry`。接管前 2 个已跟踪未暂存修改、6 个未跟踪文件、0 个已暂存修改、单一工作树；原有 C01 源码和测试等文件必须完整保留。本轮仅更新本计划，不暂存或提交这份混有原有改动的文档；不合并、不推送、不触碰其他副本 |
+| 六岗接管 | 前端、后端、测试、Agent、架构及集成交付完成首轮只读审阅；使用 GPT-6.2 Astra Ultra，GPT-6.3 Astra Ultra 在当前账户启动失败。模型和审批约束按 2.3 节执行 |
+| 历史与验证口径 | 原 C00/C01 报告 207 项 JVM 单测、23 项真机回归、1 项入口计时通过，保留先前探针失败及全部历史统计；本轮未独立实跑，不宣称 C01 已验收。未测试真实云端、实拍或付费接口 |
+| G00/G01 与 C02 | G00/G01 待办（后端已做远端静态核查，不代表隔离环境基线测试通过），C02 未启动；G00 先核对隔离临时测试库、旧 E1–E6 的实际分母及执行路径，不接触业务库；G01 起草 v1 离线契约与一致样例，旧请求兼容、未知/缺省权限、重复/乱序事件和改口后迟到回包由 Android/后端交叉验证 |
+| 独立验收与风险 | 优先独立复核已有 C01 的 80→60→65、80→60→81、噪声超限、评价不可用测试与失败证据。J01 验证严格零外发（跨页/跨轮、离线后重连、迟到与延后补传均计尝试），验证保存失败不误判成功、最终本地相册 Gallery 中实际文件可读，区分保存与发布。任何自动验证都必须使用 fake transport 和本地/合成样本；真实即梦或其他付费服务仅由何先生手测 |
+| 审批及下一步 | PM 先核准工作包边界；基线隔离后派发独立 G00/G01 和 C01 复核，待验证结果齐备再确认 M0 出口、启动 C02。已有混合 dirty 由何先生审阅决定是否及如何单独本地提交。重大改动、具体分支合并、GitHub push、PR、发布均待各自明确批准 |
+
+**当前下一步（以本次最新安排为准）**：先独立复核 C01，建立 G00 后端隔离基线并完成 G01 离线契约；M0 证据通过后再安排 C02/J01，保留现有主流程、失败记录和中期检查证据。后续每轮由 PM 在此持续更新。
+
+
+### 2026-12-26 · M0 第二轮交接：C01 独立单测与 G00 安全离线抽测
+
+| 交接字段 | 本轮结果 |
+|---|---|
+| C01 独立复核 | QA 使用本机 Gradle 9.4.1、JDK 21、Android SDK 37，命令参数为 `--offline --no-daemon --no-configuration-cache --no-build-cache --console=plain '-Pandroid.builder.sdkDownload=false' :app:testDebugUnitTest --tests 'com.example.mpfor200.agent.StepQualityGateTest' --rerun`；6/6 通过，失败、跳过、错误均为 0，BUILD SUCCESSFUL（17s）。证据：`project/MPfor200/app/build/test-results/testDebugUnitTest/TEST-com.example.mpfor200.agent.StepQualityGateTest.xml`（07:08:21Z）。首次因 PowerShell 未给 -P 参数加引号解析失败，0 项实际运行，之后修正并完成独立单测。目标单测刷新默认 XML；既有 CSV/log 完好。 |
+| C01 验收边界 | 只独立复验 StepQualityGateTest；此前 207 项 JVM 单测、23 项真机回归、1 项入口计时仍是历史自测记录。本轮未全量复验、未真机复验，尚不能宣称 C00/C01 整体通过交叉验收或实际成片质量已验证。 |
+| G00 后端安全抽测 | `test_raw_night.py` 4 项合成、纯离线算法用例通过（4 passed in 1.16s）。命令使用 `--noconftest --assert=plain -p no:cacheprovider -s`，禁用插件自动加载；未加载 DB 夹具、真实服务、密钥或原图。该结果仅为 RAW night 算法抽测，不是完整 G00 后端基线、数据库/接口或 E1–E6 验收，完整基线仍待验证。 |
+| G01 契约 | 已起草合约，待架构师评审；未实施代码、接口或迁移，G01 仍待办，C02 未启动。 |
+| 费用、Git 与下一步 | 本轮零即梦或其他付费模型调用；仍按 2.3 节约束。HEAD `a990ac3`，分支 `codex/m0-android-baseline-retry`，原 2 tracked modified + 6 untracked 保留，未暂存、未提交、未切换分支、未合并、未推送。本次仅追加本计划独立交接，继续补齐 C01 独立验证范围、G00 隔离基线及 G01 契约架构评审，再判定 M0 出口。 |
+
+
+### 2026-12-26 · 七岗工作报告与汇报节奏（新增协作规则）
+
+**报告目录**：正式工作区 `docs/工作报告/`，七个岗位各维护一份报告（本次检查已有 PM、集成交付两份，其余五岗分别自行建立和维护）：
+
+| 岗位 | 独立报告文件 |
+|---|---|
+| Dot 产品经理 | `01-产品经理.md` |
+| 前端 UI 工程师 | `02-前端UI工程师.md` |
+| 后端开发工程师 | `03-后端开发工程师.md` |
+| 测试工程师 | `04-测试工程师.md` |
+| Agent 开发工程师 | `05-Agent开发工程师.md` |
+| 架构师 | `06-架构师.md` |
+| 集成交付工程师 | `07-集成交付工程师.md` |
+
+每份报告由唯一岗位作者维护，按日期追加历史，不覆盖或替其他岗位写报告。每次写日期/角色/工作包、工作区/分支/基点/本地提交 SHA（没有则注明）、真实变更、测试结果与证据、未完成与风险、下一步及独立审批。PM 的计划仍是唯一当前执行看板，由 PM 串行维护；岗位报告是可追溯证据。报告文件与功能工作包分开，不混入功能分支提交，不擅自在正式工作区暂存或提交报告及 Plan。
+
+**沟通节奏（北京时间 UTC+08:00）**：08:00–23:00 每整点由 PM 汇总汇报（含 08:00、23:00）；白天重大更新及时单独报告。00:00–08:00（08:00 前）静默，仅收集岗位进展和问题，不主动汇报；到 08:00 统一汇报夜间累积情况。汇报只写已验证结果、进行中事项、下一步/风险/待审批，不把运行中当作完成。所有合并、GitHub 上传/PR、重大改动仍需何先生按具体动作审批；汇报不等于审批通过。
+
+**当前增量进展**：Save Only Agent 核心修复已完成本地提交 `5edd9b70c3602c69cc7d7e32146ce0b24ea65b76`，分支 `dot/m0-save-result`，fake JVM 测试 5/5 通过；保存失败保留审阅/断点，等待 UI 接线（进行中）与独立交叉/真机验证，不视为正式合入或相册实测验收。G01 在 `dot/m0-g01-contract` 独立工作区实施 schema，尚未改实际路由/接口实现或数据库迁移，不宣称契约已验收；G00 完整隔离基线仍待验证，C02 未启动。原正式分支 `codex/m0-android-baseline-retry` 及已有未提交内容保留。当前仅本地开发，未合并、推送、发布或主动调用任何真实付费模型/即梦。
+
+
+### 2026-12-26 · 报告编号更正与 G01 架构契约交接
+
+**以本条为最终唯一命名**：上一条登记表的 04/05 岗位编号对调，保留历史但以此更正为准。七份报告为 `01-产品经理.md`、`02-前端UI工程师.md`、`03-后端开发工程师.md`、`04-Agent开发工程师.md`、`05-测试工程师.md`、`06-架构师.md`、`07-集成交付工程师.md`。现有报告路径不重命名、不覆盖，各作者自行持续维护。更正前核对目录已存在 01、03、04、05、07，02/06 待对应岗位写入。
+
+**G01 当前进展（替代上一条「schema 正在实现」状态）**：架构师已在独立 `dot/m0-g01-contract` 本地提交 `6b3f7b1f3490abcc240eb83e6c051c8282cd921d`（基点 `a990ac3`）。本地 Git 核实该提交和 19 个文件（18 个 JSON）；架构师报告纯标准库结构校验 77 个用例通过，仅为离线结构检查。后端语义 runner 尚待实现与交叉验证，未实际修改生产路由、接口实现或数据库迁移，不宣称 G01 验收完成。本次无合并、推送或真实付费服务调用。
+
+
+### 2026-12-26 · 两个本地待审工作包及离线测试进展
+
+本轮已核对两个独立工作树的实际 HEAD、父提交、文件统计、status 与暂存区：以下是当前**本地提交候选**，并非已合并、推送或发布。各角色的交叉验收仍在进行。
+
+| 待审包 | 源分支 / 本地 SHA | 实施与证据 | 未完成与风险 |
+|---|---|---|---|
+| G01 摄影任务离线契约 | `dot/m0-g01-contract` / `ac18c0f1b9c022664dae4f02762461707715b232`（父 `6b3f7b1f3490abcc240eb83e6c051c8282cd921d`） | 本地 Git 核实后端新增 runner 与 unittest 两文件、903 行，工作树 clean、index 空；后端岗在正式 venv 以 `-B` 执行 runner 77/77，unittest 23/23（0.009s）通过。架构契约/schema 与合成样例保持同一工作包；未加载业务 DB、生产 App 或真实网络。 | 架构交叉验收进行中，独立 QA 待验；runner 通过不等于生产路由、Android 接入、真实零外发、数据库或真机证明。无实际路由、迁移变更；后续跨端契约升级与迁移须审阅。 |
+| Save Only 保存结果修复 | `dot/m0-save-result` / `311977971c4607e923a23a357751e28437865446`（父 `5edd9b70c3602c69cc7d7e32146ce0b24ea65b76`） | 本地 Git 核实 UI 提交 3 文件、工作树 clean、index 空；前端报告 4 UI + 7 motion + 5 core fake 合计 16/16 通过（19s）。Agent 保存失败保留审阅与断点，UI 如实反馈并要求确认重试；未真机或真实 MediaStore 回读。 | QA 独立复验进行中。需核对提示文案反映真实处理来源及保存结果，重试可能再次产生付费调用，测试不得实际触发。将真实 MediaStore/Gallery 回读、未发布和任务外发限制留作独立验收；原 C01 与此包都涉及 AgentOrchestrator，后续合并须审阅冲突与回归。 |
+
+G00 另新增 4 项纯合成/城市规则离线测试，本轮累计 8 个纯离线用例通过（原 RAW night 4 + 新增 4）；C01 独立单测仍为 6/6，通过范围仅限相应用例。完整 G00 基线、C00/C01 全量及真机交叉验收仍待完成，历史 207 JVM/23 真机/1 计时另记。不得把 runner、fake 与独立重复测试叠加为正式全量结果。七份岗位报告均已核实存在、非空 UTF-8 可读，测试岗后续追加自身验收证据。
+
+**待审合并清单与建议**：先等待何先生决定正式目录 `codex/m0-android-baseline-retry` 的现有未提交 C00/C01 是否以及如何单独整理本地提交，并确定经审阅的、干净的集成目标分支与确切 SHA；不得将任何候选合并到当前 dirty 工作树或直接合到 main。待两包各自独立验收后，向何先生分别呈交 `ac18c0f1b9c022664dae4f02762461707715b232` 和 `311977971c4607e923a23a357751e28437865446` 的 diff、源/目标分支与 SHA、兼容/回退、风险及待验证项，由他逐次批准合并；任何 GitHub push/PR/发布另行独立批准。需要重新确认精确目标 SHA，否则不执行。当前正式 HEAD `a990ac3`，工作区已有 2 tracked modified + 6 原 untracked（另有七报告），index 空。没有合并、推送或远端操作；所有实际即梦/付费模型只用户手测。遵循已定北京时间小时汇报和白天重大更新即时汇报，夜间静默。
+
+
+### 2026-12-26 · G01 离线验收、临时真机试装与 M1 范围待审批（最新交接）
+
+**G01 最新验收结论**：本地分支 `dot/m0-g01-contract` 当前 HEAD `d52741df8b327cf82927f815c77d15ffe3f0c1ee`（本地 Git 核实；父 `569917bce92913b2454f5a58a88a155beec09543`）。独立 QA 报告 runner 102/102、unittest 46/46 通过，先前 5 条合成反例及双视图冲突另做 48/48 探针通过；此为 v1 **离线契约草案/替身语义验收**，不是生产权限漏洞结论、真实赋权/网络隔离/生产 API 或 DB 迁移验收。生产接口、数据库、真实权限/授权等重大改动仍须何先生审批。M0 交付保留历史与待验证范围，不将离线试验视为全量真机完成。
+
+**M1 C02 待批准**：本地任务闭环与端侧任务状态、约束执行及持久化属于较大架构工作；PM 已将选择发给何先生，尚未收到明确回复，先不实施 C02，不改生产 API/DB/真实授权。等待本人决定范围后再派发；并行允许已授权的独立小改、证据核查与 UI 审查。
+
+**Save Only 与临时验证包**：独立修正版 `dot/m0-save-result` / `8679039afd1c50f3a2edca4d410dd5564ea3332b`（父 `311977971c4607e923a23a357751e28437865446`）修复旧会话迟到保存反馈竞态，独立 JVM 18/18 通过。15:27 何先生明确本人通知连接/移走 Moto，PM 打包、安装经验收 APK，QA 在授权范围内测试，移走后转模拟器；15:30 何先生明确批准临时集成测试包。仅在独立 `H:/MP_down/EndWork-dot-device-test`（`dot/local-device-test-20261226`）以 8679039 为基点精确叠加既有原 C01，生成本地测试快照 `5b9dfe96e9da7f8d3827022456d2e764d4fd0ebe`（7 个白名单文件，569 增/64 删）。架构独立复核为精确叠加 C01 与 Save Only，原正式 C00/C01 dirty 未覆盖、未正式合并或远端上传。当前正式目录仍 a990ac3、原分支和 index 空；各独立候选与临时快照保留回退点。
+
+**打包与安装实绩**：临时 clean 5b9dfe9 的四组 JVM（6 StepQualityGate + 5 SaveOnlyCompletion + 6 CameraSaveFeedback + 7 CameraAiMotion）合计 24/24、0 失败/错误/跳过，离线构建 app 与 androidTest APK 成功。app SHA256 `47138B83723CA8DBEE587E7CE06F9DFEC8AF2CFCB3C2C2DD55E78C07BE55CB6D`；test SHA256 `4E6E7DD0922FFB44EEA9ED63F10E91660841BD885FA081CD3BF0D111F6960FC4`，target `com.motorola.camera3`；候选/测试/基线 APK 公开证书指纹一致（SHA256 `d6ec8ee1651ba177ca82faa6aaa0bec90f05f999d1ec437c817bc7a7c3fff907`），无需卸载、清数据或强制降级。已授权唯一 Moto edge 70 Android17/API37，原现装 `com.motorola.camera3` 2.3.0/code14，与正式构建原 APK（a990ac3 + 原 C01 dirty）指纹相同；独立回退文件 `H:/MP_down/EndWork-device-backups/MPfor200-2.3.0-code14-rollback-20261226-E1452CD33A9667E1.apk` SHA256 `E1452CD33A9667E1299A126D394F4882FB6F1A64425B9CAC78449730DD102EA3`，仅 APK，不是用户数据/相册备份。
+
+15:33 何先生要求保持正常联网、正常测试，避开真实即梦付费，不切全局网络。经明确授权试装候选，单次 `adb install -r` exit 0 / Success，实际已装 APK SHA 与 47138…CB6D 完全一致，version 仍 2.3.0/code14；未卸载、清空数据、改网络或主动调用真实即梦/付费服务。安装阶段未主动启动 App 或安装测试 APK，随后交 QA；当前合成 7 项 ImageStep + 1 项 motion 真机白名单进行中，实际云请求、真实相册保存/回读或拍摄尚未测，不把安装成功或替身通过当成真机功能验收。具体产物路径、测试 XML、回退预案与安装证据见 [07-集成交付工程师报告](工作报告/07-集成交付工程师.md)。所有合并、GitHub push/PR、正式发布仍需何先生审核。
+
+**UI 审查**：用户允许公开搜索优秀产品设计灵感并已安排 UI 审查。小细节、低风险可逆优化由 PM 判断并记录，不照搬不明授权资源；涉及大页面、导航结构、统一风格或其他大方向变化须先汇总方案交何先生审批。本轮仍遵循北京时间 08:00–23:00 整点汇报、白天重大更新即时报告和夜间静默采集，不自行扩展付费服务或改变用户设备网络。
+
+
+### 2026-12-26 · 回滚点固化、真机白名单结果与 M1 用户授权（15:45 北京时间）
+
+**可回滚基线**：临时 `dot/local-device-test-20261226` / `5b9dfe96e9da7f8d3827022456d2e764d4fd0ebe` 已完成 24/24 JVM、双 APK 构建、实际 Moto 替换安装哈希 47138…CB6D 一致，QA 报告合成 7 ImageStep + 1 motion 真机白名单 8/8 通过。真机白名单与本地测试通过不等于真实拍摄、MediaStore/Gallery 实际保存回读、云端请求或全局零外发验证。用户手机仍按本人要求正常联网，真实即梦/付费接口仅本人手测。
+
+按何先生要求固化独立恢复包，位于 `H:/MP_down/EndWork-device-backups/`，旧包原样保留：
+
+| 恢复文件 | 完整 SHA256 |
+|---|---|
+| `MPfor200-2.3.0-code14-rollback-20261226-E1452CD33A9667E1.apk` | `E1452CD33A9667E1299A126D394F4882FB6F1A64425B9CAC78449730DD102EA3` |
+| `MPfor200-2.3.0-code14-5b9dfe9-20261226-47138B83723CA8DB.apk`（当前装包白名单验收恢复点） | `47138B83723CA8DBEE587E7CE06F9DFEC8AF2CFCB3C2C2DD55E78C07BE55CB6D` |
+| `MPfor200-androidTest-5b9dfe9-20261226-4E6E7DD0922FFB44.apk` | `4E6E7DD0922FFB44EEA9ED63F10E91660841BD885FA081CD3BF0D111F6960FC4` |
+
+`rollback-manifest.md` 已创建且 UTF-8 核验通过，SHA256 `2C43B2AB56148C684497722C51938759778CEC7FB2124B738ED23380B0D9D74E`，含源码/签名/构建/测试/恢复命令与边界；三 APK hash 再核对，旧文件未覆盖。只备份 APK，不包括用户数据；回退仅在用户需要并核准后确认设备、签名和 hash 执行常规 `adb install -r`，失败即停，不卸载、清数据、强制 -d/改网络。源码复用明确 commit/工作树，禁止 reset/clean 原 dirty、重写历史或擅自添加合并/远端操作。
+
+**独立开发分支**：
+
+| 工作包 | 本地目录 / 分支 / 共同回滚基点 | 授权边界 |
+|---|---|---|
+| UI 小细节 | `H:/MP_down/EndWork-dot-ui-polish` / `dot/ui-polish-p0` / `5b9dfe96e9da7f8d3827022456d2e764d4fd0ebe` | 已创建 clean 独立树；仅 AI 清会话误触防护、玻璃控件可访问语义、对比度等可逆小细节，自主分项验证与本地提交。公开搜索优质设计灵感已允许，大页面、登录注册、导航结构、整体布局/风格改版须先审。 |
+| M1 C02/J01 本地闭环 | `H:/MP_down/EndWork-dot-m1-local` / `dot/m1-local-photo-task` / `5b9dfe96e9da7f8d3827022456d2e764d4fd0ebe` | 15:45 何先生已明确选择「批准 M1 本地闭环方案」，此前待审批状态由本条替代。clean 独立树已创建，Android 侧本地/合成/假传输路径可实现，不合并其他 worktree。G01 `d52741df8b327cf82927f815c77d15ffe3f0c1ee` 作为只读契约及合成 fixture 参考，不视为生产端修改已获准。 |
+
+两个新工作树的基点、clean/index 空已验证，旧正式、临时、Save、G01 及先建 UI refs 均保持；原七个非 Plan 文件 SHA256 逐项保持。创建只 checkout Git 已有提交，不复制私人数据、真实图像/位置、密钥、local.properties 或测试设备数据，无合并/推送。
+
+**M1 批准工作包与验收规划**（架构估计首个可演示版 2–3 个有效工作日，完整验收含缓冲 4–6 个有效工作日；尚未完成，不承诺性能）：
+
+| 编号 | 本轮工作 / 出口 |
+|---|---|
+| C02a | 纯 task/policy/store 状态与权限契约；以 G01 合成 fixture 复核，明确禁止权限的优先级、失败/恢复状态、跨运行隔离；无真实网络调用。 |
+| C02b | 本地任务卡、稳定 task ID 跨页传递、历史与旧任务隔离、退出/恢复/撤销不会重启外发动作；保留已有普通相机与非任务入口。 |
+| C02c | 端侧本地拍摄/处理执行器、预览、候选与保存成功/失败实际读回及回退，用本地/合成样本和假保存/传输验证；保护置信度不足保留原图、明确提示，不假称区域精准保护。 |
+| J01 | 合成闭环与普通路径回归、严格 fake transport 零外发尝试，记录跨轮/迟到回包/重连/后台补传/取消和旧 task ID 隔离；失败保留本地可用结果，真实设备/相册读回另作获准步骤。 |
+
+此次授权仅 **M1 Android 本地任务闭环**，不包括 G02/G03 生产 API/DB/迁移/真实授权扩大、生产模型调用/付费即梦、发布扩权、登录注册大改或任何分支合并、GitHub push/PR/正式发布；重大页面/导航/整体风格修改仍另审批。不宣称 M2 场景适配、M3 区域保护算法或真实性能结果已实现。六岗位按唯一文件边界本地交付、每轮回报实际 commit、证据与回退，PM 统一维护 Plan；北京时间 08:00–23:00 每整点、白天重大更新即时，00:00–08:00 前仅收集、08:00 统一汇报。当前不擅自打包安装后续未验收版本、不合并或推送。
+
+**登录注册 UI 单独授权（15:47:16 北京时间）**：何先生另明确批准登录注册页方案，仅现有邮箱+密码、注册现有字段、游客入口的「欢迎—上滑揭示—表单」三阶段 UI 与适度触感、开屏预留；不得改变后端、认证方式、账号字段含义或其他页面/导航。该授权与 M1 本地闭环、UI polish 小改相互独立；UI polish 先完成，再排期新独立登录 UI 分支，计划从已验证 5b9dfe9 创建，不提前改代码、不合并/推送。
+
+
+### 2026-12-26 · 15:52 用户要求尽快手测登录体验，前端优先级调整
+
+何先生要求尽快体验已批准的登录注册页方案。PM 明确前端先暂停尚无代码改动的 UI04 对比度工作（只分析，不宣称完成），优先实现独立登录欢迎页初版、验证及打包。此优先级不扩展原授权范围：仅现有邮箱+密码、注册现有字段和游客入口的「欢迎—上滑揭示—表单」三阶段 UI、合理触感和开屏预留，不改后端/认证方式/字段语义/API、其他页面或导航；大范围改动仍须另批。预计首版约 8–15 分钟，随后视离线测试和打包情况安排，非完成保证。
+
+| 工作包 | 当前可核实状态 |
+|---|---|
+| UI01 防 AI 清会话误触 | `dot/ui-polish-p0` 本地提交 `14e10dde42724ecceafa1759099217cb8c412832`，前端报告 4/4 离线测试通过，未合并、未装手机。 |
+| UI02 玻璃控件可访问语义 | 同分支最新 `30e4b29ccc2480933aaa9bd466b0f1fd09b523a8`，父为 UI01；本地 Git 核实 worktree clean，前端报告合计 8/8 离线通过（含 UI01 的4，不重复累计）。UI04 仅分析，暂停，未改代码。 |
+| 登录注册 UI 优先包 | 前端已开始在已批准独立 `H:/MP_down/EndWork-dot-login-ui` / `dot/ui-login-welcome` 工作，核实 HEAD 仍为 `5b9dfe96e9da7f8d3827022456d2e764d4fd0ebe`，初版尚未提交、QA/打包/安装均未完成；不得混入 UI01/UI02 未合并提交。下一步初版独立 commit → 离线 QA → 候选 APK 构建、包名/版本/签名/完整 hash 复核 → 由 PM 依授权安排何先生手测，不擅自装未验收版。 |
+| M1 C02a | Agent 在 `H:/MP_down/EndWork-dot-m1-local` / `dot/m1-local-photo-task`（核实 HEAD 仍 5b9dfe9）开发纯任务模型、policy、parse、codec、store；当前未接 UI、生产 API、DB 或模型，待单测/契约复核后交接，不提前宣称 C02/J01 已完成。 |
+
+当前手机仍为已验证 5b9dfe9 试装 APK（SHA 47138…CB6D），不因登录催测而覆盖当前原包或擅自合并。独立恢复目录旧 E145…EA3、当前 47138…CB6D、测试 4E6…0FC4 三 APK 与 rollback-manifest.md 已验证保留；回退只经用户需要/授权、先复核设备包版本签名及 hash，禁止卸载清数据/强制降级。后续真实即梦只本人手测，保持用户正常联网要求，未经同意不改变全局网络。独立分支交付和回滚点保持，任何合并、GitHub 上传/PR/发布与超范围修改仍须分别审批。当前正式仓库仍 a990ac3、原 dirty 与暂存空，未做合并或远端操作。
+
+
+### 2026-12-26 · 登录首版手测候选已试装，M1 C02a 修订推进（最新交接）
+
+**登录 UI**：前端独立 `dot/ui-login-welcome` / `459f034dfc7c6d851eca7caca8920f8d294a6aa5`（父5b9dfe9，4文件，未混入 UI01/02），QA独立纯 JVM 7/7（0失败/错误/跳过，9s）；离线 assembleDebug 40s 成功，app `com.motorola.camera3` 2.3.0/code14、min28/target36/compile37。公开证书核验 v2 通过，单一 signer SHA256 `d6ec8ee1651ba177ca82faa6aaa0bec90f05f999d1ec437c817bc7a7c3fff907` 与两份原回退 APK 完全一致。候选 app SHA256 `3630E0160579902A59113CDFDC3518AD8EB8F4AAC89BDB486455C27325B3382D`，clean 459f034 构建，DEX 检查登录阶段类与 C01/SaveOnly 核心类仍存在。何先生要求手测，PM授权唯一 Moto edge 70 正常联网情况下单次 `adb install -r` exit0 / Success；安装后只读实际 APK SHA 与候选完整一致，版本仍2.3.0/code14。未卸载、清数据、-d/-g、自动启动/退出登录、填写账号、真实认证或模型，不改网络、不操作其他包。已告知何先生可自己打开体验；若仍登录由本人决定是否退出，不收集账号/密码/验证码。**已装及离线7/7，不等于真实UI视觉、触感或认证体验最终验收**。
+
+**独立登录恢复点**：另存 `H:/MP_down/EndWork-device-backups/MPfor200-2.3.0-code14-459f034-20261226-3630E0160579902A.apk`（500,539,241 bytes、SHA 同3630…382D），旧 E145…EA3、此前已验收 5b9dfe9/47138…CB6D 与 test 4E6…0FC4 保留。manifest 原内容逐字节保留、增量注明登录已装/7纯JVM/手测待验，当前 `rollback-manifest.md` SHA256 `116BF138BB84741364116316A1BD9DBD15FCB417288E24088625D9351D396837`。如需退回上一已通过24JVM/8合成真机的基线，使用独立47138备份且需获准后核对设备版本/签名/hash，常规 `install -r`，失败即停；不卸载清数据、不强制降级或 reset 原 dirty。仅APK恢复点，不是用户数据备份。
+
+**M1 C02a 初版**：本地 `dot/m1-local-photo-task` 自5b9dfe9当前可见三提交 `87a109e398f7ba9fcf9c4c7d23ea3ca16e926acb`（严格本地模型/权限预检）、`acccf0c5ac08f0feac9a125e4a6ffa996eac8a52`（原子记录存储）、`289303a6fc51ae0d64f55ae0300473081286e58c`（含糊隐私措辞拒绝）；实际 HEAD 已核实289303a，Agent报告21/21纯离线JVM通过，QA独立复验进行中，未最终验收、未声称端到端零外发。继续按已批准 C02a/b/c/J01本地闭环推进，不接生产 API/DB/真实模型/发布权限，不超越 M1 范围。
+
+**其他 UI**：UI01/02 留在 `dot/ui-polish-p0`，UI02最新 `30e4b29ccc2480933aaa9bd466b0f1fd09b523a8`，既有8/8离线口径含UI01，未合入登录候选；因登录手测候选已交，恢复 UI04 小对比度优化的工作安排，不标为完成。重大页面/导航/布局风格仍需批准。各分支保持独立，未经何先生分别批准不合并、不push/PR/发布。正式 HEAD a990ac3/index空，原 dirty保护不变；按北京时间整点报告和白天重大更新即时告知。
+
+
+### 2026-12-26 · 16:14 用户真机首轮视觉反馈：登录页二次校准优先
+
+何先生已亲自体验安装版 `459f034`，反馈要求以提供的4张 Luma UI 参考图为目标，一比一对齐视觉体验。本次仍限此前批准的登录注册页：优先逐图核对布局比例、作品卡、渐变过渡、标题/字体层级、留白、欢迎→上滑揭示→表单三阶段及触感；保留留白自己的品牌和实际现有邮箱/密码、注册字段、游客入口，开屏预留，不虚构第三方登录方式、不读取私人相册、不引入真实付费模型，不改变认证逻辑/接口/其他页面或导航。参考效果不直接等同于当前实现；二次校准须以用户逐图体验、独立 QA、实际证据判断，不能先称已经复刻或通过验收。
+
+PM 已将前端从 M1 C02b 安全检查点暂调至独立 `H:/MP_down/EndWork-dot-login-ui` / `dot/ui-login-welcome`。此刻只读确认 HEAD `459f034dfc7c6d851eca7caca8920f8d294a6aa5`、worktree clean，二次修改尚无新 commit/新 APK/新试装结果。已安装版本及独立回退候选 `H:/MP_down/EndWork-device-backups/MPfor200-2.3.0-code14-459f034-20261226-3630E0160579902A.apk` SHA256 `3630E0160579902A59113CDFDC3518AD8EB8F4AAC89BDB486455C27325B3382D` 本轮再次核实；原已验收合成真机基线 5b9dfe9/47138…CB6D 与旧版 E145…EA3 恢复点保留。下一步：前端明确实现边界、独立提交及测试 → QA/PM 验收 → 仅按设备状态及当次授权离线打包和校验版本/签名/hash → 用户手测；不自行回退、覆盖安装、退出登录或真实认证，不宣称首轮真实认证已验证。用户持续拥有所有合并、GitHub 上传/PR、正式发布和重大变更审批权。
+
+其他工作独立推进：
+- M1 C02a `dot/m1-local-photo-task` HEAD `289303a6fc51ae0d64f55ae0300473081286e58c`，独立 QA 21/21。本轮只读确认 C02b/c 存在未提交源码/测试；前端暂留 C02b 安全检查点，Agent 继续 C02c 端侧 fake 核心，严格分离文件与暂存区、不得将他人未完成修改夹带提交。C02 本地链路和 J01 零尝试/正常回归仍待验收，未接生产 API/DB、真实付费模型。
+- UI polish 独立 `dot/ui-polish-p0` HEAD `6e1210160c8cedd57667aa4186853fedcf1c7516` clean，QA 13/13；same-mode 会话 generation guard 后续补强、独立测试，不宣称该竞态已修复。UI polish 未并入登录或手机现装版本。
+- 正式 `H:/MP_down/EndWork` HEAD a990ac3、index 空；现有 dirty 不做清理/暂存。工作报告每岗独立维护，每整点汇报（08:00–23:00 北京时间，白天重大更新即时；00:00–08:00 只收集）。
+
+
+### 2026-12-26 · 16:31 登录二轮最终去重候选构建/试装及恢复点
+
+用户四张 Luma UI 参考图反馈后，前端独立登录分支 `dot/ui-login-welcome` 以459f034为父提交 `cd5a244a8411f9f8735c16da84a6de2ccf2aa0b4`，12文件包含登录视觉布局/三阶段揭示、6张原创摄影风格示意JPEG（静态资源、总429072 bytes，来源及逐图SHA由`docs/LOGIN-UI-ASSETS.md`记录，已核对）和测试，独立QA8/8；根据用户再反馈重复游客入口，PM裁决保留下方唯一“继续游客体验”，移除上方重复“暂不登录”/游客入口，保持Back与真实邮箱密码/注册字段/现有游客认证行为。最终直接子提交 `60b52c718f04a33a83cb13da833b748ef953e201`，2文件/+9/-13，clean、独立QA8/8（0失/跳/错，9s exit0，XML 2026-12-26T08:28:27.332Z）；cd5阶段候选未打包/试装，最终才打包。相对5b9dfe9仅登录相关12文件，UI01/02/04与M1均未混入。参考视觉的达成度不能由纯JVM断言；用户实际手感/视觉及真实认证仍待手测。
+
+**构建/实际试装：** QA释放共享缓存后，使用本机 JDK21/SDK37/Gradle9.4.1现有缓存、`--offline --no-daemon --no-configuration-cache --no-build-cache --console=plain -Pandroid.builder.sdkDownload=false :app:assembleDebug`，28s BUILD SUCCESSFUL / exit0，源HEAD准确、clean；候选`H:/MP_down/EndWork-dot-login-ui/project/MPfor200/app/build/outputs/apk/debug/app-debug.apk`，502438211 bytes，SHA256 `3FF144C300A8C1FC17B2DBB3DC127C86F19D4808D7CACA5B23B0493802300D10`。aapt包`com.motorola.camera3` 2.3.0/code14（min28/target36/compile37），v2单签公开证书 SHA256 `d6ec8ee1651ba177ca82faa6aaa0bec90f05f999d1ec437c817bc7a7c3fff907` 与3630、47138、E145三个既有APK匹配；6 JPEG、23 DEX及C01/SaveOnly关键类检查存在。用户要求手测，PM当次明确授权，仅唯一确认 Moto edge 70（Android17/API37）且现装3630完整SHA、三个旧回退包及候选证书严格核对正确后，一次`adb install -r` Streamed Install / Success / exit0，安装后实际APK SHA与3FF144…0D10全一致、版本不变。未卸载、清数据、-d/-g、改网络、自动启动/退出登录、操作账号、真实认证/模型或其他包。本轮仅证明已装候选并通过限定独立JVM/构建/签名校验；**非二轮真机视觉/交互或实际认证最终验收**，用户已获交接、手测由本人进行。
+
+**独立恢复点：** `H:/MP_down/EndWork-device-backups/MPfor200-2.3.0-code14-60b52c7-20261226-3FF144C300A8C1FC.apk` 复制校验同3FF144…0D10；原3630、47138、E145及测试4E6四个APK全部逐一重新核对SHA不变，`rollback-manifest.md` 追加2204 bytes保留原字节并验证UTF8，新SHA256 `360697E669B435BD10B5A53767D9608B5021F35ECAB816CB0675C498CFB4AB9F`。回退需本人需求/授权并再核对唯一设备/版本/签名/哈希，不卸载清数据/强制降级，不reset正式dirty。APK恢复点非用户数据备份，本轮未回退、未操作账户。M1独立QA隔离树 `H:/MP_down/EndWork-dot-m1-core-qa` detached `41b1074ac9fd1e32f1d58b7fb7fa5254331ba878`，父4e258e7 core checkpoint，上次核查clean/index0，原M1四个前端dirty完整保留；已释放Gradle给QA跑纯离线agent.task.*Test（37为预期、实际以XML为准，未获结果前不认作通过）。正式工作树/分支不动，继续遵守何先生审批所有合并、上传、发布和重大改动；真实付费模型仅本人手测。
+
+
+### 2026-12-26 · 16:37 M1 核心独立复验与 C02b 隔离交接
+
+- C02c 第一 core checkpoint `4e258e728a77eb952fd6bd9eee271f4b1f21e85a`（11个 Agent/task 文件）及 parser 补漏直接子 `41b1074ac9fd1e32f1d58b7fb7fa5254331ba878`（2文件）已在 `H:/MP_down/EndWork-dot-m1-core-qa` 干净 detached 隔离树由 QA 完成37/37独立纯离线核心测试。此结果覆盖该核心实现和 parser / fake 边界，不能当作真机相机、实际图像保存、真实 MediaStore 回读、端到端 UI 或 J01 最终闭环已经验收。
+- C02b 前端本地提交 `de83df1456902cedfd6ef0a7c18afcc3a9ccff6f`（`dot/m1-local-photo-task`，直接父41b1074），仅5个UI文件：CameraScreen.kt、AiEditScreen.kt、LocalTaskUi.kt、LocalTaskUiBoundary.kt、LocalTaskUiBoundaryTest.kt，前端18/18，独立QA复验待结果。实际相机执行入口当前为 fail-closed 占位，不能宣传已完成真实拍摄闭环。Agent 在原 M1 工作树继续 Android 本地 adapter/核心实现，仍有正在改动、未提交的文件；不混入 C02b 验证。
+- QA确认隔离树无占用/构建任务，PM授权，仅从41b1074 detached clean安全切到精确de83df1（direct parent/5文件核查、exit0、隔离树clean/index0）；原M1 HEAD同de83df1且index空，正式 a990ac3/index0/dirty15，其他refs保持。Agent原树并行编辑期间 dirty 从5个 untracked adapter 变化为10文件（新增5个tracked修改、一处adapter哈希变化），未复制、覆盖或暂存这些内容；验证点只来自 Git 已提交对象。此状态已交 QA 独立纯离线复验，按共享Gradle串行约定推进。
+- M1用户授权范围仍是 Android 本地闭环与合成/fake证据：C02b任务跨页ID历史隔离、C02c本地执行/保存回读/失败回退、J01零真实外发尝试和普通路径回归；实际 adapter 完成后才考虑后续串行验证，不调用生产 API、DB、即梦或付费服务，不放宽授权；真实设备/费用由用户另行手测，任何合并、远端上传和正式发布仍逐次审批。
+- 登录60b52已按当次授权安装并保存回退3FF144…0D10，视觉/手感/实际认证等待用户反馈；不再次操作手机，保持现有恢复点。
+
+
+### 2026-12-26 · 16:40–16:43 两个独立验证点、M1联调排班
+
+| 工作包 | 已确认的本地提交和岗位初验 | 独立验证与边界 |
+|---|---|---|
+| M1 C02c Android adapter | `dot/m1-local-photo-task` `4c8d5016809de9513b221b31754ac68f0c1aef6f`，父 de83df1（bounded local image/owned gallery适配），Agent报告50/50 pure fake-JVM；pin前原树clean/index0 | QA确认原隔离树无任务/编译占用、PM批准，仅将 `H:/MP_down/EndWork-dot-m1-core-qa` detached 从de83df1推进4c8d501，核clean/index0，已交QA独立优先50项（实际XML为准）。原M1后由Agent开始下一步reviseWithHistory兼容原子更新，实时2 dirty/index0，未混入快照。仅fake/local接口验证，不宣称实际相机capture、真实Gallery回读、J01最终零尝试、整链闭环或M2已验收。 |
+| UI polish 同会话 generation guard | `dot/ui-polish-p0` `d917e5ca6a59a290ea6591e1b660f82c44f49080`，父6e12101（会话写入使原确认失效），前端报告17/17；原UI clean/index0 | 另创建只供独立验证 `H:/MP_down/EndWork-dot-ui-polish-qa` detached 精确d917e5c，clean/index0，H盘创建后可用35,104,296,960 bytes；不改变UI原分支、不复制私人配置/dirty。等待M1 50项结束、缓存明确释放，再串行17项独立QA。未合并到登录/手机/正式分支。 |
+
+产品细节、任务优先级和小改验收由Dot PM在何先生授权内裁决；重大页面/架构/API/DB/权限/费用、任何跨分支合并、GitHub push/PR/发布仍必须本人逐次审批。本轮两个本地修复/隔离快照尚未独立实跑完成，未操作设备/真实模型/账号；现手机仍60b52登录候选，由用户本人视觉/交互和认证反馈。原正式 a990ac3/index0/dirty15，其他分支refs保持。
+
+**M1 同分支联调新安排：** PM批准同一M1分支上按依赖次序联调，而非跨分支merge。Agent先单独兼容的 atomic reviseWithHistory核心提交；随后 LegacyPreset sealed 类型与前端 LocalTaskUiBoundary/AiEditScreen/LocalTaskUiBoundaryTest 等必须成对完成、串行编译；双方确认精确白名单后，集成交付是唯一联合暂存/commit执行岗，核原提交、联合diff、单测、clean和独立回滚点。归因在各岗报告持续记录，不能把半成品、他人dirty或正式文档纳入联合commit；不碰正式工作树、设备、生产服务、远端。
+
+
+### 2026-12-26 · 16:45 C02c核心独立复验通过及M1真实拍摄路径边界
+
+M1 `4c8d5016809de9513b221b31754ac68f0c1aef6f` 已独立 QA 50/50（纯离线/fake-JVM）。集成再次只读核隔离树 exact detached HEAD、clean/index0，并从 `H:/MP_down/EndWork-dot-m1-core-qa/project/MPfor200/app/build/test-results/testDebugUnitTest/TEST-com.example.mpfor200.agent.task.*Test.xml` 汇总8组 XML：AndroidLocalTaskStoreProviderTest 3、LocalGalleryTargetTest 6、LocalPixelOperationsTest 5、LocalTaskExecutorTest 13、LocalTaskIntentParserTest 7、PhotoTaskCodecTest 5、PhotoTaskPolicyTest 7、PhotoTaskStoreTest 4，合计50，fail/error/skip均0，时间2026-12-26T08:43:29.111Z–08:43:29.983Z。此项证明本地核心/fake adapter契约，不证明真实相机采集/MediaStore写入读回、UI跨页/权限体验或最终J01零外发闭环。当前UI独立 d917e5c 验证待结果；两岗CAS/LegacyPreset按既定联调等待，不抢共享Gradle。
+
+架构师已复核既有AndroidManifest的`android.permission.CAMERA`（集成对隔离树同一Manifest只读确认第10行）。PM在何先生已批准的Android端侧M1范围内裁决后续三段最小工作包（尚未实现/验收）：
+1. A：仅隔离本地任务入口和状态恢复，建立可信 task ID/状态边界，不请求运行时权限，不跳旧CameraScreen，不接旧云请求；异常/未知状态fail-closed。
+2. B：仅可信 READY 后启用独立端侧 CameraX 流程，使用项目已有 CAMERA 权限（不新增权限、不改Manifest），私有 artifact 路径独立且按任务记录；不接旧 CameraScreen、公共网络、生产认证或付费模型；不得将拍摄/权限流程先于明确入口状态。
+3. C：必须有用户明确审批后才执行 Q 和保存；claimed 记录仅做对账，不自动再发起保存/重复副作用，保留本地失败/状态回退路径。真实拍照/相册写回及用户授权体验由后续明确验证，仍禁止自动调用即梦/付费服务。
+
+A→B→C按独立缓冲和验收推进，不跳过可信状态或权限约束；任何新增权限、Manifest、API/DB/联网或跨分支merge、GitHub上传/正式发布仍回到何先生审批。CAS/LegacyPreset同M1分支兼容核心+联合前后端提交待双岗确认白名单和测试，集成不会提前stage。当前正式a990ac3/index0/dirty15；M1原树4c8d501及2项Agent开发dirty/index0、两个QA树独立；UI polish未合并，手机60b52仍由用户本人体验，未操作设备。
+
+
+### 2026-12-26 · 16:47–16:49 独立UI通过、CAS隔离点和联合提交白名单
+
+UI polish `d917e5ca6a59a290ea6591e1b660f82c44f49080` 独立 QA 17/17通过；集成只读核 `H:/MP_down/EndWork-dot-ui-polish-qa/project/MPfor200/app/build/test-results/testDebugUnitTest` 4组XML（AiResetConfirmationTest 8、GlassAccessibleActionsTest 4、AiPalettesTest 2、ReadableUiRolesTest 3；0fail/error/skip，2026-12-26T08:45:47.149Z–.280Z），两UI树仍clean/index0。该同模式会话generation guard及此前UI polish定向测试通过，但未与登录/手机/正式分支合并、未实机交互。
+
+M1上一快照4c8d501独立50/50外，QA另作54个合成纯Kotlin类探针（JDK21 Java source-file mode，调用已编译本地纯类，临时自建文件已清理，`QA_M1_PROBES=54;pass=true;network_callbacks=0` / exit0）：claim正/未claim拒2、逐字段绑定6、非法URI8、异owner1、digest2、超短空stream3、当前或过期network拒绝30、callback0计1、错误receipt1。不是实际Android adapter/网络/设备验证。**另观察同owner不同task可各自approve相同approvalID=true，单列为待评审风险、不计入54通过**；不得据54探针宣称真实出站/权限全覆盖或问题修复。
+
+Agent已独立兼容CAS core local commit `cc5acf3f89bb8f6ed0b56442490d285b90fc4944`（父4c8d501，仅PhotoTaskRecord.kt和PhotoTaskStoreTest.kt；原子reviseWithHistory，Agent自测52/52）。QA确认隔离树idle/clean后，PM授权仅切 `H:/MP_down/EndWork-dot-m1-core-qa` detached 到精确cc5acf3，exit0/clean/index0。原M1同HEAD/index0，5个未暂存LegacyPreset联调文件预检/切换后SHA全部一致（集成只读）；两岗确认交接范围：
+
+基于 `project/MPfor200/app/src/` 的**唯一候选联合提交文件白名单（均为现有tracked文件，非已经提交）**：
+- Agent：`main/java/com/example/mpfor200/agent/task/LocalTaskIntentParser.kt`、`test/java/com/example/mpfor200/agent/task/LocalTaskIntentParserTest.kt`；
+- 前端：`main/java/com/example/mpfor200/screens/ai/AiEditScreen.kt`、`main/java/com/example/mpfor200/screens/localtask/LocalTaskUiBoundary.kt`、`test/java/com/example/mpfor200/screens/localtask/LocalTaskUiBoundaryTest.kt`。
+
+上述联合初版diff-check通过（5 files/+153/-17），但架构审查要求为UI CAS I/O结果不明确补实事：按 task ID 重新读取、保留输入文本、阻断执行直至确认，添加对应测试。此补丁后必须重新核五路径白名单、精确SHA与联合diff及完整串行单测，初版构建不得作最终验收。如有白名单外路径/脏索引/不确定测试停止，不越权操作。PM批准本轮同分支联合commit仅限上述精确白名单与合格测试，集成交付唯一显式stage/commit，须保留cc5核心为回滚点、验证联合提交父/范围/clean；禁止正式树reset、跨分支merge、推送、设备或真实模型。
+
+Gradle排班最新：Agent原M1初版构建已在QA新顺序前启动，PM裁决先等该任务真实退出，不强停/不并发；随后QA隔离cc5独立52项和纯CAS探针，释放后才对两岗最终补丁运行联合测试（agent.task.*Test、LocalTaskUiBoundaryTest、DotIntentTest、AppShortcutTest，以最终XML实际为准）。上述均未收到最终通过结果，未联合stage/commit。正式a990ac3/index0/dirty15，手机60b52仍用户本人手测。
+
+
+### 2026-12-26 · 16:54 M1 CAS独立通过，LegacyPreset联合本地检查点已完成
+
+CAS core `cc5acf3f89bb8f6ed0b56442490d285b90fc4944` 的独立QA52/52（实际8组XML，0fail/error/skip，2026-12-26T08:48:47.567Z–08:48:48.400Z），加22/22独立纯CAS Java探针；其中合成 writer 真实临时文件 atomic move 后 throw 的反例返回Rejected但已持久rev2且history一次、过期scope重试拒绝，故不能从I/O错误推断“未提交”或自动重试。所有探针仅合成本机数据，无实际账号/设备/真实服务。此证据支撑架构要求的UI重新读取完整canonical before/intended：old精确匹配方可用户手动重试，new精确匹配必须显式核对后再重读并清除已写入输入，读错、不一致继续阻断；保留文字且禁止执行或重复提交；未知状态不作为成功。
+
+PM明确批准原5路径之外增加第6路径 `project/MPfor200/app/src/main/java/com/example/mpfor200/screens/localtask/LocalTaskUi.kt`，仅限核验状态局部按钮和提示，不新增页面/导航。最终两个岗位冻结并交接（Agent 2文件 parser/test，前端4文件 AiEditScreen、LocalTaskUi、LocalTaskUiBoundary、LocalTaskUiBoundaryTest），原M1 cc5 index空，精确6个tracked dirty，diff检查通过（+369/-32）。前版68项初验非最终；补丁后的原M1实际完整定向离线Gradle12s BUILD SUCCESSFUL，集成只读核11组XML合计70/70、0fail/error/skip（Agent55、UI10、DotIntent3、AppShortcut2，2026-12-26T08:52:19.743Z–08:52:20.806Z）。六文件原字节SHA与双岗冻结逐一一致后由唯一联合集成岗仅stage上述6路径，审阅 working diff与staged diff完全一致、staged diff-check通过、无额外dirty，按PM事先批准在同一 M1 分支完成本地commit `82decc0ac39c36cb8a9d2fbe83dafefc520506aa`（父cc5acf3，6 files/369 insertions/32 deletions，clean/index0）。这是可回退的本地检查点，不是跨分支merge或GitHub提交。
+
+QA再次明确隔离树cc5 idle/clean；PM授权后仅在 `H:/MP_down/EndWork-dot-m1-core-qa` detached切到精确 `82decc0ac39c36cb8a9d2fbe83dafefc520506aa` 并验证dirty0/index0，原M1同SHA clean。已交QA独立全70及纯反例、架构师只读审核；联合初验通过不等同独立验收。不得实际访问公网/即梦/付费服务、手机/真实账户或生产数据库；已批准三阶段A/B/C尚待完整实际相机与本地保存链路实施和验收。
+
+16:54本地交接快照：正式`a990ac3` index0/dirty15；Save `8679039` clean（18独立JVM）；G01 `d52741d` clean（102/46离线契约）；临时device-test `5b9dfe9` clean（24JVM/8合成真机）；登录 `60b52c7` clean/已装候选、本人体验尚未验收；UI polish及独立QA `d917e5c` 均clean（独立17）；M1原/隔离 `82decc0` clean（70联合/独立待）。所有独立树index0，H盘余35,006,930,944 bytes，七人报告存在，原5个APK恢复点保留；暂无任何正式分支合并、GitHub push 或发布。团队PM继续裁决已授权内细节，所有越权/重大更改及正式合并上传需何先生审批。
+
+
+### 2026-12-26 · 16:58–17:00 隐私门禁反例及快速修复候选（独立复验待定）
+
+M1 联合本地 `82decc0ac39c36cb8a9d2fbe83dafefc520506aa` 独立完整70/70和额外41/41纯CAS/compat探针通过，但QA另发现7个带选图/隐私限制的合成语句实际被纯route分类为 `Legacy(chat=false)`；**该反例是本地路由门禁缺陷、未执行真实上传/模型/网络/设备，不能当成实际出站事件**。不因70+41通过否认该缺陷，不把82decc0称为最终隐私门禁候选；前端/Agent核明真实保护约束，未知/否定转发语义必须fail-closed，普通无隐私提示的本地已有路径及普通聊天做正控。
+
+Agent完成独立小修 `4e735c6815255d3222f2e4b2bbabba32e0127206` / dot/m1-local-photo-task，直接父82decc0，严格2 parser/test tracked文件（+56/-6），原树clean/index0。离线初验73/73（Agent报告10s），集成读取原M1 11组XML实际73，fail/error/skip=0（2026-12-26T08:57:55.535Z–08:57:56.627Z）。QA明确82隔离树idle/clean，PM授权仅将 `H:/MP_down/EndWork-dot-m1-core-qa` detached切到完整4e735c，exit0/clean，已交独立全73、7反例复现和正控/架构只读；新独立结果未收到前仅“修复候选初验通过”，不宣称隐私问题最终通过。
+
+**17:00交接快照：** 正式`a990ac3` index0/dirty15，原dirty保护；G01 `d52741d` clean（102/46离线契约）；Save `8679039` clean（18独立JVM）；临时device-test `5b9dfe9` clean（24JVM/8合成真机）；登录`60b52c7` clean且已装、用户体验和真实认证待本人；UI polish/QA `d917e5c` 均clean（独立17）；M1原/隔离 `4e735c6` clean（73初验、独立正在复验），无任何跨分支合并、GitHub push/PR、发布或本轮设备操作。A段仅设计/待此隐私门禁验收及PM开工，复用已批准端侧范围，不提前触相机/新权限/生产服务；B/C仍待后续。
+
+
+### 2026-12-26 · 19:03–19:12 用户授权综合UI测试包并成功试装
+
+Windows重新上线后只读核实正式a990ac3/index0/dirty15与原工作树全部保留；19:04:44唯一授权 Moto edge 70 Android17/API37，现装`com.motorola.camera3` 2.3.0/code14 SHA3FF144…0D10（60b52）。精确Git祖先关系5b9dfe9/C01+Save与8679039都在60b52内，登录12路径与UI polish d917e5c从共同基点5b9dfe9的13路径交集0；后者已独立17/17但未装，M1 4e735c6仍有6纯路由隐私反例，不能当成已验收或真实出站，也未纳入本次；G01后端契约未纳入APK。**何先生19:05:37明确批准本次独立综合测试包及安装，不是正式分支合并/上传授权**。
+
+- 创建独立 `H:/MP_down/EndWork-dot-ui-integrated` / `dot/local-ui-integrated-20261226`，精确基点60b52；仅以Git原始字节补丁5b9dfe9→d917e5c叠加13个UI文件（设置/发布/Studio、AI会话、编辑器、玻璃控件、主题及3测试），63091 bytes，SHA256 `BC5D69B9DC8C0A3CCC7AF83A1FAA9EB761B02524A3287DB627867DDF12072EB2`。apply --check / apply通过、逐文件原字节与UI源一致、staged binary diff精确匹配、白名单/父与所有原refs保持后，本地唯一新commit `5e643130f2b1e7f866cd05edb442892b4c818050`（父60b52，13files/+608/-161，clean/index0）。没有跨分支merge、正式树暂存或远端操作。
+- 本机 JDK21/SDK37/Gradle9.4.1现有缓存 offline/no-daemon/禁下载，9类定向JVM实跑49/49、0fail/error/skip，包含LoginWelcomeMotionTest 8、AiResetConfirmationTest 8、GlassAccessibleActionsTest 4、AiPalettesTest 2、ReadableUiRolesTest 3、StepQualityGateTest 6、SaveOnlyCompletionTest 5、CameraSaveFeedbackTest 6、CameraAiMotionTest 7；BUILD SUCCESSFUL 1m24s，XML 2026-12-26T11:09:08.468Z–.676Z。随后offline assembleDebug 41s成功；APK `H:/MP_down/EndWork-dot-ui-integrated/project/MPfor200/app/build/outputs/apk/debug/app-debug.apk` 501052611 bytes，SHA256 `4CF9812AE9ADBE6131C4CCD3739D042D4CE04FE1F903B67958E4214DF1E6ACEF`。aapt同包版本/min28/target36/compile37，apksigner v2单证书 `d6ec8ee1651ba177ca82faa6aaa0bec90f05f999d1ec437c817bc7a7c3fff907`，与旧60b52一致；permissions 18行完全相同，无新增权限。DEX23含登录/C01/Save/UI关键类，6原创示意JPEG齐，M1三个代表类不存在。QA独立只读核全部9XML/49、13+12相关blob、同签名/权限、候选/旧备份SHA；没有重复执行Gradle，此为独立产物/证据核验非新一轮49实跑。
+- 候选备份 `H:/MP_down/EndWork-device-backups/MPfor200-2.3.0-code14-5e64313-20261226-4CF9812AE9ADBE61.apk` 源/目的完整SHA一致，旧60b52/3FF144恢复点仍可用。QA放行及PM当次允许后，先核唯一设备、现装完整3FF144、版本及两APK签名/完整hash；仅一次 `adb install -r` 该独立候选备份，实际 Streamed Install / Success / exit0。19:12:29安装后真实已装APK SHA256 `4CF9812AE9ADBE6131C4CCD3739D042D4CE04FE1F903B67958E4214DF1E6ACEF` 与候选一致，版本2.3.0/code14。无卸载、清数据、-d/-g、改网络/额外权限、自动启动/退出登录、账号操作、真实模型或其他包，已交PM通知用户本人体验。**仅这一组合的离线49项/签名/安装证明，非真实UI、拍照GALLERY、登录认证、J01/M1或模型验收**。现机最新版为5e64313综合测试候选。
+- 恢复目录共6个APK逐一重新核准确（新4CF9812、60b52/3FF144、459f034/3630、5b9dfe9/47138、初始E145、test4E6），manifest增量保留旧历史并记录实际安装。只在用户需要并当次核设备/版本/签名/哈希后恢复，不卸载/清数据/强制降级、不reset正式dirty；APK恢复点不是用户数据备份。正式代码及其他分支/QA仍原SHA/index0，未合并或GitHub上传，本次授权仅试装相关工作，不擅自开发其他功能。
