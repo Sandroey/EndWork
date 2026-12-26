@@ -130,8 +130,10 @@ internal fun LoginReferenceLayout(
                     reducedMotion, foregroundMotion, heroGesture, onNext, onPrevious
                 )
                 if (showChoices) {
-                    if (preview > 0.015f) {
-                        RevealHint(preview, Modifier.fillMaxWidth().height(76.dp * preview.coerceAtLeast(.15f)))
+                    // Keep a stable, zero-height slot at the committed Choice anchor. Its height
+                    // follows the preview continuously; the draw threshold never changes layout.
+                    Box(Modifier.fillMaxWidth().height(76.dp * preview).clipToBounds()) {
+                        if (preview > 0f) RevealHint(preview, Modifier.fillMaxSize())
                     }
                     AuthChoices(controlsEnabled, onEmail, onRegister, onGuest,
                         animateTagline = animateTagline, staticTagline = staticTagline)
