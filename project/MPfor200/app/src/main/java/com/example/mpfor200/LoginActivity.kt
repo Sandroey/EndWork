@@ -70,6 +70,8 @@ import com.example.mpfor200.screens.auth.LoginPastelBackdrop
 import com.example.mpfor200.screens.auth.loginDragProgress
 import com.example.mpfor200.screens.auth.loginGestureMetrics
 import com.example.mpfor200.screens.auth.LoginDetentGate
+import com.example.mpfor200.screens.auth.LoginPreviewTickGate
+import com.example.mpfor200.screens.auth.committed
 import com.example.mpfor200.screens.auth.next
 import com.example.mpfor200.screens.auth.previous
 import com.example.mpfor200.screens.auth.resolveLoginSwipe
@@ -85,6 +87,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlin.math.abs
 
 class LoginActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
@@ -138,9 +142,11 @@ private fun LoginContent(onFinish: () -> Unit) {
         }
     }
     val detentGate = remember { LoginDetentGate() }
+    val previewTickGate = remember { LoginPreviewTickGate() }
 
     // Only the non-sensitive step and form mode survive process recreation.
-    var stage by rememberSaveable { mutableStateOf(LoginStage.Welcome) }
+    var savedStage by rememberSaveable { mutableStateOf(LoginStage.Welcome) }
+    val stage = savedStage.committed()
     var mode by rememberSaveable { mutableStateOf(LoginMode.Login) }
     var formReturnStage by rememberSaveable { mutableStateOf(LoginStage.Choice) }
     var username by remember { mutableStateOf("") }
@@ -155,15 +161,38 @@ private fun LoginContent(onFinish: () -> Unit) {
     var gestureStage by remember { mutableStateOf<LoginStage?>(null) }
     var dragDelta by remember { mutableFloatStateOf(0f) }
     var dragStartProgress by remember { mutableFloatStateOf(0f) }
+    var previewArmed by remember { mutableStateOf(false) }
+    var previewPulseTarget by remember { mutableFloatStateOf(1f) }
+    var previewPulseJob by remember { mutableStateOf<Job?>(null) }
+
+    fun stopPreviewPulse() {
+        previewPulseJob?.cancel()
+        previewPulseJob = null
+        previewPulseTarget = 1f
+    }
+    fun cancelPreview() {
+        stopPreviewPulse()
+        previewTickGate.stop()
+        previewArmed = false
+        dragging = false
+        gestureStage = null
+        dragDelta = 0f
+    }
+    LaunchedEffect(stage, foregroundMotion, reduceMotion) {
+        if (stage != LoginStage.Choice || !foregroundMotion || reduceMotion) cancelPreview()
+    }
 
     fun hapticsEnabled(): Boolean = view.isHapticFeedbackEnabled && runCatching {
         Settings.System.getInt(ctx.contentResolver, Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) != 0
     }.getOrDefault(false)
 
     fun navigate(target: LoginStage, formMode: LoginMode = LoginMode.Login, feedback: Boolean = true) {
-        if (submitting || target == stage) return
-        if (target == LoginStage.Form) {
-            if (stage != LoginStage.Choice && stage != LoginStage.Expanded) return
+        val committedTarget = target.committed()
+        if (submitting || committedTarget == stage) return
+        stopPreviewPulse()
+        previewArmed = false
+        if (committedTarget == LoginStage.Form) {
+            if (stage != LoginStage.Choice) return
             formReturnStage = stage
             mode = formMode
             error = ""
@@ -171,9 +200,22 @@ private fun LoginContent(onFinish: () -> Unit) {
             focusManager.clearFocus()
             passwordVisible = false
         }
-        stage = target
+        savedStage = committedTarget
         if (feedback && detentGate.discreteDetent(hapticsEnabled(), SystemClock.elapsedRealtime()))
             AppHaptics.detent(view)
+    }
+
+    /** Accessible click on the existing handle: preview briefly, never commit a third page. */
+    fun previewFromHandle() {
+        if (stage != LoginStage.Choice || submitting || dragging || reduceMotion || !foregroundMotion) return
+        stopPreviewPulse()
+        previewArmed = true
+        previewPulseTarget = 1.82f
+        if (detentGate.discreteDetent(hapticsEnabled(), SystemClock.elapsedRealtime())) AppHaptics.detent(view)
+        previewPulseJob = scope.launch {
+            delay(320)
+            previewPulseTarget = 1f
+        }
     }
 
     fun exitAsGuest() {
@@ -242,7 +284,10 @@ private fun LoginContent(onFinish: () -> Unit) {
 
     // Android consumes Back for IME first. Then return through the same stages as touch.
     BackHandler(enabled = stage != LoginStage.Welcome || submitting) {
-        if (!submitting) navigate(if (stage == LoginStage.Form) formReturnStage else stage.previous())
+        if (!submitting) {
+            if (stage == LoginStage.Choice && previewArmed) cancelPreview()
+            else navigate(if (stage == LoginStage.Form) formReturnStage.committed() else stage.previous())
+        }
     }
 
     Box(Modifier.fillMaxSize().background(AppColor.background)) {
@@ -268,19 +313,27 @@ private fun LoginContent(onFinish: () -> Unit) {
                 ) AppHaptics.detent(view)
             }
 
-            val targetProgress = if (dragging && !reduceMotion)
-                loginDragProgress(stage, dragDelta, travel, dragStartProgress)
-                else stage.ordinal.toFloat()
+            val targetProgress = when {
+                dragging && !reduceMotion && foregroundMotion ->
+                    loginDragProgress(stage, dragDelta, travel, dragStartProgress)
+                stage == LoginStage.Choice && !reduceMotion && foregroundMotion -> previewPulseTarget
+                else -> stage.ordinal.toFloat()
+            }
             val stageProgress by animateFloatAsState(
                 targetValue = targetProgress,
-                animationSpec = if (dragging || reduceMotion) snap()
+                animationSpec = if (dragging || reduceMotion || !foregroundMotion) snap()
                 else spring(dampingRatio = 0.90f, stiffness = 400f),
                 label = "welcome sheet"
             )
             val sheetMoving = dragging || (!reduceMotion && abs(stageProgress - stage.ordinal) > 0.025f)
+            val previewSettled = stageProgress <= 1.005f
+            LaunchedEffect(stage, previewSettled, dragging, previewPulseTarget) {
+                if (stage != LoginStage.Choice || (previewSettled && !dragging && previewPulseTarget <= 1f))
+                    previewArmed = false
+            }
 
             if (stage != LoginStage.Form) {
-                val heroGesture = Modifier.pointerInput(stage, submitting, availableHeight, compact, density.density, foregroundMotion) {
+                val heroGesture = Modifier.pointerInput(stage, submitting, availableHeight, compact, density.density, foregroundMotion, reduceMotion) {
                     if (submitting || !foregroundMotion) return@pointerInput
                     val tracker = VelocityTracker()
                     var firstSample = true
@@ -288,6 +341,7 @@ private fun LoginContent(onFinish: () -> Unit) {
                     fun clearDrag() {
                         if (!ownsGesture) return
                         ownsGesture = false
+                        previewTickGate.stop()
                         dragging = false
                         gestureStage = null
                         dragDelta = 0f
@@ -300,14 +354,16 @@ private fun LoginContent(onFinish: () -> Unit) {
                                     dragging = true
                                     gestureStage = stage
                                     dragStartProgress = stageProgress
+                                    stopPreviewPulse()
                                     dragDelta = 0f
+                                    previewTickGate.begin()
                                     firstSample = true
                                     tracker.resetTracking()
                                     detentGate.beginGesture()
                                 }
                             },
                             onVerticalDrag = { change, amount ->
-                                if (ownsGesture) {
+                                if (ownsGesture && dragging && gestureStage == stage) {
                                     if (firstSample) {
                                         tracker.addPosition(change.previousUptimeMillis, Offset.Zero)
                                         firstSample = false
@@ -317,7 +373,15 @@ private fun LoginContent(onFinish: () -> Unit) {
                                     // Accumulated signed movement stays stable even when the sheet/handle moves.
                                     tracker.addPosition(change.uptimeMillis, Offset(0f, dragDelta))
                                     gestureStage?.let { origin ->
-                                        gestureDetent(origin, destination(origin, dragDelta, 0f))
+                                        if (origin == LoginStage.Choice && dragDelta < 0f) {
+                                            if (!reduceMotion) previewArmed = true
+                                            val actualPreviewTravel = loginGestureMetrics(origin, dragDelta,
+                                                availableHeight.value, compact).travelDp
+                                            val visibleTravel = (-dragDelta / density.density).coerceIn(0f, actualPreviewTravel)
+                                            if (amount < 0f && !reduceMotion && foregroundMotion &&
+                                                previewTickGate.move(visibleTravel, SystemClock.elapsedRealtime(), ::hapticsEnabled)
+                                            ) AppHaptics.microTick(view, intensity = 0.25f, minIntervalMs = 55)
+                                        } else gestureDetent(origin, destination(origin, dragDelta, 0f))
                                     }
                                 }
                             },
@@ -343,11 +407,12 @@ private fun LoginContent(onFinish: () -> Unit) {
                     stage = stage,
                     progress = stageProgress,
                     dragging = sheetMoving,
+                    temporaryPreview = previewArmed,
                     reducedMotion = reduceMotion,
                     foregroundMotion = foregroundMotion,
                     compact = compact,
                     heroGesture = heroGesture,
-                    onNext = { navigate(stage.next()) },
+                    onNext = { if (stage == LoginStage.Choice) previewFromHandle() else navigate(stage.next()) },
                     onPrevious = { navigate(stage.previous()) },
                     onEmail = { navigate(LoginStage.Form, LoginMode.Login) },
                     onRegister = { navigate(LoginStage.Form, LoginMode.Register) },

@@ -39,17 +39,42 @@ private data class PhotoCardPlacement(val res: Int, val x: Float, val y: Float, 
  */
 @Composable
 internal fun LoginArtworkCollage(
-    progress: Float, originalHeight: Dp, reducedMotion: Boolean, foregroundMotion: Boolean,
+    progress: Float, originalHeight: Dp, stage: LoginStage, moving: Boolean,
+    reducedMotion: Boolean, foregroundMotion: Boolean,
     modifier: Modifier = Modifier
 ) {
-    val phase = remember { Animatable(0f) }
-    LaunchedEffect(reducedMotion, foregroundMotion) {
-        if (reducedMotion) phase.snapTo(0f)
-        else if (foregroundMotion) {
-            while (isActive) {
-                val remainingMs = ((1f - phase.value) * 14_000f).toInt().coerceAtLeast(1)
-                phase.animateTo(1f, tween(remainingMs, easing = LinearEasing))
-                phase.snapTo(0f) // the periodic offset is continuous across this seam
+    // One entrance per welcome composition; recreated Choice/Form returns never replay it.
+    val entrance = remember {
+        Animatable(if (stage == LoginStage.Welcome && !reducedMotion) 0f else LOGIN_ART_ENTRY_TOTAL_MS.toFloat())
+    }
+    val loop = remember { Animatable(0f) }
+    val choiceDrift = remember { Animatable(0f) }
+    LaunchedEffect(reducedMotion, foregroundMotion, stage, moving) {
+        if (reducedMotion) {
+            entrance.snapTo(LOGIN_ART_ENTRY_TOTAL_MS.toFloat())
+            loop.snapTo(0f)
+            choiceDrift.snapTo(0f)
+        } else if (foregroundMotion) {
+            if (entrance.value < LOGIN_ART_ENTRY_TOTAL_MS) {
+                entrance.animateTo(LOGIN_ART_ENTRY_TOTAL_MS.toFloat(),
+                    tween((LOGIN_ART_ENTRY_TOTAL_MS - entrance.value).toInt().coerceAtLeast(1),
+                        easing = LinearEasing))
+            }
+            if (stage == LoginStage.Welcome && !moving) {
+                choiceDrift.snapTo(0f)
+                while (isActive) {
+                    val remainingMs = ((1f - loop.value) * LOGIN_ART_LOOP_MS).toInt().coerceAtLeast(1)
+                    loop.animateTo(1f, tween(remainingMs, easing = LinearEasing))
+                    loop.snapTo(0f) // every card seam is offscreen or identical at phase zero
+                }
+            } else if (stage == LoginStage.Choice && !moving) {
+                // The first swipe already blended every horizontal offset back to its base.
+                loop.snapTo(0f)
+                while (isActive) {
+                    val remainingMs = ((1f - choiceDrift.value) * 10_000f).toInt().coerceAtLeast(1)
+                    choiceDrift.animateTo(1f, tween(remainingMs, easing = LinearEasing))
+                    choiceDrift.snapTo(0f)
+                }
             }
         }
     }
@@ -64,7 +89,10 @@ internal fun LoginArtworkCollage(
             PhotoCardPlacement(R.drawable.login_photo_5, 0.80f, 0.447f, 0.32f, 0.98f),
             PhotoCardPlacement(R.drawable.login_photo_2, -0.06f, 0.535f, 0.32f, 1.13f)
         )
-        placements.forEach { card ->
+        val viewportWidth = maxWidth
+        val welcomeWeight = (1f - progress / .90f).coerceIn(0f, 1f)
+        val choiceWeight = ((progress - .88f) / .12f).coerceIn(0f, 1f)
+        placements.forEachIndexed { index, card ->
             val width = maxWidth * card.width
             PhotoCard(
                 res = card.res,
@@ -72,9 +100,15 @@ internal fun LoginArtworkCollage(
                 modifier = Modifier
                     .offset(x = maxWidth * card.x, y = originalHeight * card.y)
                     .graphicsLayer {
-                        // One shared drift preserves the exact relative placement of all seven cards.
+                        val entry = if (reducedMotion) LoginCardOffset(0f, 0f)
+                            else loginCardEntryOffset(index, entrance.value)
+                        val horizontalLoop = if (reducedMotion) 0f else
+                            loginCardLoopOffset(card.x, card.width, loop.value) * welcomeWeight
+                        val slightDrift = loginArtworkDriftDp(choiceDrift.value, reducedMotion).dp.toPx() * choiceWeight
+                        // Original x/y placements, size, asset and stacking order remain unchanged.
+                        translationX = viewportWidth.toPx() * (entry.x + horizontalLoop) + slightDrift
                         translationY = -originalHeight.toPx() * travel * card.parallax +
-                            loginArtworkDriftDp(phase.value, reducedMotion).dp.toPx()
+                            originalHeight.toPx() * entry.y + slightDrift * 0.55f
                     }
             )
         }

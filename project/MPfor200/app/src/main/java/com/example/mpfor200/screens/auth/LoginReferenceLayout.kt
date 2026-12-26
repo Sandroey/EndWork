@@ -24,6 +24,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -35,6 +38,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathMeasure
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
@@ -46,11 +50,15 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.Radius
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlin.math.sqrt
 
 private val rose = Color(0xFFD34AA9)
 private val coral = Color(0xFFEE657D)
@@ -84,6 +92,7 @@ internal fun LoginReferenceLayout(
     stage: LoginStage,
     progress: Float,
     dragging: Boolean,
+    temporaryPreview: Boolean,
     reducedMotion: Boolean,
     foregroundMotion: Boolean,
     compact: Boolean,
@@ -99,6 +108,10 @@ internal fun LoginReferenceLayout(
     BoxWithConstraints(Modifier.fillMaxSize().background(ground).clipToBounds()) {
         val viewport = maxHeight
         val reveal = progress.coerceIn(0f, 2f)
+        val preview = if (temporaryPreview && stage == LoginStage.Choice && !reducedMotion)
+            loginPreviewFraction(reveal) else 0f
+        val animateTagline = stage == LoginStage.Choice && !dragging && foregroundMotion && !reducedMotion
+        val staticTagline = stage == LoginStage.Welcome || reducedMotion
         val visibleHero = if (compact) {
             val welcome = 470.dp
             val first = 310.dp
@@ -117,8 +130,11 @@ internal fun LoginReferenceLayout(
                     reducedMotion, foregroundMotion, heroGesture, onNext, onPrevious
                 )
                 if (showChoices) {
-                    if (stage == LoginStage.Expanded) RevealHint(reducedMotion, Modifier.fillMaxWidth().height(76.dp))
-                    AuthChoices(controlsEnabled, onEmail, onRegister, onGuest)
+                    if (preview > 0.015f) {
+                        RevealHint(preview, Modifier.fillMaxWidth().height(76.dp * preview.coerceAtLeast(.15f)))
+                    }
+                    AuthChoices(controlsEnabled, onEmail, onRegister, onGuest,
+                        animateTagline = animateTagline, staticTagline = staticTagline)
                 }
             }
         } else {
@@ -126,6 +142,7 @@ internal fun LoginReferenceLayout(
             if (showChoices) {
                 AuthChoices(
                     controlsEnabled, onEmail, onRegister, onGuest,
+                    animateTagline = animateTagline, staticTagline = staticTagline,
                     modifier = Modifier.align(Alignment.BottomCenter)
                         .then(if (!controlsEnabled) Modifier.clearAndSetSemantics {} else Modifier)
                 )
@@ -135,11 +152,8 @@ internal fun LoginReferenceLayout(
                 // Keep the same blank region composed through a drag (even when it shrinks);
                 // the existing hint visibility/size is unchanged and auth controls remain outside.
                 Box(Modifier.fillMaxWidth().offset(y = visibleHero).height(gap).then(heroGesture)) {
-                    if (reveal > 1.40f && gap >= 52.dp) {
-                        RevealHint(reducedMotion || dragging, Modifier.fillMaxSize().alpha(
-                            ((reveal - 1.40f) / 0.60f).coerceIn(0f, 1f)
-                        ))
-                    }
+                    if (preview > 0.015f && gap > 12.dp)
+                        RevealHint(preview, Modifier.fillMaxSize())
                 }
             }
             WelcomePanel(
@@ -172,34 +186,39 @@ private fun WelcomePanel(
     val shape = RoundedCornerShape(bottomStart = r, bottomEnd = r)
     val surface = if (palette.isDark) palette.backgroundElevated else Color.White
     val welcome = stage == LoginStage.Welcome
+    val firstLeg = p.coerceIn(0f, 1f)
+    val bottomPadding = 22.dp + (10.dp - 22.dp) * firstLeg
+    val brandLag = loginBrandParallaxDp(p, viewport.value).dp +
+        (if (welcome) 8.dp * firstLeg else -8.dp * (1f - firstLeg))
     Box(
         modifier.height(height).shadow(18.dp * p.coerceIn(0f, 1f), shape, clip = false)
             .clip(shape).background(surface)
     ) {
         LoginPastelBackdrop(Modifier.fillMaxSize())
-        LoginArtworkCollage(progress = p, originalHeight = viewport, reducedMotion = reducedMotion,
-            foregroundMotion = foregroundMotion, modifier = Modifier.fillMaxSize())
+        LoginArtworkCollage(progress = p, originalHeight = viewport, stage = stage, moving = dragging,
+            reducedMotion = reducedMotion, foregroundMotion = foregroundMotion, modifier = Modifier.fillMaxSize())
         Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(if (compact) 188.dp else 228.dp)
             .background(Brush.verticalGradient(listOf(Color.Transparent, surface.copy(alpha = 0.90f), surface))))
 
         // Lower branding is anchored to the bottom edge of the moving white sheet.
         Column(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = if (welcome) 22.dp else 10.dp),
+                .padding(horizontal = 14.dp, vertical = bottomPadding),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             val titleSize = if (compact) 29.sp else 37.sp
             val lineHeight = if (compact) 36.sp else 46.sp
             Text(
                 "留白", color = if (palette.isDark) palette.textMuted else Color(0xFFB8BABD),
-                fontSize = 27.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 2.sp
+                fontSize = 27.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 2.sp,
+                modifier = Modifier.graphicsLayer { translationY = brandLag.toPx() }
             )
             Spacer(Modifier.height(11.dp))
             Text(
                 "在留白里", fontSize = titleSize, lineHeight = lineHeight,
                 color = palette.textPrimary, fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center,
-                modifier = Modifier.semantics { heading() }
+                modifier = Modifier.graphicsLayer { translationY = brandLag.toPx() }.semantics { heading() }
             )
             Text(
                 "留下你的视角",
@@ -207,10 +226,13 @@ private fun WelcomePanel(
                     brush = Brush.horizontalGradient(gradientColors),
                     fontSize = titleSize, lineHeight = lineHeight, fontWeight = FontWeight.Bold
                 ),
-                textAlign = TextAlign.Center
+                textAlign = TextAlign.Center,
+                modifier = Modifier.graphicsLayer { translationY = brandLag.toPx() }
             )
+            val buttonSpace = if (compact) 18.dp + (12.dp - 18.dp) * firstLeg
+                else 32.dp + (20.dp - 32.dp) * firstLeg
             if (welcome) {
-                Spacer(Modifier.height(if (compact) 18.dp else 32.dp))
+                Spacer(Modifier.height(buttonSpace))
                 Box(
                     Modifier.size(56.dp).clip(CircleShape)
                         .background(Brush.linearGradient(gradientColors))
@@ -222,12 +244,12 @@ private fun WelcomePanel(
                         tint = Color.White, modifier = Modifier.size(27.dp))
                 }
             } else {
-                Spacer(Modifier.height(if (compact) 12.dp else 20.dp))
+                Spacer(Modifier.height(buttonSpace))
                 Box(
                     Modifier.width(64.dp).height(48.dp).then(compactGesture)
                         .then(if (stage == LoginStage.Choice) Modifier.clickable(
-                            enabled = !dragging, role = Role.Button, onClick = onNext
-                        ).semantics { contentDescription = "继续展开登录选项" }
+                            enabled = !dragging && !reducedMotion, role = Role.Button, onClick = onNext
+                        ).semantics { contentDescription = "临时预览上拉提示" }
                         else Modifier.clearAndSetSemantics {}),
                     contentAlignment = Alignment.Center
                 ) {
@@ -256,6 +278,8 @@ private fun AuthChoices(
     onEmail: () -> Unit,
     onRegister: () -> Unit,
     onGuest: () -> Unit,
+    animateTagline: Boolean,
+    staticTagline: Boolean,
     modifier: Modifier = Modifier
 ) {
     val dark = AppColor.isDark
@@ -269,8 +293,7 @@ private fun AuthChoices(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(9.dp)
     ) {
-        Text("记录现场，专注每一帧。", color = AppColor.textSecondary, fontSize = 14.sp, textAlign = TextAlign.Center,
-            modifier = Modifier.padding(bottom = 7.dp))
+        LoginAnimatedTagline(animate = animateTagline, static = staticTagline)
         Button(
             onClick = onEmail, enabled = enabled, shape = CircleShape,
             modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
@@ -295,35 +318,86 @@ private fun AuthChoices(
 }
 
 @Composable
-private fun RevealHint(reducedMotion: Boolean, modifier: Modifier = Modifier) {
-    val breath = remember { Animatable(0f) }
-    LaunchedEffect(reducedMotion) {
-        if (reducedMotion) breath.snapTo(0f) else {
-            repeat(2) {
-                breath.animateTo(1f, tween(640))
-                breath.animateTo(0f, tween(640))
+private fun LoginAnimatedTagline(animate: Boolean, static: Boolean) {
+    var phraseIndex by remember { mutableIntStateOf(0) }
+    var visiblePoints by remember { mutableIntStateOf(loginPhotographyTaglines[0].codePointCount(0, loginPhotographyTaglines[0].length)) }
+    LaunchedEffect(animate, static) {
+        if (static) {
+            phraseIndex = 0
+            visiblePoints = loginPhotographyTaglines[0].codePointCount(0, loginPhotographyTaglines[0].length)
+        } else if (animate) {
+            while (isActive) {
+                val phrase = loginPhotographyTaglines[phraseIndex]
+                val length = phrase.codePointCount(0, phrase.length)
+                while (visiblePoints < length) { delay(80); visiblePoints++ }
+                delay(2800)
+                while (visiblePoints > 0) { delay(45); visiblePoints-- }
+                delay(160)
+                phraseIndex = (phraseIndex + 1) % loginPhotographyTaglines.size
             }
         }
     }
-    Column(
-        modifier, horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
-    ) {
-        Text("从这里开始你的摄影旅程", color = if (AppColor.isDark) Color(0xFFE7A5D7) else Color(0xFFAE438F),
-            fontSize = 13.sp, textAlign = TextAlign.Center)
-        Canvas(Modifier.width(58.dp).height(43.dp).graphicsLayer {
-            translationY = 5.dp.toPx() * breath.value
-        }.clearAndSetSemantics {}) {
-            val w = size.width
-            val h = size.height
-            val path = Path().apply {
-                moveTo(w * .22f, h * .08f)
-                cubicTo(w * .19f, h * .48f, w * .81f, h * .44f, w * .53f, h * .86f)
-                moveTo(w * .35f, h * .67f)
-                lineTo(w * .53f, h * .86f)
-                lineTo(w * .75f, h * .69f)
-            }
-            drawPath(path, Brush.verticalGradient(gradientColors), style = Stroke(width = 2.7.dp.toPx(), cap = StrokeCap.Round))
+    val full = loginPhotographyTaglines[phraseIndex]
+    Text(
+        loginTaglinePrefix(full, visiblePoints).ifEmpty { " " },
+        color = AppColor.textSecondary, fontSize = 14.sp, textAlign = TextAlign.Center,
+        minLines = 1, maxLines = 1, overflow = TextOverflow.Clip,
+        modifier = Modifier.fillMaxWidth().padding(bottom = 7.dp)
+            .clearAndSetSemantics { contentDescription = full }
+    )
+}
+
+/** Draw only the travelled portion of the long curve; no independent bounce or repeat timer. */
+@Composable
+private fun RevealHint(preview: Float, modifier: Modifier = Modifier) {
+    val p = preview.coerceIn(0f, 1f)
+    BoxWithConstraints(modifier.clipToBounds(), contentAlignment = Alignment.Center) {
+        if (maxHeight > 4.dp) {
+            // The text is overlaid instead of inserted conditionally into the curve's measure.
+            // Its reserve and opacity change continuously, keeping the drawn curve from jumping.
+            val hintSpace = minOf(20.dp, maxHeight * .28f)
+            val hintAlpha = ((maxHeight.value - 28f) / 24f).coerceIn(0f, 1f) * p
+            Text("从这里开始你的摄影旅程", color = if (AppColor.isDark) Color(0xFFE7A5D7) else Color(0xFFAE438F),
+                fontSize = 13.sp, textAlign = TextAlign.Center,
+                modifier = Modifier.align(Alignment.TopCenter).alpha(hintAlpha).clearAndSetSemantics {})
+            Canvas(Modifier.align(Alignment.BottomCenter).width(104.dp).fillMaxHeight()
+                .padding(top = hintSpace).clearAndSetSemantics {}) {
+                    val w = size.width
+                    val h = size.height
+                    if (w <= 0f || h <= 0f) return@Canvas
+                    val path = Path().apply {
+                        moveTo(w * .24f, h * .10f)
+                        cubicTo(w * .04f, h * .28f, w * .82f, h * .20f, w * .70f, h * .44f)
+                        cubicTo(w * .57f, h * .65f, w * .23f, h * .42f, w * .40f, h * .36f)
+                        cubicTo(w * .72f, h * .21f, w * .89f, h * .76f, w * .52f, h * .88f)
+                    }
+                    val measure = PathMeasure()
+                    measure.setPath(path, false)
+                    val length = measure.length
+                    if (length <= 0f) return@Canvas
+                    val travelled = length * p
+                    val stroke = 2.7.dp.toPx()
+                    val brush = Brush.verticalGradient(gradientColors)
+                    val drawn = Path()
+                    if (measure.getSegment(0f, travelled, drawn, true))
+                        drawPath(drawn, brush, style = Stroke(width = stroke, cap = StrokeCap.Round))
+                    if (p > .15f) {
+                        val tip = measure.getPosition(travelled)
+                        val tangent = measure.getTangent(travelled)
+                        val norm = sqrt(tangent.x * tangent.x + tangent.y * tangent.y)
+                        if (norm.isFinite() && norm > 0f && tip.x.isFinite() && tip.y.isFinite()) {
+                            val ux = tangent.x / norm
+                            val uy = tangent.y / norm
+                            val tail = minOf(10.dp.toPx(), h * .15f)
+                            val back = Offset(tip.x - ux * tail, tip.y - uy * tail)
+                            val spread = tail * .55f
+                            drawLine(brush, tip, Offset(back.x - uy * spread, back.y + ux * spread),
+                                strokeWidth = stroke, cap = StrokeCap.Round)
+                            drawLine(brush, tip, Offset(back.x + uy * spread, back.y - ux * spread),
+                                strokeWidth = stroke, cap = StrokeCap.Round)
+                        }
+                    }
+                }
         }
     }
 }
