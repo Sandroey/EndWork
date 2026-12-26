@@ -3,17 +3,17 @@
 > 基于**数字图像智能处理**与**智能 Agent**的移动端摄影社区
 > Android (Jetpack Compose) · FastAPI · MySQL
 
-![backend tests](https://img.shields.io/badge/backend_tests-236_passed-4ADE80)
-![android tests](https://img.shields.io/badge/android_jvm_tests-207_passed-4ADE80)
-![android build](https://img.shields.io/badge/assembleDebug-BUILD_SUCCESSFUL-4ADE80)
-![version](https://img.shields.io/badge/Release-v4.4_(Android_2.4.0)-00D2FC)
+**本地完整基准候选 v4.4.1（Android 2.4.1 / code16，尚未发布）**
+> v4.4 历史记录：后端 236、Android JVM 207、assembleDebug 成功；不能作为本候选新测试结果。
+> 本轮后端源未变、8 个纯节点通过（228 未重跑）；Android JVM/APK/AndroidTest 编译待验收。
+> [本轮变更与验证说明](../docs/CHANGELOG-v4.4.1.md)
 
 | 项 | 说明 |
 |---|---|
-| 组成 | `backend/`（FastAPI + Dockerfile）+ `database/`（MySQL DDL）+ `MPfor200/`（Android `2.4.0`）+ `docker-compose.yml` |
-| 验证状态 | 后端 `pytest` **236 passed** · Android JVM **207 passed**（共 **443 passed**）· `assembleDebug` 通过 · 真机（motorola edge 70）实测 |
+| 组成 | `backend/`（FastAPI + Dockerfile）+ `database/`（MySQL DDL）+ `MPfor200/`（Android `2.4.1`）+ `docker-compose.yml` |
+| 验证状态 | v4.4.1：后端 8 个纯节点通过（228 未重跑）；Android 全量 JVM、APK、AndroidTest 仅编译待验收；无真实模型或新真机验收。历史 v4.4 236+207 另见历史记录。 |
 | 评测数据 | `backend/tools/run_eval_suite.py` 一键生成 E1–E6 论文实验 CSV 与 `backend/eval_results/summary.md` |
-| 文档 | 仓库顶层 `docs/`（架构、各版本变更清单 `CHANGELOG-v3 ~ v4.4`、评审、截图） |
+| 文档 | 仓库顶层 `docs/`（架构、各版本变更清单 `CHANGELOG-v3 ~ v4.4.1`、评审、截图） |
 
 ---
 

@@ -18,8 +18,8 @@ android {
         applicationId = (project.findProperty("appId") as String?) ?: "com.example.mpfor200"
         minSdk = 28
         targetSdk = 36
-        versionCode = 15
-        versionName = "2.4.0"
+        versionCode = 16
+        versionName = "2.4.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         // 后端地址不再硬编码在 ApiService.kt 里。

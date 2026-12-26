@@ -3,7 +3,9 @@
 **留白 MPfor200** —— 基于数字图像智能处理与智能 Agent 的移动端摄影社区
 Android（Kotlin / Jetpack Compose）· FastAPI · MySQL
 
-> 当前最新版本：**`v4.4`（Android `2.4.0` / `versionCode 15`）** · 后端 `pytest` **236 passed** · Android JVM 单测 **207 passed**（共 **443 passed, 0 failed**） · 更新日期：2026-12-26
+> **本地完整基准候选：`v4.4.1`（Android `2.4.1` / `versionCode 16`）** — 补齐已独立验收的 Save Only、登录欢迎页和 UI polish；正在进行候选验收，尚未发布。详见 [CHANGELOG-v4.4.1](docs/CHANGELOG-v4.4.1.md)。
+> 已发布历史版本 `v4.4`（2.4.0 / code15）记录后端 236、Android JVM 207，合计 443；这些是历史结果，并非 v4.4.1 本次重新实跑。
+> v4.4.1 本轮：后端源未变，独立验证 8 个纯节点并通过（其余 228 未重跑）；Android JVM 全量、APK 和 AndroidTest 仅编译待验收。
 > GitHub Releases：[v4.4](https://github.com/Sandroey/EndWork/releases/tag/v4.4) · [全部版本](https://github.com/Sandroey/EndWork/releases)
 
 本工作区由 `D:\OSwork` 迁移而来（2026-11-20），只放毕业设计相关的东西；迁移明细见
