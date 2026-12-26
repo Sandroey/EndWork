@@ -3,9 +3,9 @@
 **留白 MPfor200** —— 基于数字图像智能处理与智能 Agent 的移动端摄影社区
 Android（Kotlin / Jetpack Compose）· FastAPI · MySQL
 
-> **本地完整基准候选：`v4.4.1`（Android `2.4.1` / `versionCode 16`）** — 补齐已独立验收的 Save Only、登录欢迎页和 UI polish；正在进行候选验收，尚未发布。详见 [CHANGELOG-v4.4.1](docs/CHANGELOG-v4.4.1.md)。
+> **稳定完整基准 v4.4.1（Android `2.4.1` / `versionCode 16`）** — 保留 C01，补齐 Save Only、登录欢迎页和 UI polish；本地离线验收通过，实际发布状态见 GitHub Releases。详见 [CHANGELOG-v4.4.1](docs/CHANGELOG-v4.4.1.md)。
 > 已发布历史版本 `v4.4`（2.4.0 / code15）记录后端 236、Android JVM 207，合计 443；这些是历史结果，并非 v4.4.1 本次重新实跑。
-> v4.4.1 本轮：后端源未变，独立验证 8 个纯节点并通过（其余 228 未重跑）；Android JVM 全量、APK 和 AndroidTest 仅编译待验收。
+> v4.4.1 本轮：Android 全量 JVM **241/241**（38 类，0 失败/跳过/错误；core 无测试源），assembleDebug 与 AndroidTest 编译打包通过（仪器测试未运行）；后端源未变，独立纯节点 **8/8**（其余 228 未重跑）。无新真机、真实认证/付费模型验证。
 > GitHub Releases：[v4.4](https://github.com/Sandroey/EndWork/releases/tag/v4.4) · [全部版本](https://github.com/Sandroey/EndWork/releases)
 
 本工作区由 `D:\OSwork` 迁移而来（2026-11-20），只放毕业设计相关的东西；迁移明细见
@@ -230,6 +230,7 @@ powershell -ExecutionPolicy Bypass -File .\restore.ps1
 | v4.2.1 人像景深 & 实时滤镜 & AI 动效 | ML Kit 人像分割模拟 `35/50/85mm` 焦段与 `f/1.4~f/8.0` 光圈、实时滤镜与云端融合、AGSL AI 动效真机验收 | 2026-12-20 18:08 |
 | **v4.3 沉浸 AI 闭环 & 2D 调色盘 & 夜景精修** | 后端 `pytest` **194 passed** · Android JVM 单测 **181 passed**（共 **375 passed, 0 failed**）；真机录屏逐帧验收 AI 顶层动效、5 联调色盘零裁切切换与 Seedream 5.5 夜景去噪精修 | 2026-12-22 10:43 |
 | **v4.4 Dot 助手 & 离线语音 & 取景识别 & Agent 质量门禁** | 后端 `pytest` **236 passed** · Android JVM 单测 **207 passed**（共 **443 passed, 0 failed**）；`assembleDebug` 通过；真机基线与降幅重试见 [baseline-android.md](docs/baseline-android.md)，详见 [CHANGELOG-v4.4.md](docs/CHANGELOG-v4.4.md) | 2026-12-26 19:32 |
+| **v4.4.1 稳定完整基准** | Save Only、登录欢迎页及 UI polish；Android JVM **241/241**，APK 与 AndroidTest 仅编译成功；后端纯节点 **8/8**，其余 228 未重跑。详见 [CHANGELOG-v4.4.1.md](docs/CHANGELOG-v4.4.1.md)。 | 2026-12-26（构建验收） |
 
 > 后端现在仍在 8000 端口运行（从新路径启动）；日志在 `project\backend\uvicorn.*.log`。
 
