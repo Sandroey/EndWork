@@ -775,8 +775,7 @@ class AgentOrchestrator {
                 title = "保存到相册",
                 reason = if (publishToCommunity) "发布前保存成品到系统相册" else "仅保存到系统相册（不发布）"
             )
-            val saveStart = System.currentTimeMillis()
-            val savedUri = withContext(Dispatchers.IO) {
+            suspend fun saveCurrentToGallery(): String? = withContext(Dispatchers.IO) {
                 val rawBytes = directSuperResBytes
                 if (rawBytes != null && saveJpegBytesToGallery != null) {
                     saveJpegBytesToGallery(rawBytes, "IMG_AI_$tier")
@@ -784,6 +783,18 @@ class AgentOrchestrator {
                     saveToGallery(workingBitmap, ctx.exifNote)
                 }
             }
+            if (!publishToCommunity) {
+                return completeSaveOnly(
+                    run = run,
+                    saveStepIndex = saveIdx,
+                    saver = ::saveCurrentToGallery,
+                    removeCheckpoint = { path -> runCatching { File(path).delete() } },
+                    reportSaved = { reportRunAuditAsync(run, status = "saved", postId = null) }
+                )
+            }
+
+            val saveStart = System.currentTimeMillis()
+            val savedUri = saveCurrentToGallery()
             val saveCost = System.currentTimeMillis() - saveStart
             run.savedUri = savedUri
             run.markStep(saveIdx) {
@@ -792,15 +803,6 @@ class AgentOrchestrator {
                     detail = if (savedUri != null) "已保存至系统相册" else "相册写入失败",
                     durationMs = saveCost
                 )
-            }
-
-            if (!publishToCommunity) {
-                run.savedOnly = true
-                run.status = AgentStatus.DONE
-                run.checkpointPath?.let { runCatching { File(it).delete() } }
-                run.checkpointPath = null
-                reportRunAuditAsync(run, status = "saved", postId = null)
-                return run
             }
 
             // ---------- 4. 发布到社区（按需补文案 + 上传最终图 + 发帖） ----------

@@ -58,6 +58,7 @@ import com.example.mpfor200.server.AiAstronomyBrief
 import com.example.mpfor200.server.AiChatAction
 import com.example.mpfor200.server.AiNearbySpot
 import com.example.mpfor200.ui.theme.AppColor
+import com.example.mpfor200.ui.theme.StatusBadgeTone
 import com.example.mpfor200.ui.effects.ThinkingOrb
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.Radius
@@ -445,15 +446,17 @@ internal fun DotChatAiBlock(
     onSpotClick: (AiNearbySpot) -> Unit,
     progress: String? = null
 ) {
-    val badgeColor = when {
-        turn.failed -> AppColor.danger
-        turn.refusedOffTopic -> AppColor.warning
-        else -> AppColor.accent
+    val palette = AppColor
+    val tone = when {
+        turn.failed -> StatusBadgeTone.Error
+        turn.refusedOffTopic -> StatusBadgeTone.Warning
+        else -> StatusBadgeTone.Accent
     }
+    val badge = remember(palette, tone) { palette.statusBadge(tone) }
     Column(Modifier.fillMaxWidth().padding(vertical = Space.xs)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(top = 8.dp, bottom = 6.dp)) {
             if (progress != null) ThinkingOrb(Modifier.size(24.dp))
-            else Icon(Icons.Rounded.AutoAwesome, null, tint = badgeColor, modifier = Modifier.size(15.dp))
+            else Icon(Icons.Rounded.AutoAwesome, null, tint = badge.content, modifier = Modifier.size(15.dp))
             Spacer(Modifier.width(6.dp))
             Text("Dot", color = AppColor.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             if (progress != null) {
@@ -499,21 +502,21 @@ internal fun DotChatAiBlock(
             Row(
                 Modifier
                     .clip(RoundedCornerShape(percent = 50))
-                    .background(badgeColor.copy(alpha = 0.14f))
+                    .background(badge.container)
                     .padding(horizontal = Space.s, vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Icon(
                     Icons.Rounded.Info,
                     contentDescription = null,
-                    tint = badgeColor,
+                    tint = badge.content,
                     modifier = Modifier.size(13.dp)
                 )
                 Spacer(Modifier.width(4.dp))
                 Text(
                     text = if (turn.failed) "连接异常" else "仅回答摄影与留白相关话题",
-                    color = badgeColor,
-                    fontSize = FontSize.micro,
+                    color = badge.content,
+                    fontSize = FontSize.label,
                     fontWeight = FontWeight.Medium
                 )
             }

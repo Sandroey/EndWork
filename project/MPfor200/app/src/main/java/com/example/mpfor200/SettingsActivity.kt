@@ -485,7 +485,8 @@ private fun ToggleRow(
         LiquidGlassSwitch(
             checked = checked,
             onCheckedChange = onChange,
-            surfaceColor = SSurface
+            surfaceColor = SSurface,
+            accessibilityLabel = title
         )
     }
 }
@@ -631,7 +632,8 @@ private fun DiagnosticsDialog(onDismiss: () -> Unit) {
                         onCheckedChange = { enabled ->
                             com.example.mpfor200.tools.PerfTelemetry.simulateOffline = enabled
                             AppHaptics.detent(view)
-                        }
+                        },
+                        accessibilityLabel = "模拟断网 / 离线降级"
                     )
                 }
 

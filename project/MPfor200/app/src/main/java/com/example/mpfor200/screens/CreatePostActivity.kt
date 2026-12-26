@@ -923,7 +923,7 @@ fun CreatePostScreen(
                         placeholder = {
                             Text(
                                 "写点什么，让这张照片有故事",
-                                color = AppColor.textDisabled,
+                                color = AppColor.activeHintText,
                                 fontSize = FontSize.body
                             )
                         },
@@ -943,7 +943,7 @@ fun CreatePostScreen(
                         Spacer(Modifier.weight(1f))
                         Text(
                             text = "${caption.length}/300",
-                            color = AppColor.textDisabled,
+                            color = AppColor.activeHintText,
                             fontSize = FontSize.caption
                         )
                     }
@@ -1008,7 +1008,7 @@ fun CreatePostScreen(
                                         locationDenied -> "未授权定位，点右侧按钮开启"
                                         else -> "未标注地点，可手动填写"
                                     },
-                                    color = AppColor.textDisabled,
+                                    color = AppColor.activeHintText,
                                     fontSize = FontSize.body
                                 )
                             },
@@ -1179,9 +1179,9 @@ private fun ExifChip(label: String, value: String) {
             .padding(horizontal = Space.s, vertical = Space.xxs + 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(text = label, color = AppColor.textDisabled, fontSize = FontSize.micro)
+        Text(text = label, color = AppColor.activeHintText, fontSize = FontSize.caption)
         Spacer(Modifier.width(Space.xxs + 2.dp))
-        Text(text = value, color = AppColor.textSecondary, fontSize = FontSize.micro)
+        Text(text = value, color = AppColor.textPrimary, fontSize = FontSize.caption)
     }
 }
 

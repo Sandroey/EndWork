@@ -68,19 +68,25 @@ import androidx.compose.material.icons.rounded.Publish
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.drawBehind
@@ -148,6 +154,8 @@ import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.Motion
+import com.example.mpfor200.ui.theme.PhotoOverlayText
+import com.example.mpfor200.ui.theme.StatusBadgeTone
 import com.example.mpfor200.ui.theme.Radius
 import com.example.mpfor200.ui.theme.Space
 import java.io.File
@@ -156,6 +164,7 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.cos
 import kotlin.math.min
+import kotlin.reflect.KProperty
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -236,36 +245,47 @@ private fun AiWorkspace(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val guide = remember { GuideSession() }
+    var sessionGeneration by remember { mutableLongStateOf(0L) }
+    // The epoch is bumped synchronously by managed session writes, not a delayed effect.
+    fun markSessionWrite() { sessionGeneration = nextAiResetGeneration(sessionGeneration) }
 
     /** 任务模式：本地选中的图（还没上传时用来预览） */
-    var pickedUri by remember { mutableStateOf<Uri?>(null) }
+    var pickedUri by rememberResetTrackedState<Uri?>(null, ::markSessionWrite)
     /** 原图上传后的服务端地址 */
-    var uploadedUrl by remember { mutableStateOf("") }
+    var uploadedUrl by rememberResetTrackedState("", ::markSessionWrite)
     /** 当前可编辑的图：通常是上一张的结果 */
-    var currentUrl by remember { mutableStateOf("") }
-    var turns by remember { mutableStateOf(listOf<AiTurn>()) }
+    var currentUrl by rememberResetTrackedState("", ::markSessionWrite)
+    var turns by rememberResetTrackedState(listOf<AiTurn>(), ::markSessionWrite)
     // 只有刚生成的结果强制播放一次。恢复旧对话和滚回历史图片沿用普通加载策略。
     var freshResult by remember { mutableStateOf<AiTurn?>(null) }
 
     /** 聊天模式（Dot 单窗连续对话 + 自动压缩上下文） */
-    var chatTurns by remember { mutableStateOf(listOf<DotChatTurn>()) }
+    var chatTurns by rememberResetTrackedState(listOf<DotChatTurn>(), ::markSessionWrite)
     var streamingTurn by remember { mutableStateOf<DotChatTurn?>(null) }
-    var chatSummary by remember { mutableStateOf("") }
-    var chatCompressedUpTo by remember { mutableStateOf(0) }
+    var chatSummary by rememberResetTrackedState("", ::markSessionWrite)
+    var chatCompressedUpTo by rememberResetTrackedState(0, ::markSessionWrite)
     var userLat by remember { mutableStateOf<Double?>(null) }
     var userLng by remember { mutableStateOf<Double?>(null) }
     var userLocationLabel by remember { mutableStateOf(UserManager.location) }
     var lastLocateTimeMs by remember { mutableStateOf(0L) }
 
-    var input by remember { mutableStateOf("") }
-    var mode by remember { mutableStateOf(if (initialUri != null) AiMode.Task else AiMode.Chat) }
+    var input by rememberResetTrackedState("", ::markSessionWrite)
+    var mode by rememberResetTrackedState(if (initialUri != null) AiMode.Task else AiMode.Chat, ::markSessionWrite)
     var busy by remember { mutableStateOf(false) }
     var actionBusy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf("") }
     var needLogin by remember { mutableStateOf(!UserManager.isLoggedIn) }
     var sessionReady by remember { mutableStateOf(false) }
+    var resetRequestedFor by remember { mutableStateOf<AiResetToken?>(null) }
+    fun currentResetToken() = AiResetToken(mode, sessionGeneration)
 
     val hasImage = pickedUri != null || currentUrl.isNotBlank()
+    fun canResetMode(): Boolean = sessionReady && !busy && !actionBusy && if (mode == AiMode.Chat) {
+        chatTurns.isNotEmpty() || chatSummary.isNotBlank()
+    } else {
+        pickedUri != null || currentUrl.isNotBlank() || turns.isNotEmpty()
+    }
+    val canReset = canResetMode()
     /** 显示用的模型：优先服务端地址（结果图），否则本地 URI */
     val displayModel: Any? = currentUrl
         .takeIf { it.isNotBlank() }
@@ -951,16 +971,49 @@ private fun AiWorkspace(
         AiTopBar(
             onBack = onBack,
             working = busy,
-            onReset = { resetCurrentMode() },
-            canReset = if (busy) false else if (mode == AiMode.Chat) {
-                chatTurns.isNotEmpty() || chatSummary.isNotBlank()
-            } else {
-                hasImage || turns.isNotEmpty()
-            },
+            onReset = { if (canResetMode()) resetRequestedFor = currentResetToken() },
+            mode = mode,
+            canReset = canReset,
             modifier = Modifier.align(Alignment.TopCenter).onSizeChanged {
                 topHeight = with(density) { it.height.toDp() }
             }
         )
+
+        resetRequestedFor?.let { requestedToken ->
+            val confirmAllowed = canConfirmAiReset(requestedToken, currentResetToken(), canReset)
+            val isChat = requestedToken.mode == AiMode.Chat
+            AlertDialog(
+                onDismissRequest = { resetRequestedFor = null },
+                title = { Text(if (isChat) "新建对话？" else "重置当前修图任务？") },
+                text = {
+                    Text(
+                        if (!confirmAllowed) "会话已变化或暂不可重置，请取消后重新打开确认。"
+                        else if (isChat) "当前摄影对话、记忆和未发送的输入将被清空。"
+                        else "当前修图会话的预览、编辑历史和未发送的输入将被清空。"
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        enabled = confirmAllowed,
+                        onClick = {
+                            val pending = resetRequestedFor
+                            resetRequestedFor = null
+                            if (canConfirmAiReset(pending, currentResetToken(), canResetMode())) {
+                                AppHaptics.confirm(view)
+                                resetCurrentMode()
+                            } else {
+                                toast(ctx, "会话已变化，请重新确认。")
+                            }
+                        }
+                    ) {
+                        Text(if (isChat) "新建对话" else "重置任务")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { resetRequestedFor = null }) { Text("取消") }
+                }
+            )
+        }
 
         AiInputDock(
             backdrop = aiBackdrop,
@@ -1005,6 +1058,7 @@ private fun AiTopBar(
     onBack: (origin: Offset?, startRadius: Float) -> Unit,
     working: Boolean,
     onReset: () -> Unit,
+    mode: AiMode,
     canReset: Boolean,
     modifier: Modifier = Modifier
 ) {
@@ -1047,22 +1101,34 @@ private fun AiTopBar(
         Ghost(Modifier.size(51.dp), working, label = "Dot 小幽灵")
         Spacer(Modifier.weight(1f))
 
-        // 头像：取用户名首字母；点一下等于"重新开始"（原来的按钮藏在这里）
+        // 重新开始是独立动作，不再伪装成用户名头像。
+        val resetLabel = if (mode == AiMode.Chat) "新建对话" else "重置修图任务"
         Box(
             Modifier
-                .size(38.dp)
+                .size(48.dp)
                 .clip(CircleShape)
-                .background(AppColor.accent)
-                .clickable(enabled = canReset, onClick = onReset),
+                .clickable(
+                    enabled = canReset,
+                    onClickLabel = resetLabel,
+                    role = Role.Button,
+                    onClick = onReset
+                ),
             contentAlignment = Alignment.Center
         ) {
-            val who = UserManager.username.ifBlank { "S" }
-            Text(
-                text = who.take(1).uppercase(),
-                color = AppColor.accentOn,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold
-            )
+            Box(
+                Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(if (canReset) AppColor.accent else AppColor.surfaceRaised),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = if (mode == AiMode.Chat) Icons.Rounded.Add else Icons.Rounded.RestartAlt,
+                    contentDescription = resetLabel,
+                    tint = if (canReset) AppColor.accentOn else AppColor.textDisabled,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
         }
     }
 }
@@ -1336,11 +1402,13 @@ private fun TurnAiCard(
 ) {
     val view = LocalView.current
     val scope = rememberCoroutineScope()
-    val accent = when {
-        turn.failed -> AppColor.danger
-        turn.rejected -> AppColor.warning
-        else -> AppColor.accent
+    val palette = AppColor
+    val tone = when {
+        turn.failed -> StatusBadgeTone.Error
+        turn.rejected -> StatusBadgeTone.Warning
+        else -> StatusBadgeTone.Accent
     }
+    val badge = remember(palette, tone) { palette.statusBadge(tone) }
     Surface(
         color = Color.Transparent,
         shape = RoundedCornerShape(0.dp),
@@ -1351,21 +1419,21 @@ private fun TurnAiCard(
                 Row(
                     Modifier
                         .clip(RoundedCornerShape(percent = 50))
-                        .background(accent.copy(alpha = 0.14f))
+                        .background(badge.container)
                         .padding(horizontal = Space.s, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         imageVector = if (turn.rejected || turn.failed) Icons.Rounded.Close else Icons.Rounded.AutoAwesome,
                         contentDescription = null,
-                        tint = accent,
+                        tint = badge.content,
                         modifier = Modifier.size(13.dp)
                     )
                     Spacer(Modifier.width(Space.xs))
                     Text(
                         text = ACTION_LABELS[turn.action] ?: turn.action.ifBlank { "处理" },
-                        color = accent,
-                        fontSize = FontSize.caption,
+                        color = badge.content,
+                        fontSize = if (turn.failed || turn.rejected) FontSize.label else FontSize.caption,
                         fontWeight = FontWeight.Medium
                     )
                 }
@@ -1375,7 +1443,7 @@ private fun TurnAiCard(
                     if (turn.durationMs > 0) "${turn.durationMs / 1000.0}".let { "${it.take(4)}s" } else null
                 ).joinToString(" · ")
                 if (meta.isNotBlank()) {
-                    Text(meta, color = AppColor.textMuted, fontSize = FontSize.micro)
+                    Text(meta, color = AppColor.activeHintText, fontSize = FontSize.caption)
                 }
             }
 
@@ -1460,15 +1528,15 @@ private fun TurnAiCard(
                                 .padding(Space.s)
                                 .clip(RoundedCornerShape(percent = 50))
                                 .background(
-                                    if (comparing) AppColor.accent.copy(alpha = 0.88f)
-                                    else Color.Black.copy(alpha = 0.48f)
+                                    if (comparing) AppColor.accent
+                                    else PhotoOverlayText.container
                                 )
                                 .padding(horizontal = 10.dp, vertical = 4.dp)
                         ) {
                             Text(
                                 text = if (comparing) "原图" else "长按对比原图",
-                                color = if (comparing) AppColor.accentOn else Color.White,
-                                fontSize = FontSize.micro,
+                                color = if (comparing) AppColor.accentOn else PhotoOverlayText.content,
+                                fontSize = FontSize.caption,
                                 fontWeight = FontWeight.Medium
                             )
                         }
@@ -1665,6 +1733,36 @@ private fun AiBusyCard(status: String) {
 
 /** 底部「聊天 / 工作」两个视图 */
 internal enum class AiMode { Chat, Task }
+
+// Only explicit confirmation for this exact workspace revision may clear its session.
+internal data class AiResetToken(val mode: AiMode, val generation: Long)
+
+internal fun nextAiResetGeneration(generation: Long): Long = Math.addExact(generation, 1L)
+
+internal fun canConfirmAiReset(
+    requested: AiResetToken?,
+    current: AiResetToken,
+    canReset: Boolean
+): Boolean = requested != null && requested == current && canReset
+
+/** Even a same-value replacement is a new write. No sensitive text is captured in the token. */
+internal class ResetTrackedState<T>(
+    private val state: MutableState<T>,
+    private val onAssigned: () -> Unit
+) {
+    operator fun getValue(thisRef: Any?, property: KProperty<*>): T = state.value
+    operator fun setValue(thisRef: Any?, property: KProperty<*>, value: T) {
+        onAssigned()
+        state.value = value
+    }
+}
+
+@Composable
+private fun <T> rememberResetTrackedState(initial: T, onAssigned: () -> Unit): ResetTrackedState<T> {
+    val state = remember { mutableStateOf(initial) }
+    val latestOnAssigned by rememberUpdatedState(onAssigned)
+    return remember(state) { ResetTrackedState(state) { latestOnAssigned() } }
+}
 
 @Composable
 private fun ModeSwitch(
@@ -1870,7 +1968,7 @@ private fun AiInputDock(
                     if (value.isEmpty()) {
                         Text(
                             text = placeholderText,
-                            color = AppColor.textDisabled,
+                            color = AppColor.activeHintText,
                             fontSize = 16.sp,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis

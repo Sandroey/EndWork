@@ -1,61 +1,91 @@
-﻿package com.example.mpfor200
+package com.example.mpfor200
 
-import com.example.mpfor200.ui.theme.AppColor
-
+import android.animation.ValueAnimator
 import android.os.Bundle
-import androidx.activity.ComponentActivity
+import android.provider.Settings
+import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.animation.core.*
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.ArrowUpward
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import android.widget.Toast
+import com.example.mpfor200.screens.auth.LoginMode
+import com.example.mpfor200.screens.auth.LoginStage
+import com.example.mpfor200.screens.auth.LoginReferenceLayout
+import com.example.mpfor200.screens.auth.LoginPastelBackdrop
+import com.example.mpfor200.screens.auth.loginDragProgress
+import com.example.mpfor200.screens.auth.next
+import com.example.mpfor200.screens.auth.previous
+import com.example.mpfor200.screens.auth.resolveLoginSwipe
 import com.example.mpfor200.tools.FavoriteManager
 import com.example.mpfor200.tools.FollowManager
 import com.example.mpfor200.tools.UserManager
-import com.example.mpfor200.ui.glass.AmbientStyle
-import com.example.mpfor200.ui.glass.DynamicAmbientBackground
 import com.example.mpfor200.ui.haptics.AppHaptics
+import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
+import com.example.mpfor200.ui.theme.Radius
+import com.example.mpfor200.ui.theme.Space
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlin.random.Random
 
-private val LBg: Color @Composable get() = AppColor.background
-private val LSurface: Color @Composable get() = AppColor.backgroundElevated
-private val LBorder: Color @Composable get() = AppColor.stroke
-private val LMuted: Color @Composable get() = AppColor.textMuted
-private val LLight: Color @Composable get() = AppColor.textSecondary
-private val LWhite: Color @Composable get() = AppColor.textPrimary
 class LoginActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        // A recreated activity must not prompt for credentials if the session already succeeded.
+        if (savedInstanceState != null && UserManager.isLoggedIn) {
+            finish()
+            return
+        }
         setContent {
             NegativeSpaceTheme {
                 LoginContent { finish() }
@@ -69,179 +99,370 @@ private fun LoginContent(onFinish: () -> Unit) {
     val ctx = LocalContext.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
-    var isLogin by remember { mutableStateOf(true) }
-    var loaded by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) { delay(50); loaded = true }
+    val focusManager = LocalFocusManager.current
+    val density = LocalDensity.current
+    val reduceMotion = !ValueAnimator.areAnimatorsEnabled()
 
+    // Only the non-sensitive step and form mode survive process recreation.
+    var stage by rememberSaveable { mutableStateOf(LoginStage.Welcome) }
+    var mode by rememberSaveable { mutableStateOf(LoginMode.Login) }
+    var formReturnStage by rememberSaveable { mutableStateOf(LoginStage.Choice) }
     var username by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var phone by remember { mutableStateOf("") }
-    var err by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    var submitting by remember { mutableStateOf(false) }
+    var passwordVisible by remember { mutableStateOf(false) }
 
-    val alpha by animateFloatAsState(if (loaded) 1f else 0f, tween(600, easing = EaseOutCubic))
-    val y by animateFloatAsState(if (loaded) 0f else 30f, tween(600, easing = EaseOutCubic))
+    var dragging by remember { mutableStateOf(false) }
+    var gestureStage by remember { mutableStateOf<LoginStage?>(null) }
+    var dragDelta by remember { mutableFloatStateOf(0f) }
 
-    Box(Modifier.fillMaxSize()) {
-        DynamicAmbientBackground(
-            style = AmbientStyle.AiHero,
-            modifier = Modifier.fillMaxSize()
-        )
-        Column(
-            Modifier.fillMaxSize().alpha(alpha).offset(y = y.dp).padding(horizontal = 32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            Spacer(Modifier.height(120.dp))
+    fun hapticsEnabled(): Boolean = view.isHapticFeedbackEnabled && runCatching {
+        Settings.System.getInt(ctx.contentResolver, Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) != 0
+    }.getOrDefault(false)
 
-            Box(Modifier.width(32.dp).height(1.dp).background(LWhite))
-            Spacer(Modifier.height(16.dp))
-            Text("N E G A T I V E   S P A C E", fontFamily = FontFamily.Serif,
-                fontWeight = FontWeight.Light, fontSize = 22.sp, color = LWhite, letterSpacing = 4.sp)
-            Spacer(Modifier.height(4.dp))
-            Text("留 白", fontFamily = FontFamily.SansSerif,
-                fontSize = 10.sp, color = LMuted, letterSpacing = 8.sp)
-            Spacer(Modifier.height(50.dp))
-
-            // Tab
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
-                Text("登录", fontFamily = FontFamily.Serif, fontSize = 15.sp,
-                    color = if (isLogin) AppColor.accent else LMuted, letterSpacing = 3.sp,
-                    modifier = Modifier.clickable(remember { MutableInteractionSource() }, null) {
-                        AppHaptics.lightTap(view)
-                        isLogin = true; err = ""
-                    }.padding(horizontal = 20.dp, vertical = 8.dp))
-                Text("注册", fontFamily = FontFamily.Serif, fontSize = 15.sp,
-                    color = if (!isLogin) AppColor.accent else LMuted, letterSpacing = 3.sp,
-                    modifier = Modifier.clickable(remember { MutableInteractionSource() }, null) {
-                        AppHaptics.lightTap(view)
-                        isLogin = false; err = ""
-                    }.padding(horizontal = 20.dp, vertical = 8.dp))
-            }
-
-            Spacer(Modifier.height(30.dp))
-
-            // 注册表单
-            if (!isLogin) {
-                LoginField("用户名", username, { username = it })
-                Spacer(Modifier.height(16.dp))
-            }
-
-            LoginField("邮箱", email, { email = it })
-            Spacer(Modifier.height(16.dp))
-            LoginField("密码", password, { password = it }, isPassword = true)
-
-            if (!isLogin) {
-                Spacer(Modifier.height(16.dp))
-                LoginField("手机号", phone, { phone = it })
-            }
-
-            // 错误信息
-            if (err.isNotEmpty()) {
-                Spacer(Modifier.height(12.dp))
-                Text(err, fontFamily = FontFamily.SansSerif, fontSize = 11.sp, color = AppColor.danger)
-            }
-
-            Spacer(Modifier.height(36.dp))
-
-            // 登录/注册按钮
-            Box(
-                Modifier.fillMaxWidth()
-                    .background(AppColor.accent, RoundedCornerShape(4.dp))
-                    .clickable(remember { MutableInteractionSource() }, null) {
-                        if (isLogin) {
-                            if (email.isEmpty() || password.isEmpty()) {
-                                AppHaptics.error(view)
-                                Toast.makeText(ctx, "请填写完整", Toast.LENGTH_SHORT).show()
-                                return@clickable
-                            }
-                            AppHaptics.tap(view)
-                            scope.launch {
-                                val result = UserManager.login(ctx, email, password)
-                                withContext(Dispatchers.Main) {
-                                    result.onSuccess {
-                                        // 登录成功后加载服务端数据
-                                        launch(Dispatchers.IO) {
-                                            FollowManager.load()
-                                            FavoriteManager.load()
-                                        }
-                                        Toast.makeText(ctx, it, Toast.LENGTH_SHORT).show()
-                                        onFinish()
-                                    }.onFailure {
-                                        err = "邮箱或密码错误"
-                                    }
-                                }
-                            }
-                        } else {
-                            if (username.isEmpty() || email.isEmpty() || password.isEmpty() || phone.isEmpty()) {
-                                Toast.makeText(ctx, "请填写完整", Toast.LENGTH_SHORT).show()
-                                return@clickable
-                            }
-                            scope.launch {
-                                val result = UserManager.register(ctx, username, email, password, phone)
-                                withContext(Dispatchers.Main) {
-                                    result.onSuccess {
-                                        launch(Dispatchers.IO) {
-                                            FollowManager.load()
-                                            FavoriteManager.load()
-                                        }
-                                        Toast.makeText(ctx, it, Toast.LENGTH_SHORT).show()
-                                        onFinish()
-                                    }.onFailure {
-                                        err = "注册失败: ${it.message}"
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    .padding(vertical = 14.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(if (isLogin) "登 录" else "注 册",
-                    fontFamily = FontFamily.Serif, fontSize = 14.sp,
-                    color = AppColor.accentOn, fontWeight = FontWeight.Medium, letterSpacing = 4.sp)
-            }
-
-            Spacer(Modifier.height(24.dp))
-            Text("留白 · 记录每一束光", fontFamily = FontFamily.Serif,
-                fontSize = 10.sp, color = LMuted.copy(0.5f), letterSpacing = 2.sp)
+    fun navigate(target: LoginStage, formMode: LoginMode = LoginMode.Login) {
+        if (submitting || target == stage) return
+        if (target == LoginStage.Form) {
+            if (stage != LoginStage.Choice && stage != LoginStage.Expanded) return
+            formReturnStage = stage
+            mode = formMode
+            error = ""
+        } else {
+            focusManager.clearFocus()
+            passwordVisible = false
         }
-        LoginGrain()
+        stage = target
+        if (hapticsEnabled()) AppHaptics.detent(view)
+    }
+
+    fun exitAsGuest() {
+        if (submitting) return
+        focusManager.clearFocus()
+        onFinish()
+    }
+
+    fun switchMode(next: LoginMode) {
+        if (submitting || mode == next) return
+        mode = next
+        error = ""
+        passwordVisible = false
+        focusManager.clearFocus()
+        if (hapticsEnabled()) AppHaptics.detent(view)
+    }
+
+    fun submit() {
+        if (submitting || stage != LoginStage.Form) return
+        val isLogin = mode == LoginMode.Login
+        // Keep the existing backend request and required fields; no SMS/OAuth provider is invented.
+        if (email.isEmpty() || password.isEmpty() ||
+            (!isLogin && (username.isEmpty() || phone.isEmpty()))
+        ) {
+            error = "请填写全部必填信息。"
+            if (hapticsEnabled()) AppHaptics.error(view)
+            return
+        }
+
+        error = ""
+        submitting = true
+        passwordVisible = false
+        focusManager.clearFocus()
+        if (hapticsEnabled()) AppHaptics.tap(view)
+        val submittedEmail = email
+        val submittedPassword = password
+        val submittedUsername = username
+        val submittedPhone = phone
+        scope.launch {
+            try {
+                val result = if (isLogin) {
+                    UserManager.login(ctx, submittedEmail, submittedPassword)
+                } else {
+                    UserManager.register(ctx, submittedUsername, submittedEmail, submittedPassword, submittedPhone)
+                }
+                // UserManager returns Result; a disposed screen must not show stale success UI.
+                currentCoroutineContext().ensureActive()
+                result.onSuccess { message ->
+                    launch(Dispatchers.IO) {
+                        FollowManager.load()
+                        FavoriteManager.load()
+                    }
+                    if (hapticsEnabled()) AppHaptics.confirm(view)
+                    Toast.makeText(ctx, message, Toast.LENGTH_SHORT).show()
+                    onFinish()
+                }.onFailure {
+                    error = if (isLogin) "登录失败，请检查邮箱、密码或网络后重试。"
+                    else "注册失败，请检查填写信息或网络后重试。"
+                    if (hapticsEnabled()) AppHaptics.error(view)
+                }
+            } finally {
+                submitting = false
+            }
+        }
+    }
+
+    // Android consumes Back for IME first. Then return through the same stages as touch.
+    BackHandler(enabled = stage != LoginStage.Welcome || submitting) {
+        if (!submitting) navigate(if (stage == LoginStage.Form) formReturnStage else stage.previous())
+    }
+
+    Box(Modifier.fillMaxSize().background(AppColor.background)) {
+        LoginPastelBackdrop(Modifier.fillMaxSize())
+        BoxWithConstraints(
+            Modifier.fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .imePadding()
+        ) {
+            val availableHeight = maxHeight
+            val compact = availableHeight < 520.dp || density.fontScale > 1.25f
+            val threshold = with(density) { (availableHeight * 0.10f).coerceIn(64.dp, 96.dp).toPx() }
+            val travelFraction = when (stage) {
+                LoginStage.Welcome -> 0.35f
+                LoginStage.Choice -> if (dragDelta < 0f) 0.20f else 0.35f
+                LoginStage.Expanded -> 0.20f
+                LoginStage.Form -> 0.20f
+            }
+            val travel = with(density) { (availableHeight * travelFraction).coerceAtLeast(80.dp).toPx() }
+            val flingDistance = with(density) { 24.dp.toPx() }
+            val flingVelocity = with(density) { 650.dp.toPx() }
+            val targetProgress = if (dragging && !reduceMotion) loginDragProgress(stage, dragDelta, travel)
+                else stage.ordinal.toFloat()
+            val stageProgress by animateFloatAsState(
+                targetValue = targetProgress,
+                animationSpec = if (dragging || reduceMotion) snap()
+                else spring(dampingRatio = 0.81f, stiffness = Spring.StiffnessMediumLow),
+                label = "welcome sheet"
+            )
+
+            if (stage != LoginStage.Form) {
+                val heroGesture = Modifier.pointerInput(stage, submitting, threshold, flingDistance, flingVelocity) {
+                    if (submitting) return@pointerInput
+                    val tracker = VelocityTracker()
+                    fun clearDrag() {
+                        dragging = false
+                        gestureStage = null
+                        dragDelta = 0f
+                    }
+                    try {
+                        detectVerticalDragGestures(
+                            onDragStart = {
+                                dragging = true
+                                gestureStage = stage
+                                dragDelta = 0f
+                                tracker.resetTracking()
+                            },
+                            onVerticalDrag = { change, amount ->
+                                tracker.addPosition(change.uptimeMillis, change.position)
+                                change.consume()
+                                dragDelta += amount
+                            },
+                            onDragCancel = { clearDrag() },
+                            onDragEnd = {
+                                val origin = gestureStage
+                                val delta = dragDelta
+                                val velocity = tracker.calculateVelocity().y
+                                clearDrag()
+                                if (origin != null && origin == stage && !submitting) {
+                                    navigate(resolveLoginSwipe(origin, delta, velocity, threshold, flingDistance, flingVelocity))
+                                }
+                            }
+                        )
+                    } finally {
+                        clearDrag()
+                    }
+                }
+                LoginReferenceLayout(
+                    stage = stage,
+                    progress = stageProgress,
+                    dragging = dragging,
+                    reducedMotion = reduceMotion,
+                    compact = compact,
+                    heroGesture = heroGesture,
+                    onNext = { navigate(stage.next()) },
+                    onPrevious = { navigate(stage.previous()) },
+                    onEmail = { navigate(LoginStage.Form, LoginMode.Login) },
+                    onRegister = { navigate(LoginStage.Form, LoginMode.Register) },
+                    onGuest = ::exitAsGuest
+                )
+            } else {
+                // A form is entered only by a clear login/register choice. No reveal gesture submits.
+                Column(
+                    Modifier.fillMaxSize().background(AppColor.backgroundElevated)
+                        .verticalScroll(rememberScrollState()).padding(horizontal = Space.xxl),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(enabled = !submitting, onClick = { navigate(formReturnStage) }) {
+                            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回登录选项", tint = AppColor.textPrimary)
+                        }
+                        Spacer(Modifier.weight(1f))
+                    }
+                    Spacer(Modifier.height(if (compact) Space.m else Space.xxl))
+                    Text("留白", color = AppColor.textPrimary, fontSize = 26.sp,
+                        fontWeight = FontWeight.SemiBold, letterSpacing = 3.sp)
+                    Text("NEGATIVE SPACE", color = AppColor.textSecondary, fontSize = 11.sp, letterSpacing = 2.sp)
+                    Spacer(Modifier.height(Space.xxl))
+                    AuthForm(
+                        mode = mode,
+                        username = username,
+                        onUsername = { username = it },
+                        email = email,
+                        onEmail = { email = it },
+                        password = password,
+                        onPassword = { password = it },
+                        phone = phone,
+                        onPhone = { phone = it },
+                        passwordVisible = passwordVisible,
+                        onTogglePassword = { passwordVisible = !passwordVisible },
+                        error = error,
+                        submitting = submitting,
+                        onSubmit = ::submit,
+                        onModeChange = ::switchMode
+                    )
+                    TextButton(
+                        enabled = !submitting, onClick = ::exitAsGuest,
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
+                        Text("继续游客体验", color = if (submitting) AppColor.textDisabled else AppColor.textSecondary)
+                    }
+                    Spacer(Modifier.height(Space.xxl))
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun LoginField(
-    hint: String,
+private fun PrimaryAuthButton(text: String, enabled: Boolean, onClick: () -> Unit) {
+    Button(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp),
+        shape = RoundedCornerShape(Radius.pill),
+        colors = ButtonDefaults.buttonColors(containerColor = AppColor.accent, contentColor = AppColor.accentOn)
+    ) {
+        Text(text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun AuthForm(
+    mode: LoginMode,
+    username: String,
+    onUsername: (String) -> Unit,
+    email: String,
+    onEmail: (String) -> Unit,
+    password: String,
+    onPassword: (String) -> Unit,
+    phone: String,
+    onPhone: (String) -> Unit,
+    passwordVisible: Boolean,
+    onTogglePassword: () -> Unit,
+    error: String,
+    submitting: Boolean,
+    onSubmit: () -> Unit,
+    onModeChange: (LoginMode) -> Unit
+) {
+    val isLogin = mode == LoginMode.Login
+    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(Space.m)) {
+        Text(
+            if (isLogin) "欢迎回来" else "创建留白账户",
+            color = AppColor.textPrimary,
+            fontSize = 25.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.semantics { heading() }
+        )
+        Text(
+            if (isLogin) "使用既有邮箱和密码登录。" else "填写账户信息，开启你的摄影旅程。",
+            color = AppColor.textSecondary,
+            fontSize = 14.sp
+        )
+        if (!isLogin) {
+            AuthField("用户名（必填）", username, onUsername, enabled = !submitting, imeAction = ImeAction.Next)
+        }
+        AuthField("邮箱（必填）", email, onEmail, enabled = !submitting, keyboardType = KeyboardType.Email, imeAction = ImeAction.Next)
+        OutlinedTextField(
+            value = password,
+            onValueChange = onPassword,
+            modifier = Modifier.fillMaxWidth(),
+            enabled = !submitting,
+            label = { Text("密码（必填）") },
+            singleLine = true,
+            shape = RoundedCornerShape(Radius.l),
+            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+            trailingIcon = {
+                IconButton(onClick = onTogglePassword, enabled = !submitting) {
+                    Icon(
+                        if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                        contentDescription = if (passwordVisible) "隐藏密码" else "显示密码"
+                    )
+                }
+            },
+            keyboardOptions = KeyboardOptions(
+                keyboardType = KeyboardType.Password,
+                imeAction = if (isLogin) ImeAction.Done else ImeAction.Next
+            ),
+            keyboardActions = KeyboardActions(onDone = { if (isLogin) onSubmit() })
+        )
+        if (!isLogin) {
+            AuthField(
+                "手机号（必填）", phone, onPhone, enabled = !submitting,
+                keyboardType = KeyboardType.Phone, imeAction = ImeAction.Done, onDone = onSubmit
+            )
+        }
+        if (error.isNotBlank()) {
+            Text(
+                error,
+                color = MaterialTheme.colorScheme.error,
+                fontSize = 14.sp,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }
+            )
+        }
+        if (submitting) {
+            Row(
+                Modifier.fillMaxWidth().semantics { liveRegion = LiveRegionMode.Polite },
+                horizontalArrangement = Arrangement.spacedBy(Space.s, Alignment.CenterHorizontally),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = AppColor.accent)
+                Text("正在连接，请稍候…", fontSize = 13.sp, color = AppColor.textSecondary)
+            }
+        }
+        PrimaryAuthButton(
+            if (isLogin) "登录" else "注册",
+            enabled = !submitting,
+            onClick = onSubmit
+        )
+        TextButton(
+            modifier = Modifier.align(Alignment.CenterHorizontally).heightIn(min = 48.dp),
+            enabled = !submitting,
+            onClick = { onModeChange(if (isLogin) LoginMode.Register else LoginMode.Login) }
+        ) {
+            Text(if (isLogin) "还没有账户？创建账户" else "已有账户？登录", color = AppColor.textPrimary, fontSize = 14.sp)
+        }
+    }
+}
+
+@Composable
+private fun AuthField(
+    label: String,
     value: String,
     onValueChange: (String) -> Unit,
-    isPassword: Boolean = false
+    enabled: Boolean,
+    keyboardType: KeyboardType = KeyboardType.Text,
+    imeAction: ImeAction,
+    onDone: () -> Unit = {}
 ) {
-    TextField(
+    OutlinedTextField(
         value = value,
         onValueChange = onValueChange,
-        placeholder = { Text(hint, fontFamily = FontFamily.SansSerif, fontSize = 13.sp, color = LMuted) },
         modifier = Modifier.fillMaxWidth(),
+        label = { Text(label) },
+        enabled = enabled,
         singleLine = true,
-        visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
-        colors = TextFieldDefaults.colors(
-            focusedContainerColor = LSurface,
-            unfocusedContainerColor = LSurface,
-            focusedIndicatorColor = Color.Transparent,
-            unfocusedIndicatorColor = Color.Transparent,
-            cursorColor = AppColor.accent,
-            focusedTextColor = LWhite,
-            unfocusedTextColor = LLight
-        ),
-        textStyle = androidx.compose.ui.text.TextStyle(
-            fontFamily = FontFamily.SansSerif, fontSize = 14.sp
-        )
+        shape = RoundedCornerShape(Radius.l),
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType, imeAction = imeAction),
+        keyboardActions = KeyboardActions(onDone = { onDone() })
     )
-}
-
-@Composable
-private fun LoginGrain() {
-    val d = remember { List(400) { Triple(Random.nextFloat(), Random.nextFloat(), Random.nextFloat() * 1.2f + 0.3f) } }
-    Canvas(Modifier.fillMaxSize()) {
-        d.forEach { (x, y, r) -> drawCircle(Color.White.copy(0.012f), r, Offset(x * size.width, y * size.height)) }
-    }
 }

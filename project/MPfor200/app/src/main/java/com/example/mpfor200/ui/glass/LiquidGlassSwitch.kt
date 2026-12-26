@@ -2,6 +2,7 @@ package com.example.mpfor200.ui.glass
 
 import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
@@ -25,6 +26,11 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
@@ -32,6 +38,9 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.toggleableState
@@ -42,6 +51,7 @@ import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
+import com.example.mpfor200.ui.theme.TouchTarget
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.catalog.utils.DampedDragAnimation
@@ -76,7 +86,8 @@ fun LiquidGlassSwitch(
     },
     surfaceColor: Color = AppColor.backgroundElevated,
     trackWidth: Dp = 60.dp,
-    trackHeight: Dp = 28.dp
+    trackHeight: Dp = 28.dp,
+    accessibilityLabel: String? = null
 ) {
     val density = LocalDensity.current
     val view = LocalView.current
@@ -126,14 +137,32 @@ fun LiquidGlassSwitch(
     val trackColor = lerp(uncheckedTrackColor, checkedTrackColor, fraction)
     val dimAlpha = if (enabled) 1f else 0.42f
 
+    fun toggleFromAction(): Boolean {
+        val next = glassSwitchAction(latestChecked, latestEnabled, isPointerDown) ?: return false
+        AppHaptics.toggle(view, next)
+        latestOnChange(next)
+        return true
+    }
+
     Box(
         modifier = modifier
-            .size(width = trackWidth, height = trackHeight)
+            .size(
+                width = trackWidth.coerceAtLeast(TouchTarget.minDp),
+                height = trackHeight.coerceAtLeast(TouchTarget.minDp)
+            )
             .graphicsLayer { alpha = dimAlpha }
             .semantics(mergeDescendants = true) {
                 role = Role.Switch
                 toggleableState = if (checked) ToggleableState.On else ToggleableState.Off
+                accessibilityLabel?.let { contentDescription = it }
+                if (enabled) onClick { toggleFromAction() } else disabled()
             }
+            .onKeyEvent {
+                if (it.type == KeyEventType.KeyUp &&
+                    (it.key == Key.Enter || it.key == Key.Spacebar || it.key == Key.DirectionCenter)
+                ) toggleFromAction() else false
+            }
+            .focusable(enabled)
             .pointerInput(travelPx) {
                 val touchSlop = viewConfiguration.touchSlop * 0.55f
                 awaitEachGesture {
@@ -157,7 +186,7 @@ fun LiquidGlassSwitch(
                         val event = awaitPointerEvent(PointerEventPass.Main)
                         val change = event.changes.firstOrNull { it.id == down.id }
                             ?: event.changes.firstOrNull()
-                        if (change == null) {
+                        if (change == null || !latestEnabled) {
                             cancelled = true
                             break
                         }
@@ -189,8 +218,8 @@ fun LiquidGlassSwitch(
                     }
 
                     isPointerDown = false
-                    if (cancelled) {
-                        dragAnim.settleAndRelease(startValue)
+                    if (cancelled || !latestEnabled) {
+                        dragAnim.settleAndRelease(if (latestChecked) 1f else 0f)
                     } else if (dragging) {
                         val currentTarget = dragAnim.targetValue
                         val resolved = when {
@@ -210,105 +239,108 @@ fun LiquidGlassSwitch(
                         latestOnChange(next)
                     }
                 }
-            }
+            },
+        contentAlignment = Alignment.Center
     ) {
-        // 1. 轨道层：录进 trackBackdrop，供上方液态玻璃药丸实时采样折射；
-        // 按压时轻微向内收窄（与底部导航条一致），反衬鼓起的大玻璃透镜
-        Box(
-            Modifier
-                .fillMaxSize()
-                .layerBackdrop(trackBackdrop)
-                .graphicsLayer {
-                    val p = dragAnim.pressProgress.coerceIn(0f, 1f)
-                    scaleX = 1f - 0.02f * p
-                    scaleY = 1f - 0.08f * p
-                }
-                .clip(capsuleShape)
-                .background(trackColor)
-        )
-
-        // 2. 液态玻璃药丸：常态为实白胶囊；按下/滑动时大幅对称鼓起并转为通透折射透镜
-        Box(
-            Modifier
-                .align(Alignment.CenterStart)
-                .graphicsLayer {
-                    val progressVal = dragAnim.value.coerceIn(0f, 1f)
-                    // 减掉 (实际宽 - 常态宽)/2：按压鼓起时围绕当前中心向两侧对称膨胀
-                    translationX = insetPx + progressVal * travelPx - (size.width - baseKnobWPx) / 2f
-                }
-                .layout { measurable, _ ->
-                    val press = dragAnim.pressProgress.coerceIn(0f, 1.35f)
-                    val sway = abs(dragAnim.velocity).coerceIn(0f, 1f)
-                    // 与导航条药丸同量级的鼓包比例：横向放大 ~1.62x，纵向鼓出轨道上下各 ~8.5dp（总高 ~45dp）
-                    val w = (baseKnobWPx * (1f + 0.62f * press + 0.12f * sway)).roundToInt()
-                    val h = (baseKnobHPx + 2f * overhangPx * press + baseKnobHPx * 0.05f * sway).roundToInt()
-                    val placeable = measurable.measure(Constraints.fixed(w, h))
-                    layout(w, h) { placeable.place(0, 0) }
-                }
-                .drawBackdrop(
-                    backdrop = trackBackdrop,
-                    shape = { capsuleShape },
-                    effects = {
-                        val progress = dragAnim.pressProgress.coerceIn(0f, 1f)
-                        if (progress > 0.01f) {
-                            vibrancy()
-                            lens(
-                                refractionHeight = (14f + 6f * progress).dp.toPx() * progress,
-                                refractionAmount = (14f + 7f * progress).dp.toPx() * progress,
-                                chromaticAberration = true,
-                                magnification = 1f - 0.18f * progress
-                            )
-                        }
-                    },
-                    highlight = {
-                        val progress = dragAnim.pressProgress.coerceIn(0f, 1f)
-                        Highlight.Default.copy(
-                            width = (0.6f + 0.45f * progress).dp,
-                            alpha = 0.28f + 0.40f * progress
-                        )
-                    },
-                    shadow = {
-                        val progress = dragAnim.pressProgress.coerceIn(0f, 1f)
-                        Shadow(
-                            radius = (4f + 10f * progress).dp,
-                            offset = DpOffset(0.dp, (1.2f + 3.2f * progress).dp),
-                            color = Color.Black.copy(alpha = 0.14f),
-                            alpha = 0.22f + 0.66f * progress
-                        )
-                    },
-                    innerShadow = {
-                        val progress = dragAnim.pressProgress.coerceIn(0f, 1f)
-                        InnerShadow(
-                            radius = 6.dp * progress,
-                            offset = DpOffset(0.dp, 0.dp),
-                            alpha = 0.48f * progress
-                        )
-                    },
-                    onDrawBackdrop = { drawTrack ->
-                        val pad = 24.dp.toPx()
-                        // 先铺卡片底色，确保大药丸鼓出轨道上下沿时折射到真实背景而非透明黑
-                        drawRect(
-                            color = surfaceColor,
-                            topLeft = Offset(-pad, -pad),
-                            size = Size(size.width + pad * 2f, size.height + pad * 2f)
-                        )
-                        drawTrack()
-                    },
-                    onDrawSurface = {
-                        val progress = dragAnim.pressProgress.coerceIn(0f, 1f)
-                        // 常态为高纯度白色药丸；按下/滑动时退成通透大玻璃，让轨道边界在镜内清晰折射
-                        val whiteAlpha = (1f - 0.92f * progress).coerceIn(0.06f, 1f)
-                        drawRect(Color.White.copy(alpha = whiteAlpha))
-                        if (progress > 0.01f) {
-                            drawRect(
-                                Brush.verticalGradient(
-                                    0f to Color.White.copy(alpha = 0.22f * progress),
-                                    0.55f to Color.Transparent
-                                )
-                            )
-                        }
+        Box(Modifier.size(width = trackWidth, height = trackHeight)) {
+            // 1. 轨道层：录进 trackBackdrop，供上方液态玻璃药丸实时采样折射；
+            // 按压时轻微向内收窄（与底部导航条一致），反衬鼓起的大玻璃透镜
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .layerBackdrop(trackBackdrop)
+                    .graphicsLayer {
+                        val p = dragAnim.pressProgress.coerceIn(0f, 1f)
+                        scaleX = 1f - 0.02f * p
+                        scaleY = 1f - 0.08f * p
                     }
-                )
-        )
+                    .clip(capsuleShape)
+                    .background(trackColor)
+            )
+
+            // 2. 液态玻璃药丸：常态为实白胶囊；按下/滑动时大幅对称鼓起并转为通透折射透镜
+            Box(
+                Modifier
+                    .align(Alignment.CenterStart)
+                    .graphicsLayer {
+                        val progressVal = dragAnim.value.coerceIn(0f, 1f)
+                        // 减掉 (实际宽 - 常态宽)/2：按压鼓起时围绕当前中心向两侧对称膨胀
+                        translationX = insetPx + progressVal * travelPx - (size.width - baseKnobWPx) / 2f
+                    }
+                    .layout { measurable, _ ->
+                        val press = dragAnim.pressProgress.coerceIn(0f, 1.35f)
+                        val sway = abs(dragAnim.velocity).coerceIn(0f, 1f)
+                        // 与导航条药丸同量级的鼓包比例：横向放大 ~1.62x，纵向鼓出轨道上下各 ~8.5dp（总高 ~45dp）
+                        val w = (baseKnobWPx * (1f + 0.62f * press + 0.12f * sway)).roundToInt()
+                        val h = (baseKnobHPx + 2f * overhangPx * press + baseKnobHPx * 0.05f * sway).roundToInt()
+                        val placeable = measurable.measure(Constraints.fixed(w, h))
+                        layout(w, h) { placeable.place(0, 0) }
+                    }
+                    .drawBackdrop(
+                        backdrop = trackBackdrop,
+                        shape = { capsuleShape },
+                        effects = {
+                            val progress = dragAnim.pressProgress.coerceIn(0f, 1f)
+                            if (progress > 0.01f) {
+                                vibrancy()
+                                lens(
+                                    refractionHeight = (14f + 6f * progress).dp.toPx() * progress,
+                                    refractionAmount = (14f + 7f * progress).dp.toPx() * progress,
+                                    chromaticAberration = true,
+                                    magnification = 1f - 0.18f * progress
+                                )
+                            }
+                        },
+                        highlight = {
+                            val progress = dragAnim.pressProgress.coerceIn(0f, 1f)
+                            Highlight.Default.copy(
+                                width = (0.6f + 0.45f * progress).dp,
+                                alpha = 0.28f + 0.40f * progress
+                            )
+                        },
+                        shadow = {
+                            val progress = dragAnim.pressProgress.coerceIn(0f, 1f)
+                            Shadow(
+                                radius = (4f + 10f * progress).dp,
+                                offset = DpOffset(0.dp, (1.2f + 3.2f * progress).dp),
+                                color = Color.Black.copy(alpha = 0.14f),
+                                alpha = 0.22f + 0.66f * progress
+                            )
+                        },
+                        innerShadow = {
+                            val progress = dragAnim.pressProgress.coerceIn(0f, 1f)
+                            InnerShadow(
+                                radius = 6.dp * progress,
+                                offset = DpOffset(0.dp, 0.dp),
+                                alpha = 0.48f * progress
+                            )
+                        },
+                        onDrawBackdrop = { drawTrack ->
+                            val pad = 24.dp.toPx()
+                            // 先铺卡片底色，确保大药丸鼓出轨道上下沿时折射到真实背景而非透明黑
+                            drawRect(
+                                color = surfaceColor,
+                                topLeft = Offset(-pad, -pad),
+                                size = Size(size.width + pad * 2f, size.height + pad * 2f)
+                            )
+                            drawTrack()
+                        },
+                        onDrawSurface = {
+                            val progress = dragAnim.pressProgress.coerceIn(0f, 1f)
+                            // 常态为高纯度白色药丸；按下/滑动时退成通透大玻璃，让轨道边界在镜内清晰折射
+                            val whiteAlpha = (1f - 0.92f * progress).coerceIn(0.06f, 1f)
+                            drawRect(Color.White.copy(alpha = whiteAlpha))
+                            if (progress > 0.01f) {
+                                drawRect(
+                                    Brush.verticalGradient(
+                                        0f to Color.White.copy(alpha = 0.22f * progress),
+                                        0.55f to Color.Transparent
+                                    )
+                                )
+                            }
+                        }
+                    )
+            )
+        }
     }
 }

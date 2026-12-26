@@ -477,6 +477,7 @@ private fun AdjustPanel(
         }
         Spacer(Modifier.height(6.dp))
         RulerSlider(
+            label = item.label,
             value = item.get(params),
             onChange = { v -> onChange { p -> item.set(p, v) } }
         )
@@ -537,6 +538,8 @@ private fun HslPanel(
             else -> current.luminance
         }
         RulerSlider(
+            label = HslParams.HUES[band.coerceIn(HslParams.HUES.indices)].second +
+                listOf("色相", "饱和度", "明度")[sub],
             value = value,
             onChange = { v ->
                 val nb = when (sub) {
@@ -789,6 +792,7 @@ private fun FilterPanel(
         if (params.styleIndex >= 0) {
             Spacer(Modifier.height(4.dp))
             RulerSlider(
+                label = "滤镜强度",
                 value = params.styleStrength * 100f,
                 onChange = { onChange(params.copy(styleStrength = (it / 100f).coerceIn(0f, 1f))) }
             )
@@ -920,7 +924,7 @@ private fun PresetPanel(
 // ==================== 复用小组件 ====================
 
 @Composable
-private fun RulerSlider(value: Float, onChange: (Float) -> Unit) {
+private fun RulerSlider(label: String, value: Float, onChange: (Float) -> Unit) {
     val rounded = kotlin.math.round(value).toInt()
     Row(
         modifier = Modifier
@@ -937,7 +941,8 @@ private fun RulerSlider(value: Float, onChange: (Float) -> Unit) {
             surfaceColor = AppColor.backgroundElevated,
             showTicks = true,
             height = 48.dp,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier.weight(1f),
+            accessibilityLabel = label
         )
         Spacer(Modifier.width(8.dp))
         Box(Modifier.width(38.dp), contentAlignment = Alignment.CenterEnd) {

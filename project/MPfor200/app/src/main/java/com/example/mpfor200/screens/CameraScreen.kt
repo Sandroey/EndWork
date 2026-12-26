@@ -78,7 +78,9 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
@@ -212,6 +214,10 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -464,6 +470,7 @@ private fun CameraContent(
     var agentOptions by remember { mutableStateOf<AgentOptions?>(null) }
     var agentSource by remember { mutableStateOf<Bitmap?>(null) }
     var agentJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var pendingSaveRetry by remember { mutableStateOf<CameraSaveRetryConfirmation?>(null) }
 
     // ===== 智能构图 =====
     val coachEnabled = remember { mutableStateOf(initialMode == CameraUnifiedMode.PHOTO && SettingsManager.aiCoachEnabled) }
@@ -712,6 +719,7 @@ private fun CameraContent(
     val agentSupported = livePlan.allowAgent
     val aiEnabled = if (portraitMode) portraitCloud else (aiFocusMode || (aiRequested && agentSupported))
     fun clearAiSession(exitFocusMode: Boolean) {
+        pendingSaveRetry = null
         agentJob?.cancel()
         agentJob = null
         val activeRun = agentRun
@@ -1986,6 +1994,7 @@ private fun CameraContent(
     val aiWavePassed = !aiMotion.running || aiMotion.frame.ms >= AiMotionFrame.IMPACT + 240f
     val aiImmersiveActive = aiFocusMode && !portraitMode && aiWavePassed
     val activeAgentRun = agentRun
+    val gallerySaveFailed = hasGallerySaveFailure(activeAgentRun)
     val aiProcessing = aiFocusMode && (aiCapturingForAgent || (activeAgentRun != null && (
         activeAgentRun.status == AgentStatus.IDLE ||
             activeAgentRun.status == AgentStatus.RUNNING ||
@@ -2025,8 +2034,9 @@ private fun CameraContent(
         hasRecipe,
         autoPublishPref
     ) { buildAiReviewActions(activeAgentRun, canRollback, hasRecipe, autoPublishDefault = autoPublishPref) }
-    var selectedReviewAction by remember(activeAgentRun?.id, activeAgentRun?.status) {
-        mutableStateOf(reviewActions.firstOrNull())
+    var selectedReviewAction by remember(activeAgentRun?.id, activeAgentRun?.status, gallerySaveFailed) {
+        mutableStateOf(if (gallerySaveFailed && AiReviewAction.SAVE_ONLY in reviewActions) AiReviewAction.SAVE_ONLY
+            else reviewActions.firstOrNull())
     }
     LaunchedEffect(reviewActions) {
         if (selectedReviewAction == null || selectedReviewAction !in reviewActions) {
@@ -2091,33 +2101,69 @@ private fun CameraContent(
             aiCapturingForAgent = false
         }
     }
-    fun handleAgentCommit(publishToCommunity: Boolean) {
+    fun handleAgentCommit(
+        publishToCommunity: Boolean,
+        confirmedRetry: CameraSaveRetryConfirmation? = null
+    ) {
         val r = agentRun ?: return
         val opts = agentOptions ?: return
-        agentJob?.cancel()
-        agentJob = pipelineScope.launch {
-            if (opts.deferCloudCommit) {
-                agentOrchestrator.commit(
-                    run = r,
-                    options = opts,
-                    publishToCommunity = publishToCommunity,
-                    cacheDir = ctx.cacheDir,
-                    saveToGallery = { bmp, exif -> saveBitmap(ctx, bmp, exif) },
-                    saveJpegBytesToGallery = { bytes, prefix -> saveJpegBytesReturningUri(ctx, bytes, prefix)?.toString() }
-                )
-                photoRefreshTick++
-                if (r.status == AgentStatus.DONE) {
-                    val msg = if (r.savedOnly) {
-                        "即梦精修完成，已保存到相册（未发布）"
-                    } else {
-                        "即梦精修并已发布作品 #${r.postId ?: ""}"
-                    }
-                    Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+        if (confirmedRetry != null && !confirmedRetry.authorizes(r, opts.deferCloudCommit, publishToCommunity)) return
+        if (opts.deferCloudCommit) {
+            if (r.status != AgentStatus.AWAITING_CONFIRM) return
+            if (confirmedRetry != null) {
+                if (agentJob?.isActive == true) {
+                    Toast.makeText(ctx, "上一轮处理还未结束，请稍后重试", Toast.LENGTH_SHORT).show()
+                    return
                 }
             } else {
-                agentOrchestrator.publish(r, opts)
+                CameraSaveRetryConfirmation.create(r, publishToCommunity)?.let {
+                    pendingSaveRetry = it
+                    return
+                }
             }
         }
+        agentJob?.cancel()
+        val commitJob = pipelineScope.launch(start = CoroutineStart.LAZY) {
+            val owner = currentCoroutineContext()[Job]
+            try {
+                if (opts.deferCloudCommit) {
+                    agentOrchestrator.commit(
+                        run = r,
+                        options = opts,
+                        publishToCommunity = publishToCommunity,
+                        cacheDir = ctx.cacheDir,
+                        saveToGallery = { bmp, exif -> saveBitmap(ctx, bmp, exif) },
+                        saveJpegBytesToGallery = { bytes, prefix -> saveJpegBytesReturningUri(ctx, bytes, prefix)?.toString() }
+                    )
+                    // A cancelled transport/audit can return normally. The old session must not
+                    // show a toast or refresh the new session's gallery state.
+                    currentCoroutineContext().ensureActive()
+                    if (!canDeliverCameraCommitFeedback(r, agentRun, owner, agentJob)) return@launch
+                    if (publishToCommunity) {
+                        photoRefreshTick++
+                        if (r.status == AgentStatus.DONE) {
+                            val msg = if (r.savedOnly) {
+                                "即梦精修完成，已保存到相册（未发布）"
+                            } else {
+                                "即梦精修并已发布作品 #${r.postId ?: ""}"
+                            }
+                            Toast.makeText(ctx, msg, Toast.LENGTH_SHORT).show()
+                        }
+                    } else {
+                        val feedback = cameraSaveFeedback(r)
+                        if (feedback.saved) photoRefreshTick++
+                        feedback.message?.let { Toast.makeText(ctx, it, Toast.LENGTH_LONG).show() }
+                    }
+                } else {
+                    agentOrchestrator.publish(r, opts)
+                }
+            } finally {
+                // Never clear a newer job registered by a retake or a replacement session.
+                if (owner != null && agentJob === owner) agentJob = null
+            }
+        }
+        agentJob = commitJob
+        if (!commitJob.start() && agentJob === commitJob && !commitJob.isActive) agentJob = null
     }
     fun handleAgentPublish() {
         handleAgentCommit(publishToCommunity = true)
@@ -2422,6 +2468,31 @@ private fun CameraContent(
         }
     }
 
+    val retryPrompt = pendingSaveRetry
+    if (retryPrompt != null && retryPrompt.matches(agentRun) && agentOptions?.deferCloudCommit == true) {
+        AlertDialog(
+            onDismissRequest = { if (pendingSaveRetry === retryPrompt) pendingSaveRetry = null },
+            containerColor = AppColor.backgroundElevated,
+            title = { Text("确认重新精修", color = AppColor.textPrimary) },
+            text = { Text(retryPrompt.message, color = AppColor.textSecondary) },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (pendingSaveRetry === retryPrompt) {
+                        pendingSaveRetry = null
+                        handleAgentCommit(retryPrompt.publishToCommunity, retryPrompt)
+                    }
+                }) {
+                    Text(if (retryPrompt.publishToCommunity) "继续精修并发布" else "继续精修并保存")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { if (pendingSaveRetry === retryPrompt) pendingSaveRetry = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+
     val aiEffect = cameraAiEffect(
         motion = aiMotion,
         enabled = foreground && showAiLight(
@@ -2457,7 +2528,7 @@ private fun CameraContent(
                 val topPalette = AppColor
                 val topAccent = when {
                     aiProcessing -> topPalette.accent
-                    activeAgentRun?.status == AgentStatus.FAILED -> topPalette.danger
+                    gallerySaveFailed || activeAgentRun?.status == AgentStatus.FAILED -> topPalette.danger
                     activeAgentRun?.status == AgentStatus.DONE || activeAgentRun?.status == AgentStatus.AWAITING_CONFIRM -> topPalette.success
                     guide.stage == GuideStage.READY || guide.stage == GuideStage.ALIGNED -> topPalette.success
                     else -> topPalette.accent
@@ -2465,6 +2536,7 @@ private fun CameraContent(
                 val topLineText = when {
                     !aiStageBusy -> formatAiFramingStatus(guide, effectiveZoom)
                     aiProcessing -> formatAiSingleLineStatus(activeAgentRun, aiCapturingForAgent)
+                    gallerySaveFailed -> CAMERA_SAVE_FAILURE_HINT
                     else -> when (selectedReviewAction) {
                         AiReviewAction.CAPTION -> if (aiCaptionDraft.isNotBlank()) "文案 · 「$aiCaptionDraft」" else "可自定义输入或点 ✦ AI 生成文案"
                         AiReviewAction.SAVE_RECIPE -> "可保存 ${activeAgentRun?.let { agentOrchestrator.recipeSteps(it).size } ?: 0} 步处理配方 · 按 ✓ 存入"

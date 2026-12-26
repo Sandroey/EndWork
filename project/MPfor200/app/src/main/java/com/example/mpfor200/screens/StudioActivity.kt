@@ -924,7 +924,8 @@ private fun ParamSlider(
                 surfaceColor = AppColor.backgroundElevated,
                 lensScale = 0.92f,
                 height = 40.dp,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f),
+                accessibilityLabel = label
             )
             Spacer(Modifier.width(6.dp))
             Box(Modifier.width(38.dp), contentAlignment = Alignment.CenterEnd) {

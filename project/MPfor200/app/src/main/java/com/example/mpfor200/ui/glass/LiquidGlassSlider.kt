@@ -2,6 +2,7 @@ package com.example.mpfor200.ui.glass
 
 import android.view.HapticFeedbackConstants
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Box
@@ -27,17 +28,29 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.progressBarRangeInfo
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
 import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
+import com.example.mpfor200.ui.theme.TouchTarget
 import com.kyant.backdrop.backdrops.layerBackdrop
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import com.kyant.backdrop.catalog.utils.DampedDragAnimation
@@ -72,7 +85,9 @@ fun LiquidGlassSlider(
     surfaceColor: Color = AppColor.backgroundElevated,
     showTicks: Boolean = false,
     lensScale: Float = 1f,
-    height: Dp = 44.dp
+    height: Dp = 44.dp,
+    enabled: Boolean = true,
+    accessibilityLabel: String? = null
 ) {
     val density = LocalDensity.current
     val view = LocalView.current
@@ -84,6 +99,8 @@ fun LiquidGlassSlider(
     val normalizedValue = ((value - valueRange.start) / span).coerceIn(0f, 1f)
 
     val latestOnChange by rememberUpdatedState(onValueChange)
+    val latestEnabled by rememberUpdatedState(enabled)
+    val latestValue by rememberUpdatedState(value)
     val latestValueRange by rememberUpdatedState(valueRange)
     val latestResetValue by rememberUpdatedState(resetValue)
 
@@ -122,10 +139,38 @@ fun LiquidGlassSlider(
     val sidePadPx = baseKnobWPx * 0.55f
     val tickColor = AppColor.textMuted
 
+    fun setValueFromAction(requested: Float): Boolean {
+        val target = glassSliderAction(
+            latestValue, requested, latestValueRange, latestEnabled, dragging
+        ) ?: return false
+        AppHaptics.detent(view)
+        latestOnChange(target)
+        return true
+    }
+
     BoxWithConstraints(
         modifier = modifier
             .fillMaxWidth()
-            .height(height)
+            .height(height.coerceAtLeast(TouchTarget.minDp))
+            .graphicsLayer { alpha = if (enabled) 1f else 0.42f }
+            .semantics(mergeDescendants = true) {
+                accessibilityLabel?.let { contentDescription = it }
+                progressBarRangeInfo = ProgressBarRangeInfo(
+                    current = value.coerceIn(valueRange.start, valueRange.endInclusive),
+                    range = valueRange
+                )
+                if (enabled) setProgress { setValueFromAction(it) } else disabled()
+            }
+            .onKeyEvent {
+                if (it.type != KeyEventType.KeyUp) false else when (it.key) {
+                    Key.DirectionLeft, Key.DirectionDown ->
+                        setValueFromAction(latestValue - (latestValueRange.endInclusive - latestValueRange.start) / 20f)
+                    Key.DirectionRight, Key.DirectionUp ->
+                        setValueFromAction(latestValue + (latestValueRange.endInclusive - latestValueRange.start) / 20f)
+                    else -> false
+                }
+            }
+            .focusable(enabled)
     ) {
         val totalW = constraints.maxWidth.toFloat().coerceAtLeast(baseKnobWPx + 2f)
         val usableW = (totalW - sidePadPx * 2f).coerceAtLeast(1f)
@@ -138,6 +183,7 @@ fun LiquidGlassSlider(
                     val touchSlop = viewConfiguration.touchSlop * 0.45f
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        if (!latestEnabled) return@awaitEachGesture
                         down.consume()
 
                         val nowMs = System.currentTimeMillis()
@@ -195,7 +241,7 @@ fun LiquidGlassSlider(
                             dragAnim.updateValue(f)
                             val mapped = latestValueRange.start +
                                 f * (latestValueRange.endInclusive - latestValueRange.start)
-                            latestOnChange(mapped)
+                            if (latestEnabled) latestOnChange(mapped)
                             return curSide
                         }
 
@@ -206,6 +252,7 @@ fun LiquidGlassSlider(
                             val event = awaitPointerEvent(PointerEventPass.Main)
                             val change = event.changes.firstOrNull { it.id == down.id }
                                 ?: event.changes.firstOrNull()
+                            if (!latestEnabled) break
                             if (change == null || !change.pressed) {
                                 change?.consume()
                                 break

@@ -12,6 +12,7 @@ import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -144,6 +145,12 @@ object TouchTarget {
 // 2. 语义色板
 // ============================================================
 
+/** Status chip content and container are paired so the readable foreground stays with its surface. */
+enum class StatusBadgeTone { Accent, Warning, Error }
+
+@Immutable
+data class StatusBadgeColors(val container: Color, val content: Color)
+
 @Immutable
 data class AppPalette(
     val isDark: Boolean,
@@ -173,6 +180,36 @@ data class AppPalette(
     val navigationGlass: Color
         get() = accent.copy(alpha = 0.045f).compositeOver(backgroundElevated)
             .copy(alpha = if (isDark) 0.50f else 0.43f)
+
+    /** Active placeholders, counters and metadata are not disabled controls. */
+    val activeHintText: Color
+        get() = textSecondary.compositeOver(backgroundElevated)
+
+    /** Local opaque surface with the same tinted appearance on the theme background.
+     *  Preserve the original semantic hue and adjust toward black/white only if necessary.
+     */
+    fun statusBadge(tone: StatusBadgeTone): StatusBadgeColors {
+        val base = when (tone) {
+            StatusBadgeTone.Accent -> accent
+            StatusBadgeTone.Warning -> warning
+            StatusBadgeTone.Error -> danger
+        }
+        val container = base.copy(alpha = 0.14f).compositeOver(background)
+        val anchor = if (isDark) Color.White else Color.Black
+        val content = if (PostTone.isReadableOn(base, container)) base else {
+            (1..10).asSequence()
+                .map { lerp(base, anchor, it / 10f) }
+                .firstOrNull { PostTone.isReadableOn(it, container) }
+                ?: PostTone.readableOn(container)
+        }
+        return StatusBadgeColors(container, content)
+    }
+}
+
+/** Compact information shown over arbitrary photos needs a stable, dark scrim. */
+object PhotoOverlayText {
+    val container = Color.Black.copy(alpha = 0.78f)
+    val content = Color.White
 }
 
 /** 品牌青：整套配色的种子色 */
