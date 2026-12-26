@@ -104,6 +104,14 @@ dependencies {
     implementation("androidx.camera:camera-extensions:1.5.3")
     implementation("com.google.mlkit:pose-detection:18.0.0-beta5")
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+    // 取景识别随包分发。文档扫描界面由 Google Play 服务按需安装。
+    implementation("com.google.mlkit:barcode-scanning:17.3.0")
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
+    implementation("com.google.mlkit:image-labeling:17.0.9")
+    implementation("com.google.mlkit:face-detection:16.1.7")
+    // beta3 与现有姿态及自拍分割共用 mediapipe-internal beta10。
+    implementation("com.google.mlkit:face-mesh-detection:16.0.0-beta3")
+    implementation("com.google.android.gms:play-services-mlkit-document-scanner:16.0.0")
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("com.squareup.retrofit2:retrofit:2.9.0")
     implementation("com.squareup.retrofit2:converter-moshi:2.9.0")

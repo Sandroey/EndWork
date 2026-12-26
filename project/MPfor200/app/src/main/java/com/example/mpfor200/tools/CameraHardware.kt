@@ -66,9 +66,10 @@ object CameraHardware {
     data class Lens(val id: String, val label: String, val focalMm: Float, val equivalentMm: Float = 0f)
 
     /** 用水平、垂直传感器尺寸换算全幅等效焦距。物理焦距本身无法比较两颗不同尺寸的传感器。 */
-    fun backLenses(context: Context): List<Lens> {
+    fun backLenses(context: Context): List<Lens> = lenses(context, backCameraIds(context))
+
+    fun lenses(context: Context, ids: List<String>): List<Lens> {
         val manager = context.getSystemService(CameraManager::class.java) ?: return emptyList()
-        val ids = backCameraIds(context)
         return ids.mapNotNull { id ->
             runCatching {
                 val info = manager.getCameraCharacteristics(id)

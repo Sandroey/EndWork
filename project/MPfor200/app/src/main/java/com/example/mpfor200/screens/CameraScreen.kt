@@ -1,6 +1,12 @@
 package com.example.mpfor200.screens
 
 import com.example.mpfor200.ui.theme.AppColor
+import com.example.mpfor200.screens.vision.VisionFeed
+import com.example.mpfor200.screens.vision.CameraVisionOverlay
+import com.example.mpfor200.screens.vision.PhotoLabels
+import com.example.mpfor200.screens.vision.enabledVisionTools
+import com.example.mpfor200.screens.vision.rememberDocumentScan
+import com.example.mpfor200.screens.vision.visionPrefs
 import android.Manifest
 import android.content.ContentValues
 import android.content.Context
@@ -333,6 +339,8 @@ private fun CameraContent(
             .build()
     }
     var previewView by remember { mutableStateOf<PreviewView?>(null) }
+    val visionFeed = remember { VisionFeed() }
+    var visionTools by remember { mutableStateOf(ctx.enabledVisionTools()) }
     val view = LocalView.current
     var cameraProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
     var extensionsManager by remember { mutableStateOf<ExtensionsManager?>(null) }
@@ -362,7 +370,16 @@ private fun CameraContent(
     val tonePalette = CameraTonePalette(paletteTone, paletteColor)
     var requestedZoom by rememberSaveable { mutableFloatStateOf(1f) }
     var wideBindFailed by remember { mutableStateOf(false) }
-    val zoomRange = remember(cameraProvider, wideBindFailed) {
+    var frontRequested by rememberSaveable { mutableStateOf(false) }
+    val frontInfo = remember(cameraProvider) {
+        runCatching { cameraProvider?.getCameraInfo(CameraSelector.DEFAULT_FRONT_CAMERA) }.getOrNull()
+    }
+    val front = frontRequested && frontInfo != null
+    val zoomRange = remember(cameraProvider, wideBindFailed, front) {
+        if (front && frontInfo != null) {
+            val id = Camera2CameraInfo.from(frontInfo).cameraId
+            return@remember ZoomRange(id, CameraHardware.lenses(ctx, listOf(id)), 1f)
+        }
         val provider = cameraProvider
         val lenses = CameraHardware.backLenses(ctx)
         val available = provider?.availableCameraInfos?.map { Camera2CameraInfo.from(it).cameraId }
@@ -871,7 +888,7 @@ private fun CameraContent(
         hwHdrExtensionActive = false
         hwNightExtensionActive = false
         val baseLensSelector = CameraSelector.Builder()
-            .requireLensFacing(CameraSelector.LENS_FACING_BACK)
+            .requireLensFacing(if (front) CameraSelector.LENS_FACING_FRONT else CameraSelector.LENS_FACING_BACK)
             .addCameraFilter { infos -> infos.filter { Camera2CameraInfo.from(it).cameraId == lensId } }
             .build()
 
@@ -1124,7 +1141,11 @@ private fun CameraContent(
             boundLensId = null
             liveVideoRecorder.stopInternal()
             liveVideoBound = false
-            if (isUltraWideActive) {
+            if (front) {
+                frontRequested = false
+                requestedZoom = 1f
+                statusText = "前置镜头暂不可用，已返回后摄"
+            } else if (isUltraWideActive) {
                 requestedZoom = 1f
                 wideBindFailed = true
                 statusText = "超广角暂不可用，已切回主摄"
@@ -1248,7 +1269,7 @@ private fun CameraContent(
             CameraUnifiedMode.HQ -> "HQ 高质量多帧融合"
             CameraUnifiedMode.RAW -> "HQ RAW · 16-bit DNG + 线性显影"
             CameraUnifiedMode.FRAME -> "智能构图 · 实时引导"
-            CameraUnifiedMode.PORTRAIT -> "主摄 · 点击画面切换焦点"
+            CameraUnifiedMode.PORTRAIT -> if (front) "前置人像 · 点击画面切换焦点" else "主摄 · 点击画面切换焦点"
             CameraUnifiedMode.PHOTO -> "拍照 · 自动画质与场景优化"
         }
     }
@@ -1420,6 +1441,7 @@ private fun CameraContent(
     var watermarkEnabled by remember { mutableStateOf(SettingsManager.watermarkEnabled) }
     var latestPhotoUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var photoRefreshTick by remember { mutableIntStateOf(0) }
+    val documentScan = rememberDocumentScan { photoRefreshTick++ }
 
     // LIVE 动态照片模式：优先由真实相机视频流 [liveVideoRecorder] 硬件预录；仅在流受限未绑定视频流时退回轻量级缓冲
     var liveShotZoom by remember { mutableStateOf<Float?>(null) }
@@ -1467,8 +1489,10 @@ private fun CameraContent(
             if (!capturing && !burst30State.active) {
                 val rawBmp = pv.bitmap
                 if (rawBmp != null) {
+                    val visionZoom = animatedDigitalZoom * extraDigitalZoom
                     try {
                         withContext(Dispatchers.Default) {
+                            visionFeed.offer(rawBmp, visionZoom)
                             val tiny = Bitmap.createScaledBitmap(rawBmp, mw, mh, false)
                             tiny.getPixels(pxBuf, 0, mw, 0, 0, mw, mh)
                             if (tiny !== rawBmp) tiny.recycle()
@@ -1724,7 +1748,6 @@ private fun CameraContent(
     }
 
     val evText = EV_OPTIONS.getOrNull(evIndex) ?: "0.0"
-    val manual = isoValue != "AUTO" || shutterValue != "AUTO" || evIndex != EV_DEFAULT_INDEX
     val exclusiveNightPolish = SettingsManager.cloudCameraFilters && engineMode == CaptureEngineMode.NIGHT_ART &&
         nightDurationMode == NightDurationMode.CLOUD_10S
     val cloudFiltersAvailable = SettingsManager.cloudCameraFilters && engineMode != CaptureEngineMode.NIGHT_ART
@@ -1754,14 +1777,10 @@ private fun CameraContent(
             binding.show(effect)
         }
     }
-    val hasNonDefaultParams = manual || currentTier != 0 || selectedLook != CameraLook.original ||
-        !activeTonePalette.isNeutral ||
-        gridEnabled || aspectSpec != AspectRatioSpec.RATIO_4_3 ||
-        engineMode != CaptureEngineMode.STANDARD || flashMode != CameraFlashMode.OFF
 
     fun openOptionSheet(kind: CameraOptionKind) {
         if (portraitMode && (kind == CameraOptionKind.FILTER || kind == CameraOptionKind.RESOLUTION)) {
-            statusText = if (kind == CameraOptionKind.FILTER) "人像模式使用模拟光圈与专用精修" else "人像模式使用主摄原生分辨率"
+            statusText = if (kind == CameraOptionKind.FILTER) "人像模式使用模拟光圈与专用精修" else "人像模式使用镜头原生分辨率"
             return
         }
         if (kind == CameraOptionKind.FILTER && exclusiveNightPolish) {
@@ -1807,7 +1826,7 @@ private fun CameraContent(
                 items to if (ultraResolutionTier == 50) 0 else 1
             } else {
                 val items = listOf(
-                    CameraOptionItem("12 MP", "12 MP", "主摄原生 12.6MP 单张直出，极速响应。"),
+                    CameraOptionItem("12 MP", "12 MP", "单张直出，极速响应。"),
                     CameraOptionItem("32 MP", "32 MP", "端侧 Lanczos3 + 降噪 + USM 经典超分，离线可用。")
                 )
                 items to if (normalResolutionTier == 32) 1 else 0
@@ -2748,7 +2767,7 @@ private fun CameraContent(
                     )
                     if (portraitMode && boundForPortrait && camera != null && foreground && !capturing) {
                         PortraitPreview(previewView, sessionGeneration, portraitCropZoom, portraitAperture,
-                            portraitFocus, focusToken, ::focusDetectedPortrait)
+                            portraitFocus, focusToken, ::focusDetectedPortrait, visionFeed)
                     }
                     val guideBounds = Modifier.align(Alignment.Center).aspectRatio(aspectSpec.previewAspect())
                     if (activeGuides.isNotEmpty()) {
@@ -2912,6 +2931,20 @@ private fun CameraContent(
                         )
                     }
 
+                    CameraVisionOverlay(
+                        feed = visionFeed,
+                        mode = unifiedMode,
+                        visible = foreground && !acquiring && !burst30State.active && !aiFocusMode &&
+                            !aiStageBusy && !documentScan.busy && !paramsDrawerOpen && activeOption == null && !zoomDialExpanded &&
+                            camera != null && boundLensId == lensId && (!portraitMode || boundForPortrait),
+                        aspect = aspectSpec,
+                        cameraSession = sessionGeneration,
+                        bottomInset = controlsInset,
+                        showStatus = statusText.isEmpty() && savingHint.isEmpty(),
+                        front = front,
+                        enabled = visionTools
+                    )
+
                     // 悬浮在取景框底部的变焦条 / 图 2 半圆弧滑动刻度盘
                     if (!aiImmersiveActive && !capturing && !paramsDrawerOpen && portraitMode) {
                         Column(Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp),
@@ -2928,7 +2961,11 @@ private fun CameraContent(
                                 activeOption = null
                                 apertureStrength = it
                             }, onChangeFinished = { AppHaptics.lightTap(view) }, modifier = Modifier.semantics {
-                                stateDescription = if (boundLensId == lensId && boundForPortrait) "主摄 · 模拟光圈" else "主摄切换中"
+                                stateDescription = when {
+                                    boundLensId != lensId || !boundForPortrait -> "镜头切换中"
+                                    front -> "前置 · 模拟光圈"
+                                    else -> "主摄 · 模拟光圈"
+                                }
                             })
                         }
                     } else if (!filterStudioOpen && !aiImmersiveActive && !capturing && !paramsDrawerOpen) {
@@ -2955,6 +2992,7 @@ private fun CameraContent(
                                 .semantics {
                                     stateDescription = when {
                                         boundLensId != lensId -> "镜头切换中"
+                                        front -> "前置 ${formatCameraZoomLabel(effectiveZoom)}"
                                         effectiveZoom < 1f -> "超广角 ${formatCameraZoomLabel(effectiveZoom)}"
                                         else -> "主摄 ${formatCameraZoomLabel(effectiveZoom)}"
                                     }
@@ -3083,7 +3121,22 @@ private fun CameraContent(
                         CameraModeCarouselV2(
                             backdrop = cameraGlass,
                             selectedMode = unifiedMode,
-                            onModeChange = ::selectUnifiedMode
+                            onModeChange = ::selectUnifiedMode,
+                            onMore = {
+                                if (!capturing && !burst30State.active && !aiFocusMode) {
+                                    activeOption = null
+                                    zoomDialExpanded = false
+                                    paramsDrawerOpen = true
+                                }
+                            },
+                            onDocument = {
+                                if (!capturing && !burst30State.active && !aiFocusMode) {
+                                    activeOption = null
+                                    zoomDialExpanded = false
+                                    paramsDrawerOpen = false
+                                    documentScan.launch()
+                                }
+                            }
                         )
                     }
                 }
@@ -3095,8 +3148,10 @@ private fun CameraContent(
                     latestPhotoUri = latestPhotoUri,
                     filterRevision = filterRevision,
                     capturing = capturing,
-                    paramsExpanded = paramsDrawerOpen,
-                    hasActiveParams = hasNonDefaultParams,
+                    front = front,
+                    canFlip = frontInfo != null && camera != null && boundLensId == lensId &&
+                        boundForPortrait == portraitMode && !aiFocusMode && !acquiring &&
+                        !burst30State.active && !documentScan.busy,
                     aiImmersive = aiImmersiveActive,
                     shutterEnabled = shutterEnabled,
                     hideForFilterStudio = filterStudioOpen,
@@ -3240,12 +3295,14 @@ private fun CameraContent(
                     },
                     onThumbBoundsChanged = { thumbBounds = it },
                     onOpenGallery = { ctx.startActivity(Intent(ctx, GalleryActivity::class.java)) },
-                    onToggleParams = {
-                        if (!capturing) {
-                            activeOption = null
-                            zoomDialExpanded = false
-                            paramsDrawerOpen = !paramsDrawerOpen
-                        }
+                    onFlip = {
+                        activeOption = null
+                        paramsDrawerOpen = false
+                        zoomDialExpanded = false
+                        resetCoach()
+                        requestedZoom = 1f
+                        frontRequested = !front
+                        statusText = ""
                     },
                     onShutter = {
                         if (!shutterEnabled) return@CameraShutterRowV2
@@ -3303,7 +3360,10 @@ private fun CameraContent(
                             val focusAt = portraitFocus?.inCrop(
                                 pv?.takeIf { it.height > 0 }?.let { it.width.toFloat() / it.height } ?: .75f,
                                 aspectSpec.previewAspect()
-                            )
+                            )?.let { point ->
+                                // 自拍取景已镜像，成片按真实方向保存。
+                                if (front) point.copy(x = 1f - point.x) else point
+                            }
                             val focusJob = portraitFocusFuture
                             val options = PortraitShotOptions(portraitFocal, portraitAperture, portraitCropZoom, focusAt, aspectSpec, keepOriginal,
                                 portraitCloud, if (portraitCloud) ApiClient.tokenProvider() else null)
@@ -4756,7 +4816,7 @@ private fun CameraContent(
             }
         }
 
-        // ==================== 图 3：右下角参数展开 3×3 液态玻璃宫格面板 ====================
+        // 模式条末尾的「更多」包含拍摄参数和智能识别开关。
         if (paramsDrawerOpen) {
             Box(
                 Modifier
@@ -4770,6 +4830,12 @@ private fun CameraContent(
         }
         CameraParamsGridSheet(
             visible = paramsDrawerOpen,
+            visionTools = visionTools,
+            onToggleVision = { tool ->
+                val enable = tool !in visionTools
+                ctx.visionPrefs().edit().putBoolean(tool.name, enable).apply()
+                visionTools = if (enable) visionTools + tool else visionTools - tool
+            },
             flashMode = flashMode,
             aiEnabled = aiEnabled,
             portraitMode = portraitMode,
@@ -5502,6 +5568,7 @@ internal fun saveJpegBytesReturningUri(
                 null
             )
         }
+        if (!namePrefix.startsWith("SCAN_")) PhotoLabels.enqueue(ctx, uri)
         uri.toString()
     } catch (e: Exception) {
         Log.e("CameraX", "保存 JPEG 失败", e)
@@ -5674,6 +5741,7 @@ private fun saveBitmap(
                 null
             )
         }
+        PhotoLabels.enqueue(ctx, uri)
         uri.toString()
     } catch (e: Exception) {
         Log.e("Save", "保存失败", e)

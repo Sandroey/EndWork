@@ -1,5 +1,6 @@
 package com.example.mpfor200.camera.pipeline
 
+import com.example.mpfor200.screens.vision.PhotoLabels
 import android.content.ContentValues
 import android.content.Context
 import android.graphics.Bitmap
@@ -68,6 +69,7 @@ object UltraHdrPipeline {
                     null
                 )
             }
+            PhotoLabels.enqueue(ctx, uri)
             uri.toString()
         } catch (e: Exception) {
             Log.e(TAG, "Ultra HDR 零损直出失败: ${e.message}", e)

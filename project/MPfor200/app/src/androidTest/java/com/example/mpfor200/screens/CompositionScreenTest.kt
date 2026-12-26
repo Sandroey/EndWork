@@ -217,7 +217,10 @@ class CompositionScreenTest {
     )
 
     private fun openParam(label: String) {
-        compose.onNodeWithContentDescription("展开拍摄参数").performClick()
+        compose.onNodeWithTag("cameraModeList").performScrollToKey("more")
+        if (compose.onAllNodes(hasTestTag("cameraParameters")).fetchSemanticsNodes().isEmpty()) {
+            compose.onNodeWithText("更多").performClick()
+        }
         compose.onNode(hasText(label) and hasAnyAncestor(hasTestTag("cameraParameters"))).performClick()
     }
 

@@ -38,6 +38,7 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -51,7 +52,16 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.rounded.FlipCameraAndroid
+import androidx.compose.material.icons.rounded.Face
+import androidx.compose.material.icons.rounded.Grain
+import androidx.compose.material.icons.rounded.LocalOffer
+import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.TextFields
+import com.example.mpfor200.screens.vision.VisionTool
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -1195,6 +1205,8 @@ internal fun CameraModeCarouselV2(
     backdrop: LayerBackdrop,
     selectedMode: CameraUnifiedMode,
     onModeChange: (CameraUnifiedMode) -> Unit,
+    onDocument: () -> Unit,
+    onMore: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val modes = CameraUnifiedMode.entries
@@ -1237,11 +1249,22 @@ internal fun CameraModeCarouselV2(
             }
     }
 
+    // 文档由 Google 扫描器接管预览，更多打开参数面板。关闭时保留之前的拍摄模式。
+    fun openPanel(index: Int) {
+        if (index == modes.size) onDocument() else onMore()
+        scope.launch {
+            isSyncingExternal = true
+            try { listState.scrollToItem(selectedIndex) } finally { isSyncingExternal = false }
+        }
+    }
+
     // 滑动停稳后自动提交居中的模式（避免快速滑过 5 格时反复重建相机流）
     LaunchedEffect(listState.isScrollInProgress) {
         if (!listState.isScrollInProgress) {
             if (isSyncingExternal) {
                 isSyncingExternal = false
+            } else if (centeredIndex >= modes.size) {
+                openPanel(centeredIndex)
             } else if (centeredIndex != selectedIndex && centeredIndex in modes.indices) {
                 lastCommittedIndex = centeredIndex
                 onModeChange(modes[centeredIndex])
@@ -1308,8 +1331,8 @@ internal fun CameraModeCarouselV2(
                     )
                 }
         ) {
-            items(modes.size, key = { modes[it].id }) { index ->
-                val item = modes[index]
+            items(modes.size + 2, key = { modes.getOrNull(it)?.id ?: if (it == modes.size) "document" else "more" }) { index ->
+                val item = modes.getOrNull(index)
                 val isCentered = index == centeredIndex
                 val scale by animateFloatAsState(
                     targetValue = if (isCentered) 1.04f else 0.94f,
@@ -1337,6 +1360,11 @@ internal fun CameraModeCarouselV2(
                             indication = null,
                             role = Role.Tab
                         ) {
+                            if (item == null) {
+                                AppHaptics.lightTap(view)
+                                openPanel(index)
+                                return@selectable
+                            }
                             if (index != selectedIndex) {
                                 lastCommittedIndex = index
                                 lastHapticIndex = index
@@ -1352,7 +1380,7 @@ internal fun CameraModeCarouselV2(
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = item.label,
+                        text = item?.label ?: if (index == modes.size) "文档" else "更多",
                         color = if (isCentered) activeTextColor else palette.textPrimary,
                         fontSize = 14.sp,
                         fontWeight = if (isCentered) FontWeight.Bold else FontWeight.Medium,
@@ -1365,7 +1393,7 @@ internal fun CameraModeCarouselV2(
     }
 }
 
-// ==================== 4. 主操作行（相册 | 拍照快门 | 参数展开按钮） ====================
+// ==================== 4. 主操作行（相册 | 拍照快门 | 反转镜头） ====================
 
 @Composable
 internal fun CameraShutterRowV2(
@@ -1374,8 +1402,8 @@ internal fun CameraShutterRowV2(
     latestPhotoUri: Uri?,
     filterRevision: Long = 0L,
     capturing: Boolean,
-    paramsExpanded: Boolean,
-    hasActiveParams: Boolean,
+    front: Boolean,
+    canFlip: Boolean,
     countdownProgress: Float? = null,
     canStopEarly: Boolean = false,
     burstCount: Int? = null,
@@ -1386,7 +1414,7 @@ internal fun CameraShutterRowV2(
     onThumbBoundsChanged: (Rect) -> Unit = {},
     onOpenGallery: () -> Unit,
     onShutter: () -> Unit,
-    onToggleParams: () -> Unit,
+    onFlip: () -> Unit,
     aiImmersive: Boolean = false,
     shutterEnabled: Boolean = true,
     hideForFilterStudio: Boolean = false,
@@ -1629,61 +1657,29 @@ internal fun CameraShutterRowV2(
             }
         }
 
-        // 右侧：参数展开按钮（复刻图 1 / 图 3 右侧圆点阵图标；沉浸 AI 模式下隐藏）
+        val rotation by animateFloatAsState(if (front) 360f else 0f, tween(320), label = "flipLens")
+        val enabled = canFlip && !capturing && !aiImmersive
         CameraCircleGlassBtn(
             backdrop = backdrop,
-            active = paramsExpanded || hasActiveParams,
-            activeColor = if (palette.isDark) CamGold else palette.accent,
+            active = false,
+            activeColor = CamGold,
             size = 50.dp,
-            contentDescription = if (paramsExpanded) "收起拍摄参数" else "展开拍摄参数",
-            modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .graphicsLayer { alpha = sideControlsAlpha },
-            onClick = {
-                if (aiImmersive) return@CameraCircleGlassBtn
+            contentDescription = "反转镜头",
+            stateDesc = if (front) "前置" else "后置",
+            modifier = Modifier.align(Alignment.CenterEnd).testTag("flipCamera")
+                .graphicsLayer { alpha = sideControlsAlpha * if (enabled) 1f else .45f },
+            onClick = if (enabled) ({
                 AppHaptics.detent(view)
-                onToggleParams()
-            }
+                onFlip()
+            }) else null
         ) {
-            val fg = if (paramsExpanded || hasActiveParams) {
-                if (palette.isDark) CamGold else palette.accent
-            } else {
-                palette.textPrimary
-            }
-            if (paramsExpanded) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = null,
-                    tint = fg,
-                    modifier = Modifier.size(22.dp)
-                )
-            } else {
-                DotsGridIcon(tint = fg, size = 20.dp)
-            }
+            Icon(Icons.Rounded.FlipCameraAndroid, contentDescription = null, tint = palette.textPrimary,
+                modifier = Modifier.size(25.dp).graphicsLayer { rotationZ = rotation })
         }
     }
 }
 
-/** 图 1 右侧经典圆点矩阵图标（3×2 精致圆点，与参考图一致） */
-@Composable
-private fun DotsGridIcon(tint: Color, size: Dp) {
-    Canvas(Modifier.size(size)) {
-        val r = this.size.minDimension * 0.115f
-        val cols = listOf(0.20f, 0.50f, 0.80f)
-        val rows = listOf(0.32f, 0.68f)
-        rows.forEach { ry ->
-            cols.forEach { rx ->
-                drawCircle(
-                    color = tint,
-                    radius = r,
-                    center = Offset(this.size.width * rx, this.size.height * ry)
-                )
-            }
-        }
-    }
-}
-
-// ==================== 5. 参数展开面板（图 3：3×3 液态磨砂卡片） ====================
+// ==================== 5. 更多 · 拍摄参数和自动识别 ====================
 
 private data class GridParamTile(
     val title: String,
@@ -1698,6 +1694,8 @@ private data class GridParamTile(
 @Composable
 internal fun CameraParamsGridSheet(
     visible: Boolean,
+    visionTools: Set<VisionTool>,
+    onToggleVision: (VisionTool) -> Unit,
     flashMode: CameraFlashMode,
     aiEnabled: Boolean,
     portraitMode: Boolean = false,
@@ -1804,38 +1802,39 @@ internal fun CameraParamsGridSheet(
                 .background(
                     Brush.verticalGradient(
                         listOf(
-                            Color(0xD8252830),
-                            Color(0xEE14161B)
+                            Color(0xFF252830),
+                            Color(0xFF14161B)
                         )
                     )
                 )
                 .border(1.dp, Color.White.copy(alpha = 0.20f), RoundedCornerShape(32.dp))
-                .pointerInput(Unit) {
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 18.dp, vertical = 14.dp)
+                .testTag("cameraParameters"),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Box(
+                Modifier.width(72.dp).height(16.dp).pointerInput(Unit) {
                     var dragY = 0f
                     detectVerticalDragGestures(
                         onDragStart = { dragY = 0f },
                         onDragEnd = { if (dragY > 45.dp.toPx()) onDismiss() },
                         onVerticalDrag = { change, amount ->
                             change.consume()
-                            if (amount > 0) dragY += amount
+                            dragY += amount
                         }
                     )
-                }
-                .padding(horizontal = 18.dp, vertical = 14.dp)
-                .testTag("cameraParameters"),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            // 顶部拖把条（参考图 3）
-            Box(
-                modifier = Modifier
-                    .width(38.dp)
-                    .height(4.dp)
-                    .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.42f))
-                    .clickable(onClick = onDismiss)
-            )
-            Spacer(Modifier.height(12.dp))
-
+                }.clickable(onClick = onDismiss),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(Modifier.width(38.dp).height(4.dp).clip(CircleShape).background(Color.White.copy(.42f)))
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text("拍摄参数", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f))
+                Icon(Icons.Rounded.Close, "关闭更多", tint = Color.White,
+                    modifier = Modifier.size(34.dp).clip(CircleShape).clickable(onClick = onDismiss).padding(7.dp))
+            }
             // 裁切画幅保留原图快捷开关（画幅已移至顶部栏，模式已移至底部滑动条）
             if (aspectSpec != AspectRatioSpec.RATIO_4_3 && aspectSpec != AspectRatioSpec.FULL) {
                 Row(
@@ -1943,6 +1942,34 @@ internal fun CameraParamsGridSheet(
                     }
                 }
                 if (rowIdx < 2) Spacer(Modifier.height(8.dp))
+            }
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Color.White.copy(.12f)))
+            Spacer(Modifier.height(14.dp))
+            Text("自动识别", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                modifier = Modifier.fillMaxWidth())
+            Text("标签随成片保存到本机，网格仅在前置镜头显示", color = Color.White.copy(.68f),
+                fontSize = 12.sp, modifier = Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 13.dp))
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                @Composable
+                fun RowScope.Toggle(tool: VisionTool, label: String, icon: ImageVector) {
+                    val active = tool in visionTools
+                    val fg = if (active) CamGold else Color.White.copy(.65f)
+                    Column(Modifier.weight(1f).clip(RoundedCornerShape(15.dp))
+                        .background(if (active) CamGold.copy(.14f) else Color.White.copy(.06f))
+                        .toggleable(value = active, role = Role.Switch, onValueChange = {
+                            AppHaptics.detent(view)
+                            onToggleVision(tool)
+                        }).padding(vertical = 10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Icon(icon, null, tint = fg, modifier = Modifier.size(21.dp))
+                        Spacer(Modifier.height(6.dp))
+                        Text(label, color = fg, fontSize = 12.sp, maxLines = 1)
+                    }
+                }
+                Toggle(VisionTool.Text, "文字", Icons.Rounded.TextFields)
+                Toggle(VisionTool.Barcode, "条码", Icons.Rounded.QrCodeScanner)
+                Toggle(VisionTool.Face, "人脸", Icons.Rounded.Face)
+                Toggle(VisionTool.Mesh, "网格", Icons.Rounded.Grain)
+                Toggle(VisionTool.Labels, "标签", Icons.Rounded.LocalOffer)
             }
             Spacer(Modifier.height(6.dp))
         }

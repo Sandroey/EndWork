@@ -1,5 +1,6 @@
 package com.example.mpfor200.camera.pipeline
 
+import com.example.mpfor200.screens.vision.PhotoLabels
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
@@ -145,6 +146,7 @@ internal object CloudCameraFilter {
             check(stillAuthorized())
             try {
                 replaceSavedPhoto(ctx, uri, original, result)
+                PhotoLabels.enqueue(ctx, uri)
             } catch (e: PhotoRecoveryRequired) {
                 retain = true
                 throw e

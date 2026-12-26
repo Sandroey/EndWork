@@ -74,8 +74,8 @@ class CameraAiMotionDeviceTest {
                                     drawLine(Color.White.copy(alpha = .45f), Offset(0f, y), Offset(size.width, y), 2f)
                                 }
                             }
-                            CameraShutterRowV2(glass, motion, null, capturing = false, paramsExpanded = false,
-                                hasActiveParams = false, onOpenGallery = {}, onShutter = { shots++ }, onToggleParams = {})
+                            CameraShutterRowV2(glass, motion, null, capturing = false, front = false,
+                                canFlip = true, onOpenGallery = {}, onShutter = { shots++ }, onFlip = {})
                         }
                     }
                 }

@@ -68,7 +68,8 @@ internal fun PortraitPreview(
     aperture: PortraitAperture,
     focus: PortraitPoint?,
     focusRevision: Int,
-    onAutoFocus: (PortraitPoint) -> Unit
+    onAutoFocus: (PortraitPoint) -> Unit,
+    visionFeed: com.example.mpfor200.screens.vision.VisionFeed? = null
 ) {
     val latestFocus by rememberUpdatedState(focus)
     val autofocus by rememberUpdatedState(onAutoFocus)
@@ -117,6 +118,7 @@ internal fun PortraitPreview(
                     }
                     val processed = try {
                         withContext(Dispatchers.Default) {
+                            visionFeed?.offer(snapshot, cropZoom)
                             val cropped = cropBitmap(snapshot, cropZoom)
                             val small = scalePortraitBitmap(cropped, 384)
                             try {
