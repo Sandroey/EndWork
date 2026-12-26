@@ -1,6 +1,8 @@
 package com.example.mpfor200.screens.auth
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Assert.assertFalse
 import org.junit.Test
 
 class LoginWelcomeMotionTest {
@@ -64,5 +66,97 @@ class LoginWelcomeMotionTest {
         assertEquals(0.825f, loginHeroFraction(0.5f), 0.001f)
         assertEquals(0.55f, loginHeroFraction(1.5f), 0.001f)
         assertEquals(0.434f, loginHeroFraction(2.08f), 0.001f)
+    }
+
+    private fun relativeSwipe(stage: LoginStage, viewport: Float, compact: Boolean, delta: Float,
+                              velocity: Float = 0f): LoginStage {
+        val m = loginGestureMetrics(stage, delta, viewport, compact)
+        return resolveLoginSwipe(stage, delta, velocity, m.thresholdDp, m.flingDistanceDp, 650f)
+    }
+
+    @Test fun secondRevealAlreadyQualifiesBeforeExistingArrowAppears() {
+        for (height in listOf(520f, 700f, 800f, 900f)) {
+            val first = loginGestureMetrics(LoginStage.Welcome, -1f, height, false)
+            val second = loginGestureMetrics(LoginStage.Choice, -1f, height, false)
+            assertEquals(0.35f * height, first.travelDp, 0.001f)
+            assertEquals(0.20f * height, second.travelDp, 0.001f)
+            assertTrue(second.thresholdDp <= second.travelDp * 0.40f)
+            assertEquals(LoginStage.Choice, relativeSwipe(LoginStage.Welcome, height, false, -first.thresholdDp))
+            // At the exact existing hint reveal threshold, an uninterrupted second gesture settles.
+            val arrowTravel = -0.40f * second.travelDp
+            assertEquals(1.40f, loginDragProgress(LoginStage.Choice, arrowTravel, second.travelDp), 0.001f)
+            assertEquals(LoginStage.Expanded, relativeSwipe(LoginStage.Choice, height, false, arrowTravel))
+            assertEquals(LoginStage.Choice, relativeSwipe(LoginStage.Choice, height, false, -(second.thresholdDp - 0.01f)))
+            assertEquals(LoginStage.Choice, relativeSwipe(LoginStage.Expanded, height, false, second.thresholdDp))
+            assertEquals(LoginStage.Welcome, relativeSwipe(LoginStage.Choice, height, false, first.thresholdDp))
+        }
+    }
+
+    @Test fun compactUsesExistingAbsoluteAnchorTravelAndExplicitDirection() {
+        val first = loginGestureMetrics(LoginStage.Welcome, -1f, 400f, true)
+        val second = loginGestureMetrics(LoginStage.Choice, -1f, 400f, true)
+        assertEquals(160f, first.travelDp, 0.001f)
+        assertEquals(45f, second.travelDp, 0.001f)
+        assertEquals(18f, second.thresholdDp, 0.001f)
+        assertEquals(LoginStage.Choice, relativeSwipe(LoginStage.Choice, 400f, true, -17f))
+        assertEquals(LoginStage.Expanded, relativeSwipe(LoginStage.Choice, 400f, true, -18f))
+        assertEquals(LoginStage.Choice, relativeSwipe(LoginStage.Expanded, 400f, true, 18f))
+        assertEquals(LoginStage.Form, relativeSwipe(LoginStage.Form, 400f, true, -400f, -900f))
+        assertEquals(LoginStage.Welcome, relativeSwipe(LoginStage.Welcome, 400f, true, 800f, 900f))
+    }
+
+    @Test fun velocityQualifiesOnlyMatchingDeliberateMovementAndNeverSkipsAnAnchor() {
+        assertEquals(LoginStage.Expanded, relativeSwipe(LoginStage.Choice, 800f, false, -25f, -660f))
+        assertEquals(LoginStage.Choice, relativeSwipe(LoginStage.Choice, 800f, false, -25f, 660f))
+        assertEquals(LoginStage.Choice, relativeSwipe(LoginStage.Choice, 800f, false, -12f, -1500f))
+        assertEquals(LoginStage.Choice, relativeSwipe(LoginStage.Welcome, 800f, false, -1600f, -2000f))
+        assertEquals(LoginStage.Expanded, relativeSwipe(LoginStage.Expanded, 800f, false, -1600f, -2000f))
+    }
+
+    @Test fun continuingWhilePriorSpringSettlesDoesNotJumpAtTouchDown() {
+        assertEquals(0.76f, loginDragProgress(LoginStage.Choice, 0f, 160f, startProgress = 0.76f), 0.001f)
+        assertEquals(2f, loginDragProgress(LoginStage.Choice, -160f, 160f, startProgress = 0.76f), 0.001f)
+        assertEquals(0f, loginDragProgress(LoginStage.Choice, 280f, 280f, startProgress = 0.76f), 0.001f)
+        assertEquals(1f, loginDragProgress(LoginStage.Choice, 0f, 160f, startProgress = Float.NaN), 0.001f)
+    }
+
+    @Test fun detentAttemptsAreOncePerGestureWithThrottleAndSystemOff() {
+        val gate = LoginDetentGate()
+        gate.beginGesture()
+        assertFalse(gate.gestureDetent(false, true, 1000))
+        assertFalse(gate.attemptedGestureDetent)
+        assertTrue(gate.gestureDetent(true, true, 1000))
+        assertTrue(gate.attemptedGestureDetent)
+        assertFalse(gate.gestureDetent(true, true, 1100)) // cannot vibrate again on recross/settle
+        assertFalse(gate.gestureDetent(true, true, 1300))
+        gate.beginGesture()
+        assertFalse(gate.gestureDetent(true, true, 1050)) // new fast gesture is rate-limited
+        assertFalse(gate.gestureDetent(true, true, 1500)) // no delayed vibration
+        gate.beginGesture()
+        assertFalse(gate.gestureDetent(true, false, 1500))
+        assertFalse(gate.gestureDetent(true, true, 1700)) // disabled at the crossing
+        gate.beginGesture()
+        assertTrue(gate.gestureDetent(true, true, 1800))
+        assertFalse(gate.discreteDetent(true, 1850))
+        assertTrue(gate.discreteDetent(true, 1920))
+    }
+
+    @Test fun artworkParallaxKeepsAllOriginalAnchorPositionsAndDriftIsContinuous() {
+        assertEquals(0f, loginArtworkTravel(0f), 0.0001f)
+        assertEquals(0.23f, loginArtworkTravel(1f), 0.0001f)
+        assertEquals(0.41f, loginArtworkTravel(2f), 0.0001f)
+        assertTrue(loginArtworkTravel(0.5f) < 0.23f * 0.5f)
+        assertTrue(loginArtworkTravel(1.5f) < 0.23f + 0.18f * 0.5f)
+        var last = 0f
+        for (i in 0..200) {
+            val offset = loginArtworkTravel(i / 100f)
+            assertTrue(offset >= last)
+            last = offset
+        }
+        assertEquals(0f, loginArtworkDriftDp(0f, false), 0.001f)
+        assertEquals(0f, loginArtworkDriftDp(1f, false), 0.001f)
+        assertEquals(12f, loginArtworkDriftDp(0.25f, false), 0.001f)
+        assertEquals(-12f, loginArtworkDriftDp(0.75f, false), 0.001f)
+        for (i in 0..100) assertEquals(0f, loginArtworkDriftDp(i / 100f, true), 0.001f)
     }
 }

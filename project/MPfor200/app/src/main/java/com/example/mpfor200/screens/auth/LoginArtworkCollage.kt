@@ -1,5 +1,8 @@
 package com.example.mpfor200.screens.auth
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -11,6 +14,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
@@ -23,6 +28,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.mpfor200.R
 import com.example.mpfor200.ui.theme.AppColor
+import kotlinx.coroutines.isActive
 
 private data class PhotoCardPlacement(val res: Int, val x: Float, val y: Float, val width: Float, val parallax: Float = 1f)
 
@@ -32,10 +38,23 @@ private data class PhotoCardPlacement(val res: Int, val x: Float, val y: Float, 
  * These demonstration images are generated, not user photographs or Luma assets.
  */
 @Composable
-internal fun LoginArtworkCollage(progress: Float, originalHeight: Dp, modifier: Modifier = Modifier) {
+internal fun LoginArtworkCollage(
+    progress: Float, originalHeight: Dp, reducedMotion: Boolean, foregroundMotion: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val phase = remember { Animatable(0f) }
+    LaunchedEffect(reducedMotion, foregroundMotion) {
+        if (reducedMotion) phase.snapTo(0f)
+        else if (foregroundMotion) {
+            while (isActive) {
+                val remainingMs = ((1f - phase.value) * 14_000f).toInt().coerceAtLeast(1)
+                phase.animateTo(1f, tween(remainingMs, easing = LinearEasing))
+                phase.snapTo(0f) // the periodic offset is continuous across this seam
+            }
+        }
+    }
     BoxWithConstraints(modifier.clearAndSetSemantics {}) {
-        val p = progress.coerceIn(0f, 2f)
-        val travel = if (p <= 1f) 0.23f * p else 0.23f + 0.18f * (p - 1f)
+        val travel = loginArtworkTravel(progress)
         val placements = listOf(
             PhotoCardPlacement(R.drawable.login_photo_0, 0.62f, 0.135f, 0.31f, 0.96f),
             PhotoCardPlacement(R.drawable.login_photo_2, 0.86f, 0.115f, 0.32f, 0.92f),
@@ -52,7 +71,11 @@ internal fun LoginArtworkCollage(progress: Float, originalHeight: Dp, modifier: 
                 width = width,
                 modifier = Modifier
                     .offset(x = maxWidth * card.x, y = originalHeight * card.y)
-                    .graphicsLayer { translationY = -originalHeight.toPx() * travel * card.parallax }
+                    .graphicsLayer {
+                        // One shared drift preserves the exact relative placement of all seven cards.
+                        translationY = -originalHeight.toPx() * travel * card.parallax +
+                            loginArtworkDriftDp(phase.value, reducedMotion).dp.toPx()
+                    }
             )
         }
     }

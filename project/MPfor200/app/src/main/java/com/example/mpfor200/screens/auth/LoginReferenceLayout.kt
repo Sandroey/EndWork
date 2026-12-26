@@ -85,6 +85,7 @@ internal fun LoginReferenceLayout(
     progress: Float,
     dragging: Boolean,
     reducedMotion: Boolean,
+    foregroundMotion: Boolean,
     compact: Boolean,
     heroGesture: Modifier,
     onNext: () -> Unit,
@@ -113,7 +114,7 @@ internal fun LoginReferenceLayout(
                 WelcomePanel(
                     stage, reveal, viewport.coerceAtLeast(530.dp), visibleHero,
                     Modifier.fillMaxWidth(), dragging, compact,
-                    onNext, onPrevious
+                    reducedMotion, foregroundMotion, heroGesture, onNext, onPrevious
                 )
                 if (showChoices) {
                     if (stage == LoginStage.Expanded) RevealHint(reducedMotion, Modifier.fillMaxWidth().height(76.dp))
@@ -129,10 +130,12 @@ internal fun LoginReferenceLayout(
                         .then(if (!controlsEnabled) Modifier.clearAndSetSemantics {} else Modifier)
                 )
             }
-            if (showChoices && reveal > 1.40f) {
+            if (showChoices) {
                 val gap = (viewport - visibleHero - 236.dp).coerceAtLeast(0.dp)
-                if (gap >= 52.dp) {
-                    Box(Modifier.fillMaxWidth().offset(y = visibleHero).height(gap)) {
+                // Keep the same blank region composed through a drag (even when it shrinks);
+                // the existing hint visibility/size is unchanged and auth controls remain outside.
+                Box(Modifier.fillMaxWidth().offset(y = visibleHero).height(gap).then(heroGesture)) {
+                    if (reveal > 1.40f && gap >= 52.dp) {
                         RevealHint(reducedMotion || dragging, Modifier.fillMaxSize().alpha(
                             ((reveal - 1.40f) / 0.60f).coerceIn(0f, 1f)
                         ))
@@ -142,7 +145,7 @@ internal fun LoginReferenceLayout(
             WelcomePanel(
                 stage, reveal, viewport, visibleHero,
                 heroGesture.align(Alignment.TopCenter).fillMaxWidth(),
-                dragging, compact, onNext, onPrevious
+                dragging, compact, reducedMotion, foregroundMotion, Modifier, onNext, onPrevious
             )
         }
     }
@@ -157,6 +160,9 @@ private fun WelcomePanel(
     modifier: Modifier,
     dragging: Boolean,
     compact: Boolean,
+    reducedMotion: Boolean,
+    foregroundMotion: Boolean,
+    compactGesture: Modifier,
     onNext: () -> Unit,
     onPrevious: () -> Unit
 ) {
@@ -171,7 +177,8 @@ private fun WelcomePanel(
             .clip(shape).background(surface)
     ) {
         LoginPastelBackdrop(Modifier.fillMaxSize())
-        LoginArtworkCollage(progress = p, originalHeight = viewport, modifier = Modifier.fillMaxSize())
+        LoginArtworkCollage(progress = p, originalHeight = viewport, reducedMotion = reducedMotion,
+            foregroundMotion = foregroundMotion, modifier = Modifier.fillMaxSize())
         Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(if (compact) 188.dp else 228.dp)
             .background(Brush.verticalGradient(listOf(Color.Transparent, surface.copy(alpha = 0.90f), surface))))
 
@@ -207,6 +214,7 @@ private fun WelcomePanel(
                 Box(
                     Modifier.size(56.dp).clip(CircleShape)
                         .background(Brush.linearGradient(gradientColors))
+                        .then(compactGesture)
                         .clickable(enabled = !dragging, role = Role.Button, onClick = onNext),
                     contentAlignment = Alignment.Center
                 ) {
@@ -216,7 +224,7 @@ private fun WelcomePanel(
             } else {
                 Spacer(Modifier.height(if (compact) 12.dp else 20.dp))
                 Box(
-                    Modifier.width(64.dp).height(48.dp)
+                    Modifier.width(64.dp).height(48.dp).then(compactGesture)
                         .then(if (stage == LoginStage.Choice) Modifier.clickable(
                             enabled = !dragging, role = Role.Button, onClick = onNext
                         ).semantics { contentDescription = "继续展开登录选项" }

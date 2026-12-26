@@ -2,6 +2,10 @@ package com.example.mpfor200
 
 import android.animation.ValueAnimator
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.database.ContentObserver
 import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -56,11 +60,16 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.mpfor200.screens.auth.LoginMode
 import com.example.mpfor200.screens.auth.LoginStage
 import com.example.mpfor200.screens.auth.LoginReferenceLayout
 import com.example.mpfor200.screens.auth.LoginPastelBackdrop
 import com.example.mpfor200.screens.auth.loginDragProgress
+import com.example.mpfor200.screens.auth.loginGestureMetrics
+import com.example.mpfor200.screens.auth.LoginDetentGate
 import com.example.mpfor200.screens.auth.next
 import com.example.mpfor200.screens.auth.previous
 import com.example.mpfor200.screens.auth.resolveLoginSwipe
@@ -76,6 +85,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlin.math.abs
 
 class LoginActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -101,7 +111,33 @@ private fun LoginContent(onFinish: () -> Unit) {
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
     val density = LocalDensity.current
-    val reduceMotion = !ValueAnimator.areAnimatorsEnabled()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var reduceMotion by remember { mutableStateOf(!ValueAnimator.areAnimatorsEnabled()) }
+    var foregroundMotion by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    DisposableEffect(lifecycleOwner, ctx) {
+        val lifecycleObserver = LifecycleEventObserver { _, _ ->
+            foregroundMotion = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+            reduceMotion = !ValueAnimator.areAnimatorsEnabled()
+        }
+        val animationObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                reduceMotion = !ValueAnimator.areAnimatorsEnabled()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
+        val registered = runCatching {
+            ctx.contentResolver.registerContentObserver(
+                Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE), false, animationObserver
+            )
+        }.isSuccess
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
+            if (registered) runCatching { ctx.contentResolver.unregisterContentObserver(animationObserver) }
+        }
+    }
+    val detentGate = remember { LoginDetentGate() }
 
     // Only the non-sensitive step and form mode survive process recreation.
     var stage by rememberSaveable { mutableStateOf(LoginStage.Welcome) }
@@ -118,12 +154,13 @@ private fun LoginContent(onFinish: () -> Unit) {
     var dragging by remember { mutableStateOf(false) }
     var gestureStage by remember { mutableStateOf<LoginStage?>(null) }
     var dragDelta by remember { mutableFloatStateOf(0f) }
+    var dragStartProgress by remember { mutableFloatStateOf(0f) }
 
     fun hapticsEnabled(): Boolean = view.isHapticFeedbackEnabled && runCatching {
         Settings.System.getInt(ctx.contentResolver, Settings.System.HAPTIC_FEEDBACK_ENABLED, 1) != 0
     }.getOrDefault(false)
 
-    fun navigate(target: LoginStage, formMode: LoginMode = LoginMode.Login) {
+    fun navigate(target: LoginStage, formMode: LoginMode = LoginMode.Login, feedback: Boolean = true) {
         if (submitting || target == stage) return
         if (target == LoginStage.Form) {
             if (stage != LoginStage.Choice && stage != LoginStage.Expanded) return
@@ -135,7 +172,8 @@ private fun LoginContent(onFinish: () -> Unit) {
             passwordVisible = false
         }
         stage = target
-        if (hapticsEnabled()) AppHaptics.detent(view)
+        if (feedback && detentGate.discreteDetent(hapticsEnabled(), SystemClock.elapsedRealtime()))
+            AppHaptics.detent(view)
     }
 
     fun exitAsGuest() {
@@ -216,30 +254,40 @@ private fun LoginContent(onFinish: () -> Unit) {
         ) {
             val availableHeight = maxHeight
             val compact = availableHeight < 520.dp || density.fontScale > 1.25f
-            val threshold = with(density) { (availableHeight * 0.10f).coerceIn(64.dp, 96.dp).toPx() }
-            val travelFraction = when (stage) {
-                LoginStage.Welcome -> 0.35f
-                LoginStage.Choice -> if (dragDelta < 0f) 0.20f else 0.35f
-                LoginStage.Expanded -> 0.20f
-                LoginStage.Form -> 0.20f
+            val gestureMetrics = loginGestureMetrics(stage, dragDelta, availableHeight.value, compact)
+            val travel = gestureMetrics.travelDp * density.density
+            val flingVelocity = 650f * density.density
+            fun destination(origin: LoginStage, delta: Float, velocity: Float): LoginStage {
+                val metrics = loginGestureMetrics(origin, delta, availableHeight.value, compact)
+                return resolveLoginSwipe(origin, delta, velocity, metrics.thresholdDp * density.density,
+                    metrics.flingDistanceDp * density.density, flingVelocity)
             }
-            val travel = with(density) { (availableHeight * travelFraction).coerceAtLeast(80.dp).toPx() }
-            val flingDistance = with(density) { 24.dp.toPx() }
-            val flingVelocity = with(density) { 650.dp.toPx() }
-            val targetProgress = if (dragging && !reduceMotion) loginDragProgress(stage, dragDelta, travel)
+            fun gestureDetent(origin: LoginStage, target: LoginStage) {
+                if (target != origin && !detentGate.attemptedGestureDetent &&
+                    detentGate.gestureDetent(true, hapticsEnabled(), SystemClock.elapsedRealtime())
+                ) AppHaptics.detent(view)
+            }
+
+            val targetProgress = if (dragging && !reduceMotion)
+                loginDragProgress(stage, dragDelta, travel, dragStartProgress)
                 else stage.ordinal.toFloat()
             val stageProgress by animateFloatAsState(
                 targetValue = targetProgress,
                 animationSpec = if (dragging || reduceMotion) snap()
-                else spring(dampingRatio = 0.81f, stiffness = Spring.StiffnessMediumLow),
+                else spring(dampingRatio = 0.90f, stiffness = 400f),
                 label = "welcome sheet"
             )
+            val sheetMoving = dragging || (!reduceMotion && abs(stageProgress - stage.ordinal) > 0.025f)
 
             if (stage != LoginStage.Form) {
-                val heroGesture = Modifier.pointerInput(stage, submitting, threshold, flingDistance, flingVelocity) {
-                    if (submitting) return@pointerInput
+                val heroGesture = Modifier.pointerInput(stage, submitting, availableHeight, compact, density.density, foregroundMotion) {
+                    if (submitting || !foregroundMotion) return@pointerInput
                     val tracker = VelocityTracker()
+                    var firstSample = true
+                    var ownsGesture = false
                     fun clearDrag() {
+                        if (!ownsGesture) return
+                        ownsGesture = false
                         dragging = false
                         gestureStage = null
                         dragDelta = 0f
@@ -247,25 +295,44 @@ private fun LoginContent(onFinish: () -> Unit) {
                     try {
                         detectVerticalDragGestures(
                             onDragStart = {
-                                dragging = true
-                                gestureStage = stage
-                                dragDelta = 0f
-                                tracker.resetTracking()
+                                if (!dragging) {
+                                    ownsGesture = true
+                                    dragging = true
+                                    gestureStage = stage
+                                    dragStartProgress = stageProgress
+                                    dragDelta = 0f
+                                    firstSample = true
+                                    tracker.resetTracking()
+                                    detentGate.beginGesture()
+                                }
                             },
                             onVerticalDrag = { change, amount ->
-                                tracker.addPosition(change.uptimeMillis, change.position)
-                                change.consume()
-                                dragDelta += amount
+                                if (ownsGesture) {
+                                    if (firstSample) {
+                                        tracker.addPosition(change.previousUptimeMillis, Offset.Zero)
+                                        firstSample = false
+                                    }
+                                    change.consume()
+                                    dragDelta += amount
+                                    // Accumulated signed movement stays stable even when the sheet/handle moves.
+                                    tracker.addPosition(change.uptimeMillis, Offset(0f, dragDelta))
+                                    gestureStage?.let { origin ->
+                                        gestureDetent(origin, destination(origin, dragDelta, 0f))
+                                    }
+                                }
                             },
                             onDragCancel = { clearDrag() },
                             onDragEnd = {
                                 val origin = gestureStage
                                 val delta = dragDelta
-                                val velocity = tracker.calculateVelocity().y
-                                clearDrag()
-                                if (origin != null && origin == stage && !submitting) {
-                                    navigate(resolveLoginSwipe(origin, delta, velocity, threshold, flingDistance, flingVelocity))
+                                val velocity = runCatching { tracker.calculateVelocity().y }.getOrDefault(0f)
+                                if (ownsGesture && origin != null && origin == stage && !submitting) {
+                                    val target = destination(origin, delta, velocity)
+                                    gestureDetent(origin, target)
+                                    // Commit the target before ending drag, avoiding an intermediate old-anchor frame.
+                                    navigate(target, feedback = false)
                                 }
+                                clearDrag()
                             }
                         )
                     } finally {
@@ -275,8 +342,9 @@ private fun LoginContent(onFinish: () -> Unit) {
                 LoginReferenceLayout(
                     stage = stage,
                     progress = stageProgress,
-                    dragging = dragging,
+                    dragging = sheetMoving,
                     reducedMotion = reduceMotion,
+                    foregroundMotion = foregroundMotion,
                     compact = compact,
                     heroGesture = heroGesture,
                     onNext = { navigate(stage.next()) },
