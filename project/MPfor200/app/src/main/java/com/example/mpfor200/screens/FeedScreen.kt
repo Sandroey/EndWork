@@ -10,7 +10,9 @@ import android.os.Bundle
 import android.util.Log
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
@@ -83,6 +85,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -91,6 +94,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.BlendMode
@@ -99,6 +103,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.geometry.CornerRadius
@@ -140,6 +148,8 @@ import com.amap.api.maps.TextureMapView
 import com.amap.api.maps.model.LatLng
 import com.amap.api.maps.model.BitmapDescriptorFactory
 import com.amap.api.maps.model.MarkerOptions
+import com.amap.api.maps.model.Marker
+import com.example.mpfor200.screens.map.*
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.pow
@@ -190,6 +200,11 @@ import com.kyant.backdrop.drawPlainBackdrop
 import com.kyant.backdrop.effects.blur
 import com.kyant.backdrop.effects.colorControls
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
@@ -372,7 +387,8 @@ fun FeedScreen(
     }
 
     LaunchedEffect(selectedSection) {
-        onLocalModeChanged(selectedSection == FeedSection.LOCAL)
+        // Map retains the existing root navigation; do not modify NavOverlay.
+        onLocalModeChanged(false)
     }
     DisposableEffect(Unit) {
         onDispose { onLocalModeChanged(false) }
@@ -392,7 +408,8 @@ fun FeedScreen(
                     backdrop = localBackdrop,
                     focusPostId = mapFocusPostId,
                     onFocusConsumed = { mapFocusPostId = null },
-                    onOpenCameraWithStyle = onOpenCameraWithStyle
+                    onOpenCameraWithStyle = onOpenCameraWithStyle,
+                    reservedBottom = bottomInset
                 )
             } else {
             Box(
@@ -1101,7 +1118,8 @@ internal fun LocalFeed(
     focusPostId: Long? = null,
     onFocusConsumed: () -> Unit = {},
     /** 拍同款：把滤镜下标交给上层切到相机页 */
-    onOpenCameraWithStyle: (Int) -> Unit = {}
+    onOpenCameraWithStyle: (Int) -> Unit = {},
+    reservedBottom: Dp = 0.dp
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1113,160 +1131,184 @@ internal fun LocalFeed(
     // 点「定位」按钮时自增，用来强制相机再飞一次（坐标相同时 state 不会触发 LaunchedEffect）
     var recenterTick by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(true) }
-    var selectedPost by remember { mutableStateOf<MapPostResponse?>(null) }
-    // 地图接口只给缩略图；卡片要展示九宫格、滤镜、点赞/收藏状态，所以选中后再补一次详情
-    var postDetail by remember { mutableStateOf<PostItem?>(null) }
-    var didAutoSelect by remember { mutableStateOf(false) }
-    var sheetExpanded by remember { mutableStateOf(false) }
-    /** 定位按钮正在等 GPS：期间转圈并禁用，避免连点发出多次定位 */
+    var mapState by remember { mutableStateOf(MapCState()) }
+    val selectedPost = mapState.post
+    val postScope = mapState.sheet.postScope
+    val accountToken = UserManager.token
+    var postDetail by remember(postScope, accountToken) { mutableStateOf<PostItem?>(null) }
+    var exitingState by remember { mutableStateOf<Pair<MapCState, PostItem?>?>(null) }
+    var sheetDragging by remember { mutableStateOf(false) }
+    var sheetDeltaDp by remember { mutableFloatStateOf(0f) }
+    var guidedAutoPending by remember { mutableStateOf(reservedBottom == 0.dp && autoLocate) }
     var locating by remember { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
-    // 收起高度 = 图片高度 + 标题/把手/内边距，不再用固定 260dp
-    val collapsedImageHeight = 150.dp
-    val collapsedCardHeight = collapsedImageHeight + 92.dp
-    val sheetHeight by animateDpAsState(
-        targetValue = if (sheetExpanded) 500.dp else collapsedCardHeight,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 360f),
-        label = "local_sheet_height"
-    )
     val dark = AppColor.isDark
     val localBackdrop = backdrop
+    val thumbnailOrigin = com.example.mpfor200.BuildConfig.IMAGE_BASE_URL.ifBlank { ApiClient.baseUrl }
+    val thumbnailLoader = remember(thumbnailOrigin) { MapThumbnailMarkerLoader(thumbnailOrigin) }
+    DisposableEffect(thumbnailLoader) { onDispose { thumbnailLoader.close() } }
 
-    // 新选中/自动选中时先收起，只显示标题和图片
-    LaunchedEffect(selectedPost?.id) {
-        sheetExpanded = false
-    }
-
-    // 选中变化就补一次详情：多图、滤镜标签、点赞/收藏状态都在这里
-    LaunchedEffect(selectedPost?.id) {
-        val id = selectedPost?.id ?: run {
-            postDetail = null
-            return@LaunchedEffect
+    fun updateMap(next: MapCState) {
+        val previous = mapState
+        if (next === previous) return
+        if (next.sheet.selectionGeneration != previous.sheet.selectionGeneration) {
+            sheetDragging = false
+            sheetDeltaDp = 0f
+            exitingState = if (next.sheet.anchor == MapSheetAnchor.HIDDEN &&
+                previous.sheet.anchor != MapSheetAnchor.HIDDEN) previous to postDetail else null
         }
-        postDetail = null
-        postDetail = runCatching {
-            withContext(Dispatchers.IO) {
-                ApiClient.api.getPost(id, "Bearer ${UserManager.token}")
-            }
-        }.getOrNull()
+        mapState = next
     }
 
-    // 附近点位：按离我的距离排序，切换才是"由近到远一个个看"的直觉；
-    // 没定位到时退回接口返回的顺序，不至于一个都切不了。
-    val nearby = remember(mapPosts, myLat, myLng) {
+    fun chooseMarker(tap: MapMarkerTap) {
+        val next = mapState.tap(tap)
+        if (next !== mapState) guidedAutoPending = false
+        updateMap(next)
+    }
+
+    fun moveSheet(event: MapSheetEvent) { updateMap(mapState.move(event)) }
+
+    fun selectVisiblePost(id: Long, expand: Boolean): Boolean {
+        val mirror = mapState.mirror ?: return false
+        val group = mirror.groups.singleOrNull { id in it.key.postIds } ?: return false
+        if (mirror.postsById[id] == null) return false
+        var next = mapState.tap(MapMarkerTap(mirror.generation, group.key))
+        // Only a deliberate focus action on this exact known post can select a cluster member.
+        val cluster = next.sheet.clusterScope
+        if (cluster != null && expand) next = next.choose(cluster, id)
+        if (expand && next.post?.id == id) next = next.move(MapSheetEvent.Expand(next.sheet.selectionGeneration))
+        updateMap(next)
+        return if (expand) next.post?.id == id else next.sheet.target != null
+    }
+
+    BackHandler(enabled = mapState.sheet.anchor != MapSheetAnchor.HIDDEN) {
+        guidedAutoPending = false
+        moveSheet(MapSheetEvent.Back)
+    }
+
+    LaunchedEffect(postScope, accountToken) {
+        val frozen = postScope ?: return@LaunchedEffect
+        val loaded = try {
+            withContext(Dispatchers.IO) { ApiClient.api.getPost(frozen.postId, "Bearer $accountToken") }
+        } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { null }
+        currentCoroutineContext().ensureActive()
+        if (mapState.sheet.accepts(frozen) && UserManager.token == accountToken &&
+            loaded?.id == frozen.postId
+        ) postDetail = loaded
+    }
+
+    val nearby = remember(mapState.mirror, myLat, myLng) {
+        val mirror = mapState.mirror
+        val groups = mirror?.groups.orEmpty()
         val lat = myLat
         val lng = myLng
-        if (lat == null || lng == null) {
-            mapPosts
-        } else {
-            mapPosts.sortedBy { p ->
-                val out = FloatArray(1)
-                android.location.Location.distanceBetween(lat, lng, p.latitude, p.longitude, out)
-                out[0]
+        if (lat == null || lng == null) groups else groups.sortedBy { group ->
+            val post = mirror?.postsById?.get(group.anchorPostId)
+            if (post == null) Float.MAX_VALUE else {
+                val distance = FloatArray(1)
+                android.location.Location.distanceBetween(lat, lng, post.latitude, post.longitude, distance)
+                distance[0]
             }
         }
     }
-    val nearbyIndex = nearby.indexOfFirst { it.id == selectedPost?.id }
-
-    /** 上一个 / 下一个点位：循环切换，选中后地图自己飞过去，卡片跟着换 */
-    fun stepPoint(delta: Int) {
-        if (nearby.isEmpty()) return
-        val next = when {
-            nearbyIndex < 0 -> if (delta > 0) 0 else nearby.lastIndex
-            else -> (nearbyIndex + delta + nearby.size) % nearby.size
+    val nearbyIndex = nearby.indexOfFirst { group ->
+        when (val target = mapState.sheet.target) {
+            is MapSheetTarget.Post -> target.postId in group.key.postIds
+            is MapSheetTarget.Cluster -> target.key == group.key
+            null -> false
         }
-        selectedPost = nearby[next]
-        sheetExpanded = false
+    }
+
+    fun stepPoint(delta: Int) {
+        val mirror = mapState.mirror ?: return
+        if (nearby.isEmpty()) return
+        val next = if (nearbyIndex < 0) {
+            if (delta > 0) 0 else nearby.lastIndex
+        } else (nearbyIndex + delta + nearby.size) % nearby.size
+        chooseMarker(MapMarkerTap(mirror.generation, nearby[next].key))
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
-    // 视口拉取的并发保护：地图快速拖动时只保留最后一次请求
-    var fetchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
-    /** 按当前可视区域拉取点位 —— 这是"拖动地图具体查看"的实现入口 */
-    suspend fun fetchForBounds(minLat: Double, minLng: Double, maxLat: Double, maxLng: Double) {
+    var fetchJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var fetchGeneration by remember { mutableLongStateOf(0L) }
+    fun nextFetchGeneration(): Long { fetchGeneration += 1; return fetchGeneration }
+
+    /** The public viewport sample is replaced only by its own latest request. */
+    suspend fun fetchForBounds(minLat: Double, minLng: Double, maxLat: Double, maxLng: Double,
+                               generation: Long = nextFetchGeneration()) {
         try {
             val result = withContext(Dispatchers.IO) {
-                ApiClient.api.getMapPosts(
-                    minLat = minLat,
-                    maxLat = maxLat,
-                    minLng = minLng,
-                    maxLng = maxLng,
-                    limit = 300
-                )
+                ApiClient.api.getMapPosts(minLat = minLat, maxLat = maxLat,
+                    minLng = minLng, maxLng = maxLng, limit = 300)
             }
-            mapPosts = result
-            onMarkersAvailable?.invoke(true)
-            // 保留当前选中的帖子：相机为选中点做动画/用户拖动时，
-            // 帖子可能短暂离开视口，直接清掉会让卡片突然消失。
-        } catch (e: kotlinx.coroutines.CancellationException) {
-            // 拖动地图时会 cancel 上一个 job，取消是正常流程。
-            // 以前这里被 catch(Exception) 接住，弹出
-            // 「地图数据加载失败：StandaloneCoroutine was cancelled」，纯属误报。
+            currentCoroutineContext().ensureActive()
+            if (generation != fetchGeneration) return
+            mapPosts = if (result.size <= MAX_PROJECTED_MAP_POSTS) result else emptyList()
+            onMarkersAvailable?.invoke(result.size <= MAX_PROJECTED_MAP_POSTS)
+        } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            withContext(Dispatchers.Main.immediate) {
+        } catch (_: Exception) {
+            if (generation == fetchGeneration) {
+                mapPosts = emptyList()
                 if (onMarkersAvailable != null) onMarkersAvailable(false)
                 else Toast.makeText(context, "地图已打开，作品点位暂时无法加载", Toast.LENGTH_SHORT).show()
             }
+        } finally {
+            if (generation == fetchGeneration) loading = false
         }
     }
 
     LaunchedEffect(Unit) {
         loading = true
-        // 先定位，拿当前所在区作为初始视口（约 ±0.06 度 ≈ 6~7 公里，正好一个区）
-        // 定不到才退回全国范围，避免开图是一片空白的大陆
-        val fix = if (autoLocate) com.example.mpfor200.tools.LocationHelper.locateDetailed(context, timeoutMs = 5000L) else null
+        // Existing location path only. Without a fix, the SDK's visible region is used, not a world request.
+        val fix = if (autoLocate) LocationHelper.locateDetailed(context, timeoutMs = 5000L) else null
         if (fix != null && !fix.isCoarse) {
             myLat = fix.latitude
             myLng = fix.longitude
-            fetchForBounds(
-                fix.latitude - 0.06, fix.longitude - 0.06,
-                fix.latitude + 0.06, fix.longitude + 0.06
-            )
-        } else {
-            fetchForBounds(-85.0, -180.0, 85.0, 180.0)
+            fetchForBounds((fix.latitude - 0.06).coerceAtLeast(-90.0), (fix.longitude - 0.06).coerceAtLeast(-180.0),
+                (fix.latitude + 0.06).coerceAtMost(90.0), (fix.longitude + 0.06).coerceAtMost(180.0))
         }
-        loading = false
     }
 
-    // 从首页地址点进来：等点位到位后选中目标作品，相机会跟着飞过去
-    LaunchedEffect(focusPostId, mapPosts) {
+    // Existing deliberate focus from a post may center it; open only after it is a valid mirrored member.
+    val explicitFocusPost = focusPostId?.let { id -> mapPosts.firstOrNull { it.id == id } }
+    LaunchedEffect(focusPostId, mapState.mirror?.generation) {
         val target = focusPostId ?: return@LaunchedEffect
-        val hit = mapPosts.firstOrNull { it.id == target }
-        if (hit != null) {
-            selectedPost = hit
-            didAutoSelect = true
-            sheetExpanded = true
+        if (selectVisiblePost(target, expand = true)) {
+            guidedAutoPending = false
             onFocusConsumed()
         }
     }
-
-    // 进入本地页：默认选中离当前定位最近的帖子，并展开底部卡片
-    LaunchedEffect(mapPosts, loading) {
-        if (!autoLocate || loading || didAutoSelect || mapPosts.isEmpty()) return@LaunchedEffect
-        val loc = LocationHelper.locateOnce(context)
-        val nearest = if (loc != null) {
-            mapPosts.minByOrNull { post ->
-                val out = FloatArray(1)
-                android.location.Location.distanceBetween(
-                    loc.first, loc.second, post.latitude, post.longitude, out
-                )
-                out[0]
-            }
-        } else {
-            mapPosts.firstOrNull()
-        }
-        if (nearest != null) {
-            selectedPost = nearest
-            didAutoSelect = true
+    // Guided standalone map retains initial nearby selection, but never auto-picks a cluster member.
+    LaunchedEffect(mapState.mirror?.generation) {
+        if (guidedAutoPending && nearby.isNotEmpty()) {
+            val mirror = mapState.mirror ?: return@LaunchedEffect
+            guidedAutoPending = false
+            chooseMarker(MapMarkerTap(mirror.generation, nearby.first().key))
         }
     }
 
-    Box(
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(AppColor.background)
     ) {
+        val safeBottom = reservedBottom.coerceAtMost((maxHeight - 1.dp).coerceAtLeast(0.dp))
+        val available = (maxHeight - safeBottom - 12.dp).coerceAtLeast(1.dp)
+        val fullHeight = (available - 64.dp).coerceAtLeast(minOf(available, 242.dp)).coerceAtMost(available)
+        val halfHeight = (available * .48f).coerceAtLeast(minOf(fullHeight, 242.dp)).coerceAtMost(fullHeight)
+        val anchor = mapState.sheet.anchor
+        val baseHeight = when (anchor) {
+            MapSheetAnchor.HIDDEN -> 0.dp
+            MapSheetAnchor.HALF -> halfHeight
+            MapSheetAnchor.EXPANDED -> fullHeight
+        }
+        val dragHeight = if (sheetDragging) (baseHeight - sheetDeltaDp.dp).coerceIn(0.dp, fullHeight) else baseHeight
+        val sheetHeight by animateDpAsState(dragHeight,
+            animationSpec = if (sheetDragging) snap() else spring(dampingRatio = .88f, stiffness = 380f),
+            label = "map_sheet_height")
+        val controlsLift = sheetHeight
         // 地图区域：完全无外层手势，原生交互
         Box(
             Modifier
@@ -1278,28 +1320,29 @@ internal fun LocalFeed(
                 onReady = onMapReady,
                 posts = mapPosts,
                 selectedPost = selectedPost,
-                onMarkerClick = { selectedPost = it },
+                explicitFocusPost = explicitFocusPost,
+                loader = thumbnailLoader,
+                onMirrorPublished = { mirror -> updateMap(mapState.publish(mirror)) },
+                onMarkerClick = ::chooseMarker,
+                onCameraMotionStarted = {
+                    fetchJob?.cancel()
+                    nextFetchGeneration()
+                },
                 centerLat = myLat,
                 centerLng = myLng,
                 recenterTick = recenterTick,
                 onBoundsChanged = { minLat, minLng, maxLat, maxLng ->
                     fetchJob?.cancel()
+                    val generation = nextFetchGeneration()
                     fetchJob = scope.launch {
                         kotlinx.coroutines.delay(320) // 防抖：等地图停稳再请求
-                        fetchForBounds(minLat, minLng, maxLat, maxLng)
+                        fetchForBounds(minLat, minLng, maxLat, maxLng, generation)
                     }
                 }
             )
         }
         val glassTint = AppColor.backgroundElevated.copy(alpha = if (dark) 0.56f else 0.62f)
         val glassText = AppColor.textPrimary
-        val controlsLift by animateDpAsState(
-            targetValue = if (selectedPost != null) sheetHeight else 0.dp,
-            animationSpec = spring(dampingRatio = 0.78f, stiffness = 360f),
-            label = "local_controls_lift"
-        )
-
-        // 附近点位提示 + 定位按钮：放在帖子卡片正上方，随卡片展开上移
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -1309,7 +1352,7 @@ internal fun LocalFeed(
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp)
                 .padding(
-                    bottom = 22.dp + controlsLift
+                    bottom = safeBottom + 22.dp + controlsLift
                 ),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
@@ -1340,8 +1383,8 @@ internal fun LocalFeed(
                     Text(
                         text = when {
                             nearby.isEmpty() -> "附近暂无点位"
-                            nearbyIndex >= 0 -> "${nearbyIndex + 1} / ${nearby.size}"
-                            else -> "${nearby.size} 个附近点位"
+                            nearbyIndex >= 0 -> "${nearbyIndex + 1} / ${nearby.size} 组"
+                            else -> "${nearby.size} 组点位"
                         },
                         color = glassText,
                         fontSize = 12.sp,
@@ -1387,14 +1430,7 @@ internal fun LocalFeed(
                                     fix.latitude - 0.06, fix.longitude - 0.06,
                                     fix.latitude + 0.06, fix.longitude + 0.06
                                 )
-                                val nearest = mapPosts.minByOrNull { post ->
-                                    val out = FloatArray(1)
-                                    android.location.Location.distanceBetween(
-                                        fix.latitude, fix.longitude, post.latitude, post.longitude, out
-                                    )
-                                    out[0]
-                                }
-                                if (nearest != null) selectedPost = nearest
+                                if (reservedBottom == 0.dp && autoLocate) guidedAutoPending = true
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             } finally {
                                 // 常走缓存时定位几十毫秒就返回，转圈一闪而过等于没有反馈；
@@ -1436,19 +1472,57 @@ internal fun LocalFeed(
             )
         }
         // 底部文章Sheet
-        selectedPost?.let { post ->
-            LocalPostSheet(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 12.dp),
-                post = post,
-                detail = postDetail,
-                expanded = sheetExpanded,
-                onExpandedChange = { sheetExpanded = it },
-                height = sheetHeight,
-                backdrop = localBackdrop,
-                onSameStyle = onOpenCameraWithStyle
-            )
+        val leaving = anchor == MapSheetAnchor.HIDDEN
+        val rendered = if (leaving) exitingState?.first else mapState
+        if (rendered != null && (sheetHeight > 1.dp || (sheetDragging && !leaving))) {
+            val frozenSheet = rendered.sheet
+            val interactive = !leaving
+            fun dragProgress(deltaDp: Float) {
+                if (interactive && mapState.sheet.selectionGeneration == frozenSheet.selectionGeneration) {
+                    sheetDragging = true
+                    sheetDeltaDp = deltaDp
+                }
+            }
+            fun dragFinished(deltaDp: Float, cancelled: Boolean) {
+                if (!interactive || mapState.sheet.selectionGeneration != frozenSheet.selectionGeneration) return
+                val travelDp = if (deltaDp > 0f && frozenSheet.anchor == MapSheetAnchor.HALF) halfHeight.value
+                    else (fullHeight - halfHeight).coerceAtLeast(halfHeight * .3f).value
+                val event = mapSheetDragEvent(frozenSheet, deltaDp, travelDp, cancelled)
+                sheetDragging = false
+                sheetDeltaDp = 0f
+                event?.let(::moveSheet)
+            }
+            val insetModifier = Modifier.align(Alignment.BottomCenter).padding(bottom = safeBottom + 12.dp)
+            key(frozenSheet.selectionGeneration) {
+                val post = rendered.post
+                val cluster = frozenSheet.clusterScope
+                if (post != null) {
+                    val frozenScope = requireNotNull(frozenSheet.postScope)
+                    LocalPostSheet(modifier = insetModifier, post = post,
+                        detail = if (leaving) exitingState?.second else postDetail,
+                        expanded = frozenSheet.anchor == MapSheetAnchor.EXPANDED,
+                        interactive = interactive, onDrag = ::dragProgress, onDragFinished = ::dragFinished,
+                        onExpand = { if (interactive) moveSheet(MapSheetEvent.Expand(frozenSheet.selectionGeneration)) },
+                        onCollapse = { if (interactive) moveSheet(MapSheetEvent.Collapse(frozenSheet.selectionGeneration)) },
+                        onClose = { if (interactive) moveSheet(MapSheetEvent.Close(frozenSheet.selectionGeneration)) },
+                        height = sheetHeight.coerceAtLeast(1.dp), backdrop = localBackdrop, thumbnailOrigin = thumbnailOrigin,
+                        thumbnailLoader = thumbnailLoader, mirrorGeneration = rendered.mirror?.generation ?: 0L,
+                        canFetchThumbnail = interactive && rendered.mirror?.postsById?.get(post.id) == post,
+                        selectionStillCurrent = { mapState.sheet.accepts(frozenScope) && UserManager.token == accountToken },
+                        onSameStyle = { index ->
+                            if (mapState.sheet.accepts(frozenScope) && UserManager.token == accountToken) onOpenCameraWithStyle(index)
+                        })
+                } else if (cluster != null) {
+                    LocalClusterSheet(modifier = insetModifier, selection = cluster,
+                        members = rendered.selected, membersCurrent = interactive && rendered.clusterCurrent,
+                        interactive = interactive,
+                        height = sheetHeight.coerceAtLeast(1.dp), thumbnailOrigin = thumbnailOrigin,
+                        thumbnailLoader = thumbnailLoader, mirrorGeneration = rendered.mirror?.generation ?: 0L,
+                        onDrag = ::dragProgress, onDragFinished = ::dragFinished,
+                        onClose = { if (interactive) moveSheet(MapSheetEvent.Close(cluster.selectionGeneration)) },
+                        onMember = { id -> if (interactive) updateMap(mapState.choose(cluster, id)) })
+                }
+            }
         }
     }
 }
@@ -1504,11 +1578,13 @@ private fun LocalMap(
     onReady: () -> Unit,
     posts: List<MapPostResponse>,
     selectedPost: MapPostResponse?,
-    onMarkerClick: (MapPostResponse) -> Unit,
-    /** 进入地图时的中心点（当前定位）。null 表示还没定位到 */
+    explicitFocusPost: MapPostResponse?,
+    loader: MapThumbnailMarkerLoader,
+    onMirrorPublished: (MapPublishedMirror) -> Unit,
+    onMarkerClick: (MapMarkerTap) -> Unit,
+    onCameraMotionStarted: () -> Unit,
     centerLat: Double? = null,
     centerLng: Double? = null,
-    /** 自增计数：同样的中心点也要能再次触发相机动画 */
     recenterTick: Int = 0,
     onBoundsChanged: (Double, Double, Double, Double) -> Unit = { _, _, _, _ -> }
 ) {
@@ -1516,49 +1592,96 @@ private fun LocalMap(
     val lifecycleOwner = LocalLifecycleOwner.current
     val colors = AppColor
     val mapType = if (colors.isDark) AMap.MAP_TYPE_NIGHT else AMap.MAP_TYPE_NORMAL
-    val pinWidth = with(LocalDensity.current) { 24.dp.roundToPx() }
-    val markerBitmap = remember(colors, pinWidth) { mapPin(colors, pinWidth) }
+    val density = LocalDensity.current
+    val markerEdge = with(density) { 64.dp.roundToPx() }.coerceIn(48, 192)
+    val thumbEdge = with(density) { 72.dp.roundToPx() }.coerceIn(48, 192)
+    val collisionDistance = with(density) { 60.dp.toPx().toDouble() }
+    val markerColors = MapMarkerColors(colors.backgroundElevated.toArgb(), colors.placeholder.toArgb(),
+        colors.stroke.toArgb(), colors.accent.toArgb(), colors.accentOn.toArgb(), colors.textMuted.toArgb())
+    val thumbnailOrigin = com.example.mpfor200.BuildConfig.IMAGE_BASE_URL.ifBlank { ApiClient.baseUrl }
+
+    val latestReady by rememberUpdatedState(onReady)
+    val latestBounds by rememberUpdatedState(onBoundsChanged)
+    val latestPublish by rememberUpdatedState(onMirrorPublished)
+    val latestTap by rememberUpdatedState(onMarkerClick)
+    val latestMotionStarted by rememberUpdatedState(onCameraMotionStarted)
+    val latestSelectedId by rememberUpdatedState(selectedPost?.id)
+
     var mapInitialized by remember { mutableStateOf(false) }
     var aMap by remember { mutableStateOf<AMap?>(null) }
+    var viewportWidth by remember { mutableIntStateOf(0) }
+    var viewportHeight by remember { mutableIntStateOf(0) }
+    var cameraMoving by remember { mutableStateOf(false) }
+    var cameraRevision by remember { mutableLongStateOf(0L) }
+    var mirrorGeneration by remember { mutableLongStateOf(0L) }
+    var publishedMirror by remember { mutableStateOf<MapPublishedMirror?>(null) }
+    val markers = remember { mutableMapOf<String, Marker>() }
+    var highlightedId by remember { mutableStateOf<Long?>(null) }
+    var didInitialFit by remember { mutableStateOf(false) }
 
     val mapContainer = remember {
         FrameLayout(context).apply {
-            layoutParams = ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
+            layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
         }
     }
-
-    // 生命周期绑定
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, loader) {
         val lifecycleObserver = LifecycleEventObserver { _, event ->
             runCatching {
                 when (event) {
-                    Lifecycle.Event.ON_RESUME -> mapContainer.getChildAt(0)?.let { (it as TextureMapView).onResume() }
-                    Lifecycle.Event.ON_PAUSE -> mapContainer.getChildAt(0)?.let { (it as TextureMapView).onPause() }
-                    Lifecycle.Event.ON_DESTROY -> {
-                        mapContainer.getChildAt(0)?.let { (it as TextureMapView).onDestroy() }
-                    }
-                    else -> {}
+                    Lifecycle.Event.ON_RESUME -> (mapContainer.getChildAt(0) as? TextureMapView)?.onResume()
+                    Lifecycle.Event.ON_PAUSE -> (mapContainer.getChildAt(0) as? TextureMapView)?.onPause()
+                    Lifecycle.Event.ON_DESTROY -> (mapContainer.getChildAt(0) as? TextureMapView)?.onDestroy()
+                    else -> Unit
                 }
             }
         }
         lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
-            runCatching {
-                mapContainer.getChildAt(0)?.let {
-                    (it as TextureMapView).apply {
-                        onPause()
-                        onDestroy()
-                    }
-                }
-            }
+
+            markers.clear()
+            runCatching { (mapContainer.getChildAt(0) as? TextureMapView)?.apply { onPause(); onDestroy() } }
         }
     }
 
-    // 进图先飞到自己所在区：zoom 13 ≈ 区级视野（约 4~8 公里）
+    fun mapPosition(post: MapPostResponse): LatLng? {
+        if (!post.latitude.isFinite() || !post.longitude.isFinite() ||
+            post.latitude !in -90.0..90.0 || post.longitude !in -180.0..180.0 ||
+            (post.latitude == 0.0 && post.longitude == 0.0)) return null
+        val (lat, lng) = com.example.mpfor200.tools.CoordConv.wgs84ToGcj02(post.latitude, post.longitude)
+        return if (lat.isFinite() && lng.isFinite()) LatLng(lat, lng) else null
+    }
+    fun readVisibleBounds(map: AMap) {
+        try {
+            val region = map.projection.visibleRegion.latLngBounds
+            // The map projection is GCJ-02 while the existing public posts API stores WGS-84.
+            val sw = region.southwest
+            val ne = region.northeast
+            if (sw.longitude > ne.longitude) return
+            val corners = listOf(sw.latitude to sw.longitude, sw.latitude to ne.longitude,
+                ne.latitude to sw.longitude, ne.latitude to ne.longitude)
+                .map { (lat, lng) -> com.example.mpfor200.tools.CoordConv.gcj02ToWgs84(lat, lng) }
+            if (corners.any { !it.first.isFinite() || !it.second.isFinite() }) return
+            latestBounds(corners.minOf { it.first }.coerceIn(-90.0, 90.0),
+                corners.minOf { it.second }.coerceIn(-180.0, 180.0),
+                corners.maxOf { it.first }.coerceIn(-90.0, 90.0),
+                corners.maxOf { it.second }.coerceIn(-180.0, 180.0))
+        } catch (_: Exception) { Log.w("LocalMap", "viewport unavailable") }
+    }
+    fun thumbKey(post: MapPostResponse): MapThumbKey? =
+        publicMapThumbnailUrl(post.thumbnail_url, thumbnailOrigin)?.let { MapThumbKey(it, thumbEdge) }
+    fun markerIcon(group: MapMarkerGroup, mirror: MapPublishedMirror): Bitmap {
+        val photos = group.previews.mapNotNull { preview ->
+            val post = mirror.postsById[preview.postId] ?: return@mapNotNull null
+            loader.cached(thumbKey(post))?.let { preview.postId to it }
+        }.toMap()
+        return renderMapThumbnailMarker(group, photos, markerEdge, markerColors,
+            latestSelectedId?.let { it in group.key.postIds } == true)
+    }
+    fun updateMarkerIcon(group: MapMarkerGroup, mirror: MapPublishedMirror) {
+        markers[group.key.stableId]?.setIcon(BitmapDescriptorFactory.fromBitmap(markerIcon(group, mirror)))
+    }
+
     LaunchedEffect(centerLat, centerLng, aMap, recenterTick) {
         val map = aMap ?: return@LaunchedEffect
         val lat = centerLat ?: return@LaunchedEffect
@@ -1566,121 +1689,155 @@ private fun LocalMap(
         if (lat == 0.0 && lng == 0.0) return@LaunchedEffect
         runCatching {
             val (gLat, gLng) = com.example.mpfor200.tools.CoordConv.wgs84ToGcj02(lat, lng)
-            map.animateCamera(
-                CameraUpdateFactory.newLatLngZoom(
-                    com.amap.api.maps.model.LatLng(gLat, gLng),
-                    13f
-                )
-            )
+            map.animateCamera(CameraUpdateFactory.newLatLngZoom(LatLng(gLat, gLng), 13f))
         }
     }
 
-    // 选中点位变化时移动相机
-    LaunchedEffect(selectedPost, aMap) {
+    val cameraTarget = explicitFocusPost ?: selectedPost
+    LaunchedEffect(cameraTarget?.id, aMap) {
         val map = aMap ?: return@LaunchedEffect
-        val post = selectedPost ?: return@LaunchedEffect
+        val post = cameraTarget ?: return@LaunchedEffect
+        val position = mapPosition(post) ?: return@LaunchedEffect
         runCatching {
-            if (post.latitude in -90.0..90.0 && post.longitude in -180.0..180.0) {
-                // GPS 是 WGS-84，高德要 GCJ-02，不转的话点位会偏几百米
-                val (pLat, pLng) = com.example.mpfor200.tools.CoordConv
-                    .wgs84ToGcj02(post.latitude, post.longitude)
-                map.animateCamera(
-                    CameraUpdateFactory.newLatLngZoom(
-                        LatLng(pLat, pLng),
-                        12f
-                    ),
-                    300,
-                    null
-                )
-            }
+            val zoom = map.cameraPosition.zoom.takeIf { it.isFinite() } ?: 12f
+            map.animateCamera(CameraUpdateFactory.newLatLngZoom(position,
+                if (explicitFocusPost != null) maxOf(12f, zoom) else zoom), 300, null)
         }
     }
 
-    // 数据变化时重绘 Marker。
-    // 注意：只在首次加载时自动把镜头缩放到全部点位；之后是按视口拉取，
-    // 如果每次数据变化都 animateCamera，会和用户拖动互相打断，甚至形成请求死循环。
-    var didInitialFit by remember { mutableStateOf(false) }
-    LaunchedEffect(posts, aMap, mapInitialized, selectedPost, markerBitmap) {
+    LaunchedEffect(posts, aMap, mapInitialized, viewportWidth, viewportHeight, cameraRevision, markerColors) {
         val map = aMap ?: return@LaunchedEffect
-        if (posts.isEmpty()) return@LaunchedEffect
-        try {
-            val pin = BitmapDescriptorFactory.fromBitmap(markerBitmap)
-            map.clear()
-            var count = 0
-            val bounds = com.amap.api.maps.model.LatLngBounds.Builder()
-            posts.forEach { post ->
-                if (post.latitude != 0.0 && post.longitude != 0.0 && post.latitude in -90.0..90.0 && post.longitude in -180.0..180.0) {
-                    val (mLat, mLng) = com.example.mpfor200.tools.CoordConv
-                        .wgs84ToGcj02(post.latitude, post.longitude)
-                    val pos = LatLng(mLat, mLng)
-                    val marker = map.addMarker(
-                        MarkerOptions()
-                            .position(pos)
-                            .icon(pin)
-                            .title(post.location_name.ifBlank { post.description })
-                    )
-                    marker?.`object` = post
-                    bounds.include(pos)
-                    count++
-                }
-            }
-            if (count > 0 && !didInitialFit && selectedPost == null) {
-                didInitialFit = true
-                try {
-                    map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(), 80))
-                } catch (_: Exception) {
-                    val first = posts.firstOrNull { it.latitude != 0.0 }
-                    if (first != null) map.moveCamera(CameraUpdateFactory.newLatLngZoom(LatLng(first.latitude, first.longitude), 5f))
-                }
-            }
-            map.setOnMarkerClickListener { marker ->
-                val post = marker.`object` as? MapPostResponse
-                post?.let { onMarkerClick(it) }
-                true
-            }
-        } catch (e: Exception) {
-            Log.e("LocalMap", "添加标记点失败", e)
+        if (!mapInitialized || (cameraMoving && posts.isNotEmpty())) return@LaunchedEffect
+        val generation = ++mirrorGeneration
+        val actualZoom = runCatching { map.cameraPosition.zoom.toDouble() }.getOrDefault(Double.NaN)
+        val input = MapClusterInput(generation, actualZoom,
+            viewportWidth, viewportHeight, collisionDistance)
+        val rows = if (posts.size > MAX_PROJECTED_MAP_POSTS) emptyList() else posts.map { post ->
+            val position = mapPosition(post)
+            val screen = position?.let { runCatching { map.projection.toScreenLocation(it) }.getOrNull() }
+            MapProjectedPublicRow(post, ProjectedMapPost(post.id,
+                screen?.x?.toDouble() ?: Double.NaN, screen?.y?.toDouble() ?: Double.NaN,
+                thumbKey(post) != null))
         }
+        val result = MapMarkerClusters.cluster(input, rows.map { it.projected })
+        val candidate = MapPublishedMirror.from(input, result, rows)
+        // A mirror describes only successfully installed markers: failed overlays cannot receive taps.
+        val installed = mutableListOf<MapMarkerGroup>()
+        for (group in candidate.groups) {
+            val post = candidate.postsById[group.anchorPostId] ?: continue
+            val position = mapPosition(post) ?: continue
+            try {
+                val descriptor = BitmapDescriptorFactory.fromBitmap(markerIcon(group, candidate))
+                val marker = markers[group.key.stableId]?.apply {
+                    setPosition(position)
+                    setIcon(descriptor)
+                } ?: map.addMarker(MarkerOptions().position(position).icon(descriptor)
+                    .anchor(.5f, 1f))?.also { markers[group.key.stableId] = it }
+                if (marker != null) {
+                    marker.setObject(MapMarkerTap(generation, group.key))
+                    installed += group
+                }
+            } catch (_: Exception) {
+                // A failed marker gets removed with obsolete handles below.
+            }
+        }
+        val liveKeys = installed.map { it.key.stableId }.toSet()
+        (markers.keys - liveKeys).forEach { id -> runCatching { markers.remove(id)?.remove() } }
+        val mirror = candidate.onlyInstalled(liveKeys)
+        loader.beginMirror(generation)
+        publishedMirror = mirror
+        latestPublish(mirror)
+
+        if (mirror.groups.isNotEmpty() && !didInitialFit && selectedPost == null &&
+            explicitFocusPost == null && centerLat == null
+        ) {
+            didInitialFit = true
+            runCatching {
+                val bounds = com.amap.api.maps.model.LatLngBounds.Builder()
+                mirror.groups.forEach { g ->
+                    mirror.postsById[g.anchorPostId]?.let(::mapPosition)?.let(bounds::include)
+                }
+                map.animateCamera(CameraUpdateFactory.newLatLngBounds(bounds.build(), 80))
+            }
+        }
+
+        val requested = mapThumbRequestPlan(mirror, viewportWidth, viewportHeight, ::thumbKey, loader.cachedKeys())
+        // At most three enqueued calls at a time, at most 24 new keys for this generation.
+        // An obsolete effect is cancelled (including its HTTP calls), not queued for replay.
+        for (batch in requested.chunked(3)) {
+            coroutineScope { batch.map { item -> async { loader.load(generation, item) } }.awaitAll() }
+            currentCoroutineContext().ensureActive()
+            if (publishedMirror?.generation != generation || cameraMoving) break
+            mirror.groups.filter { group ->
+                group.previews.any { preview ->
+                    mirror.postsById[preview.postId]?.let(::thumbKey)?.let { it in batch } == true
+                }
+            }.forEach { group -> runCatching { updateMarkerIcon(group, mirror) } }
+        }
+    }
+
+    LaunchedEffect(loader, markerColors, markerEdge, thumbEdge) {
+        var seen = loader.cachedKeys()
+        loader.cacheVersion.collect {
+            val now = loader.cachedKeys()
+            val arrived = now - seen
+            seen = now
+            val mirror = publishedMirror ?: return@collect
+            if (!cameraMoving && arrived.isNotEmpty()) mirror.groups.filter { group ->
+                group.previews.any { preview ->
+                    mirror.postsById[preview.postId]?.let(::thumbKey)?.let { it in arrived } == true
+                }
+            }.forEach { group -> runCatching { updateMarkerIcon(group, mirror) } }
+        }
+    }
+
+    // Redraw the changed highlight without changing the mirror or its selection scope.
+    LaunchedEffect(selectedPost?.id, publishedMirror?.generation) {
+        val mirror = publishedMirror ?: return@LaunchedEffect
+        val old = highlightedId
+        highlightedId = selectedPost?.id
+        mirror.groups.filter { group ->
+            old?.let { it in group.key.postIds } == true ||
+                highlightedId?.let { it in group.key.postIds } == true
+        }.forEach { runCatching { updateMarkerIcon(it, mirror) } }
     }
 
     AndroidView(
-        modifier = modifier,
+        modifier = modifier.onGloballyPositioned {
+            viewportWidth = it.size.width
+            viewportHeight = it.size.height
+        },
         factory = {
             val mapView = TextureMapView(context).apply {
-                layoutParams = FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.MATCH_PARENT
-                )
+                layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
                 onCreate(Bundle())
                 onResume()
             }
             mapContainer.addView(mapView)
             val map = mapView.map
-            map.setOnMapLoadedListener { onReady() }
-
-            // ===== 关键：拖动/缩放地图结束后，按新的可视范围拉取点位 =====
-            // 旧实现只在地图初始化时拉一次全表，拖动地图什么都不会发生。
+            map.setOnMapLoadedListener {
+                latestReady()
+                cameraRevision += 1
+                readVisibleBounds(map)
+            }
+            map.setOnMarkerClickListener { marker ->
+                val tap = marker.getObject() as? MapMarkerTap
+                if (!cameraMoving && tap != null && publishedMirror?.eventFor(tap) != null) latestTap(tap)
+                true
+            }
             map.setOnCameraChangeListener(object : AMap.OnCameraChangeListener {
                 override fun onCameraChange(position: com.amap.api.maps.model.CameraPosition?) {
-                    // 拖动过程中不请求，等停稳
-                }
-
-                override fun onCameraChangeFinish(position: com.amap.api.maps.model.CameraPosition?) {
-                    try {
-                        val region = map.projection.visibleRegion
-                        val latLngBounds: com.amap.api.maps.model.LatLngBounds = region.latLngBounds
-                        onBoundsChanged(
-                            latLngBounds.southwest.latitude,
-                            latLngBounds.southwest.longitude,
-                            latLngBounds.northeast.latitude,
-                            latLngBounds.northeast.longitude
-                        )
-                    } catch (e: Exception) {
-                        Log.w("LocalMap", "获取可视区域失败", e)
+                    if (!cameraMoving) {
+                        cameraMoving = true
+                        latestMotionStarted()
                     }
                 }
+                override fun onCameraChangeFinish(position: com.amap.api.maps.model.CameraPosition?) {
+                    cameraMoving = false
+                    cameraRevision += 1
+                    readVisibleBounds(map)
+                }
             })
-
             aMap = map
             mapContainer
         },
@@ -1700,382 +1857,237 @@ private fun LocalMap(
     )
 }
 
+/** Stable accumulated drag; only the header owns vertical dragging during expanded body scroll. */
+@Composable
+private fun mapSheetDragModifier(enabled: Boolean, token: Any, onDrag: (Float) -> Unit,
+                                 onFinished: (Float, Boolean) -> Unit): Modifier {
+    val density = LocalDensity.current.density
+    val latestDrag by rememberUpdatedState(onDrag)
+    val latestFinish by rememberUpdatedState(onFinished)
+    return Modifier.pointerInput(enabled, token, density) {
+        if (!enabled) return@pointerInput
+        var net = 0f
+        var active = false
+        try {
+            detectVerticalDragGestures(
+                onDragStart = { active = true; net = 0f; latestDrag(0f) },
+                onVerticalDrag = { change, amount ->
+                    if (active) {
+                        net += amount / density
+                        change.consume()
+                        latestDrag(net)
+                    }
+                },
+                onDragEnd = { if (active) { active = false; latestFinish(net, false) } },
+                onDragCancel = { if (active) { active = false; latestFinish(net, true) } }
+            )
+        } finally {
+            if (active) latestFinish(net, true)
+        }
+    }
+}
+
+@Composable
+private fun MapCachedThumbnail(
+    post: MapPostResponse, origin: String, loader: MapThumbnailMarkerLoader,
+    generation: Long, allowFetch: Boolean, modifier: Modifier = Modifier
+) {
+    val density = LocalDensity.current
+    val edge = with(density) { 72.dp.roundToPx() }.coerceIn(48, 192)
+    val key = remember(post.thumbnail_url, origin, edge) {
+        publicMapThumbnailUrl(post.thumbnail_url, origin)?.let { MapThumbKey(it, edge) }
+    }
+    val version by loader.cacheVersion.collectAsState()
+    val bitmap = remember(key, version) { loader.cached(key) }
+    LaunchedEffect(key, generation, allowFetch) {
+        if (allowFetch && generation > 0 && key != null && loader.cached(key) == null) {
+            loader.load(generation, key)
+        }
+    }
+    Box(modifier.background(AppColor.placeholder), contentAlignment = Alignment.Center) {
+        if (bitmap != null) {
+            Image(bitmap = bitmap.asImageBitmap(), contentDescription = "公开作品缩略图",
+                modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+        } else {
+            Icon(Icons.Rounded.Place, contentDescription = "暂无可用缩略图",
+                tint = AppColor.textMuted, modifier = Modifier.size(32.dp))
+        }
+    }
+}
+
+@Composable
+private fun MapSheetHeader(expanded: Boolean, interactive: Boolean, canExpand: Boolean,
+                           onExpand: () -> Unit, onCollapse: () -> Unit, onClose: () -> Unit,
+                           modifier: Modifier = Modifier) {
+    Box(modifier.fillMaxWidth().height(48.dp)) {
+        Box(Modifier.align(Alignment.Center).size(width = 84.dp, height = 48.dp)
+            .clickable(enabled = interactive, role = Role.Button,
+                onClick = if (expanded || !canExpand) onCollapse else onExpand)
+            .semantics { contentDescription = if (expanded) "收起为半屏" else if (canExpand) "展开作品详情" else "收起点位列表" },
+            contentAlignment = Alignment.Center) {
+            Box(Modifier.width(40.dp).height(4.dp)
+                .background(AppColor.textMuted.copy(alpha = .45f), RoundedCornerShape(4.dp)))
+        }
+        IconButton(onClick = onClose, enabled = interactive, modifier = Modifier.align(Alignment.CenterEnd)) {
+            Icon(Icons.Rounded.Close, "完全收起", tint = AppColor.textSecondary)
+        }
+    }
+}
+
 @Composable
 private fun LocalPostSheet(
-    modifier: Modifier,
-    post: MapPostResponse,
-    /** 地图接口只给缩略图和一句话；详情接口才有九宫格、滤镜标签、点赞/收藏状态 */
-    detail: PostItem?,
-    expanded: Boolean,
-    onExpandedChange: (Boolean) -> Unit,
-    height: Dp,
-    backdrop: LayerBackdrop? = null,
-    /** 拍同款：把识别到的滤镜下标交给上层，切到相机页并套用 */
-    onSameStyle: (Int) -> Unit = {}
+    modifier: Modifier, post: MapPostResponse, detail: PostItem?, expanded: Boolean,
+    interactive: Boolean, onDrag: (Float) -> Unit, onDragFinished: (Float, Boolean) -> Unit,
+    onExpand: () -> Unit, onCollapse: () -> Unit, onClose: () -> Unit, height: Dp,
+    backdrop: LayerBackdrop? = null, thumbnailOrigin: String,
+    thumbnailLoader: MapThumbnailMarkerLoader, mirrorGeneration: Long, canFetchThumbnail: Boolean,
+    selectionStillCurrent: () -> Boolean, onSameStyle: (Int) -> Unit = {}
 ) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
-    val glassTint = AppColor.backgroundElevated.copy(alpha = 0.84f)
-    val titleColor = AppColor.textPrimary
-    val secondary = AppColor.textSecondary
-    val muted = AppColor.textMuted
-
-    // 多图：详情里的 images 优先，老数据退回单张
-    val images = remember(detail?.id, detail?.images, detail?.image_url, post.thumbnail_url) {
-        val d = detail
-        val fromDetail = d?.images?.filter { it.isNotBlank() } ?: emptyList()
-        when {
-            fromDetail.isNotEmpty() -> fromDetail
-            d != null && d.image_url.isNotBlank() -> listOf(d.image_url)
-            else -> listOf(post.thumbnail_url)
-        }
+    val safeDetail = detail?.takeIf { it.id == post.id }
+    val account = UserManager.token
+    val fullImages = remember(safeDetail?.id, safeDetail?.images, safeDetail?.image_url, thumbnailOrigin) {
+        val actual = safeDetail?.images.orEmpty().ifEmpty { listOfNotNull(safeDetail?.image_url) }
+        actual.mapNotNull { publicMapDetailUrl(it, thumbnailOrigin) }.distinct()
     }
-    val pagerState = rememberPagerState(pageCount = { images.size })
-    // 换了一条作品，轮播从头开始
-    LaunchedEffect(post.id) { pagerState.scrollToPage(0) }
-
-    // 点赞 / 收藏：先本地乐观更新，再以接口返回为准
-    var liked by remember(detail?.id) { mutableStateOf(detail?.liked ?: false) }
-    var likeCount by remember(detail?.id) { mutableIntStateOf(detail?.like_count ?: post.like_count) }
-    var favorited by remember(detail?.id) { mutableStateOf(detail?.favorited ?: false) }
-    var favoriteCount by remember(detail?.id) { mutableIntStateOf(detail?.favorite_count ?: 0) }
-    var likeBusy by remember(detail?.id) { mutableStateOf(false) }
-    var favBusy by remember(detail?.id) { mutableStateOf(false) }
+    var liked by remember(post.id, safeDetail?.id, account) { mutableStateOf(safeDetail?.liked ?: false) }
+    var likeCount by remember(post.id, safeDetail?.id, account) { mutableIntStateOf(safeDetail?.like_count ?: post.like_count) }
+    var favorited by remember(post.id, safeDetail?.id, account) { mutableStateOf(safeDetail?.favorited ?: false) }
+    var favoriteCount by remember(post.id, safeDetail?.id, account) { mutableIntStateOf(safeDetail?.favorite_count ?: 0) }
+    var likeBusy by remember(post.id, account) { mutableStateOf(false) }
+    var favBusy by remember(post.id, account) { mutableStateOf(false) }
+    var styleBusy by remember(post.id, account) { mutableStateOf(false) }
+    val storedStyleIndex = remember(safeDetail?.style) { PhotoStyle.LABELS.indexOf(safeDetail?.style.orEmpty()) }
+    val latestCurrent by rememberUpdatedState(selectionStillCurrent)
 
     fun toggleLike() {
-        if (likeBusy || !UserManager.isLoggedIn) return
+        if (!interactive || likeBusy || !UserManager.isLoggedIn || !latestCurrent()) return
         likeBusy = true
         scope.launch {
             try {
-                val res = withContext(Dispatchers.IO) {
-                    ApiClient.api.toggleLike("Bearer ${UserManager.token}", post.id)
+                val result = withContext(Dispatchers.IO) { ApiClient.api.toggleLike("Bearer $account", post.id) }
+                currentCoroutineContext().ensureActive()
+                if (latestCurrent() && UserManager.token == account) {
+                    liked = result.liked
+                    likeCount = result.like_count
+                    PostInteractions.likeChanged(post.id, result.liked, result.like_count)
                 }
-                liked = res.liked
-                likeCount = res.like_count
-                PostInteractions.likeChanged(post.id, res.liked, res.like_count)
-            } catch (_: Exception) {
-            } finally {
-                likeBusy = false
-            }
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) {}
+            finally { likeBusy = false }
         }
     }
-
     fun toggleFavorite() {
-        if (favBusy || !UserManager.isLoggedIn) return
+        if (!interactive || favBusy || !UserManager.isLoggedIn || !latestCurrent()) return
         favBusy = true
         scope.launch {
             try {
-                val res = withContext(Dispatchers.IO) {
-                    ApiClient.api.toggleFavorite("Bearer ${UserManager.token}", post.id)
+                val result = withContext(Dispatchers.IO) { ApiClient.api.toggleFavorite("Bearer $account", post.id) }
+                currentCoroutineContext().ensureActive()
+                if (latestCurrent() && UserManager.token == account) {
+                    favorited = result.favorited
+                    favoriteCount = result.favorite_count
+                    PostInteractions.favoriteChanged(post.id, result.favorited, result.favorite_count)
+                    FavoriteManager.update(post.id, result.favorited)
                 }
-                favorited = res.favorited
-                favoriteCount = res.favorite_count
-                PostInteractions.favoriteChanged(post.id, res.favorited, res.favorite_count)
-                FavoriteManager.update(post.id, res.favorited)
-            } catch (_: Exception) {
-            } finally {
-                favBusy = false
-            }
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) {}
+            finally { favBusy = false }
         }
     }
+    val drag = mapSheetDragModifier(interactive, post.id to expanded, onDrag, onDragFinished)
+    val glass = AppColor.backgroundElevated.copy(alpha = .84f)
 
-    // 拍同款：优先用作品里记录的滤镜标签；老作品没有这个字段，就靠画面识别
-    val storedStyleIndex = remember(detail?.style) {
-        PhotoStyle.LABELS.indexOf(detail?.style.orEmpty())
-    }
-    var styleBusy by remember(detail?.id) { mutableStateOf(false) }
-
-    // 收起态整卡可上滑展开；展开态只让标题区响应收起，正文要留给滚动
-    val dragToToggle = Modifier.pointerInput(Unit) {
-        detectVerticalDragGestures(
-            onDragEnd = {},
-            onVerticalDrag = { _, dragAmount ->
-                if (dragAmount < -18f) onExpandedChange(true)
-                if (dragAmount > 18f) onExpandedChange(false)
-            }
-        )
-    }
-
-    LiquidGlassSurface(
-        backdrop = backdrop,
-        modifier = modifier
-            .fillMaxWidth()
-            .height(height),
-        shape = RoundedCornerShape(28.dp),
-        tint = glassTint,
-        // 本地文章卡片：更厚的边缘折射带
-        lensRefraction = 32.dp,
-        lensAmount = 48.dp,
-        chromaticAberration = true,
-        shadowElevation = 18.dp,
-        isDark = AppColor.isDark
-    ) {
-        // 更厚的玻璃边：32dp 透镜 + 22dp 内缘高光带
-        Box(
-            Modifier
-                .matchParentSize()
-                .drawWithContent {
-                    drawContent()
-                    val radius = 28.dp.toPx()
-                    val band = 22.dp.toPx()
-                    drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            0f to Color.White.copy(alpha = 0.30f),
-                            0.35f to Color.White.copy(alpha = 0.10f),
-                            1f to Color.Black.copy(alpha = 0.05f)
-                        ),
-                        style = Stroke(width = band),
-                        cornerRadius = CornerRadius(radius)
-                    )
-                    drawRoundRect(
-                        color = Color.White.copy(alpha = 0.55f),
-                        style = Stroke(width = 1.5.dp.toPx()),
-                        cornerRadius = CornerRadius(radius)
-                    )
-                }
-        )
-
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .then(if (expanded) Modifier else dragToToggle)
-                .padding(horizontal = 18.dp, vertical = 14.dp)
-        ) {
-            // ---------- 头部：把手 + 标题 + 作者 ----------
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .then(if (expanded) dragToToggle else Modifier)
-            ) {
-                Box(
-                    Modifier
-                        .width(40.dp)
-                        .height(4.dp)
-                        .background(muted.copy(alpha = 0.35f), RoundedCornerShape(4.dp))
-                        .align(Alignment.CenterHorizontally)
-                )
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    text = post.location_name.ifBlank { post.description },
-                    color = titleColor,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = if (expanded) 2 else 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (expanded) {
-                    Spacer(Modifier.height(8.dp))
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            Modifier
-                                .size(32.dp)
-                                .clip(CircleShape)
-                                .background(AppColor.placeholder)
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = post.username,
-                            color = secondary,
-                            fontSize = 13.sp
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-
-            // ---------- 图片：滑动切换，不随正文滚动 ----------
-            HorizontalPager(
-                state = pagerState,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(if (expanded) 200.dp else 150.dp),
-                pageSpacing = 8.dp
-            ) { page ->
-                // 和首页卡片同样的两层结构：缩略图永远铺在下面，
-                // 原图只给当前页、加载完再淡入，翻页时不会出现空白帧。
-                val isActive = page == pagerState.currentPage
-                val raw = images.getOrNull(page) ?: post.thumbnail_url
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
+    LiquidGlassSurface(backdrop = backdrop,
+        modifier = modifier.fillMaxWidth().height(height), shape = RoundedCornerShape(28.dp),
+        tint = glass, lensRefraction = 32.dp, lensAmount = 48.dp, chromaticAberration = true,
+        shadowElevation = 18.dp, isDark = AppColor.isDark) {
+        Column(Modifier.fillMaxSize().clipToBounds().then(if (expanded) Modifier else drag)
+            .padding(horizontal = 18.dp, vertical = 8.dp)) {
+            MapSheetHeader(expanded, interactive, true, onExpand, onCollapse, onClose,
+                modifier = if (expanded) drag else Modifier)
+            Text(post.location_name.ifBlank { "摄影作品" }, color = AppColor.textPrimary, fontSize = 20.sp,
+                fontWeight = FontWeight.SemiBold, maxLines = if (expanded) 2 else 1, overflow = TextOverflow.Ellipsis)
+            if (post.username.isNotBlank()) Text(post.username, fontSize = 13.sp, color = AppColor.textSecondary,
+                maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(6.dp))
+            if (!expanded) {
+                MapCachedThumbnail(post, thumbnailOrigin, thumbnailLoader, mirrorGeneration,
+                    canFetchThumbnail && latestCurrent(), Modifier.fillMaxWidth().weight(1f)
                         .clip(RoundedCornerShape(18.dp))
-                        .clickable {
-                            if (images.isNotEmpty()) {
-                                ctx.startActivity(
-                                    FeedPhotoViewerActivity.intent(
-                                        ctx,
-                                        images.map { ApiClient.viewerImageUrl(it) },
-                                        pagerState.currentPage,
-                                        originalUrls = images.map { ApiClient.resolveImageUrl(it) },
-                                        provenance = detail?.let {
-                                            PhotoProvenance.fromPost(it, pagerState.currentPage).toJson()
-                                        },
-                                        post = detail
+                        .clickable(enabled = interactive, role = Role.Button, onClick = onExpand))
+                if (post.description.isNotBlank()) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(post.description, color = AppColor.textSecondary, fontSize = 13.sp,
+                        maxLines = 2, overflow = TextOverflow.Ellipsis)
+                }
+                TextButton(onClick = onExpand, enabled = interactive, modifier = Modifier.align(Alignment.End)) {
+                    Text("展开详情")
+                }
+            } else {
+                Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // Detail remains on the same post scope; the larger photo viewer is user-triggered.
+                    MapCachedThumbnail(post, thumbnailOrigin, thumbnailLoader, mirrorGeneration,
+                        canFetchThumbnail && latestCurrent(), Modifier.fillMaxWidth().height(230.dp)
+                            .clip(RoundedCornerShape(18.dp)).clickable(
+                                enabled = interactive && fullImages.isNotEmpty(),
+                                role = Role.Button,
+                                onClick = {
+                                    if (latestCurrent() && fullImages.isNotEmpty()) ctx.startActivity(
+                                        FeedPhotoViewerActivity.intent(ctx, fullImages, 0, originalUrls = fullImages,
+                                            provenance = safeDetail?.let { PhotoProvenance.fromPost(it, 0).toJson() },
+                                            post = safeDetail)
                                     )
-                                )
-                            }
-                        }
-                ) {
-                    MosaicImage(
-                        model = ApiClient.thumbnailOf(raw),
-                        contentDescription = null,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop
-                    )
-                    if (isActive) {
-                        val full = rememberAsyncImagePainter(ApiClient.resolveImageUrl(raw))
-                        val ready = full.state is AsyncImagePainter.State.Success
-                        val alpha by animateFloatAsState(
-                            targetValue = if (ready) 1f else 0f,
-                            animationSpec = tween(180),
-                            label = "sheetFullImageFade"
-                        )
-                        Image(
-                            painter = full,
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .alpha(alpha)
-                        )
-                    }
+                                }))
+                    if (fullImages.isNotEmpty()) Text("点击查看作品图片（${fullImages.size} 张）",
+                        fontSize = 12.sp, color = AppColor.textSecondary)
+                    val meta = listOfNotNull(
+                        safeDetail?.style?.takeIf { it.isNotBlank() },
+                        safeDetail?.aperture?.takeIf { it.isNotBlank() }?.let { "f/${it.removePrefix("f/")}" },
+                        safeDetail?.shutter_speed?.takeIf { it.isNotBlank() },
+                        safeDetail?.iso?.takeIf { it > 0 }?.let { "ISO $it" }
+                    ).joinToString(" · ")
+                    if (meta.isNotBlank()) Text(meta, color = AppColor.textMuted, fontSize = 12.sp)
+                    Text(safeDetail?.description.orEmpty().ifBlank { post.description }.ifBlank { "作者未填写描述" },
+                        color = AppColor.textSecondary, fontSize = 14.sp, lineHeight = 21.sp)
+                    if (safeDetail == null) Text("详细记录暂不可用，当前显示地图公开摘要。",
+                        fontSize = 12.sp, color = AppColor.textMuted)
                 }
-            }
-
-            // ---------- 轮播指示点（Material 3 样式：当前项是加长胶囊）----------
-            if (expanded && images.size > 1) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(
-                        6.dp, Alignment.CenterHorizontally
-                    )
-                ) {
-                    images.indices.forEach { index ->
-                        val active = index == pagerState.currentPage
-                        val dotWidth by animateDpAsState(
-                            targetValue = if (active) 18.dp else 6.dp,
-                            animationSpec = tween(220),
-                            label = "dot_$index"
-                        )
-                        Box(
-                            Modifier
-                                .height(6.dp)
-                                .width(dotWidth)
-                                .clip(CircleShape)
-                                .background(
-                                    if (active) AppColor.accent else titleColor.copy(alpha = 0.22f)
-                                )
-                        )
-                    }
-                }
-            }
-
-            if (expanded) {
-                Spacer(Modifier.height(10.dp))
-
-                // ---------- 正文：可滚动，图片固定在上方 ----------
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    val meta = buildString {
-                        detail?.style?.takeIf { it.isNotBlank() }?.let { append(it).append(" · ") }
-                        detail?.aperture?.takeIf { it.isNotBlank() }
-                            ?.let { append("f/").append(it.removePrefix("f/")).append(" · ") }
-                        detail?.shutter_speed?.takeIf { it.isNotBlank() }?.let { append(it).append(" · ") }
-                        detail?.iso?.takeIf { it > 0 }?.let { append("ISO ").append(it) }
-                    }.trim().trimEnd('·').trim()
-                    if (meta.isNotBlank()) {
-                        Text(text = meta, color = muted, fontSize = 12.sp)
-                        Spacer(Modifier.height(6.dp))
-                    }
-                    Text(
-                        text = post.description
-                            .ifBlank { detail?.description.orEmpty() }
-                            .ifBlank { "作者没有写配文" },
-                        color = secondary,
-                        fontSize = 14.sp,
-                        lineHeight = 21.sp
-                    )
-                    Spacer(Modifier.height(8.dp))
-                }
-
-                Spacer(Modifier.height(10.dp))
-
-                // ---------- 操作行：展开后才有 ----------
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    SheetPillAction(
-                        icon = if (liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                        text = if (likeCount > 0) formatCount(likeCount) else "点赞",
-                        active = liked,
-                        activeColor = AppColor.danger,
-                        enabled = !likeBusy,
-                        onClick = { toggleLike() }
-                    )
-                    SheetPillAction(
-                        icon = if (favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                        text = if (favoriteCount > 0) formatCount(favoriteCount) else "收藏",
-                        active = favorited,
-                        activeColor = AppColor.accent,
-                        enabled = !favBusy,
-                        onClick = { toggleFavorite() }
-                    )
+                Spacer(Modifier.height(8.dp))
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SheetPillAction(icon = if (liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
+                        text = if (likeCount > 0) formatCount(likeCount) else "喜欢", active = liked,
+                        activeColor = AppColor.danger, enabled = interactive && !likeBusy, onClick = ::toggleLike)
+                    SheetPillAction(icon = if (favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+                        text = if (favoriteCount > 0) formatCount(favoriteCount) else "收藏", active = favorited,
+                        activeColor = AppColor.accent, enabled = interactive && !favBusy, onClick = ::toggleFavorite)
                     Spacer(Modifier.weight(1f))
-                    // 拍同款：识别作品滤镜，切到相机页并套用
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(percent = 50))
-                            .background(AppColor.accent)
-                            .clickable(enabled = !styleBusy) {
-                                if (storedStyleIndex >= 0) {
-                                    // 发布时记了滤镜，直接用
-                                    onSameStyle(storedStyleIndex)
-                                } else {
-                                    // 老作品没记：下载缩略图现场判断
-                                    styleBusy = true
-                                    scope.launch {
-                                        val detected = com.example.mpfor200.imaging.StyleDetector
-                                            .detectFromUrl(
-                                                ctx,
-                                                ApiClient.resolveImageUrl(images.firstOrNull().orEmpty())
-                                            )
-                                        styleBusy = false
-                                        onSameStyle(detected?.ordinal ?: PhotoStyle.CLEAR.ordinal)
-                                    }
+                    Row(Modifier.clip(RoundedCornerShape(percent = 50)).background(AppColor.accent)
+                        .clickable(enabled = interactive && !styleBusy && (storedStyleIndex >= 0 || fullImages.isNotEmpty())) {
+                            if (!latestCurrent()) return@clickable
+                            if (storedStyleIndex >= 0) onSameStyle(storedStyleIndex)
+                            else {
+                                val image = fullImages.firstOrNull() ?: return@clickable
+                                styleBusy = true
+                                scope.launch {
+                                    try {
+                                        val detected = com.example.mpfor200.imaging.StyleDetector.detectFromUrl(ctx, image)
+                                        currentCoroutineContext().ensureActive()
+                                        if (latestCurrent() && UserManager.token == account)
+                                            onSameStyle(detected?.ordinal ?: PhotoStyle.CLEAR.ordinal)
+                                    } finally { styleBusy = false }
                                 }
                             }
-                            .padding(horizontal = 16.dp, vertical = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (styleBusy) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(14.dp),
-                                color = AppColor.accentOn,
-                                strokeWidth = 2.dp
-                            )
-                        } else {
-                            Icon(
-                                imageVector = Icons.Rounded.CameraAlt,
-                                contentDescription = null,
-                                tint = AppColor.accentOn,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        }
+                        }.padding(horizontal = 16.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        if (styleBusy) CircularProgressIndicator(Modifier.size(14.dp), color = AppColor.accentOn, strokeWidth = 2.dp)
+                        else Icon(Icons.Rounded.CameraAlt, null, tint = AppColor.accentOn, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = if (styleBusy) "识别中…" else "拍同款",
-                            color = AppColor.accentOn,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium
-                        )
+                        Text(if (styleBusy) "识别中" else "拍同款", fontSize = 13.sp,
+                            color = AppColor.accentOn, fontWeight = FontWeight.Medium)
                     }
                 }
             }
@@ -2083,7 +2095,52 @@ private fun LocalPostSheet(
     }
 }
 
-/** 卡片操作行里的胶囊按钮（点赞 / 收藏）：固定最小宽高 + 等宽数字，切换状态不抖动 */
+@Composable
+private fun LocalClusterSheet(
+    modifier: Modifier, selection: MapClusterSelectionScope, members: List<MapPostResponse>,
+    membersCurrent: Boolean, interactive: Boolean, height: Dp, thumbnailOrigin: String,
+    thumbnailLoader: MapThumbnailMarkerLoader, mirrorGeneration: Long,
+    onDrag: (Float) -> Unit, onDragFinished: (Float, Boolean) -> Unit,
+    onClose: () -> Unit, onMember: (Long) -> Unit
+) {
+    val drag = mapSheetDragModifier(interactive, selection, onDrag, onDragFinished)
+    LiquidGlassSurface(backdrop = null, modifier = modifier.fillMaxWidth().height(height),
+        shape = RoundedCornerShape(28.dp), tint = AppColor.backgroundElevated.copy(alpha = .94f),
+        lensRefraction = 12.dp, lensAmount = 16.dp, shadowElevation = 12.dp, isDark = AppColor.isDark) {
+        Column(Modifier.fillMaxSize().clipToBounds().padding(horizontal = 18.dp, vertical = 8.dp)) {
+            MapSheetHeader(expanded = false, interactive = interactive, canExpand = false,
+                onExpand = {}, onCollapse = onClose, onClose = onClose, modifier = drag)
+            Text("${members.size} 个作品点位", fontSize = 20.sp, color = AppColor.textPrimary,
+                fontWeight = FontWeight.SemiBold)
+            Text(if (membersCurrent) "当前地图返回的作品样本，选择一张查看详情。"
+                else "地图点位已变化，请重新选择当前叠图。",
+                fontSize = 13.sp, color = AppColor.textSecondary)
+            LazyColumn(Modifier.fillMaxWidth().weight(1f),
+                contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(members, key = { it.id }) { post ->
+                    Row(Modifier.fillMaxWidth().heightIn(min = 74.dp).clip(RoundedCornerShape(14.dp))
+                        .background(AppColor.surfaceRaised)
+                        .clickable(enabled = membersCurrent, role = Role.Button) { onMember(post.id) }
+                        .padding(8.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                        MapCachedThumbnail(post, thumbnailOrigin, thumbnailLoader, mirrorGeneration,
+                            membersCurrent, Modifier.size(68.dp).clip(RoundedCornerShape(10.dp)))
+                        Column(Modifier.weight(1f)) {
+                            Text(post.location_name.ifBlank { "摄影作品" }, fontSize = 15.sp,
+                                color = AppColor.textPrimary, fontWeight = FontWeight.Medium,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(post.description.ifBlank { post.username }, fontSize = 12.sp,
+                                color = AppColor.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                        Icon(Icons.Rounded.ChevronRight, contentDescription = "查看该作品",
+                            tint = if (membersCurrent) AppColor.textSecondary else AppColor.textMuted)
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun SheetPillAction(
     icon: androidx.compose.ui.graphics.vector.ImageVector,

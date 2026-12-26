@@ -1,0 +1,259 @@
+package com.example.mpfor200.screens.map
+
+import com.example.mpfor200.server.MapPostResponse
+import okhttp3.Call
+import okhttp3.Connection
+import okhttp3.Interceptor
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+import org.junit.Assert.*
+import org.junit.Test
+
+class MapCIntegrationSupportTest {
+    private val origin = "https://photos.example.test/"
+    private fun row(id: Long, x: Double, y: Double, url: String = "/static/uploads/p$id" + "_t.jpg",
+                    description: String = "synthetic"): MapProjectedPublicRow {
+        val post = MapPostResponse(id = id, latitude = 32.0, longitude = 120.0,
+            location_name = "sample", thumbnail_url = url, description = description)
+        return MapProjectedPublicRow(post, ProjectedMapPost(id, x, y, publicMapThumbnailUrl(url, origin) != null))
+    }
+    private fun mirror(generation: Long, rows: List<MapProjectedPublicRow>): MapPublishedMirror {
+        val input = MapClusterInput(generation, 12.0, 1500, 1000, 36.0)
+        return MapPublishedMirror.from(input, MapMarkerClusters.cluster(input, rows.map { it.projected }), rows)
+    }
+
+    @Test fun onlyExactlyPublishedMarkerKeyAndGenerationCanSelectARealMember() {
+        val published = mirror(1, listOf(row(1, 50.0, 50.0), row(2, 65.0, 50.0), row(3, 300.0, 300.0)))
+        val cluster = MapMarkerKey.Cluster.of(listOf(1, 2))
+        val state = MapCState().publish(published)
+        assertSame(state, state.tap(MapMarkerTap(1, MapMarkerKey.Single(99))))
+        assertSame(state, state.tap(MapMarkerTap(1, MapMarkerKey.Single(1)))) // member is not a single marker
+        assertSame(state, state.tap(MapMarkerTap(1, MapMarkerKey.Cluster.of(listOf(1, 3)))))
+        assertSame(state, state.tap(MapMarkerTap(0, cluster)))
+        val grouped = state.tap(MapMarkerTap(1, cluster))
+        val scope = requireNotNull(grouped.sheet.clusterScope)
+        assertEquals(MapSheetAnchor.HALF, grouped.sheet.anchor)
+        assertEquals(listOf(1L, 2L), grouped.selected.map { it.id })
+        assertNull(grouped.post)
+        assertSame(grouped, grouped.choose(scope, 3))
+        val chosen = grouped.choose(scope, 2)
+        assertEquals(2L, chosen.post?.id)
+        assertEquals(MapSheetAnchor.HALF, chosen.sheet.anchor)
+        assertSame(chosen, chosen.choose(scope, 1))
+    }
+
+    @Test fun staleMarkerAndChangedClusterCannotSelectOldSnapshotEvenWhenIdStillPositive() {
+        val first = mirror(1, listOf(row(1, 50.0, 50.0), row(2, 60.0, 50.0)))
+        val key = MapMarkerKey.Cluster.of(listOf(1, 2))
+        val open = MapCState().publish(first).tap(MapMarkerTap(1, key))
+        val old = requireNotNull(open.sheet.clusterScope)
+        val changed = open.publish(mirror(2, listOf(row(1, 50.0, 50.0), row(3, 60.0, 50.0))))
+        assertFalse(changed.clusterCurrent)
+        assertSame(changed, changed.choose(old, 1))
+        assertSame(changed, changed.tap(MapMarkerTap(1, key)))
+        val newKey = MapMarkerKey.Cluster.of(listOf(1, 3))
+        val new = changed.tap(MapMarkerTap(2, newKey))
+        val current = requireNotNull(new.sheet.clusterScope)
+        assertNotEquals(old.selectionGeneration, current.selectionGeneration)
+        assertTrue(new.clusterCurrent)
+        assertEquals(3L, new.choose(current, 3).post?.id)
+
+        // Same member IDs but updated public metadata still require an explicit refreshed cluster.
+        val updated = open.publish(mirror(3, listOf(row(1, 50.0, 50.0, description = "updated"), row(2, 60.0, 50.0))))
+        assertFalse(updated.clusterCurrent)
+        assertSame(updated, updated.choose(old, 1))
+        val reopened = updated.tap(MapMarkerTap(3, key))
+        assertTrue(reopened.clusterCurrent)
+        assertNotEquals(old.selectionGeneration, reopened.sheet.selectionGeneration)
+    }
+
+    @Test fun samePostScopePersistsThroughAnchorAndViewportUntilExplicitClose() {
+        val first = mirror(1, listOf(row(7, 120.0, 120.0)))
+        val open = MapCState().publish(first).tap(MapMarkerTap(1, MapMarkerKey.Single(7)))
+        val selected = requireNotNull(open.sheet.postScope)
+        val expand = open.move(MapSheetEvent.Expand(selected.selectionGeneration))
+        assertTrue(expand.sheet.accepts(selected))
+        assertEquals(MapSheetAnchor.EXPANDED, expand.sheet.anchor)
+        val refreshed = expand.publish(mirror(2, listOf(row(7, 200.0, 200.0))))
+        assertSame(refreshed, refreshed.tap(MapMarkerTap(2, MapMarkerKey.Single(7))))
+        assertTrue(refreshed.sheet.accepts(selected))
+        val empty = refreshed.publish(mirror(3, emptyList()))
+        assertTrue(empty.mirror!!.groups.isEmpty())
+        assertTrue(empty.sheet.accepts(selected))
+        assertSame(empty, empty.tap(MapMarkerTap(2, MapMarkerKey.Single(7))))
+        val half = empty.move(MapSheetEvent.Back)
+        assertEquals(MapSheetAnchor.HALF, half.sheet.anchor)
+        assertTrue(half.sheet.accepts(selected))
+        val hidden = half.move(MapSheetEvent.Back)
+        assertEquals(MapSheetAnchor.HIDDEN, hidden.sheet.anchor)
+        assertNull(hidden.post)
+        assertFalse(hidden.sheet.accepts(selected))
+    }
+
+    @Test fun failedOverlayAndInvalidProjectionAreNotPublishedAsClickablePostIds() {
+        val rows = listOf(row(1, 40.0, 40.0), row(2, 200.0, 200.0), row(3, Double.NaN, 80.0))
+        val original = mirror(1, rows)
+        assertEquals(setOf(1L, 2L), original.postsById.keys)
+        val installed = original.onlyInstalled(setOf(MapMarkerKey.Single(1).stableId))
+        assertEquals(setOf(1L), installed.postsById.keys)
+        assertNull(installed.eventFor(MapMarkerTap(1, MapMarkerKey.Single(2))))
+        assertNull(installed.eventFor(MapMarkerTap(1, MapMarkerKey.Single(3))))
+        assertEquals(MapSheetEvent.TapPost(1, 1), installed.eventFor(MapMarkerTap(1, MapMarkerKey.Single(1))))
+
+        val input = MapClusterInput(2, 12.0, 1500, 1000, 36.0)
+        val result = MapMarkerClusters.cluster(input, listOf(rows.first().projected))
+        val mismatched = MapPublishedMirror.from(input, result, listOf(rows.first().copy(post = rows[1].post)))
+        assertTrue(mismatched.groups.isEmpty())
+        assertTrue(mismatched.postsById.isEmpty())
+    }
+
+    @Test fun netReleaseMovesOnlyOneAnchorAndClusterUpNeverSelectsAPost() {
+        val open = MapCState().publish(mirror(1, listOf(row(1, 50.0, 50.0))))
+            .tap(MapMarkerTap(1, MapMarkerKey.Single(1)))
+        val gen = open.sheet.selectionGeneration
+        assertNull(mapSheetDragEvent(open.sheet, -10f, 160f))
+        assertNull(mapSheetDragEvent(open.sheet, -150f, 160f, cancelled = true))
+        assertEquals(MapSheetEvent.Expand(gen), mapSheetDragEvent(open.sheet, -60f, 160f))
+        assertEquals(MapSheetEvent.Collapse(gen), mapSheetDragEvent(open.sheet, 60f, 160f))
+        val expanded = open.move(MapSheetEvent.Expand(gen))
+        assertNull(mapSheetDragEvent(expanded.sheet, -160f, 160f))
+        assertEquals(MapSheetAnchor.HALF, expanded.move(mapSheetDragEvent(expanded.sheet, 80f, 160f)!!).sheet.anchor)
+        assertSame(open, open.move(MapSheetEvent.Collapse(gen + 1)))
+        val group = MapCState().publish(mirror(1, listOf(row(1, 50.0, 50.0), row(2, 55.0, 50.0))))
+            .tap(MapMarkerTap(1, MapMarkerKey.Cluster.of(listOf(1, 2))))
+        assertNull(mapSheetDragEvent(group.sheet, -500f, 160f))
+        assertEquals(MapSheetAnchor.HIDDEN, group.move(mapSheetDragEvent(group.sheet, 500f, 160f)!!).sheet.anchor)
+    }
+
+    @Test fun onlyExactConfiguredPublicThumbnailPathQualifiesNeverOriginalOrForeignUri() {
+        val actual = "/static/uploads/photo_t.jpg"
+        assertEquals(origin + "static/uploads/photo_t.jpg", publicMapThumbnailUrl(actual, origin))
+        assertEquals(origin + "static/uploads/photo_t.jpg", publicMapThumbnailUrl("static/uploads/photo_t.jpg", origin))
+        assertEquals(origin + "static/uploads/photo_t.jpg", publicMapThumbnailUrl(origin + "static/uploads/photo_t.jpg", origin))
+        for (invalid in listOf(
+            "content://media/private/photo", "file:///private/photo_t.jpg", "/static/uploads/photo.jpg",
+            "https://foreign.example.test/static/uploads/photo_t.jpg", "http://photos.example.test/static/uploads/photo_t.jpg",
+            "https://user@photos.example.test/static/uploads/photo_t.jpg", "https://photos.example.test:81/static/uploads/photo_t.jpg",
+            "/static/uploads/photo_t.jpg?redirect=foreign", "/static/uploads/photo_t.jpg#fragment",
+            "/static/uploads/../uploads/photo_t.jpg", "/static/uploads/%70hoto_t.jpg",
+            "/static/uploads/sub/photo_t.jpg", "/private/photo_t.jpg", "https://photos.example.test.evil.test/static/uploads/photo_t.jpg"
+        )) assertNull(invalid, publicMapThumbnailUrl(invalid, origin))
+        assertNull(publicMapThumbnailUrl("/static/uploads/photo.jpeg", origin))
+        assertEquals(origin + "static/uploads/photo.jpeg", publicMapDetailUrl("/static/uploads/photo.jpeg", origin))
+        assertNull(publicMapDetailUrl("content://media/private", origin))
+    }
+
+    @Test fun perMirrorPlanIsBoundedDeduplicatedAndUsesOnlyEligiblePreviews() {
+        val rows = (1L..40L).map { id ->
+            row(id, 60.0 + ((id - 1) % 8) * 160, 80.0 + ((id - 1) / 8) * 160)
+        }
+        val published = mirror(1, rows)
+        fun key(p: MapPostResponse) = publicMapThumbnailUrl(p.thumbnail_url, origin)?.let { MapThumbKey(it, 96) }
+        val first = mapThumbRequestPlan(published, 1500, 1000, ::key, emptySet())
+        assertEquals(24, first.size)
+        assertEquals(first.size, first.toSet().size)
+        val next = mapThumbRequestPlan(published, 1500, 1000, ::key, first.toSet())
+        assertEquals(16, next.size)
+        assertTrue(first.toSet().intersect(next.toSet()).isEmpty())
+        assertTrue(mapThumbRequestPlan(published, 1500, 1000, { MapThumbKey(origin + "static/uploads/same_t.jpg", 96) },
+            emptySet()).size == 1)
+        assertTrue(mapThumbRequestPlan(mirror(2, emptyList()), 1500, 1000, ::key, emptySet()).isEmpty())
+    }
+
+    @Test fun thumbnailOfflineGateRechecksAtEachBoundaryWithoutRealNetwork() {
+        val request = Request.Builder().url(origin + "static/uploads/sample_t.jpg").get().build()
+        var offline = false
+        var failCheck = false
+        var checks = 0
+        var applicationProceeds = 0
+        var exchangeProceeds = 0
+        val check = {
+            checks++
+            if (failCheck) error("synthetic unreadable setting")
+            offline
+        }
+        val applicationGate = mapThumbnailOfflineInterceptor(check)
+        val networkGate = mapThumbnailOfflineInterceptor(check)
+        fun fakeChain(onProceed: (Request) -> Response) = object : Interceptor.Chain {
+            override fun request() = request
+            override fun proceed(request: Request): Response = onProceed(request)
+            override fun connection(): Connection? = null
+            override fun call(): Call = error("No real call")
+            override fun connectTimeoutMillis() = 0
+            override fun readTimeoutMillis() = 0
+            override fun writeTimeoutMillis() = 0
+            override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+        }
+        fun attempt(flipBeforeExchange: Boolean): Response = applicationGate.intercept(fakeChain {
+            assertSame(request, it)
+            applicationProceeds++
+            if (flipBeforeExchange) offline = true
+            networkGate.intercept(fakeChain { actual ->
+                assertSame(request, actual)
+                assertNull(actual.header("Authorization"))
+                assertEquals("GET", actual.method)
+                exchangeProceeds++
+                Response.Builder().request(actual).protocol(Protocol.HTTP_1_1)
+                    .code(204).message("synthetic only").build()
+            })
+        })
+
+        offline = true
+        assertTrue(runCatching { attempt(false) }.exceptionOrNull() is IOException)
+        assertEquals(0, applicationProceeds)
+        assertEquals(0, exchangeProceeds)
+        assertEquals(1, checks)
+
+        offline = false
+        assertTrue(runCatching { attempt(true) }.exceptionOrNull() is IOException)
+        assertEquals(1, applicationProceeds)
+        assertEquals(0, exchangeProceeds)
+        assertEquals(3, checks)
+
+        offline = false
+        assertEquals(204, attempt(false).code)
+        assertEquals(2, applicationProceeds)
+        assertEquals(1, exchangeProceeds)
+        assertEquals(5, checks)
+
+        failCheck = true
+        assertTrue(runCatching { attempt(false) }.exceptionOrNull() is IOException)
+        assertEquals(2, applicationProceeds)
+        assertEquals(1, exchangeProceeds)
+        assertEquals(6, checks)
+    }
+
+    @Test fun mirrorSharedHardLimitAndIndependentWeightedLruDoNotReplayOldGeneration() {
+        val budget = MapThumbMirrorBudget()
+        fun key(i: Int) = MapThumbKey(origin + "static/uploads/p" + i + "_t.jpg", 96)
+        assertFalse(budget.reserve(0, key(0)))
+        budget.begin(5)
+        assertTrue(budget.reserve(5, key(0)))
+        assertFalse(budget.reserve(5, key(0)))
+        for (i in 1 until 24) assertTrue(budget.reserve(5, key(i)))
+        assertFalse(budget.reserve(5, key(24)))
+        budget.begin(4)
+        assertFalse(budget.reserve(5, key(24)))
+        budget.begin(6)
+        assertFalse(budget.reserve(5, key(0)))
+        assertTrue(budget.reserve(6, key(0)))
+        val cache = MapThumbLru<String, Int>(maxEntries = 2, maxBytes = 5) { it }
+        cache.put("a", 2); cache.put("b", 2)
+        assertEquals(2, cache.get("a"))
+        cache.put("c", 2)
+        assertNull(cache.get("b"))
+        assertEquals(setOf("a", "c"), cache.keys())
+        assertEquals(4L, cache.totalBytes())
+        cache.put("a", 3)
+        assertEquals(5L, cache.totalBytes())
+        cache.put("oversize", 6)
+        assertNull(cache.get("oversize"))
+        cache.clear()
+        assertEquals(0L, cache.totalBytes())
+    }
+}
