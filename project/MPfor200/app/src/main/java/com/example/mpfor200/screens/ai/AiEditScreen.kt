@@ -146,6 +146,23 @@ import com.example.mpfor200.screens.CreatePostActivity
 import com.example.mpfor200.screens.FeedSearchActivity
 import com.example.mpfor200.screens.editor.PhotoEditorActivity
 import com.example.mpfor200.screens.gallery.PhotoPickerActivity
+import com.example.mpfor200.agent.appintent.LocalThemeSettingsPort
+import com.example.mpfor200.agent.appintent.ThemeActionExecutor
+import com.example.mpfor200.agent.appintent.ThemeCapabilityEvidence
+import com.example.mpfor200.agent.appintent.ThemeDecision
+import com.example.mpfor200.agent.appintent.ThemeDomain
+import com.example.mpfor200.agent.appintent.ThemeExecutionFence
+import com.example.mpfor200.agent.appintent.ThemeExecutionResult
+import com.example.mpfor200.agent.appintent.ThemeExplanation
+import com.example.mpfor200.agent.appintent.ThemeForegroundEpoch
+import com.example.mpfor200.agent.appintent.ThemeIntentContext
+import com.example.mpfor200.agent.appintent.ThemeIntentPlanner
+import com.example.mpfor200.agent.appintent.ThemeIssue
+import com.example.mpfor200.agent.appintent.ThemeMode
+import com.example.mpfor200.agent.appintent.ThemePageScope
+import com.example.mpfor200.agent.appintent.ThemePortReadback
+import com.example.mpfor200.agent.consent.ConsentAuthInvalidationLease
+import com.example.mpfor200.ui.theme.ThemeRuntime
 import com.example.mpfor200.agent.task.TaskPhase
 import com.example.mpfor200.agent.consent.ConsentImageSourceSyntax
 import com.example.mpfor200.agent.consent.ConsentJpegPreparationResult
@@ -303,6 +320,12 @@ private fun AiWorkspace(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val guide = remember { GuideSession() }
+    val themeWorkspaceId = remember { "theme_page_" + UUID.randomUUID() }
+    val themeExecutor = remember(themeWorkspaceId) { ThemeActionExecutor(themeWorkspaceId) }
+    val themePlanner = remember { ThemeIntentPlanner() }
+    val themeForegroundEpoch = remember { ThemeForegroundEpoch() }
+    // This local tool's feedback never enters either ordinary history or Q's workbench.
+    var latestThemeFeedback by remember { mutableStateOf<LocalThemeFeedback?>(null) }
     var sessionGeneration by remember { mutableLongStateOf(0L) }
     // The epoch is bumped synchronously by managed session writes, not a delayed effect.
     fun markSessionWrite() { sessionGeneration = nextAiResetGeneration(sessionGeneration) }
@@ -372,10 +395,16 @@ private fun AiWorkspace(
     val ordinaryPersistGate = remember { AtomicBoolean(false) }
     var historyQuarantined by remember { mutableStateOf(false) }
     var pauseUncertainty by remember { mutableStateOf(false) }
-    val pointerIndex = remember(ctx) { LocalTaskUiIndex(File(ctx.noBackupFilesDir,"photo_tasks/v1")) }
+    val pointerIndex = remember(ctx.applicationContext) {
+        try {
+            val root: File? = ctx.applicationContext.noBackupFilesDir
+            root?.takeIf { it.isAbsolute }?.let { LocalTaskUiIndex(File(it,"photo_tasks/v1")) }
+        } catch (_: Exception) { null }
+    }
     var resetRequestedFor by remember { mutableStateOf<AiResetToken?>(null) }
 
     fun publishConsent(next: ConsentWorkspaceUiState) {
+        if (next !== consentState) latestThemeFeedback = null
         publishedConsent.set(next)
         consentState = next
     }
@@ -422,6 +451,8 @@ private fun AiWorkspace(
         val next = boundary.observeAuth(consentState,pageOwner,mark)
         if (next === consentState) return !consentState.closed
         // Synchronous presentation fence first. A current old run cannot write into a replacement.
+        themeForegroundEpoch.invalidate()
+        latestThemeFeedback = null
         publishConsent(next)
         historyQuarantined = true
         pauseUncertainty = false
@@ -562,6 +593,8 @@ private fun AiWorkspace(
             ((localWorkspace as? LocalTaskWorkspaceState.Local)?.record != null || localInput.isNotBlank()))
     fun closeWorkbenchPage(): Boolean {
         val risk = privateWorkbenchFrame()
+        themeForegroundEpoch.invalidate()
+        latestThemeFeedback = null
         foreground.set(false)
         publishConsent(boundary.exit(consentState,pageOwner))
         pauseUncertainty = false
@@ -601,8 +634,9 @@ private fun AiWorkspace(
         val fallback = LocalTaskWorkspaceState.Local(usable = false,message = "本机任务状态无法核对。")
         val observed = localIo<LocalTaskWorkspaceState>(fallback) { it.restore() }
         if (observed != LocalTaskWorkspaceState.Legacy) return observed to null
+        val index = pointerIndex ?: return fallback to null
         val lease = withContext(Dispatchers.IO) {
-            try { pointerIndex.acquireInactiveLease()?.takeIf(pointerIndex::verifyInactive) }
+            try { index.acquireInactiveLease()?.takeIf(index::verifyInactive) }
             catch (cancel: CancellationException) { throw cancel }
             catch (_: Exception) { null }
         }
@@ -611,7 +645,7 @@ private fun AiWorkspace(
         return (if (reread == LocalTaskWorkspaceState.Legacy) fallback else reread) to null
     }
     fun pointerStillOrdinary(lease: InactiveTaskPointerLease?): Boolean =
-        lease != null && !lease.isRevoked() && pointerIndex.isCurrent(lease)
+        lease != null && !lease.isRevoked() && pointerIndex?.isCurrent(lease) == true
     fun blockOnPointer(observed: LocalTaskWorkspaceState) {
         setConsentLocal(true)
         localWorkspace = if (observed == LocalTaskWorkspaceState.Legacy)
@@ -649,8 +683,9 @@ private fun AiWorkspace(
             listState.scrollToItem(0)
         }
     }
-    LaunchedEffect(mode, chatTurns.size, turns.size, busy, streamingTurn, dockHeight, topHeight, follow) {
-        if (localBoundaryActive() || !follow || dragging || (chatTurns.isEmpty() && turns.isEmpty() && !busy)) return@LaunchedEffect
+    LaunchedEffect(mode, chatTurns.size, turns.size, busy, streamingTurn, latestThemeFeedback, dockHeight, topHeight, follow) {
+        if (localBoundaryActive() || !follow || dragging ||
+            (chatTurns.isEmpty() && turns.isEmpty() && !busy && latestThemeFeedback == null)) return@LaunchedEffect
         withFrameNanos { }
         val count = listState.layoutInfo.totalItemsCount
         if (count > 0) listState.scrollToItem(count - 1)
@@ -1144,6 +1179,8 @@ private fun AiWorkspace(
                     earlyPick?.let(::handleWorkbenchPick)
                 }
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    themeForegroundEpoch.invalidate()
+                    latestThemeFeedback = null
                     foreground.set(false)
                     val qTicket = expectedLaunch as? ConsentUiLaunchTicket
                     val localTicket = expectedLaunch as? ConsentUiLocalLaunchTicket
@@ -1450,7 +1487,8 @@ private fun AiWorkspace(
             !syncNotice() || !actualResumed() || !noSelectedImage()) return
         guide.stop()
         val preset = approvedPreset
-        val shortcut = if (preset == null) appShortcutFor(text) else null
+        // Actual theme decisions are consumed only by the dedicated local tool below.
+        val shortcut = if (preset == null) ordinaryNonThemeShortcutFor(text) else null
         if (shortcut == null && preset == null && !UserManager.isLoggedIn) {
             needLogin = true
             toast(ctx,"登录后可以使用 AI 聊天")
@@ -1605,6 +1643,228 @@ private fun AiWorkspace(
         mode,sessionGeneration,pickedUri?.toString(),currentUrl,uploadedUrl
     )
 
+    fun currentThemeScope():ThemePageScope? =
+        if(sessionGeneration in 0L until Long.MAX_VALUE) ThemePageScope(themeWorkspaceId,sessionGeneration+1) else null
+    fun themeForeground()=actualResumed() && consentState.lifecycle == ConsentUiLifecycle.RESUMED
+    fun currentThemeAccount():ThemeLocalAccount? = try {
+        val owner=UserManager.userId
+        val loggedIn=UserManager.isLoggedIn
+        val authority=UserManager.consentAuthSnapshot()
+        val lease=authority?.let { UserManager.consentAuthInvalidationLease(it) }
+        if(UserManager.userId!=owner || UserManager.isLoggedIn!=loggedIn ||
+            (loggedIn && owner<=0L) || (!loggedIn && owner!=0L) ||
+            (authority!=null && (lease==null || !loggedIn || authority.ownerId!=owner))) null
+        else ThemeLocalAccount(owner,loggedIn,authority?.authEpoch,lease)
+    } catch (_:Exception) { null }
+    // A verified authority has a one-way lease; an unverified low-risk local account
+    // uses only the actual owner/logged mark and observed foreground/account epoch.
+    // No token is retained or requested and unobserved same-value ABA is not proven.
+    fun themeAccountCurrent(account:ThemeLocalAccount,verifyAuthority:Boolean)=try {
+        val observed=if(verifyAuthority) UserManager.consentAuthSnapshot() else null
+        UserManager.userId==account.userId && UserManager.isLoggedIn==account.loggedIn &&
+            account.lease?.isRevoked()!=true &&
+            (!verifyAuthority || (observed?.authEpoch==account.authEpoch &&
+                (observed==null || observed.ownerId==account.userId)))
+    } catch (_:Exception) { false }
+    /** Both the T1 UI fence and the real P lease participate; guest is not a remote grant. */
+    fun themeRouteIdle(images: ConsentUiImagePresence): Boolean =
+        sessionReady && themeForeground() && !localBoundaryActive() && !busy && !actionBusy &&
+            consentState.local == ConsentUiLocalBoundary.ORDINARY && images.allKnown &&
+            images.selectionPending == false && consentState.launch == null && consentState.localLaunch == null &&
+            expectedLaunch == null && legacyEditorAfterPick == null && consentState.active == null &&
+            workChoice == null && workJob == null && legacyRun == null
+    fun noThemeSelection(images: ConsentUiImagePresence): Boolean =
+        images.definitelyNone && consentState.selection === ConsentUiSelection.None
+    fun themeNoticeCurrent(fence: ConsentUiFence): Boolean =
+        fence.auth?.same(observedWorkbenchAuth()) == true
+    fun themeFeedbackCurrent(feedback: LocalThemeFeedback, verifyAuthority: Boolean): Boolean =
+        currentThemeScope() == feedback.scope && themeRouteIdle(feedback.images) &&
+            currentImages() == feedback.images && boundary.current(consentState,feedback.fence) &&
+            themeForegroundEpoch.isCurrent(feedback.foregroundMark) && pointerStillOrdinary(feedback.pointerLease) &&
+            themeAccountCurrent(feedback.account,verifyAuthority) &&
+            (!verifyAuthority || themeNoticeCurrent(feedback.fence))
+    LaunchedEffect(sessionGeneration,localWorkspace,consentState,sessionReady) {
+        latestThemeFeedback?.let { if (!themeFeedbackCurrent(it,true)) latestThemeFeedback = null }
+    }
+
+    val actualThemePort=remember {
+        object:LocalThemeSettingsPort {
+            override fun read()=ThemePortReadback(ThemeMode.exact(ThemeRuntime.mode),
+                ThemeMode.exact(SettingsManager.themeMode))
+            // Enum only: no arbitrary setting key or model string. No real observed
+            // mutation generation is available on ThemeRuntime, so no undo is claimed.
+            override fun set(mode:ThemeMode) {
+                check(android.os.Looper.myLooper()==android.os.Looper.getMainLooper())
+                ThemeRuntime.set(mode.id)
+            }
+        }
+    }
+    fun themeModeName(value:ThemeMode?)=when(value) {
+        ThemeMode.LIGHT->"浅色模式"
+        ThemeMode.DARK->"深色模式"
+        ThemeMode.SYSTEM->"跟随系统"
+        null->"当前主题"
+    }
+    fun localThemeReply(decision:ThemeDecision):String=when(decision) {
+        is ThemeDecision.Explain -> when(decision.kind) {
+            ThemeExplanation.CURRENT -> decision.currentMode?.let { "当前外观为"+themeModeName(it)+"。" } ?: "当前主题尚未核实。"
+            ThemeExplanation.COMPARE -> "浅色与深色改变留白界面的配色；跟随系统随手机的明暗外观变化。你可以在设置 · 外观自行选择。"
+            else -> "在设置 · 外观中选择浅色、深色或跟随系统。本次没有更改主题。"
+        }
+        is ThemeDecision.Preference -> "了解，你偏好"+themeModeName(decision.mode)+"。本次没有更改主题。"
+        ThemeDecision.Negated -> "保留当前主题，本次没有修改。"
+        is ThemeDecision.Clarify -> when(decision.reason) {
+            ThemeIssue.SELECTED_OR_PHOTO_CONTEXT -> "你是要调整应用界面主题，还是照片的色调？当前图片与主题均未修改。"
+            ThemeIssue.CONDITIONAL_REQUEST -> "这是带条件的请求，条件尚未确认，本次不自动切换。"
+            ThemeIssue.STATE_UNVERIFIED -> "当前主题状态未核实，可手动查看外观设置。"
+            else -> "请明确是要切换到浅色、深色，还是跟随系统，本次没有修改主题。"
+        }
+        is ThemeDecision.Unsupported -> if(decision.reason==ThemeIssue.SYSTEM_SETTING_UNSUPPORTED)
+            "留白可以调整应用自身外观，不能替你修改手机系统主题。"
+            else "当前无法确认可用的主题设置，可手动查看外观。"
+        else -> "请明确要切换应用主题或查看外观设置。"
+    }
+
+    fun themeLaunchCurrent(request: LegacyDispatchRequest, launch: ThemeLocalLaunch): Boolean =
+        currentThemeScope() == launch.scope && themeRouteIdle(launch.images) &&
+            request.snapshot == legacyDispatchSnapshot() && currentImages() == launch.images &&
+            boundary.current(consentState,launch.fence) && themeNoticeCurrent(launch.fence) &&
+            themeForegroundEpoch.isCurrent(launch.foregroundMark) && themeAccountCurrent(launch.account,true)
+
+    /** Only a recognized Legacy theme candidate may reach this synchronous local setter. */
+    fun handleLocalThemeRequest(request: LegacyDispatchRequest, pointerLease: InactiveTaskPointerLease,
+        launch: ThemeLocalLaunch) {
+        val page = launch.scope
+        val account = launch.account
+        fun samePageForFeedback() = themeLaunchCurrent(request,launch) && !localBusy &&
+            pointerStillOrdinary(pointerLease)
+        fun currentFence(): ThemeExecutionFence? {
+            val now = currentThemeScope() ?: return null
+            val images = currentImages()
+            return ThemeExecutionFence(now,
+                ordinaryReady = samePageForFeedback() && noThemeSelection(images),
+                foreground = themeForeground(),inactivePointerLeaseCurrent = pointerStillOrdinary(pointerLease),
+                pickedUriPresent = images.pickedUri == true,currentUrlPresent = images.currentUrl == true,
+                uploadedUrlPresent = images.uploadedUrl == true)
+        }
+        if (!samePageForFeedback()) return
+        val observed = try { actualThemePort.read() } catch (_: Exception) { null }
+        val capability = ThemeCapabilityEvidence(page,"theme_cap_"+UUID.randomUUID(),ThemeMode.entries.toSet(),
+            observed?.runtimeMode,observed?.preferenceMode,observed?.settingGeneration,
+            directApplyInstalled = true,settingsHandoffInstalled = true)
+        val context = ThemeIntentContext(page,ThemeDomain.APP_ACTION,!noThemeSelection(launch.images),
+            localBoundaryActive(),themeForeground(),capability)
+        val decision = themePlanner.plan(request.text,context).decision
+        guide.stop()
+        var offerSettings = false
+        var directManual = false
+        fun describe(result:ThemeExecutionResult):String=when(result) {
+            is ThemeExecutionResult.Applied -> "已切换到"+themeModeName(result.receipt.actual)+"。"
+            is ThemeExecutionResult.AlreadySet -> "当前已经是"+themeModeName(result.mode)+"，没有重复设置。"
+            is ThemeExecutionResult.NotApplied -> "本次没有修改主题，当前状态已变化或无法核实。"
+            ThemeExecutionResult.Unknown -> "主题切换结果尚未确认，可手动查看外观。不会自动重复操作。"
+        }
+        val reply = when (decision) {
+            is ThemeDecision.DirectApply -> {
+                val result = themeExecutor.execute(decision.action,context,::currentFence,actualThemePort)
+                offerSettings = result is ThemeExecutionResult.Unknown || result is ThemeExecutionResult.NotApplied
+                describe(result)
+            }
+            is ThemeDecision.AlreadySet -> describe(themeExecutor.confirmAlreadySet(decision.mode,context,::currentFence,actualThemePort))
+            is ThemeDecision.ManualHandoff -> {
+                directManual = decision.route.suggestedMode == null && explicitlyOpenThemeSettings(request.text)
+                offerSettings = !directManual
+                "可在外观设置中手动选择主题。"
+            }
+            is ThemeDecision.Explain -> {
+                offerSettings = decision.manualRoute != null
+                localThemeReply(decision)
+            }
+            else -> localThemeReply(decision)
+        }
+        if (!samePageForFeedback()) return
+        val mayOpen = currentFence()?.admits(page) == true
+        // A local theme change is not evidence that a previous cloud action was unsent.
+        val previousUnknown = consentState.finished?.let {
+            it.kind == ConsentUiFinishKind.UNKNOWN && it.mayHaveDispatched
+        } == true
+        // Use the real T1 prompt event; the feedback belongs to the resulting new revision.
+        writeWorkbenchPrompt("")
+        if (input.isNotEmpty() || !themeRouteIdle(launch.images) || currentImages() != launch.images ||
+            !sameInputOwner(launch.fence) || !themeNoticeCurrent(launch.fence) ||
+            !themeForegroundEpoch.isCurrent(launch.foregroundMark) || !themeAccountCurrent(account,true) ||
+            !pointerStillOrdinary(pointerLease)) return
+        if (previousUnknown) pauseUncertainty = true
+        val feedbackScope = currentThemeScope() ?: return
+        val actions = if ((offerSettings || directManual) && mayOpen) listOf(AiChatAction(type="app_shortcut",
+            target="settings",label="查看外观设置",subtitle="手动选择主题",extra=AppShortcut.ThemeMenu.name)) else emptyList()
+        val feedback = LocalThemeFeedback(feedbackScope,account,pointerLease,launch.foregroundMark,
+            boundary.fence(consentState),currentImages(),DotChatTurn(userText="",reply=reply,actions=actions,
+                toolsUsed=listOf("本机主题")),actions.isNotEmpty())
+        if (directManual && mayOpen && noThemeSelection(currentImages()) && themeFeedbackCurrent(feedback,true)) {
+            try {
+                ctx.startActivity(Intent(ctx,SettingsActivity::class.java))
+                latestThemeFeedback = null
+                return
+            } catch (_: Exception) { /* Keep the exact local handoff card available. */ }
+        }
+        latestThemeFeedback = feedback
+    }
+
+    // Dedicated local route: the T1 no-image legacy dispatcher remains untouched.
+    fun dispatchThemeAfterPointerCheck(route: LocalTaskSendRoute.Legacy, text: String,
+        images: ConsentUiImagePresence) {
+        if (!syncNotice() || localBusy || !themeRouteIdle(images) || currentImages() != images) {
+            toast(ctx,"当前操作或本机入口尚未核实，主题未修改。")
+            return
+        }
+        val page = currentThemeScope()
+        val account = currentThemeAccount()
+        val fence = boundary.fence(consentState)
+        if (page == null || account == null || !themeNoticeCurrent(fence)) return
+        val request = LegacyDispatchRequest(legacyDispatchSnapshot(),route,text)
+        val launch = ThemeLocalLaunch(page,account,themeForegroundEpoch.capture(),fence,images)
+        localBusy = true
+        scope.launch {
+            try {
+                val (observed,lease) = observeOrdinaryPointer()
+                currentCoroutineContext().ensureActive()
+                if (!syncNotice() || !themeLaunchCurrent(request,launch)) return@launch
+                if (observed != LocalTaskWorkspaceState.Legacy || lease == null || !pointerStillOrdinary(lease)) {
+                    blockOnPointer(observed)
+                    return@launch
+                }
+                localBusy = false
+                handleLocalThemeRequest(request,lease,launch)
+            } finally { localBusy = false }
+        }
+    }
+
+    /** A later explicit click needs the SAME inactive pointer lease and fresh actual read. */
+    fun openThemeFeedback(feedback: LocalThemeFeedback) {
+        if (latestThemeFeedback !== feedback || !feedback.manualSettings || !syncNotice() || localBusy ||
+            !noThemeSelection(currentImages()) || !themeFeedbackCurrent(feedback,true)) return
+        localBusy = true
+        scope.launch {
+            try {
+                val (observed,lease) = observeOrdinaryPointer()
+                currentCoroutineContext().ensureActive()
+                if (latestThemeFeedback !== feedback || !syncNotice() || !actualResumed() ||
+                    !boundary.current(consentState,feedback.fence)) return@launch
+                if (observed != LocalTaskWorkspaceState.Legacy || lease !== feedback.pointerLease || !pointerStillOrdinary(lease)) {
+                    latestThemeFeedback = null
+                    blockOnPointer(observed)
+                    return@launch
+                }
+                if (!noThemeSelection(currentImages()) || !themeFeedbackCurrent(feedback,true)) return@launch
+                localBusy = false
+                latestThemeFeedback = null
+                try { ctx.startActivity(Intent(ctx,SettingsActivity::class.java)) }
+                catch (_: Exception) { toast(ctx,"外观设置暂时无法打开。") }
+            } finally { localBusy = false }
+        }
+    }
+
     /** No-image legacy dispatch only, after the current private-pointer read. */
     fun dispatchLegacyAfterPointerCheck(route: LocalTaskSendRoute, text: String) {
         if (!syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy || localBusy ||
@@ -1654,6 +1914,7 @@ private fun AiWorkspace(
     /** All typed, quick, and voice text passes private preflight before any cloud decision. */
     fun send(raw: String) {
         if (raw.isBlank() || !syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy || localBusy) return
+        latestThemeFeedback = null
         val local = localWorkspace as? LocalTaskWorkspaceState.Local
         if (local != null && (!local.usable || local.pendingRevision != null || local.revisionReviewRequired)) return
         val images = currentImages()
@@ -1664,6 +1925,20 @@ private fun AiWorkspace(
             exactLegacyPreset = { capturePresetFor(raw.trim()) },
             legacyShortcut = { appShortcutFor(raw.trim()) != null }
         )
+        // Keep private Draft/Clarify and exact legacy presets first. A recognized APP theme
+        // is consumed here even when its local action is blocked; never reinterpret it as
+        // selected-image consent, pick-a-photo, ordinary transport, or the old Guide.
+        if (route is LocalTaskSendRoute.Legacy) {
+            val text = raw.trim()
+            val previewPage = currentThemeScope() ?: ThemePageScope(themeWorkspaceId,1L)
+            val selected = !noThemeSelection(images)
+            val preview = themePlanner.plan(text,ThemeIntentContext(previewPage,ThemeDomain.APP_ACTION,
+                selected,localBoundaryActive(),themeForeground())).decision
+            if (handleThemeLocally(text,preview,selected)) {
+                dispatchThemeAfterPointerCheck(route,text,images)
+                return
+            }
+        }
         when (val routed = boundary.routeSend(consentState,route,images)) {
             is ConsentUiSendDecision.Local -> submitLocalText(routed.route,raw)
             is ConsentUiSendDecision.LegacyNoImage -> dispatchLegacyAfterPointerCheck(routed.route,raw.trim())
@@ -1900,6 +2175,14 @@ private fun AiWorkspace(
                     item {
                         TurnUserBubble(turn.userText)
                         DotChatAiBlock(turn, onActionClick = {}, onSpotClick = {}, progress = status)
+                    }
+                }
+                latestThemeFeedback?.takeIf { themeFeedbackCurrent(it,false) }?.let { feedback ->
+                    item {
+                        DotChatAiBlock(feedback.turn,onActionClick={ action ->
+                            if (action.type == "app_shortcut" && action.target == "settings" &&
+                                action.extra == AppShortcut.ThemeMenu.name) openThemeFeedback(feedback)
+                        },onSpotClick={})
                     }
                 }
             }
@@ -2430,6 +2713,13 @@ private fun AiBusyCard(status: String) {
 
 /** 底部「聊天 / 工作」两个视图 */
 internal enum class AiMode { Chat, Task }
+private data class ThemeLocalAccount(val userId: Long,val loggedIn: Boolean,val authEpoch: Long?,
+    val lease: ConsentAuthInvalidationLease?)
+private class ThemeLocalLaunch(val scope: ThemePageScope,val account: ThemeLocalAccount,val foregroundMark: Any,
+    val fence: ConsentUiFence,val images: ConsentUiImagePresence)
+private data class LocalThemeFeedback(val scope: ThemePageScope,val account: ThemeLocalAccount,
+    val pointerLease: InactiveTaskPointerLease,val foregroundMark: Any,val fence: ConsentUiFence,
+    val images: ConsentUiImagePresence,val turn: DotChatTurn,val manualSettings: Boolean)
 
 /**
  * A legacy dispatch may only use the exact ordinary workspace snapshot that preceded the
