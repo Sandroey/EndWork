@@ -12,8 +12,6 @@ import com.example.mpfor200.agent.appintent.ThemeIntentPlanner
 import com.example.mpfor200.agent.appintent.ThemeDomain
 import com.example.mpfor200.agent.appintent.ThemeMode
 import com.example.mpfor200.agent.appintent.ThemePageScope
-import com.example.mpfor200.screens.localtask.LocalTaskSendRoute
-import com.example.mpfor200.screens.localtask.LocalTaskWorkspaceState
 import org.junit.Test
 
 class AppShortcutTest {
@@ -97,14 +95,13 @@ class AppShortcutTest {
         assertNull(ordinaryNonThemeShortcutFor("打开夜间模式"))
     }
 
-    @Test fun exactPreflightPresetAndActiveOrChangedWorkspaceCannotRouteOrdinaryThemeAction() {
+    @Test fun exactPreflightPresetAndRevokedOrChangedPageCannotRouteOrdinaryThemeAction() {
         val ordinary=LegacyDispatchSnapshot(AiMode.Chat,1,null,"","")
-        val route=LegacyDispatchRequest(ordinary,LocalTaskSendRoute.Legacy(chat=true),"浅色模式")
-        val legacy=LocalTaskWorkspaceState.Legacy
-        assertEquals(LegacyDispatchDecision.DISPATCH,decideLegacyDispatch(route,ordinary,legacy,legacy,true))
-        assertEquals(LegacyDispatchDecision.STALE,decideLegacyDispatch(route,ordinary.copy(uploadedUrl="synthetic"),legacy,legacy,true))
-        assertEquals(LegacyDispatchDecision.REFRESH_LOCAL,decideLegacyDispatch(route,ordinary,legacy,
-            LocalTaskWorkspaceState.Local(taskId="synthetic"),true))
+        val route=LegacyDispatchRequest(ordinary,AgentRequestRoute.Legacy(chat=true),"浅色模式")
+        assertEquals(LegacyDispatchDecision.DISPATCH,decideLegacyDispatch(route,ordinary,true,true))
+        assertEquals(LegacyDispatchDecision.STALE,decideLegacyDispatch(route,ordinary.copy(uploadedUrl="synthetic"),true,true))
+        assertEquals(LegacyDispatchDecision.STALE,decideLegacyDispatch(route,ordinary,false,true))
+        assertEquals(LegacyDispatchDecision.STALE,decideLegacyDispatch(route,ordinary,true,false))
         assertEquals(CapturePreset.Night,capturePresetFor("我想拍摄夜景"))
         assertEquals(CapturePreset.Portrait,capturePresetFor("帮我拍一张人像"))
     }

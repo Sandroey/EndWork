@@ -29,8 +29,8 @@ class ThemeActionExecutorTest {
     private fun action(ctx:ThemeIntentContext=context(),text:String="浅色模式"):
         SetThemeAction=(ThemeIntentPlanner().plan(text,ctx).decision as ThemeDecision.DirectApply).action
     private fun fence(s:ThemePageScope=scope,ordinary:Boolean=true,foreground:Boolean=true,
-        inactive:Boolean=true,picked:Boolean=false,current:Boolean=false,uploaded:Boolean=false)=
-        ThemeExecutionFence(s,ordinary,foreground,inactive,picked,current,uploaded)
+        admission:Boolean=true,picked:Boolean=false,current:Boolean=false,uploaded:Boolean=false)=
+        ThemeExecutionFence(s,ordinary,foreground,admission,picked,current,uploaded)
     private fun exec(scope:ThemePageScope=this.scope)=ThemeActionExecutor(scope.sessionId)
 
     @Test fun verifiedCurrentThemeActionSetsExactlyOnceAndReadsBeforeAfter() {
@@ -83,10 +83,10 @@ class ThemeActionExecutorTest {
         }
     }
 
-    @Test fun wrongPageGenerationForegroundRouteOrInactivePointerAreDeniedBeforePort() {
+    @Test fun wrongPageGenerationForegroundRouteOrPageAdmissionAreDeniedBeforePort() {
         val ctx=context(); val a=action(ctx)
         for (blocked in listOf(fence(scope.copy(generation=13)),fence(scope.copy(sessionId="elsewhere")),
-                fence(ordinary=false),fence(foreground=false),fence(inactive=false))) {
+                fence(ordinary=false),fence(foreground=false),fence(admission=false))) {
             val p=FakePort()
             assertEquals(ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE),
                 exec().execute(a,ctx,{blocked},p))
@@ -107,12 +107,12 @@ class ThemeActionExecutorTest {
         assertEquals(0,p.reads.get());assertEquals(0,p.writes.get())
     }
 
-    @Test fun pointerRevokedDuringBeforeReadDoesNotCallSetterOrAutoRetry() {
+    @Test fun pageAdmissionRevokedDuringBeforeReadDoesNotCallSetterOrAutoRetry() {
         val ctx=context();val a=action(ctx);val p=FakePort();val e=exec()
         var alive=true
         p.onRead={ alive=false }
         assertEquals(ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE),
-            e.execute(a,ctx,{fence(inactive=alive)},p))
+            e.execute(a,ctx,{fence(admission=alive)},p))
         alive=true
         assertEquals(ThemeExecutionResult.NotApplied(ThemeExecutionBlock.DUPLICATE),
             e.execute(a,ctx,{fence()},p))
@@ -198,7 +198,7 @@ class ThemeActionExecutorTest {
         assertEquals(ThemeExecutionResult.Unknown,exec().execute(a,ctx,{fence()},readFailure))
         val stale=FakePort();var alive=true
         stale.onSet={target->stale.actual=ThemePortReadback(target,target);alive=false}
-        assertEquals(ThemeExecutionResult.Unknown,exec().execute(a,ctx,{fence(inactive=alive)},stale))
+        assertEquals(ThemeExecutionResult.Unknown,exec().execute(a,ctx,{fence(admission=alive)},stale))
         assertEquals(1,stale.writes.get());assertEquals(1,readFailure.writes.get())
     }
 

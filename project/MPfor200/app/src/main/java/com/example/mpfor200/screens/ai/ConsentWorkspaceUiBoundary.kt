@@ -2,7 +2,6 @@ package com.example.mpfor200.screens.ai
 
 import com.example.mpfor200.agent.consent.RemoteConsentPayload
 import com.example.mpfor200.agent.consent.RemoteConsentPhase
-import com.example.mpfor200.screens.localtask.LocalTaskSendRoute
 
 /** An invalidation observation, never an authentication or transport grant. */
 internal class ConsentUiAuthMark(
@@ -17,7 +16,6 @@ internal class ConsentUiAuthMark(
 }
 
 internal enum class ConsentUiLifecycle { RESUMED, EXPECTED_SELECTION_PAUSE, PAUSED, EXITED }
-internal enum class ConsentUiLocalBoundary { ORDINARY, LOCAL_OR_UNKNOWN }
 
 /** Reference-only presentation evidence. The actual Q controller still owns source authority. */
 internal class ConsentUiHistoricalMarker internal constructor()
@@ -49,15 +47,15 @@ internal sealed interface ConsentUiSendDecision {
     data object ConfirmTextOnly : ConsentUiSendDecision
     data object WorkChoice : ConsentUiSendDecision
     data object ReselectForCloud : ConsentUiSendDecision
-    class Local(val route: LocalTaskSendRoute) : ConsentUiSendDecision
-    class LegacyNoImage(val route: LocalTaskSendRoute) : ConsentUiSendDecision
+    data object PrivateNotice : ConsentUiSendDecision
+    class LegacyNoImage(val route: AgentRequestRoute) : ConsentUiSendDecision
 }
 
 /** Memory-only fence. It contains no identity credentials, URI, text, or image bytes. */
 internal class ConsentUiFence internal constructor(
     internal val page: Any, internal val controller: Any?, internal val auth: ConsentUiAuthMark?,
     internal val revision: Long, internal val mode: ConsentPageMode,
-    internal val local: ConsentUiLocalBoundary, internal val selection: ConsentUiSelection
+    internal val selection: ConsentUiSelection
 ) {
     override fun toString() = "ConsentUiFence(redacted)"
 }
@@ -120,7 +118,7 @@ internal class ConsentUiFinished(
 @ConsistentCopyVisibility
 internal data class ConsentWorkspaceUiState internal constructor(
     val page: Any, val controller: Any?, val auth: ConsentUiAuthMark?, val revision: Long,
-    val mode: ConsentPageMode, val local: ConsentUiLocalBoundary, val lifecycle: ConsentUiLifecycle,
+    val mode: ConsentPageMode, val lifecycle: ConsentUiLifecycle,
     val closed: Boolean, val selection: ConsentUiSelection = ConsentUiSelection.None,
     val launch: ConsentUiLaunchTicket? = null, val active: ConsentUiActiveOperation? = null,
     val finished: ConsentUiFinished? = null, val block: ConsentPageBlock? = null,
@@ -133,16 +131,15 @@ internal data class ConsentWorkspaceUiState internal constructor(
  * Pure frontend presentation/routing fence. It does not open the controller, read a photo,
  * authenticate, approve, dispatch, persist, retry, or execute tools. The caller must obtain
  * all Q handles/proposals/outcomes from its exact live controller and re-check real lifecycle,
- * local pointer and current auth observation; these UI checks cannot replace Q's own authority.
+ * live page admission and current auth observation; these UI checks cannot replace Q's own authority.
  */
 internal object ConsentWorkspaceUiBoundary {
     fun initial(page: Any, controller: Any?, auth: ConsentUiAuthMark?, mode: ConsentPageMode,
-        local: ConsentUiLocalBoundary = ConsentUiLocalBoundary.LOCAL_OR_UNKNOWN,
         resumed: Boolean = false, initialRevision: Long = 0L): ConsentWorkspaceUiState {
         val closed = initialRevision < 0 || initialRevision == Long.MAX_VALUE ||
             auth?.let { !it.valid || it.terminal } == true
         return ConsentWorkspaceUiState(page, if (closed) null else controller, auth,
-            initialRevision.coerceAtLeast(0), mode, local,
+            initialRevision.coerceAtLeast(0), mode,
             if (closed) ConsentUiLifecycle.EXITED else if (resumed) ConsentUiLifecycle.RESUMED else ConsentUiLifecycle.PAUSED,
             closed)
     }
@@ -151,41 +148,41 @@ internal object ConsentWorkspaceUiBoundary {
         if (a == null) b == null else a.same(b)
 
     fun fence(state: ConsentWorkspaceUiState) = ConsentUiFence(state.page,state.controller,state.auth,
-        state.revision,state.mode,state.local,state.selection)
+        state.revision,state.mode,state.selection)
 
     fun current(state: ConsentWorkspaceUiState, expected: ConsentUiFence): Boolean =
         !state.closed && state.page === expected.page && state.controller === expected.controller &&
             authSame(state.auth,expected.auth) && state.revision == expected.revision &&
-            state.mode == expected.mode && state.local == expected.local && state.selection === expected.selection
+            state.mode == expected.mode && state.selection === expected.selection
 
     /** Repeated IME edits may share an owner; never cross source, page, auth or mode replacement. */
     fun sameInputOwner(state: ConsentWorkspaceUiState, expected: ConsentUiFence): Boolean =
         !state.closed && state.page === expected.page && state.controller === expected.controller &&
             authSame(state.auth,expected.auth) && state.mode == expected.mode &&
-            state.local == expected.local && state.selection === expected.selection
+            state.selection === expected.selection
 
     /** Caller separately re-observes actual notice immediately before/after the private disk write. */
     fun canWriteOrdinaryHistory(state: ConsentWorkspaceUiState, page: Any,
         notice: ConsentUiAuthMark, permitted: Boolean): Boolean = permitted && !state.closed &&
-        state.page === page && state.auth?.same(notice) == true && state.local == ConsentUiLocalBoundary.ORDINARY &&
+        state.page === page && state.auth?.same(notice) == true && ordinaryResumed(state) &&
         state.selection === ConsentUiSelection.None && state.launch == null && state.localLaunch == null && state.active == null
 
     private fun ordinaryResumed(state: ConsentWorkspaceUiState) =
-        !state.closed && state.local == ConsentUiLocalBoundary.ORDINARY &&
-            state.lifecycle == ConsentUiLifecycle.RESUMED
+        !state.closed && state.lifecycle == ConsentUiLifecycle.RESUMED &&
+            state.auth?.let { it.valid && !it.terminal } == true
 
     private fun remoteReady(state: ConsentWorkspaceUiState) = ordinaryResumed(state) &&
         state.controller != null && state.auth?.let { it.valid && it.available && !it.terminal } == true
 
     private fun advance(state: ConsentWorkspaceUiState, controller: Any? = state.controller,
         auth: ConsentUiAuthMark? = state.auth, mode: ConsentPageMode = state.mode,
-        local: ConsentUiLocalBoundary = state.local, lifecycle: ConsentUiLifecycle = state.lifecycle,
+        lifecycle: ConsentUiLifecycle = state.lifecycle,
         selection: ConsentUiSelection = ConsentUiSelection.None, forceClose: Boolean = false): ConsentWorkspaceUiState {
         if (state.closed) return state
         val terminal = forceClose || state.revision >= Long.MAX_VALUE - 1
         val next = if (state.revision == Long.MAX_VALUE) state.revision else state.revision + 1
         return ConsentWorkspaceUiState(state.page, if (terminal) null else controller, auth,
-            next, mode,local, if (terminal) ConsentUiLifecycle.EXITED else lifecycle, terminal,
+            next, mode, if (terminal) ConsentUiLifecycle.EXITED else lifecycle, terminal,
             if (terminal) ConsentUiSelection.None else selection)
     }
 
@@ -232,9 +229,6 @@ internal object ConsentWorkspaceUiBoundary {
         if (!current(state,expected)) state else advance(state)
 
     /** Even a same-value pointer transition can invalidate work, so not a boolean optimization. */
-    fun localChanged(state: ConsentWorkspaceUiState, expected: ConsentUiFence,
-        local: ConsentUiLocalBoundary): ConsentWorkspaceUiState =
-        if (!current(state,expected)) state else advance(state,local = local)
 
     fun exit(state: ConsentWorkspaceUiState, page: Any): ConsentWorkspaceUiState =
         if (state.page !== page) state else advance(state,forceClose = true)
@@ -246,7 +240,7 @@ internal object ConsentWorkspaceUiBoundary {
             current(state,expectedLaunch.fence)
         val exactLocal = expectedLocalLaunch != null && state.localLaunch === expectedLocalLaunch &&
             current(state,expectedLocalLaunch.fence)
-        return if ((exactQ || exactLocal) && state.local == ConsentUiLocalBoundary.ORDINARY)
+        return if (exactQ || exactLocal)
             // Only the already-launched OS roundtrip may survive; neither ticket grants transport.
             state.copy(lifecycle = ConsentUiLifecycle.EXPECTED_SELECTION_PAUSE)
         else advance(state,lifecycle = ConsentUiLifecycle.PAUSED)
@@ -257,36 +251,36 @@ internal object ConsentWorkspaceUiBoundary {
         else state.copy(lifecycle = ConsentUiLifecycle.RESUMED)
 
     /** Existing private preflight must run before this function; no selected input goes to legacy. */
-    fun routeSend(state: ConsentWorkspaceUiState, preflight: LocalTaskSendRoute,
+    fun routeSend(state: ConsentWorkspaceUiState, preflight: AgentRequestRoute,
         images: ConsentUiImagePresence): ConsentUiSendDecision {
         // Even a purely local write must not be started by a disposed/paused UI event.
         if (state.closed || state.lifecycle != ConsentUiLifecycle.RESUMED) return ConsentUiSendDecision.Blocked
         return when (preflight) {
-            LocalTaskSendRoute.NotReady -> ConsentUiSendDecision.Blocked
-            is LocalTaskSendRoute.Draft, is LocalTaskSendRoute.Clarify -> ConsentUiSendDecision.Local(preflight)
-            is LocalTaskSendRoute.LegacyPreset, is LocalTaskSendRoute.Legacy -> {
+            AgentRequestRoute.NotReady -> ConsentUiSendDecision.Blocked
+            AgentRequestRoute.PrivateNotice -> ConsentUiSendDecision.PrivateNotice
+            is AgentRequestRoute.LegacyPreset, is AgentRequestRoute.Legacy -> {
                 val selected = images.anyImage || state.selection !== ConsentUiSelection.None
                 if (!ordinaryResumed(state) || !images.allKnown || images.selectionPending == true ||
                     state.launch != null || state.localLaunch != null || state.active != null)
                     ConsentUiSendDecision.Blocked
                 else if (selected) {
-                    if (preflight is LocalTaskSendRoute.LegacyPreset) ConsentUiSendDecision.Blocked
+                    if (preflight is AgentRequestRoute.LegacyPreset) ConsentUiSendDecision.Blocked
                     else if (state.mode == ConsentPageMode.CHAT && state.selection is ConsentUiSelection.LocalPreviewOnly)
                         ConsentUiSendDecision.ReselectForCloud
                     else if (state.mode == ConsentPageMode.CHAT) ConsentUiSendDecision.ConfirmTextOnly
                     else ConsentUiSendDecision.WorkChoice
                 } else if (!images.definitelyNone) ConsentUiSendDecision.Blocked
-                else if (preflight is LocalTaskSendRoute.LegacyPreset || (preflight is LocalTaskSendRoute.Legacy && preflight.chat))
+                else if (preflight is AgentRequestRoute.LegacyPreset || (preflight is AgentRequestRoute.Legacy && preflight.chat))
                     ConsentUiSendDecision.LegacyNoImage(preflight)
                 else ConsentUiSendDecision.SelectPhoto
             }
         }
     }
 
-    /** Called after the authoritative private pointer re-read, immediately before old dispatch. */
+    /** Called after the live page admission check, immediately before old dispatch. */
     fun canDispatchLegacy(state: ConsentWorkspaceUiState, expected: ConsentUiFence,
-        preflight: LocalTaskSendRoute, currentImages: ConsentUiImagePresence,
-        pointerStillOrdinary: Boolean): Boolean = pointerStillOrdinary && current(state,expected) &&
+        preflight: AgentRequestRoute, currentImages: ConsentUiImagePresence,
+        currentPageAdmission: Boolean): Boolean = currentPageAdmission && current(state,expected) &&
         routeSend(state,preflight,currentImages) is ConsentUiSendDecision.LegacyNoImage
 
     /** Called only with the exact non-null Q beginFreshSelection handle. Does not launch anything. */
@@ -305,7 +299,6 @@ internal object ConsentWorkspaceUiBoundary {
         actuallyResumed: Boolean): ConsentUiCallbackDecision {
         if (state.launch !== ticket || ticket.qHandle !== handle || ticket.route != route ||
             nonce == null || ticket.nonce != nonce || !current(state,ticket.fence) ||
-            state.local != ConsentUiLocalBoundary.ORDINARY ||
             state.auth?.let { it.valid && it.available && !it.terminal } != true || state.controller == null)
             return ConsentUiCallbackDecision.DROP
         if (!actuallyResumed || state.lifecycle != ConsentUiLifecycle.RESUMED) {
@@ -342,7 +335,7 @@ internal object ConsentWorkspaceUiBoundary {
     fun localSelectionCallback(state: ConsentWorkspaceUiState, ticket: ConsentUiLocalLaunchTicket,
         route: ConsentFreshSelectionRoute, nonce: String?, actuallyResumed: Boolean): ConsentUiCallbackDecision {
         if (state.localLaunch !== ticket || ticket.route != route || nonce == null || ticket.nonce != nonce ||
-            !current(state,ticket.fence) || state.local != ConsentUiLocalBoundary.ORDINARY ||
+            !current(state,ticket.fence) ||
             state.auth?.let { it.valid && !it.terminal } != true) return ConsentUiCallbackDecision.DROP
         if (!actuallyResumed || state.lifecycle != ConsentUiLifecycle.RESUMED)
             return if (state.lifecycle == ConsentUiLifecycle.RESUMED ||

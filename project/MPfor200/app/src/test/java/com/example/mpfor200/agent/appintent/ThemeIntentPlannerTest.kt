@@ -11,8 +11,8 @@ class ThemeIntentPlannerTest {
         observedScope:ThemePageScope=scope)=ThemeCapabilityEvidence(observedScope,"cap_synthetic",modes,
             mode,pref,revision,direct,handoff)
     private fun context(cap:ThemeCapabilityEvidence?=evidence(),domain:ThemeDomain=ThemeDomain.APP_ACTION,
-        selected:Boolean=false,local:Boolean=false,foreground:Boolean=true,page:ThemePageScope=scope)=
-        ThemeIntentContext(page,domain,selected,local,foreground,cap)
+        selected:Boolean=false,foreground:Boolean=true,page:ThemePageScope=scope)=
+        ThemeIntentContext(page,domain,selected,foreground,cap)
     private fun decide(raw:String,ctx:ThemeIntentContext=context(),model:ModelThemeCandidate?=null)=
         planner.plan(raw,ctx,model).decision
     private fun direct(raw:String,ctx:ThemeIntentContext=context(),model:ModelThemeCandidate?=null)=
@@ -195,10 +195,9 @@ class ThemeIntentPlannerTest {
         assertEquals(ThemeDecision.NotApplicable,decide("深色调"))
     }
 
-    @Test fun selectedSourceOrCurrentPhotoTaskNeverAutomaticallyChangeAppTheme() {
+    @Test fun selectedSourceOrPhotoContextNeverAutomaticallyChangeAppTheme() {
         for(raw in listOf("浅色模式","深色模式","跟随系统","帮我切换APP浅色模式")) {
             assertEquals(ThemeDecision.Clarify(ThemeIssue.SELECTED_OR_PHOTO_CONTEXT),decide(raw,context(selected=true)))
-            assertEquals(ThemeDecision.Clarify(ThemeIssue.LOCAL_TASK_ACTIVE),decide(raw,context(local=true)))
             assertEquals(ThemeDecision.Clarify(ThemeIssue.SELECTED_OR_PHOTO_CONTEXT),decide(raw,context(domain=ThemeDomain.PHOTO_EDIT)))
         }
     }
@@ -291,7 +290,7 @@ class ThemeIntentPlannerTest {
             assertFalse(r.decision is ThemeDecision.DirectApply)
         }
         assertNotDirect("浅色模式",context(selected=true),model())
-        assertNotDirect("浅色模式",context(local=true),model())
+        assertNotDirect("浅色模式",context(foreground=false),model())
         assertNotDirect("浅色模式",context(cap=null),model())
     }
 
@@ -371,7 +370,7 @@ class ThemeIntentPlannerTest {
         for(next in listOf(context(evidence(ThemeMode.LIGHT,revision=5)),
                 context(evidence(ThemeMode.DARK,revision=4)),context(evidence(ThemeMode.LIGHT,ThemeMode.SYSTEM,4)),
                 context(evidence(ThemeMode.LIGHT,revision=4),selected=true),
-                context(evidence(ThemeMode.LIGHT,revision=4),local=true),
+                context(evidence(ThemeMode.LIGHT,revision=4),foreground=false),
                 context(evidence(ThemeMode.LIGHT,revision=4,observedScope=scope.copy(generation=8)),page=scope.copy(generation=8)),
                 context(evidence(ThemeMode.LIGHT,revision=4,direct=false)))) {
             assertNull(ThemeReceiptContract.reversalTarget(r,next))

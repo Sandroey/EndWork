@@ -1,8 +1,6 @@
 package com.example.mpfor200.screens.ai
 
 import com.example.mpfor200.agent.consent.*
-import com.example.mpfor200.screens.localtask.InactiveTaskPointerLease
-import com.example.mpfor200.screens.localtask.LocalTaskUiIndex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.coroutineScope
@@ -18,6 +16,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 internal interface ConsentPageRuntimeFactory {
     fun currentAuthority(): ConsentAuthSnapshot?
+    fun currentNotice(): AgentPageNotice?
     fun open(expectedExact: ConsentAuthSnapshot, page: ConsentPageProvider): ConsentPageRuntime?
 }
 internal class ConsentPageRuntime internal constructor(
@@ -34,7 +33,7 @@ internal enum class ConsentPageRequest { TEXT_ONLY, EDIT }
 internal enum class ConsentFreshSelectionRoute { PICKER, EDITOR }
 internal enum class ConsentPageBlock {
     CLOSED, NOT_ELIGIBLE, BUSY, NO_SELECTION, WRONG_MODE, INVALID_TEXT, UNVERIFIED_AUTH,
-    LOCAL_POINTER, RESELECT_SOURCE, INVALID_IMAGE, STALE, GENERATION_EXHAUSTED
+    PAGE_ADMISSION, RESELECT_SOURCE, INVALID_IMAGE, STALE, GENERATION_EXHAUSTED
 }
 internal enum class ConsentPageEnd { NOT_SENT, UNKNOWN, SERVER_REJECTED }
 
@@ -82,12 +81,13 @@ internal sealed interface ConsentPageView {
 /**
  * Page-scoped memory only. Never constructs auth or reads URI/history. Only its
  * exact injected consent transport can dispatch a current explicitly approved card.
- * Monitor protects short state and pure gate operations, never actual pointer disk,
- * authority callbacks or transport. Wire current() uses the P memory guard.
+ * Monitor protects short state and pure gate operations, never actual page admission,
+ * authority callbacks or transport. Wire current() uses the foreground admission memory guard.
  */
 internal class ConsentPageController(
     private val factory: ConsentPageRuntimeFactory,
-    private val index: LocalTaskUiIndex,
+    private val admission: AgentPageAdmission,
+    private val pageOwner: Any,
     initialGeneration: Long = 0L
 ) : ConsentPageProvider {
     private val lock = Any()
@@ -108,10 +108,9 @@ internal class ConsentPageController(
 
     private enum class SourceKind { FRESH_LOCAL, HISTORICAL, ACCEPTED_REMOTE }
     private class Source(val handle: ConsentSourceHandle, val kind: SourceKind,
-        val authority: ConsentAuthSnapshot?, val selectionPointer: InactiveTaskPointerLease? = null)
-    private class SelectionAuthority(
-        val authority: ConsentAuthSnapshot, val pointer: InactiveTaskPointerLease
-    )
+        val authority: ConsentAuthSnapshot?, val selectionLease: AgentPageAdmissionLease? = null)
+    private class SelectionAuthority(val authority: ConsentAuthSnapshot, val notice: AgentPageNotice,
+        val ticket: AgentPagePickerTicket)
     private class FreshSelection(
         val handle: ConsentFreshSelectionHandle, val route: ConsentFreshSelectionRoute,
         val generation: Long, val mode: ConsentPageMode, val source: Source?
@@ -119,7 +118,8 @@ internal class ConsentPageController(
         var binding: SelectionAuthority? = null
     }
     private class AcceptedFreshSelection(val source: Source, val generation: Long)
-    private class RuntimeBinding(val runtime: ConsentPageRuntime, val pointer: InactiveTaskPointerLease)
+    private class RuntimeBinding(val runtime: ConsentPageRuntime, val pageLease: AgentPageAdmissionLease,
+        val notice: AgentPageNotice)
     private class FrozenPhoto(val snapshot: LocalUploadSnapshot, val bytes: ByteArray)
     private class Operation(val binding: RuntimeBinding, val source: Source, val scope: RemoteConsentScope,
         val request: ConsentPageRequest, val raw: String, val digest: String) {
@@ -139,40 +139,11 @@ internal class ConsentPageController(
     private class Published(val operation: Operation, val page: ConsentPageSnapshot)
     private class Attempt(val generation: Long, val source: Source, val raw: String, val mode: ConsentPageMode,
         val request: ConsentPageRequest, val digest: String, val existing: RuntimeBinding?)
-    private class Revoked(val outcome: ConsentPageOutcome.Ended?, val job: Job?)
+    private class Revoked(val outcome: ConsentPageOutcome.Ended?, val job: Job?, val picker: SelectionAuthority?)
 
     fun view(): ConsentPageView = synchronized(lock) { view }
 
-    /** Legacy synthetic fixture entry; production T must use launch-bound begin/accept below. */
-    fun selectFreshLocal(): ConsentSourceHandle? {
-        val selection = synchronized(lock) {
-            if (closed || exhausted || !eligible) return null
-            val old = changeLocked(preserveProof = false, markHistorical = false)
-            val handle = if (!exhausted) newSource() else null
-            if (handle != null) {
-                source = Source(handle,SourceKind.FRESH_LOCAL,null)
-                previousUncertain = false
-            }
-            Triple(handle,generation,old)
-        }
-        selection.third.job?.cancel()
-        val handle=selection.first ?: return null
-        val auth=authority()
-        return synchronized(lock) {
-            if (closed || exhausted || !eligible || generation != selection.second || source?.handle !== handle)
-                return@synchronized null
-            source=Source(handle,SourceKind.FRESH_LOCAL,auth)
-            handle
-        }
-    }
-
-    /**
-     * A genuine external source launch only. This is deliberately NOT a consent grant.
-     * Close old cloud activity synchronously before the picker/editor opens, then
-     * acquire the actual authority and inactive pointer outside the page monitor.
-     * A normal expected Activity pause needs no second eligibility change: this
-     * already disables cloud dispatch. Unexpected events cancel the handle.
-     */
+    /** A genuine external source launch, never a consent grant. No fixture-only source shortcut. */
     fun beginFreshSelection(route: ConsentFreshSelectionRoute): ConsentFreshSelectionHandle? {
         val started = synchronized(lock) {
             if (closed || exhausted || !eligible || freshSelection != null) return null
@@ -183,80 +154,45 @@ internal class ConsentPageController(
             ).also { freshSelection = it }
             selection to old
         }
-        started.second.job?.cancel()
+        completeRevocation(started.second)
         val selection = started.first ?: return null
+        var created: SelectionAuthority? = null
         val binding = try {
-            val auth = authority()
-            if (auth == null) {
+            val auth = authority() ?: run { discardFreshSelection(selection); return null }
+            val actual = notice() ?: run { discardFreshSelection(selection); return null }
+            val lease = admission.acquire(pageOwner,actual) ?: run { discardFreshSelection(selection); return null }
+            // This exact selection-only nonce revokes the prior wire lease before launch.
+            val ticket = admission.beginPicker(pageOwner,actual,lease,route.pickerRoute())
+            if (ticket == null) {
                 discardFreshSelection(selection)
                 return null
             }
-            val pointer = index.acquireInactiveLease()
-            if (pointer == null) {
-                discardFreshSelection(selection)
-                return null
-            }
-            val proposed = SelectionAuthority(auth,pointer)
+            val proposed = SelectionAuthority(auth,actual,ticket)
+            created = proposed
             if (!verifySelectionActual(proposed)) {
+                cancelPickerBinding(proposed)
                 discardFreshSelection(selection)
                 return null
             }
             proposed
         } catch (cancel: CancellationException) {
+            cancelPickerBinding(created)
             discardFreshSelection(selection)
             throw cancel
         } catch (_: Exception) {
+            cancelPickerBinding(created)
             discardFreshSelection(selection)
             return null
         }
         val installed = synchronized(lock) {
-            if (!matchesSelectionLocked(selection) || selection.binding != null)
-                return@synchronized false
-            if (binding.pointer.isRevoked()) {
-                discardFreshSelectionLocked(selection)
-                return@synchronized false
-            }
-            selection.binding = binding
-            true
+            if (!matchesSelectionLocked(selection) || selection.binding != null || binding.ticket.isRevoked())
+                false else { selection.binding = binding; true }
         }
-        if (!installed) return null
-        try {
-            if (!selectionStillLive(binding)) {
-                discardFreshSelection(selection)
-                return null
-            }
-        } catch (cancel: CancellationException) {
-            discardFreshSelection(selection)
-            throw cancel
-        }
-        val ready = synchronized(lock) {
-            matchesSelectionLocked(selection) && selection.binding === binding &&
-                !binding.pointer.isRevoked()
-        }
-        if (!ready) {
+        if (!installed) {
+            cancelPickerBinding(binding)
             discardFreshSelection(selection)
             return null
         }
-        return selection.handle
-    }
-
-    /**
-     * Called only for the actual matching one-shot launch callback. Being RESUMED is
-     * an additional caller obligation, not a permission from the result Intent.
-     * An early callback is not consumed. Wrong route/handle/old callbacks cannot
-     * cancel or replace an unrelated pending launch.
-     */
-    fun acceptFreshSelection(handle: ConsentFreshSelectionHandle, route: ConsentFreshSelectionRoute,
-        resumed: Boolean): ConsentSourceHandle? {
-        if (!resumed) return null
-        val observation = synchronized(lock) {
-            val selection = freshSelection ?: return null
-            if (selection.handle !== handle || selection.route != route ||
-                !matchesSelectionLocked(selection)) return null
-            val binding = selection.binding ?: return null
-            selection to binding
-        }
-        val (selection,binding) = observation
         try {
             if (!verifySelectionActual(binding)) {
                 discardFreshSelection(selection)
@@ -266,27 +202,91 @@ internal class ConsentPageController(
             discardFreshSelection(selection)
             throw cancel
         }
+        val ready = synchronized(lock) {
+            matchesSelectionLocked(selection) && selection.binding === binding && !binding.ticket.isRevoked()
+        }
+        if (!ready) {
+            discardFreshSelection(selection)
+            return null
+        }
+        return selection.handle
+    }
+
+    /** Only the exact current Q handle exposes its non-grant launcher ticket, never a wire lease. */
+    fun pickerTicketFor(handle: ConsentFreshSelectionHandle): AgentPagePickerTicket? {
+        val pair = synchronized(lock) {
+            val selection = freshSelection ?: return null
+            if (selection.handle !== handle || !matchesSelectionLocked(selection)) return null
+            selection to (selection.binding ?: return null)
+        }
+        if (!verifySelectionActual(pair.second)) return null
+        return synchronized(lock) {
+            pair.second.ticket.takeIf { matchesSelectionLocked(pair.first) && pair.first.binding === pair.second && !it.isRevoked() }
+        }
+    }
+
+    /** Exact actual lifecycle and nonce acceptance by the SAME U0 publisher. Old
+     * callers without the real nonce intentionally fail closed in the intermediate build. */
+    fun acceptFreshSelection(handle: ConsentFreshSelectionHandle, route: ConsentFreshSelectionRoute,
+        resumed: Boolean, nonce: String? = null): ConsentSourceHandle? {
+        if (!resumed || nonce == null) return null
+        val observation = synchronized(lock) {
+            val selection = freshSelection ?: return null
+            if (selection.handle !== handle || selection.route != route || !matchesSelectionLocked(selection)) return null
+            val binding = selection.binding ?: return null
+            if (binding.ticket.nonce != nonce || binding.ticket.route != route.pickerRoute()) return null
+            selection to binding
+        }
+        val (selection,binding) = observation
+        val lease = try {
+            if (!verifySelectionActual(binding)) {
+                discardFreshSelection(selection)
+                return null
+            }
+            val actual = notice()
+            if (!binding.notice.same(actual)) {
+                discardFreshSelection(selection)
+                return null
+            }
+            // Only this exact ticket can mint the post-picker foreground lease. The caller's
+            // resumed flag is a conservative additional check, never authority for acceptance.
+            when (val result = admission.acceptPicker(pageOwner,actual,binding.ticket,route.pickerRoute(),nonce)) {
+                AgentPagePickerAdmission.DeferUntilResumed -> return null
+                AgentPagePickerAdmission.Drop -> return null
+                is AgentPagePickerAdmission.Accepted -> result.lease
+            }
+        } catch (cancel: CancellationException) {
+            discardFreshSelection(selection)
+            throw cancel
+        } catch (_: Exception) {
+            discardFreshSelection(selection)
+            return null
+        }
+        try {
+            if (!verifyAcceptedSelection(binding,lease)) {
+                discardFreshSelection(selection)
+                return null
+            }
+        } catch (cancel: CancellationException) {
+            discardFreshSelection(selection)
+            throw cancel
+        }
         val accepted = synchronized(lock) {
-            if (!matchesSelectionLocked(selection) || selection.binding !== binding)
-                return@synchronized null
-            if (binding.pointer.isRevoked()) {
+            if (!matchesSelectionLocked(selection) || selection.binding !== binding) return@synchronized null
+            if (lease.isRevoked()) {
                 discardFreshSelectionLocked(selection)
                 return@synchronized null
             }
-            freshSelection = null // single consumption, even if generation is exhausted
+            freshSelection = null
             if (!advanceLocked()) return@synchronized null
-            val selected = Source(newSource(),SourceKind.FRESH_LOCAL,binding.authority,binding.pointer)
+            val selected = Source(newSource(),SourceKind.FRESH_LOCAL,binding.authority,lease)
             source = selected
             eligible = true
             previousUncertain = false
             AcceptedFreshSelection(selected,generation)
         } ?: return null
-
-        // Authority is not queried under the page lock. Re-observe after publishing the
-        // source and revoke only this exact accepted source on a concurrent change.
-        // A new proposal independently checks its captured authority/pointer again.
         try {
-            if (!selectionStillLive(binding)) {
+            if (!verifyAcceptedSelection(binding,lease)) {
                 discardAcceptedFreshSelection(accepted)
                 return null
             }
@@ -296,7 +296,7 @@ internal class ConsentPageController(
         }
         val stillAccepted = synchronized(lock) {
             !closed && !exhausted && eligible && generation == accepted.generation &&
-                source === accepted.source && !binding.pointer.isRevoked()
+                source === accepted.source && !lease.isRevoked()
         }
         if (!stillAccepted) {
             discardAcceptedFreshSelection(accepted)
@@ -305,20 +305,23 @@ internal class ConsentPageController(
         return accepted.source.handle
     }
 
-    /** Cancellation never restores cloud eligibility; the actual page/lifecycle decides that. */
-    fun cancelFreshSelection(handle: ConsentFreshSelectionHandle, route: ConsentFreshSelectionRoute): Boolean =
-        synchronized(lock) {
-            val selection = freshSelection ?: return@synchronized false
-            if (selection.handle !== handle || selection.route != route ||
-                !matchesSelectionLocked(selection)) return@synchronized false
-            discardFreshSelectionLocked(selection)
+    /** Cancellation cannot restore old cloud eligibility or poison a newer picker. */
+    fun cancelFreshSelection(handle: ConsentFreshSelectionHandle, route: ConsentFreshSelectionRoute): Boolean {
+        val old = synchronized(lock) {
+            val selection = freshSelection ?: return false
+            if (selection.handle !== handle || selection.route != route || !matchesSelectionLocked(selection)) return false
+            val binding = selection.binding
+            discardFreshSelectionLocked(selection) to binding
         }
+        cancelPickerBinding(old.second)
+        return old.first
+    }
 
     /**
      * R's bounded local preparation runs BEFORE approval, when current() is
      * intentionally null. Check the exact preparation and source, its actual
-     * authority and memory pointer lease, and then the exact operation again.
-     * No pointer disk read, claim, gate mutation, approval or I/O under the page
+     * authority and memory page admission lease, and then the exact operation again.
+     * No page admission read, claim, gate mutation, approval or I/O under the page
      * lock. False is not a cancellation of a different operation.
      */
     fun isPreparationCurrent(handle: ConsentPreparationHandle, selectedSource: ConsentSourceHandle): Boolean {
@@ -362,18 +365,18 @@ internal class ConsentPageController(
             eligible = false
             changeLocked(preserveProof = false, markHistorical = false).also { source = null; raw = "" }
         }
-        old.job?.cancel()
+        completeRevocation(old)
     }
     private fun event(preserveProof: Boolean, markHistorical: Boolean, update: () -> Unit) {
         val old = synchronized(lock) {
             if (closed || exhausted) return
             changeLocked(preserveProof,markHistorical).also { if (!exhausted) update() }
         }
-        old.job?.cancel()
+        completeRevocation(old)
     }
 
     /**
-     * Proposal only. Actual short pointer read belongs on IO. No approval, claim or call.
+     * Proposal only. Actual live page/authority checks precede any call. No approval, claim or call.
      * Concurrent proposals cannot both install an active operation.
      */
     fun propose(request: ConsentPageRequest): ConsentProposalResult {
@@ -397,16 +400,17 @@ internal class ConsentPageController(
             Attempt(generation,selected,raw,mode,request,digest,runtime)
         }
         val auth = authority() ?: return rejectAttempt(attempt,ConsentPageBlock.UNVERIFIED_AUTH)
-        val pointer = try { index.acquireInactiveLease() } catch (_: Exception) { null }
-            ?: return rejectAttempt(attempt,ConsentPageBlock.LOCAL_POINTER)
-        // A T-selected local source must retain the launch pointer all the way to its
-        // first remote edit proposal. Enter/exit ABA after selection is not freshness.
-        if (request == ConsentPageRequest.EDIT && attempt.source.kind == SourceKind.FRESH_LOCAL &&
-            attempt.source.selectionPointer?.let { it !== pointer } == true)
+        val actual = notice() ?: return rejectAttempt(attempt,ConsentPageBlock.PAGE_ADMISSION)
+        val pageLease = admission.acquire(pageOwner,actual)
+            ?: return rejectAttempt(attempt,ConsentPageBlock.PAGE_ADMISSION)
+        // A real selected source carries its accepted foreground lease. Depart/return ABA
+        // cannot make the old local or remote source a current source again.
+        if (attempt.source.kind != SourceKind.HISTORICAL && attempt.source.selectionLease !== pageLease)
             return rejectAttempt(attempt,ConsentPageBlock.STALE)
         val existing = attempt.existing
         val binding = if (existing != null) {
-            if (existing.runtime.authority !== auth || existing.pointer !== pointer || !liveBinding(existing))
+            if (existing.runtime.authority !== auth || existing.pageLease !== pageLease ||
+                !existing.notice.same(actual) || !liveBinding(existing))
                 return rejectAttempt(attempt,ConsentPageBlock.STALE)
             existing
         } else {
@@ -415,7 +419,7 @@ internal class ConsentPageController(
                 ?: return rejectAttempt(attempt,ConsentPageBlock.UNVERIFIED_AUTH)
             if (opened.authority !== auth || opened.lease.isRevoked())
                 return rejectAttempt(attempt,ConsentPageBlock.UNVERIFIED_AUTH)
-            RuntimeBinding(opened,pointer)
+            RuntimeBinding(opened,pageLease,actual)
         }
         if (!verifyActual(binding)) return rejectAttempt(attempt,ConsentPageBlock.STALE)
         return synchronized(lock) {
@@ -477,7 +481,7 @@ internal class ConsentPageController(
     /** Display from these exact frozen bytes, never a later URI read. */
     fun previewJpeg(card: ConsentPendingCard): ByteArray? {
         val op = synchronized(lock) { active?.takeIf { it.card === card && it.grant == null } } ?: return null
-        // Even local preview bytes are scoped to the current authority and pointer lease.
+        // Even local preview bytes are scoped to the current authority and page admission lease.
         if (!liveBinding(op.binding)) { revokeExact(op); return null }
         return synchronized(lock) {
             if (!matchesOperationLocked(op) || op.card !== card || op.grant != null ||
@@ -529,7 +533,7 @@ internal class ConsentPageController(
     }
 
     /**
-     * Stable same object for entire bundle including UPLOAD -> EDIT. No pointer disk read,
+     * Stable same object for entire bundle including UPLOAD -> EDIT. No page admission read,
      * UI/Compose or network here. Stale checks can revoke only the exact observed op.
      */
     override fun current(): ConsentPageSnapshot? {
@@ -541,7 +545,7 @@ internal class ConsentPageController(
         return publication.page.takeIf { live.get() === publication }
     }
 
-    /** Idle/confirm UI can explicitly re-observe, with actual short pointer check on IO. */
+    /** Idle/confirm UI can explicitly re-observe, with actual short admission check on IO. */
     fun refresh() {
         val observed = synchronized(lock) { active to runtime }
         val binding = observed.second ?: return
@@ -550,7 +554,7 @@ internal class ConsentPageController(
             if (active !== observed.first || runtime !== binding) return
             changeLocked(preserveProof = false, markHistorical = true)
         }
-        old.job?.cancel()
+        completeRevocation(old)
     }
 
     fun cancelPreparation(handle: ConsentPreparationHandle): ConsentPageOutcome =
@@ -565,7 +569,7 @@ internal class ConsentPageController(
             if (!match(op)) return ConsentPageOutcome.Ignored
             changeLocked(preserveProof = false, markHistorical = false)
         }
-        old.job?.cancel()
+        completeRevocation(old)
         return old.outcome ?: ConsentPageOutcome.Ignored
     }
 
@@ -592,7 +596,7 @@ internal class ConsentPageController(
                     if (result !is ConsentTransportResult.Uploaded)
                         return@coroutineScope finishResult(op,result,RemoteConsentPhase.UPLOAD)
                     if (!acceptUpload(op,result.proof)) return@coroutineScope finishInterrupted(op)
-                    // Same immutable page/source/action. New actual pointer check before EDIT.
+                    // Same immutable page/source/action. New actual admission check before EDIT.
                     val edit = claim(op,RemoteConsentPhase.EDIT) ?: return@coroutineScope finishInterrupted(op)
                     finishResult(op,transport.edit(edit,op.raw),RemoteConsentPhase.EDIT)
                 }
@@ -661,7 +665,7 @@ internal class ConsentPageController(
                         op.binding.runtime.gate.trustedImageFor(newScope) !== proof || !leasesAlive(op.binding))
                         return@synchronized endLocked(op)
                     source = Source(ConsentSourceHandle(proof.sourceVersion),SourceKind.ACCEPTED_REMOTE,
-                        op.binding.runtime.authority)
+                        op.binding.runtime.authority,op.binding.pageLease)
                     raw = ""
                     previousUncertain = false
                     ConsentPageOutcome.Edited(proof.canonicalUrl,result.presentation)
@@ -720,7 +724,7 @@ internal class ConsentPageController(
             if (active !== op) return
             changeLocked(preserveProof = false, markHistorical = true)
         }
-        if (cancelJob) old.job?.cancel()
+        completeRevocation(old,cancelJob)
     }
 
     private fun rejectOperation(op: Operation, reason: ConsentPageBlock): ConsentProposalResult {
@@ -728,14 +732,14 @@ internal class ConsentPageController(
             if (active !== op) return ConsentProposalResult.Ignored
             changeLocked(preserveProof = false, markHistorical = reason == ConsentPageBlock.STALE)
         }
-        old.job?.cancel()
+        completeRevocation(old)
         return ConsentProposalResult.Rejected(reason)
     }
 
     private fun rejectAttempt(attempt: Attempt, reason: ConsentPageBlock): ConsentProposalResult {
         synchronized(lock) {
             if (!matchesAttemptLocked(attempt)) return ConsentProposalResult.Ignored
-            if (reason in setOf(ConsentPageBlock.STALE,ConsentPageBlock.UNVERIFIED_AUTH,ConsentPageBlock.LOCAL_POINTER))
+            if (reason in setOf(ConsentPageBlock.STALE,ConsentPageBlock.UNVERIFIED_AUTH,ConsentPageBlock.PAGE_ADMISSION))
                 changeLocked(preserveProof = false, markHistorical = true)
         }
         return ConsentProposalResult.Rejected(reason)
@@ -743,6 +747,7 @@ internal class ConsentPageController(
 
     /** Page lock only. Gate is pure and never calls the provider. */
     private fun changeLocked(preserveProof: Boolean, markHistorical: Boolean): Revoked {
+        val oldPicker = freshSelection?.binding
         freshSelection = null
         live.set(null)
         val op = active
@@ -765,7 +770,7 @@ internal class ConsentPageController(
         }
         if (outcome?.mayHaveDispatched == true) previousUncertain = true
         view = outcome?.let { ConsentPageView.Finished(it) } ?: ConsentPageView.Idle
-        return Revoked(outcome,oldJob)
+        return Revoked(outcome,oldJob,oldPicker)
     }
 
     private fun stopped(op: Operation, status: RemoteConsentStatus?): ConsentPageOutcome.Ended {
@@ -799,8 +804,21 @@ internal class ConsentPageController(
         return true
     }
 
-    private fun discardFreshSelection(selection: FreshSelection) =
-        synchronized(lock) { discardFreshSelectionLocked(selection) }
+    private fun discardFreshSelection(selection: FreshSelection): Boolean {
+        val old = synchronized(lock) { discardFreshSelectionLocked(selection) to selection.binding }
+        // Even a concurrently discarded old selection may have minted a ticket. The publisher
+        // only cancels that exact ticket, never the newer selection or page admission.
+        cancelPickerBinding(old.second)
+        return old.first
+    }
+
+    private fun cancelPickerBinding(binding: SelectionAuthority?) {
+        if (binding != null) admission.cancelPicker(pageOwner,binding.notice,binding.ticket)
+    }
+    private fun completeRevocation(old: Revoked, cancelJob: Boolean = true) {
+        cancelPickerBinding(old.picker)
+        if (cancelJob) old.job?.cancel()
+    }
 
     private fun discardAcceptedFreshSelection(accepted: AcceptedFreshSelection) {
         val old = synchronized(lock) {
@@ -808,20 +826,25 @@ internal class ConsentPageController(
             eligible = false
             changeLocked(preserveProof = false, markHistorical = true)
         }
-        old.job?.cancel()
+        completeRevocation(old)
     }
 
-    /** Real short source-selection pointer reads are always outside the page monitor. */
+    private fun ConsentFreshSelectionRoute.pickerRoute() = when (this) {
+        ConsentFreshSelectionRoute.PICKER -> AgentPagePickerRoute.PICKER
+        ConsentFreshSelectionRoute.EDITOR -> AgentPagePickerRoute.EDITOR
+    }
+    /** Selection-only ticket, including expected pause; no ordinary admission while pending. */
     private fun verifySelectionActual(binding: SelectionAuthority): Boolean = try {
-        !binding.pointer.isRevoked() && authority() === binding.authority &&
-            index.verifyInactive(binding.pointer) && authority() === binding.authority &&
-            !binding.pointer.isRevoked()
+        !binding.ticket.isRevoked() && authority() === binding.authority && binding.notice.same(notice()) &&
+            admission.verifyPicker(binding.ticket,pageOwner,notice()) && authority() === binding.authority &&
+            binding.notice.same(notice()) && !binding.ticket.isRevoked()
     } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { false }
 
-    /** No disk at the final selection boundary; P writers revoke the exact memory lease. */
-    private fun selectionStillLive(binding: SelectionAuthority): Boolean = try {
-        !binding.pointer.isRevoked() && index.isCurrent(binding.pointer) &&
-            authority() === binding.authority && !binding.pointer.isRevoked()
+    /** Post-acceptance checks use the newly minted foreground lease, not the spent picker. */
+    private fun verifyAcceptedSelection(binding: SelectionAuthority, lease: AgentPageAdmissionLease): Boolean = try {
+        !lease.isRevoked() && authority() === binding.authority && binding.notice.same(notice()) &&
+            admission.verify(lease,pageOwner,notice()) && authority() === binding.authority &&
+            binding.notice.same(notice()) && !lease.isRevoked()
     } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { false }
 
     private fun matchesPreparationLocked(op: Operation, handle: ConsentPreparationHandle,
@@ -847,18 +870,22 @@ internal class ConsentPageController(
     private fun authority(): ConsentAuthSnapshot? =
         try { factory.currentAuthority() } catch (cancel: CancellationException) { throw cancel }
         catch (_: Exception) { null }
+    private fun notice(): AgentPageNotice? =
+        try { factory.currentNotice() } catch (cancel: CancellationException) { throw cancel }
+        catch (_: Exception) { null }
     /** Volatile flags only; never acquire a foreign monitor under the page lock. */
     private fun leasesAlive(binding: RuntimeBinding): Boolean =
-        !binding.runtime.lease.isRevoked() && !binding.pointer.isRevoked()
-    /** Actual short phase checks outside page monitor; no network. */
+        !binding.runtime.lease.isRevoked() && !binding.pageLease.isRevoked()
+    /** Actual notice/authority and page lifetime checks outside the Q monitor. No filesystem. */
     private fun verifyActual(binding: RuntimeBinding): Boolean = try {
-        leasesAlive(binding) && authority() === binding.runtime.authority &&
-            index.verifyInactive(binding.pointer) && authority() === binding.runtime.authority && leasesAlive(binding)
+        leasesAlive(binding) && authority() === binding.runtime.authority && binding.notice.same(notice()) &&
+            admission.verify(binding.pageLease,pageOwner,notice()) && authority() === binding.runtime.authority &&
+            binding.notice.same(notice()) && leasesAlive(binding)
     } catch (cancel: CancellationException) { throw cancel } catch (_: Exception) { false }
-    /** Final wire guard never touches disk; P writes revoke the memory lease. */
+    /** Final wire/body guard reads only live actual identity and the exact foreground epoch. */
     private fun liveBinding(binding: RuntimeBinding): Boolean = try {
-        leasesAlive(binding) && index.isCurrent(binding.pointer) &&
-            authority() === binding.runtime.authority && leasesAlive(binding)
+        leasesAlive(binding) && binding.notice.same(notice()) && admission.isCurrent(binding.pageLease) &&
+            authority() === binding.runtime.authority && binding.notice.same(notice()) && leasesAlive(binding)
     } catch (_: Exception) { false }
     private fun jpegSignature(bytes: ByteArray): Boolean =
         bytes.size >= 4 && bytes[0] == (-1).toByte() && bytes[1] == (-40).toByte() &&

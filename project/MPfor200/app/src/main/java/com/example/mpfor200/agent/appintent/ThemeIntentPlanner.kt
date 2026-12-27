@@ -15,7 +15,7 @@ internal enum class ThemeEffect { LOCAL_REVERSIBLE_SETTING, MANUAL_HANDOFF }
 internal enum class ThemeSpeech { EXPLICIT_ACTION, ELLIPTIC_ACTION, EXPLANATION, PREFERENCE, NEGATION, AMBIGUOUS, OTHER }
 internal enum class ThemeDomain { APP_ACTION, THEME_CONTEXT, GENERAL, PHOTO_EDIT }
 internal enum class ThemeExplanation { WHAT, HOW, WHERE, COMPARE, CURRENT }
-internal enum class ThemeIssue { INVALID_INPUT, INVALID_CONTEXT, SELECTED_OR_PHOTO_CONTEXT, LOCAL_TASK_ACTIVE,
+internal enum class ThemeIssue { INVALID_INPUT, INVALID_CONTEXT, SELECTED_OR_PHOTO_CONTEXT,
     NOT_FOREGROUND, SYSTEM_SETTING_UNSUPPORTED, MULTIPLE_TARGETS, MULTIPLE_ACTIONS, NO_TARGET,
     AMBIGUOUS_COLOR, OFF_NEEDS_TARGET, CONDITIONAL_REQUEST, STATE_UNVERIFIED, CAPABILITY_UNAVAILABLE }
 internal enum class ThemeCandidateAssessment { ABSENT, VALIDATED, REJECTED }
@@ -48,10 +48,10 @@ internal class ThemeCapabilityEvidence(
 }
 internal class ThemeIntentContext(
     val scope:ThemePageScope,val domain:ThemeDomain,
-    val selectedImagePresent:Boolean=false,val localTaskActive:Boolean=false,
+    val selectedImagePresent:Boolean=false,
     val foreground:Boolean=true,val capability:ThemeCapabilityEvidence?=null
 ) {
-    fun eligible()=scope.valid() && foreground && !selectedImagePresent && !localTaskActive &&
+    fun eligible()=scope.valid() && foreground && !selectedImagePresent &&
         domain in setOf(ThemeDomain.APP_ACTION,ThemeDomain.THEME_CONTEXT)
     override fun toString()="ThemeIntentContext(domain=$domain)"
 }
@@ -226,7 +226,6 @@ internal class ThemeIntentPlanner {
         if(!themeRelevant) return result(ThemeDecision.NotApplicable)
         // Preserve photo color/edit and night-capture interpretation. Even a named mode in a
         // selected image/local task cannot trigger an automatic app setting in this package.
-        if(context.localTaskActive) return result(ThemeDecision.Clarify(ThemeIssue.LOCAL_TASK_ACTIVE))
         if(context.selectedImagePresent || context.domain==ThemeDomain.PHOTO_EDIT)
             return result(ThemeDecision.Clarify(ThemeIssue.SELECTED_OR_PHOTO_CONTEXT))
         if(containsAny(text,photoWord))

@@ -1,7 +1,6 @@
 package com.example.mpfor200.screens.ai
 
 import com.example.mpfor200.agent.consent.*
-import com.example.mpfor200.screens.localtask.LocalTaskUiIndex
 import com.example.mpfor200.server.*
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
@@ -12,13 +11,9 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import org.junit.Assert.*
-import org.junit.Rule
 import org.junit.Test
-import org.junit.rules.TemporaryFolder
-import java.io.File
 
 class ConsentPageControllerTest {
-    @get:Rule val temp = TemporaryFolder()
     private val origin = "https://consent.invalid"
     private val uploaded = "/static/uploads/" + "a".repeat(32) + ".jpg"
     private val edited = "/static/uploads/" + "b".repeat(32) + ".jpg"
@@ -75,9 +70,14 @@ class ConsentPageControllerTest {
     }
 
     private inner class Scenario(authenticated: Boolean = true, generation: Long = 0L) {
-        val root=temp.newFolder()
-        val index=LocalTaskUiIndex(root)
+        val pageOwner=Any()
+        val admission=AgentPageAdmission(pageOwner)
         val publisher=ConsentAuthEpochPublisher()
+        var noticeUnavailable=false
+        private val tickets=mutableMapOf<ConsentFreshSelectionHandle,AgentPagePickerTicket>()
+        fun actualNotice(): AgentPageNotice? = if (noticeUnavailable) null else publisher.noticeNow().let {
+            AgentPageNotice(it,it.sequence,it.terminal)
+        }
         var actual=ConsentLegacyIdentity(0,"",false)
         val read: ()->ConsentLegacyIdentity={actual}
         val wire=FakeWire()
@@ -92,6 +92,7 @@ class ConsentPageControllerTest {
                 onAuthorityRead()
                 return publisher.current(read)
             }
+            override fun currentNotice()=actualNotice()
             override fun open(expectedExact: ConsentAuthSnapshot,page: ConsentPageProvider): ConsentPageRuntime? {
                 if (currentAuthority() !== expectedExact) return null
                 val lease=publisher.bindInvalidation(expectedExact,read) ?: return null
@@ -102,19 +103,40 @@ class ConsentPageControllerTest {
                 return ConsentPageRuntime(expectedExact,lease,gate,transport)
             }
         }
-        val q=ConsentPageController(factory,index,generation)
-        init { if (authenticated) login() }
+        val q=ConsentPageController(factory,admission,pageOwner,generation)
+        init {
+            if (authenticated) login()
+            resumePage()
+        }
+        fun resumePage(expected: AgentPagePickerTicket? = null) {
+            assertTrue(admission.resume(pageOwner,actualNotice(),expected))
+        }
+        fun bouncePage() { assertTrue(admission.pause(pageOwner)); resumePage() }
+        fun beginSelection(route: ConsentFreshSelectionRoute): ConsentFreshSelectionHandle? {
+            val handle=q.beginFreshSelection(route) ?: return null
+            tickets[handle]=requireNotNull(q.pickerTicketFor(handle))
+            return handle
+        }
+        fun ticket(handle: ConsentFreshSelectionHandle)=requireNotNull(tickets[handle])
+        fun acceptSelection(handle: ConsentFreshSelectionHandle,route: ConsentFreshSelectionRoute,
+            resumed: Boolean, nonce: String? = tickets[handle]?.nonce): ConsentSourceHandle? =
+            q.acceptFreshSelection(handle,route,resumed,nonce)
+        fun selectLocal(): ConsentSourceHandle? {
+            val handle=beginSelection(ConsentFreshSelectionRoute.PICKER) ?: return null
+            return acceptSelection(handle,ConsentFreshSelectionRoute.PICKER,resumed=true)
+        }
 
         fun login(owner: Long=7L, token: String="synthetic-token"): ConsentAuthSnapshot {
             val t=publisher.begin(ConsentAuthTransitionKind.LOGIN,read)
             val expected=ConsentLegacyIdentity(owner,token,true)
             val receipt=publisher.observeLegacyMutation(t,read) { actual=expected }
             assertTrue(publisher.finishServer(t,receipt,expected,read))
+            assertTrue(admission.observeNotice(pageOwner,actualNotice()))
             return requireNotNull(factory.currentAuthority())
         }
         fun beginEdit(raw: String=prompt): ConsentProposalResult.NeedsPreparation {
             q.changeMode(ConsentPageMode.EDIT)
-            assertNotNull(q.selectFreshLocal())
+            assertNotNull(selectLocal())
             q.changePrompt(raw)
             return q.propose(ConsentPageRequest.EDIT) as ConsentProposalResult.NeedsPreparation
         }
@@ -237,7 +259,7 @@ class ConsentPageControllerTest {
         }
         s.q.setRemoteEligible(false)
         s.q.changePrompt(text)
-        assertNull(s.q.selectFreshLocal())
+        assertNull(s.selectLocal())
         assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.NOT_ELIGIBLE),s.q.propose(ConsentPageRequest.TEXT_ONLY))
         assertEquals(0,s.opens)
         s.zeroCalls()
@@ -246,10 +268,13 @@ class ConsentPageControllerTest {
     @Test fun noVerifiedAuthAndOldSameTokenSelectionCannotAuthorizeEdit() {
         val s=Scenario(authenticated=false)
         s.q.changeMode(ConsentPageMode.EDIT)
-        assertNotNull(s.q.selectFreshLocal())
+        assertNull(s.selectLocal())
+        s.q.setRemoteEligible(true)
+        s.q.showHistoricalSelection()
         s.q.changePrompt(prompt)
         assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.UNVERIFIED_AUTH),s.q.propose(ConsentPageRequest.EDIT))
         s.login()
+        s.q.setRemoteEligible(true)
         assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.RESELECT_SOURCE),s.q.propose(ConsentPageRequest.EDIT))
         val card=s.prepareCard()
         s.login() // same token, new real authority epoch
@@ -269,7 +294,7 @@ class ConsentPageControllerTest {
         assertSame(prep.source,fresh.source)
         val old=(s.q.finishPreparation(fresh.handle,jpeg()) as ConsentProposalResult.Confirm).card
         val oldSource=fresh.source
-        val replacement=requireNotNull(s.q.selectFreshLocal())
+        val replacement=requireNotNull(s.selectLocal())
         assertNotSame(oldSource,replacement)
         assertNotEquals(oldSource.version,replacement.version)
         assertNull(s.q.approve(old))
@@ -299,18 +324,16 @@ class ConsentPageControllerTest {
         s.zeroCalls()
     }
 
-    @Test fun pointerAbaAndIdempotentExitRevokeOldCardEvenWhenValueInactiveAgain() {
+    @Test fun foregroundAbaRevokeOldCardEvenWhenCurrentAgain() {
         val s=Scenario()
         val old=s.prepareCard()
-        val other=LocalTaskUiIndex(s.root)
-        assertTrue(other.write("task_synthetic"))
-        assertTrue(other.exit())
+        s.bouncePage()
         assertNull(s.q.approve(old))
         assertNull(s.q.current())
         assertEquals(ConsentPageEnd.NOT_SENT,s.ended().disposition)
         assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.RESELECT_SOURCE),s.q.propose(ConsentPageRequest.EDIT))
         val card=s.prepareCard()
-        assertTrue(other.exit()) // same inactive value, real attempted mutation
+        s.bouncePage() // actual route epoch changed despite same notice/value
         assertNull(s.q.approve(card))
         assertEquals(ConsentPageEnd.NOT_SENT,s.ended().disposition)
         s.zeroCalls()
@@ -348,34 +371,40 @@ class ConsentPageControllerTest {
         s.zeroCalls()
     }
 
-    @Test fun actualPhasePointerReadBeforeBeginBlocksEvenUnobservedExternalCorruption() = runBlocking {
+    @Test fun actualNoticeUnavailableBeforeBeginBlocksEvenUnobservedByUi() = runBlocking {
         val s=Scenario()
         val handle=s.approve(s.textCard())
-        val pointer=File(s.root,"ui_active_task")
-        pointer.writeText("../corrupt")
-        // final guard memory only; phase claim must perform the short real file check
-        assertNotNull(s.q.current())
-        val outcome=s.q.execute(handle) as ConsentPageOutcome.Ended
+        s.noticeUnavailable=true // actual provider now missing, even before the UI observer
+        assertNull(s.q.current())
+        val outcome=s.ended()
+        assertSame(ConsentPageOutcome.Ignored,s.q.execute(handle))
         assertEquals(ConsentPageEnd.NOT_SENT,outcome.disposition)
         assertNull(s.q.current())
         assertEquals(0,s.wire.textPrepares)
         s.zeroCalls()
     }
 
-    @Test fun pointerCorruptionAfterAcceptedUploadBlocksEditPhaseAndRetainsPartialDisclosure() = runBlocking {
+    @Test fun foregroundRevokeAfterAcceptedUploadBlocksEditPhaseAndRetainsPartialDisclosure() = runBlocking {
         val s=Scenario()
         val handle=s.approve(s.prepareCard())
-        s.wire.onCall={phase,_->
-            if (phase == RemoteConsentPhase.UPLOAD)
-                File(s.root,"ui_active_task").writeText("../external-corrupt")
-        }
-        val outcome=s.q.execute(handle) as ConsentPageOutcome.Ended
+        // The accepted upload proof already exists once the new EDIT payload is prepared.
+        // Revoke admission here, before the EDIT network call may be invoked.
+        s.wire.onPrepare={phase -> if (phase == RemoteConsentPhase.EDIT) s.bouncePage() }
+        // The live transport guard synchronously revokes the executing child scope.
+        // Cancellation propagates, but the exact page's UNKNOWN receipt is retained.
+        try {
+            s.q.execute(handle)
+            fail("Current admission loss must cancel the executing scope")
+        } catch (_: CancellationException) { /* expected structured cancellation */ }
+        val outcome=s.ended()
         assertEquals(ConsentPageEnd.UNKNOWN,outcome.disposition)
         assertTrue(outcome.mayHaveDispatched)
         assertTrue(outcome.uploadAccepted)
         assertEquals(1,s.wire.uploadCalls)
-        assertEquals(0,s.wire.editCalls);assertEquals(0,s.wire.editPrepares)
+        assertEquals(0,s.wire.editCalls);assertEquals(1,s.wire.editPrepares)
         assertNull(s.q.current())
+        assertSame(ConsentPageOutcome.Ignored,s.q.execute(handle))
+        assertEquals(1,s.wire.uploadCalls);assertEquals(0,s.wire.editCalls)
     }
 
     @Test fun unknownUploadIsNeverAutomaticallyEditedOrRetriedAndNewConsentWarns() = runBlocking {
@@ -411,7 +440,7 @@ class ConsentPageControllerTest {
         val s=Scenario()
         val h=s.approve(s.textCard())
         s.wire.onPrepare={
-            assertTrue(LocalTaskUiIndex(s.root).exit()) // same-value real write boundary
+            s.bouncePage() // real foreground epoch invalidation before dispatch
         }
         try { s.q.execute(h) } catch (_: CancellationException) { /* expected child revocation */ }
         val outcome=s.ended()
@@ -515,7 +544,7 @@ class ConsentPageControllerTest {
     @Test fun newSelectionModeResetAndLocalEntryDoNotCarryAcceptedRemoteProof() = runBlocking {
         val s=Scenario()
         assertTrue(s.q.execute(s.approve(s.prepareCard())) is ConsentPageOutcome.Edited)
-        assertNotNull(s.q.selectFreshLocal())
+        assertNotNull(s.selectLocal())
         s.q.changePrompt(prompt)
         val fresh=s.q.propose(ConsentPageRequest.EDIT) as ConsentProposalResult.NeedsPreparation
         s.q.cancelPreparation(fresh.handle)
@@ -542,8 +571,8 @@ class ConsentPageControllerTest {
     }
 
     @Test fun generationExhaustionNeverWrapsOrAuthorizesAndCloseIsTerminal() {
-        val s=Scenario(generation=Long.MAX_VALUE-1)
-        assertNotNull(s.q.selectFreshLocal())
+        val s=Scenario(generation=Long.MAX_VALUE-2)
+        assertNotNull(s.selectLocal())
         s.q.changePrompt(text)
         assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.GENERATION_EXHAUSTED),
             s.q.propose(ConsentPageRequest.TEXT_ONLY))
@@ -569,12 +598,10 @@ class ConsentPageControllerTest {
         s.zeroCalls()
     }
 
-    @Test fun pointerAbaRevokesOldPendingPreviewBytesAndCannotPoisonFreshCard() {
+    @Test fun pageEpochRevokeOldPendingPreviewBytesAndCannotPoisonFreshCard() {
         val s=Scenario()
         val old=s.prepareCard()
-        val other=LocalTaskUiIndex(s.root)
-        assertTrue(other.write(null))
-        assertTrue(other.exit())
+        s.bouncePage()
         assertNull(s.q.previewJpeg(old))
         assertNull(s.q.approve(old))
         assertEquals(ConsentPageEnd.NOT_SENT,s.ended().disposition)
@@ -588,20 +615,22 @@ class ConsentPageControllerTest {
     @Test fun pickerLaunchIsNonAuthorizingAndExactResumedCallbackConsumesOnce() {
         val s=Scenario()
         s.q.changeMode(ConsentPageMode.EDIT)
-        val launch=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+        val launch=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
         assertNull(s.q.current())
         assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.NOT_ELIGIBLE),
             s.q.propose(ConsentPageRequest.EDIT))
-        assertNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.EDITOR))
-        assertNull(s.q.selectFreshLocal()) // no direct-selection bypass while external launch is pending
+        assertNull(s.beginSelection(ConsentFreshSelectionRoute.EDITOR))
+        // Old callers without the real nonce and forged/wrong nonce cannot bypass U0.
+        assertNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        assertNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true,nonce="wrong"))
         val reads=s.authorityReads
-        assertNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=false))
-        assertNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.EDITOR,resumed=true))
-        assertNull(s.q.acceptFreshSelection(ConsentFreshSelectionHandle(),ConsentFreshSelectionRoute.PICKER,resumed=true))
+        assertNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=false))
+        assertNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.EDITOR,resumed=true))
+        assertNull(s.acceptSelection(ConsentFreshSelectionHandle(),ConsentFreshSelectionRoute.PICKER,resumed=true))
         assertFalse(s.q.cancelFreshSelection(launch,ConsentFreshSelectionRoute.EDITOR))
         assertEquals(reads,s.authorityReads) // wrong/early callback does not even read authority
-        val selected=requireNotNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
-        assertNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        val selected=requireNotNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        assertNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
         assertFalse(s.q.cancelFreshSelection(launch,ConsentFreshSelectionRoute.PICKER))
         assertEquals(0,s.opens)
         s.q.changePrompt(prompt)
@@ -611,11 +640,62 @@ class ConsentPageControllerTest {
         s.zeroCalls()
     }
 
+    @Test fun actualU0PickerPauseDefersEvenIfCallerClaimsResumedAndFreshNonceWinsOnce() {
+        val s=Scenario()
+        s.q.changeMode(ConsentPageMode.EDIT)
+        val handle=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
+        val ticket=s.ticket(handle)
+        assertTrue(s.admission.pause(s.pageOwner,ticket))
+        assertNull(s.admission.acquire(s.pageOwner,s.actualNotice()))
+        assertNull(s.acceptSelection(handle,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        assertTrue(s.admission.isPickerCurrent(ticket))
+        assertNull(s.q.current())
+        s.resumePage(ticket)
+        assertNull(s.admission.acquire(s.pageOwner,s.actualNotice()))
+        assertNull(s.q.acceptFreshSelection(handle,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        assertNull(s.acceptSelection(handle,ConsentFreshSelectionRoute.PICKER,resumed=true,nonce="foreign"))
+        val selected=requireNotNull(s.acceptSelection(handle,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        assertTrue(ticket.isRevoked())
+        assertNull(s.acceptSelection(handle,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        s.q.changePrompt(prompt)
+        assertSame(selected,(s.q.propose(ConsentPageRequest.EDIT) as ConsentProposalResult.NeedsPreparation).source)
+        s.zeroCalls()
+    }
+
+    @Test fun oldU0ResumeAndQCallbackCannotReopenWireDuringNewPicker() {
+        val s=Scenario()
+        val old=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
+        val oldTicket=s.ticket(old)
+        assertTrue(s.q.cancelFreshSelection(old,ConsentFreshSelectionRoute.PICKER))
+        s.q.setRemoteEligible(true)
+        val next=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.EDITOR))
+        val ticket=s.ticket(next)
+        assertTrue(s.admission.pause(s.pageOwner,ticket))
+        assertFalse(s.admission.resume(s.pageOwner,s.actualNotice(),oldTicket))
+        assertNull(s.admission.acquire(s.pageOwner,s.actualNotice()))
+        assertNull(s.acceptSelection(old,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        assertTrue(s.admission.isPickerCurrent(ticket))
+        s.resumePage(ticket)
+        assertNotNull(s.acceptSelection(next,ConsentFreshSelectionRoute.EDITOR,resumed=true))
+        assertEquals(0,s.opens)
+        s.zeroCalls()
+    }
+
+    @Test fun changedActualNoticeAfterBeginCannotAuthorizeEvenWhenUiObserverIsDelayed() = runBlocking {
+        val s=Scenario()
+        val handle=s.approve(s.textCard())
+        s.noticeUnavailable=true
+        assertNull(s.q.current())
+        assertSame(ConsentPageOutcome.Ignored,s.q.execute(handle))
+        assertEquals(ConsentPageEnd.NOT_SENT,s.ended().disposition)
+        s.zeroCalls()
+    }
+
     @Test fun editorMatchingRouteUsesSameHardSelectionFence() {
         val s=Scenario()
         s.q.changeMode(ConsentPageMode.EDIT)
-        val launch=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.EDITOR))
-        val source=requireNotNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.EDITOR,resumed=true))
+        val launch=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.EDITOR))
+        val source=requireNotNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.EDITOR,resumed=true))
         assertEquals(0,s.opens)
         s.q.changePrompt(prompt)
         val prep=s.q.propose(ConsentPageRequest.EDIT) as ConsentProposalResult.NeedsPreparation
@@ -627,7 +707,7 @@ class ConsentPageControllerTest {
     @Test fun launchRevokesOldConfirmationBeforeUserLeavesAndDoesNotApproveAnything() {
         val s=Scenario()
         val previous=s.prepareCard()
-        val launch=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+        val launch=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
         assertNull(s.q.previewJpeg(previous))
         assertNull(s.q.approve(previous))
         assertNull(s.q.current())
@@ -642,9 +722,9 @@ class ConsentPageControllerTest {
         s.zeroCalls()
     }
 
-    @Test fun guestUnverifiedAndActualActivePointerCannotCreateFreshLaunch() {
+    @Test fun guestUnverifiedAndPausedPageCannotCreateFreshLaunch() {
         val guest=Scenario(authenticated=false)
-        assertNull(guest.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+        assertNull(guest.beginSelection(ConsentFreshSelectionRoute.PICKER))
         assertEquals(0,guest.opens)
         guest.login()
         guest.q.setRemoteEligible(true)
@@ -653,54 +733,50 @@ class ConsentPageControllerTest {
         guest.zeroCalls()
 
         val active=Scenario()
-        assertTrue(active.index.write(null))
-        assertNull(active.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+        assertTrue(active.admission.pause(active.pageOwner))
+        assertNull(active.beginSelection(ConsentFreshSelectionRoute.PICKER))
         assertEquals(0,active.opens)
-        assertTrue(active.index.exit())
+        active.resumePage()
         active.q.setRemoteEligible(true)
-        assertNotNull(active.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+        assertNotNull(active.beginSelection(ConsentFreshSelectionRoute.PICKER))
         active.zeroCalls()
     }
 
     @Test fun sameTokenNewEpochDuringPickerRejectsFreshCallbackAndNeverOpensWire() {
         val s=Scenario()
-        val launch=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+        val launch=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
         s.login()
-        assertNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        assertNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
         assertEquals(0,s.opens)
         s.q.setRemoteEligible(true)
-        val newLaunch=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
-        assertNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
-        assertNotNull(s.q.acceptFreshSelection(newLaunch,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        val newLaunch=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
+        assertNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        assertNotNull(s.acceptSelection(newLaunch,ConsentFreshSelectionRoute.PICKER,resumed=true))
         assertEquals(0,s.opens)
         s.zeroCalls()
     }
 
-    @Test fun pointerAbaDuringPickerOrActualPointerCorruptionRejectsFreshCallback() {
+    @Test fun foregroundAbaDuringPickerOrActualNoticeLossRejectsFreshCallback() {
         val s=Scenario()
-        val launch=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
-        val other=LocalTaskUiIndex(s.root)
-        assertTrue(other.write(null))
-        assertTrue(other.exit())
-        assertNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        val launch=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
+        s.bouncePage()
+        assertNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
         assertEquals(0,s.opens)
         s.q.setRemoteEligible(true)
-        val next=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.EDITOR))
-        // Simulate a malformed app-private pointer using only this synthetic temp root.
-        File(s.root,"ui_active_task").writeText("invalid synthetic pointer")
-        assertNull(s.q.acceptFreshSelection(next,ConsentFreshSelectionRoute.EDITOR,resumed=true))
+        val next=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.EDITOR))
+        // Actual notice briefly unavailable, even if the foreground publisher still holds its old ticket.
+        s.noticeUnavailable=true
+        assertNull(s.acceptSelection(next,ConsentFreshSelectionRoute.EDITOR,resumed=true))
         assertEquals(0,s.opens)
         s.zeroCalls()
     }
 
-    @Test fun pointerAbaAfterFreshCallbackBeforeProposalRequiresReselection() {
+    @Test fun foregroundAbaAfterFreshCallbackBeforeProposalRequiresReselection() {
         val s=Scenario()
         s.q.changeMode(ConsentPageMode.EDIT)
-        val launch=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
-        assertNotNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
-        val other=LocalTaskUiIndex(s.root)
-        assertTrue(other.write(null))
-        assertTrue(other.exit())
+        val launch=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
+        assertNotNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        s.bouncePage()
         s.q.changePrompt(prompt)
         assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.STALE),
             s.q.propose(ConsentPageRequest.EDIT))
@@ -712,16 +788,20 @@ class ConsentPageControllerTest {
 
     @Test fun oldCallbacksCancelAndCrossControllerHandlesCannotPoisonCurrentLaunch() {
         val s=Scenario()
-        val original=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
-        val other=ConsentPageController(s.factory,LocalTaskUiIndex(s.root))
-        assertNull(other.acceptFreshSelection(original,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        val original=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
+        val otherPage=Any()
+        val otherAdmission=AgentPageAdmission(otherPage)
+        assertTrue(otherAdmission.resume(otherPage,s.actualNotice()))
+        val other=ConsentPageController(s.factory,otherAdmission,otherPage)
+        assertNull(other.acceptFreshSelection(original,ConsentFreshSelectionRoute.PICKER,resumed=true,
+            nonce=s.ticket(original).nonce))
         assertFalse(other.cancelFreshSelection(original,ConsentFreshSelectionRoute.PICKER))
         assertTrue(s.q.cancelFreshSelection(original,ConsentFreshSelectionRoute.PICKER))
         s.q.setRemoteEligible(true)
-        val current=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.EDITOR))
-        assertNull(s.q.acceptFreshSelection(original,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        val current=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.EDITOR))
+        assertNull(s.acceptSelection(original,ConsentFreshSelectionRoute.PICKER,resumed=true))
         assertFalse(s.q.cancelFreshSelection(original,ConsentFreshSelectionRoute.PICKER))
-        assertNotNull(s.q.acceptFreshSelection(current,ConsentFreshSelectionRoute.EDITOR,resumed=true))
+        assertNotNull(s.acceptSelection(current,ConsentFreshSelectionRoute.EDITOR,resumed=true))
         assertEquals(0,s.opens)
         s.zeroCalls()
     }
@@ -739,9 +819,9 @@ class ConsentPageControllerTest {
         )
         for (change in changes) {
             val s=Scenario()
-            val old=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+            val old=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
             change(s.q)
-            assertNull(s.q.acceptFreshSelection(old,ConsentFreshSelectionRoute.PICKER,resumed=true))
+            assertNull(s.acceptSelection(old,ConsentFreshSelectionRoute.PICKER,resumed=true))
             assertFalse(s.q.cancelFreshSelection(old,ConsentFreshSelectionRoute.PICKER))
             assertEquals(0,s.opens)
             s.zeroCalls()
@@ -751,17 +831,17 @@ class ConsentPageControllerTest {
     @Test fun unavailableAuthorityAndCancellationDuringBeginClearOnlyOwnPending() {
         val s=Scenario()
         s.onAuthorityRead={ error("synthetic provider failure") }
-        assertNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+        assertNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
         s.onAuthorityRead={}
         s.q.setRemoteEligible(true)
         s.onAuthorityRead={ throw CancellationException("synthetic") }
         try {
-            s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER)
+            s.beginSelection(ConsentFreshSelectionRoute.PICKER)
             fail("Cancellation must escape")
         } catch (_: CancellationException) { /* expected */ }
         s.onAuthorityRead={}
         s.q.setRemoteEligible(true)
-        assertNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+        assertNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
         assertEquals(0,s.opens)
         s.zeroCalls()
     }
@@ -776,25 +856,25 @@ class ConsentPageControllerTest {
                 s.login()
             }
         }
-        assertNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+        assertNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
         assertEquals(0,s.opens)
         s.q.setRemoteEligible(true)
-        val launch=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
-        assertNotNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        val launch=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
+        assertNotNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
         s.zeroCalls()
     }
 
     @Test fun lateAcceptValidationCannotClearNewerPendingLaunch() {
         val s=Scenario()
-        val old=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+        val old=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
         var replacement: ConsentFreshSelectionHandle?=null
         s.onAuthorityRead={
             s.onAuthorityRead={}
             s.q.setRemoteEligible(true) // actual page changed before old callback completed
-            replacement=s.q.beginFreshSelection(ConsentFreshSelectionRoute.EDITOR)
+            replacement=s.beginSelection(ConsentFreshSelectionRoute.EDITOR)
         }
-        assertNull(s.q.acceptFreshSelection(old,ConsentFreshSelectionRoute.PICKER,resumed=true))
-        assertNotNull(s.q.acceptFreshSelection(requireNotNull(replacement),
+        assertNull(s.acceptSelection(old,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        assertNotNull(s.acceptSelection(requireNotNull(replacement),
             ConsentFreshSelectionRoute.EDITOR,resumed=true))
         assertEquals(0,s.opens)
         s.zeroCalls()
@@ -802,10 +882,10 @@ class ConsentPageControllerTest {
 
     @Test fun cancellationDuringAcceptDiscardsExactHandleWithoutCloudEligibility() {
         val s=Scenario()
-        val launch=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+        val launch=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
         s.onAuthorityRead={ throw CancellationException("synthetic") }
         try {
-            s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true)
+            s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true)
             fail("Cancellation must escape")
         } catch (_: CancellationException) { /* expected */ }
         s.onAuthorityRead={}
@@ -813,7 +893,7 @@ class ConsentPageControllerTest {
         assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.NOT_ELIGIBLE),
             s.q.propose(ConsentPageRequest.TEXT_ONLY))
         s.q.setRemoteEligible(true)
-        assertNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.EDITOR))
+        assertNotNull(s.beginSelection(ConsentFreshSelectionRoute.EDITOR))
         assertEquals(0,s.opens)
         s.zeroCalls()
     }
@@ -834,11 +914,11 @@ class ConsentPageControllerTest {
         }
         entered.await()
         val newSource=try {
-            val launch=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+            val launch=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
             val outcome=s.ended()
             assertEquals(ConsentPageEnd.UNKNOWN,outcome.disposition)
             assertTrue(outcome.mayHaveDispatched)
-            requireNotNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
+            requireNotNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
         } finally {
             release.complete(Unit)
         }
@@ -854,15 +934,15 @@ class ConsentPageControllerTest {
     @Test fun identityChangeAfterAcceptPublicationStillRejectsExactAcceptedSource() {
         val s=Scenario()
         s.q.changeMode(ConsentPageMode.EDIT)
-        val launch=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+        val launch=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
         var checks=0
         s.onAuthorityRead={
-            if (++checks==3) {
+            if (++checks==5) {
                 s.onAuthorityRead={}
                 s.login()
             }
         }
-        assertNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        assertNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
         assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.NOT_ELIGIBLE),
             s.q.propose(ConsentPageRequest.EDIT))
         s.q.setRemoteEligible(true)
@@ -874,9 +954,9 @@ class ConsentPageControllerTest {
 
     @Test fun selectionGenerationExhaustionNeverWrapsOrConsumesIntoFreshSource() {
         val s=Scenario(generation=Long.MAX_VALUE-1)
-        val launch=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
-        assertNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
-        assertNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        val launch=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
+        assertNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        assertNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
         assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.GENERATION_EXHAUSTED),
             s.q.propose(ConsentPageRequest.TEXT_ONLY))
         assertEquals(0,s.opens)
@@ -886,8 +966,8 @@ class ConsentPageControllerTest {
     @Test fun readOnlyPreparationFenceIsTrueBeforeApprovalWithoutPublishedPageAndChecksExactSource() {
         val s=Scenario()
         s.q.changeMode(ConsentPageMode.EDIT)
-        val launch=requireNotNull(s.q.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
-        val source=requireNotNull(s.q.acceptFreshSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
+        val launch=requireNotNull(s.beginSelection(ConsentFreshSelectionRoute.PICKER))
+        val source=requireNotNull(s.acceptSelection(launch,ConsentFreshSelectionRoute.PICKER,resumed=true))
         s.q.changePrompt(prompt)
         val prep=s.q.propose(ConsentPageRequest.EDIT) as ConsentProposalResult.NeedsPreparation
         assertSame(source,prep.source)
@@ -903,14 +983,12 @@ class ConsentPageControllerTest {
         s.zeroCalls()
     }
 
-    @Test fun readOnlyPreparationFenceRevokedByPointerOrAuthOrUserEventWithoutMutatingCurrentView() {
+    @Test fun readOnlyPreparationFenceRevokedByPageOrAuthOrUserEventWithoutMutatingCurrentView() {
         val p=Scenario()
         val pp=p.beginEdit()
         assertTrue(p.q.isPreparationCurrent(pp.handle,pp.source))
         val priorView=p.q.view()
-        val other=LocalTaskUiIndex(p.root)
-        assertTrue(other.write(null))
-        assertTrue(other.exit())
+        p.bouncePage()
         assertFalse(p.q.isPreparationCurrent(pp.handle,pp.source))
         assertSame(priorView,p.q.view()) // pure non-consuming observation
         assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.STALE),

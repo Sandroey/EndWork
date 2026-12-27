@@ -6,11 +6,11 @@ package com.example.mpfor200.agent.appintent
  */
 internal data class ThemeExecutionFence(
     val scope:ThemePageScope,val ordinaryReady:Boolean,val foreground:Boolean,
-    val inactivePointerLeaseCurrent:Boolean,val pickedUriPresent:Boolean,
+    val currentPageAdmission:Boolean,val pickedUriPresent:Boolean,
     val currentUrlPresent:Boolean,val uploadedUrlPresent:Boolean
 ) {
     fun admits(expected:ThemePageScope)=scope==expected && scope.valid() && ordinaryReady &&
-        foreground && inactivePointerLeaseCurrent && !pickedUriPresent &&
+        foreground && currentPageAdmission && !pickedUriPresent &&
         !currentUrlPresent && !uploadedUrlPresent
 }
 

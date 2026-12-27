@@ -2,7 +2,6 @@ package com.example.mpfor200.server
 
 import com.example.mpfor200.agent.consent.*
 import com.example.mpfor200.screens.ai.*
-import com.example.mpfor200.screens.localtask.LocalTaskUiIndex
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import kotlinx.coroutines.CancellationException
@@ -13,13 +12,9 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.junit.Assert.*
-import org.junit.Rule
 import org.junit.Test
-import org.junit.rules.TemporaryFolder
-import java.io.File
 
 class ConsentSessionFactoryTest {
-    @get:Rule val temp = TemporaryFolder()
     private val base = "https://consent.invalid:8443/backend/"
     private val origin = "https://consent.invalid:8443"
     private val uploaded = "/static/uploads/"+"a".repeat(32)+".jpg"
@@ -94,8 +89,13 @@ class ConsentSessionFactoryTest {
         var failBind=false
         var revokeOnBind=false
         val wire=FakeWire()
-        val root=File(temp.newFolder(),"pointer")
-        val index=LocalTaskUiIndex(root)
+        val pageOwner=Any()
+        val admission=AgentPageAdmission(pageOwner)
+        var noticeReads=0
+        var noticeUnavailable=false
+        fun actualNotice(): AgentPageNotice? = if (noticeUnavailable) null else publisher.noticeNow().let {
+            AgentPageNotice(it,it.sequence,it.terminal)
+        }
         val factory=requireNotNull(ConsentSessionFactory.compose(
             base,base.toHttpUrl(),
             ConsentAuthProvider { reads++;onRead();publisher.current(read) },
@@ -107,22 +107,36 @@ class ConsentSessionFactoryTest {
                 lease
             },
             { wireOpens++;onWire();wire },
-            { offline }
+            { offline },
+            { noticeReads++;actualNotice() }
         ))
-        val q=ConsentPageController(factory,index)
+        val q=ConsentPageController(factory,admission,pageOwner)
 
-        init { if (authenticated) login() }
+        init {
+            if (authenticated) login()
+            assertTrue(admission.resume(pageOwner,actualNotice()))
+        }
+        fun bouncePage() {
+            assertTrue(admission.pause(pageOwner))
+            assertTrue(admission.resume(pageOwner,actualNotice()))
+        }
 
         fun login(owner: Long=7L, token: String="synthetic-token"): ConsentAuthSnapshot {
             val t=publisher.begin(ConsentAuthTransitionKind.LOGIN,read)
             val expected=ConsentLegacyIdentity(owner,token,true)
             val receipt=publisher.observeLegacyMutation(t,read) { actual=expected }
             assertTrue(publisher.finishServer(t,receipt,expected,read))
+            assertTrue(admission.observeNotice(pageOwner,actualNotice()))
             // Direct fake sidecar read: constructor call counters must remain independent.
             return requireNotNull(publisher.current(read))
         }
         fun current()=requireNotNull(publisher.current(read))
-        fun newPage()=ConsentPageController(factory,LocalTaskUiIndex(root))
+        fun newPage(): ConsentPageController {
+            val owner=Any()
+            val active=AgentPageAdmission(owner)
+            assertTrue(active.resume(owner,actualNotice()))
+            return ConsentPageController(factory,active,owner)
+        }
         fun textCard(page: ConsentPageController=q): ConsentPendingCard {
             page.changeMode(ConsentPageMode.CHAT)
             page.showHistoricalSelection()
@@ -131,7 +145,9 @@ class ConsentSessionFactoryTest {
         }
         fun editCard(page: ConsentPageController=q): ConsentPendingCard {
             page.changeMode(ConsentPageMode.EDIT)
-            assertNotNull(page.selectFreshLocal())
+            val handle=requireNotNull(page.beginFreshSelection(ConsentFreshSelectionRoute.PICKER))
+            val ticket=requireNotNull(page.pickerTicketFor(handle))
+            assertNotNull(page.acceptFreshSelection(handle,ConsentFreshSelectionRoute.PICKER,resumed=true,nonce=ticket.nonce))
             page.changePrompt(rawEdit)
             val prep=page.propose(ConsentPageRequest.EDIT) as ConsentProposalResult.NeedsPreparation
             // Marker-only synthetic fixture for Q, not a genuine image or R decoder.
@@ -142,12 +158,12 @@ class ConsentSessionFactoryTest {
             (page.view() as ConsentPageView.Finished).outcome as ConsentPageOutcome.Ended
     }
 
-    @Test fun factoryAndControllerConstructionDoesNotReadAuthorityBindWireOrCreatePointer() {
+    @Test fun factoryAndControllerConstructionDoesNotReadAuthorityBindWireOrAcquirePage() {
         val s=Scenario()
         assertEquals(0,s.reads)
         assertEquals(0,s.binds)
         assertEquals(0,s.wireOpens)
-        assertFalse(s.root.exists())
+        assertEquals(0,s.noticeReads)
         assertSame(ConsentPageView.Idle,s.q.view())
         assertNull(s.q.current())
         s.wire.zeroCalls()
@@ -184,11 +200,23 @@ class ConsentSessionFactoryTest {
         assertNull(configuredConsentOrigin("ftp://consent.invalid/",base.toHttpUrl()))
         var seen=0
         assertNull(ConsentSessionFactory.compose("https://other.invalid/",base.toHttpUrl(),
-            ConsentAuthProvider { seen++;null },{ seen++;null },{ error("wire must not open") },{ false }))
+            ConsentAuthProvider { seen++;null },{ seen++;null },{ error("wire must not open") },{ false },{ seen++;null }))
         assertEquals(0,seen)
     }
 
-    @Test fun guestProposalFailsWithoutLeaseWireOrPointerCreation() {
+    @Test fun actualNoticeProviderFailurePreventsRuntimeOpeningEvenWithVerifiedAuth() {
+        val s=Scenario()
+        s.q.showHistoricalSelection()
+        s.q.changePrompt(rawText)
+        s.noticeUnavailable=true
+        assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.PAGE_ADMISSION),s.q.propose(ConsentPageRequest.TEXT_ONLY))
+        assertTrue(s.noticeReads > 0)
+        assertEquals(0,s.binds)
+        assertEquals(0,s.wireOpens)
+        s.wire.zeroCalls()
+    }
+
+    @Test fun guestProposalFailsWithoutAuthorityLeaseWireOrPageAcquisition() {
         val s=Scenario(authenticated=false)
         s.q.showHistoricalSelection()
         s.q.changePrompt(rawText)
@@ -196,7 +224,7 @@ class ConsentSessionFactoryTest {
             s.q.propose(ConsentPageRequest.TEXT_ONLY))
         assertEquals(0,s.binds)
         assertEquals(0,s.wireOpens)
-        assertFalse(s.root.exists())
+        assertEquals(0,s.noticeReads)
         s.wire.zeroCalls()
     }
 
@@ -324,7 +352,7 @@ class ConsentSessionFactoryTest {
             val wire=FakeWire()
             var page: ConsentPageSnapshot?=null
             val factory=requireNotNull(ConsentSessionFactory.compose(base,base.toHttpUrl(),
-                ConsentAuthProvider { actual },{ lease },{ wire },{ false }))
+                ConsentAuthProvider { actual },{ lease },{ wire },{ false },{ AgentPageNotice(expected,1L) }))
             val runtime=requireNotNull(factory.open(expected,ConsentPageProvider { page }))
             val scope=RemoteConsentScope(expected.ownerId,"session_test",expected.authEpoch,expected.fingerprint,
                 "source_test",1,true,true)
@@ -420,17 +448,14 @@ class ConsentSessionFactoryTest {
         assertEquals(1,s.wire.textCalls)
     }
 
-    @Test fun cancelCardAndPointerAbaInvalidateWithoutCallOrAutoApproval() = runBlocking {
+    @Test fun cancelCardAndForegroundAbaInvalidateWithoutCallOrAutoApproval() = runBlocking {
         val s=Scenario()
         val canceled=s.q.cancelCard(s.textCard()) as ConsentPageOutcome.Ended
         assertEquals(ConsentPageEnd.NOT_SENT,canceled.disposition)
         s.wire.zeroCalls()
         val card=s.textCard()
         val handle=requireNotNull(s.q.approve(card))
-        assertTrue(s.root.mkdir())
-        val second=LocalTaskUiIndex(s.root)
-        assertTrue(second.write(null))
-        assertTrue(second.exit())
+        s.bouncePage()
         val result=s.q.execute(handle) as ConsentPageOutcome.Ended
         assertEquals(ConsentPageEnd.NOT_SENT,result.disposition)
         assertFalse(result.mayHaveDispatched)
@@ -449,13 +474,12 @@ class ConsentSessionFactoryTest {
         s.wire.zeroCalls()
     }
 
-    @Test fun activePointerBeforeProposalPreventsRuntimeWireConstruction() {
+    @Test fun pausedPageBeforeProposalPreventsRuntimeWireConstruction() {
         val s=Scenario()
-        assertTrue(s.root.mkdir())
-        assertTrue(s.index.write(null))
+        assertTrue(s.admission.pause(s.pageOwner))
         s.q.showHistoricalSelection()
         s.q.changePrompt(rawText)
-        assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.LOCAL_POINTER),
+        assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.PAGE_ADMISSION),
             s.q.propose(ConsentPageRequest.TEXT_ONLY))
         assertEquals(0,s.wireOpens)
         s.wire.zeroCalls()
@@ -494,13 +518,27 @@ class ConsentSessionFactoryTest {
             try { s.q.execute(oldHandle) } catch (_: CancellationException) { ConsentPageOutcome.Ignored }
         }
         entered.await()
-        val newPage=s.newPage()
+        val stalePage=s.newPage()
+        lateinit var newPage: ConsentPageController
         val fresh=try {
             s.login(8L,"synthetic-new")
             s.q.close()
             val oldEnded=s.ended()
             assertEquals(ConsentPageEnd.UNKNOWN,oldEnded.disposition)
             assertTrue(oldEnded.mayHaveDispatched)
+            // The page created before login has only observed the old actual notice.
+            // It must not silently acquire admission for the new identity.
+            stalePage.changeMode(ConsentPageMode.CHAT)
+            stalePage.showHistoricalSelection()
+            stalePage.changePrompt(rawText)
+            val opensBefore=s.wireOpens
+            assertEquals(ConsentProposalResult.Rejected(ConsentPageBlock.PAGE_ADMISSION),
+                stalePage.propose(ConsentPageRequest.TEXT_ONLY))
+            assertEquals(opensBefore,s.wireOpens)
+            assertEquals(1,s.wire.textCalls)
+            assertNull(stalePage.current())
+            // A real new foreground-page event observes the current notice.
+            newPage=s.newPage()
             val freshHandle=requireNotNull(newPage.approve(s.textCard(newPage)))
             newPage.execute(freshHandle).also {
                 assertTrue(it is ConsentPageOutcome.Text)

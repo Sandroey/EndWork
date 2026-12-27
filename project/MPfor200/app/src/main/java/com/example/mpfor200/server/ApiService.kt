@@ -970,12 +970,13 @@ object ApiClient {
         ConsentWire.create(client, retrofit, moshi)
     }
 
-    // Fixed composition root only; no raw wire, identity or endpoint injection by the page.
-    internal fun openConsentSession(context: android.content.Context):
+    // Fixed composition root only; no raw wire, identity, notice provider or endpoint injection by the page.
+    internal fun openConsentSession(admission: com.example.mpfor200.agent.consent.AgentPageAdmission, pageOwner: Any):
         com.example.mpfor200.screens.ai.ConsentPageController? =
         ConsentSessionFactory.openProduction(
-            context,baseUrl,{ retrofit.baseUrl() },{ consentWire },{ offlineCheck() }
+            admission,pageOwner,baseUrl,{ retrofit.baseUrl() },{ consentWire },{ offlineCheck() }
         )
+
 
     // BODY 日志会先把整段流读完，也不应记录用户对话。
     internal val streamingApi: ApiService by lazy {

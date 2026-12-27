@@ -50,6 +50,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -78,6 +79,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableLongStateOf
@@ -95,6 +98,9 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Brush
@@ -163,29 +169,21 @@ import com.example.mpfor200.agent.appintent.ThemePageScope
 import com.example.mpfor200.agent.appintent.ThemePortReadback
 import com.example.mpfor200.agent.consent.ConsentAuthInvalidationLease
 import com.example.mpfor200.ui.theme.ThemeRuntime
-import com.example.mpfor200.agent.task.TaskPhase
+import com.example.mpfor200.agent.consent.AgentPageAdmission
+import com.example.mpfor200.agent.consent.AgentPageAdmissionLease
+import com.example.mpfor200.agent.consent.AgentPageNotice
+import com.example.mpfor200.agent.consent.AgentPagePickerTicket
+import com.example.mpfor200.agent.consent.AgentPagePickerRoute
+import com.example.mpfor200.agent.consent.AgentPagePickerAdmission
 import com.example.mpfor200.agent.consent.ConsentImageSourceSyntax
 import com.example.mpfor200.agent.consent.ConsentJpegPreparationResult
 import com.example.mpfor200.agent.consent.RemoteConsentPayload
 import com.example.mpfor200.agent.consent.RemoteConsentPhase
-import com.example.mpfor200.screens.localtask.LocalTaskInputDock
-import com.example.mpfor200.screens.localtask.LocalTaskSendRoute
-import com.example.mpfor200.screens.localtask.LocalTaskUiGateway
-import com.example.mpfor200.screens.localtask.LocalTaskUiIndex
-import com.example.mpfor200.screens.localtask.InactiveTaskPointerLease
-import com.example.mpfor200.screens.localtask.LocalTaskWorkspacePanel
-import com.example.mpfor200.screens.localtask.LocalTaskWorkspaceState
-import com.example.mpfor200.screens.localtask.canContinueLocalTask
-import com.example.mpfor200.screens.localtask.canOpenLocalTaskState
-import com.example.mpfor200.screens.localtask.needsLocalTaskResumeReview
-import com.example.mpfor200.screens.localtask.localTaskUiGateway
-import com.example.mpfor200.screens.localtask.routeLocalTaskSend
 import com.example.mpfor200.server.AgentPlan
 import com.example.mpfor200.server.AiChatAction
 import com.example.mpfor200.server.AiChatHistoryItem
 import com.example.mpfor200.server.AiChatRequest
 import com.example.mpfor200.server.ApiClient
-import com.example.mpfor200.tools.LocationHelper
 import com.example.mpfor200.tools.SettingsManager
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.theme.AppColor
@@ -195,7 +193,6 @@ import com.example.mpfor200.ui.theme.PhotoOverlayText
 import com.example.mpfor200.ui.theme.StatusBadgeTone
 import com.example.mpfor200.ui.theme.Radius
 import com.example.mpfor200.ui.theme.Space
-import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -319,6 +316,14 @@ private fun AiWorkspace(
     val view = LocalView.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
+    // Page-local presentation state only; the existing DotChatTurn/disk schema is unchanged.
+    var conversationScroll by remember { mutableStateOf(AiConversationScrollState()) }
+    var streamingSlot by remember { mutableStateOf<Int?>(null) }
+    var automaticScrollTicket by remember { mutableStateOf<AiConversationScrollTicket?>(null) }
+    fun newScrollHistory(armFollow: Boolean) {
+        conversationScroll = AiConversationScrollPolicy.newHistory(conversationScroll, armFollow)
+        streamingSlot = null
+    }
     val guide = remember { GuideSession() }
     val themeWorkspaceId = remember { "theme_page_" + UUID.randomUUID() }
     val themeExecutor = remember(themeWorkspaceId) { ThemeActionExecutor(themeWorkspaceId) }
@@ -345,10 +350,6 @@ private fun AiWorkspace(
     var streamingTurn by remember { mutableStateOf<DotChatTurn?>(null) }
     var chatSummary by rememberResetTrackedState("", ::markSessionWrite)
     var chatCompressedUpTo by rememberResetTrackedState(0, ::markSessionWrite)
-    var userLat by remember { mutableStateOf<Double?>(null) }
-    var userLng by remember { mutableStateOf<Double?>(null) }
-    var userLocationLabel by remember { mutableStateOf(UserManager.location) }
-    var lastLocateTimeMs by remember { mutableStateOf(0L) }
 
     var input by rememberResetTrackedState("", ::markSessionWrite)
     var mode by rememberResetTrackedState(if (initialUri != null) AiMode.Task else AiMode.Chat, ::markSessionWrite)
@@ -357,17 +358,9 @@ private fun AiWorkspace(
     var status by remember { mutableStateOf("") }
     var needLogin by remember { mutableStateOf(!UserManager.isLoggedIn) }
     var sessionReady by remember { mutableStateOf(false) }
-    // Do not render/dispatch ordinary mode until the app-private task pointer has been read.
-    var localWorkspace by remember { mutableStateOf<LocalTaskWorkspaceState>(LocalTaskWorkspaceState.Loading) }
-    var localInput by remember { mutableStateOf("") }
-    var localNeedsClarification by remember { mutableStateOf(false) }
-    var localResumeReviewRequired by remember { mutableStateOf(false) }
-    var localBusy by remember { mutableStateOf(false) }
-    var exitLocalDialog by remember { mutableStateOf(false) }
-    var openedLocalTaskId by rememberSaveable { mutableStateOf<String?>(null) }
-
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val pageOwner = remember { Any() }
+    val admission = remember(pageOwner) { AgentPageAdmission(pageOwner) }
     val boundary = ConsentWorkspaceUiBoundary
     val detachedScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
     var consentState by remember {
@@ -386,6 +379,7 @@ private fun AiWorkspace(
     var workJob by remember { mutableStateOf<Job?>(null) }
     var workJobOwner by remember { mutableStateOf<Any?>(null) }
     var expectedLaunch by remember { mutableStateOf<Any?>(null) }
+    var expectedPagePicker by remember { mutableStateOf<AgentPagePickerTicket?>(null) }
     var legacyEditorAfterPick by remember { mutableStateOf<ConsentUiLocalLaunchTicket?>(null) }
     var earlyPick by remember { mutableStateOf<WorkbenchPickResult?>(null) }
     var legacyJob by remember { mutableStateOf<Job?>(null) }
@@ -395,12 +389,6 @@ private fun AiWorkspace(
     val ordinaryPersistGate = remember { AtomicBoolean(false) }
     var historyQuarantined by remember { mutableStateOf(false) }
     var pauseUncertainty by remember { mutableStateOf(false) }
-    val pointerIndex = remember(ctx.applicationContext) {
-        try {
-            val root: File? = ctx.applicationContext.noBackupFilesDir
-            root?.takeIf { it.isAbsolute }?.let { LocalTaskUiIndex(File(it,"photo_tasks/v1")) }
-        } catch (_: Exception) { null }
-    }
     var resetRequestedFor by remember { mutableStateOf<AiResetToken?>(null) }
 
     fun publishConsent(next: ConsentWorkspaceUiState) {
@@ -409,7 +397,20 @@ private fun AiWorkspace(
         consentState = next
     }
     fun actualResumed(): Boolean = foreground.get() &&
-        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !consentState.closed
+        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !consentState.closed && guide.visit == null
+
+    fun observedPageNotice(): AgentPageNotice? = try {
+        val mark = observedWorkbenchAuth()
+        if (mark.valid) AgentPageNotice(mark.reference,mark.sequence,mark.terminal) else null
+    } catch (_: Exception) { null }
+    fun capturePageLease(): AgentPageAdmissionLease? =
+        if (actualResumed()) admission.acquire(pageOwner,observedPageNotice()) else null
+    fun pageLeaseCurrent(lease: AgentPageAdmissionLease?): Boolean =
+        lease != null && !lease.isRevoked() && admission.verify(lease,pageOwner,observedPageNotice())
+    fun ConsentFreshSelectionRoute.admissionRoute() = when (this) {
+        ConsentFreshSelectionRoute.PICKER -> AgentPagePickerRoute.PICKER
+        ConsentFreshSelectionRoute.EDITOR -> AgentPagePickerRoute.EDITOR
+    }
 
     fun cancelWork() {
         val old = workJob
@@ -423,15 +424,18 @@ private fun AiWorkspace(
         publishedLegacyRun.set(null)
         legacyJob = null
         streamingTurn = null
+        streamingSlot = null
         busy = false
         status = ""
-        guide.stop()
+        if (guide.visit == null) guide.stop()
         cancelWorkbenchJob(old)
     }
     fun clearConsentPresentation(clearSelection: Boolean = true) {
         cancelWork()
         workChoice = null
         workPreview = null // never recycle a bitmap still retained by the previous rendered frame
+        expectedPagePicker?.let { admission.cancelPicker(pageOwner,observedPageNotice(),it) }
+        expectedPagePicker = null
         expectedLaunch = null
         legacyEditorAfterPick = null
         earlyPick = null
@@ -448,8 +452,10 @@ private fun AiWorkspace(
     }
     fun syncNotice(): Boolean {
         val mark = observedWorkbenchAuth()
+        val actual = if (mark.valid) AgentPageNotice(mark.reference,mark.sequence,mark.terminal) else null
+        val admittedNotice = admission.observeNotice(pageOwner,actual)
         val next = boundary.observeAuth(consentState,pageOwner,mark)
-        if (next === consentState) return !consentState.closed
+        if (next === consentState) return admittedNotice && !consentState.closed
         // Synchronous presentation fence first. A current old run cannot write into a replacement.
         themeForegroundEpoch.invalidate()
         latestThemeFeedback = null
@@ -470,20 +476,17 @@ private fun AiWorkspace(
         currentUrl = ""
         turns = emptyList()
         freshResult = null
+        newScrollHistory(armFollow = false)
         chatTurns = emptyList()
         chatSummary = ""
         chatCompressedUpTo = 0
         input = ""
-        userLat = null
-        userLng = null
-        userLocationLabel = ""
-        lastLocateTimeMs = 0L
         needLogin = !UserManager.isLoggedIn
         // The event that noticed the transition never resumes an old user action.
         return false
     }
     fun ensureQ(): ConsentPageController? {
-        if (!syncNotice() || !actualResumed() || consentState.local != ConsentUiLocalBoundary.ORDINARY ||
+        if (!syncNotice() || !actualResumed() || capturePageLease() == null ||
             consentState.auth?.available != true || consentState.localLaunch != null || consentState.launch != null)
             return null
         val existing = qController
@@ -491,7 +494,7 @@ private fun AiWorkspace(
             if (!qEligible) { existing.setRemoteEligible(true); qEligible = true }
             return existing
         }
-        val created = ApiClient.openConsentSession(ctx) ?: return null
+        val created = ApiClient.openConsentSession(admission,pageOwner) ?: return null
         val next = boundary.attachController(consentState,boundary.fence(consentState),created)
         if (next.controller !== created || next.closed) { created.close(); return null }
         publishConsent(next)
@@ -500,22 +503,6 @@ private fun AiWorkspace(
         created.setRemoteEligible(true)
         qEligible = true
         return created
-    }
-    fun setConsentLocal(local: Boolean) {
-        publishConsent(boundary.localChanged(consentState,boundary.fence(consentState),
-            if (local) ConsentUiLocalBoundary.LOCAL_OR_UNKNOWN else ConsentUiLocalBoundary.ORDINARY))
-        revokeQ()
-        clearConsentPresentation()
-        resetRequestedFor = null
-        if (local) {
-            input = ""
-            pickedUri = null
-            uploadedUrl = ""
-            currentUrl = ""
-            turns = emptyList()
-            freshResult = null
-            cancelLegacy()
-        }
     }
     fun clearSelectedWorkbench() {
         pauseUncertainty = false
@@ -589,12 +576,12 @@ private fun AiWorkspace(
     fun privateWorkbenchFrame(): Boolean = selectedLocalUri != null || workPreview != null || workChoice != null ||
         ((pickedUri != null || uploadedUrl.isNotBlank() || currentUrl.isNotBlank() || turns.isNotEmpty()) && input.isNotBlank()) ||
         consentState.selection !== ConsentUiSelection.None || consentState.active != null ||
-        consentState.finished != null || (localWorkspace is LocalTaskWorkspaceState.Local &&
-            ((localWorkspace as? LocalTaskWorkspaceState.Local)?.record != null || localInput.isNotBlank()))
+        consentState.finished != null
     fun closeWorkbenchPage(): Boolean {
         val risk = privateWorkbenchFrame()
         themeForegroundEpoch.invalidate()
         latestThemeFeedback = null
+        admission.close(pageOwner)
         foreground.set(false)
         publishConsent(boundary.exit(consentState,pageOwner))
         pauseUncertainty = false
@@ -619,39 +606,6 @@ private fun AiWorkspace(
     SideEffect { if (privateWorkbenchFrame()) exitGate?.notePrivateFrame(pageOwner) }
     LaunchedEffect(pageOwner) { UserManager.consentAuthNotices.collect { syncNotice() } }
 
-    fun localBoundaryActive(): Boolean = localWorkspace != LocalTaskWorkspaceState.Legacy
-    fun localPendingInput(): Boolean = localInput.isNotBlank() || localNeedsClarification
-    suspend fun <T> localIo(fallback: T, block: (LocalTaskUiGateway) -> T): T = try {
-        withContext(Dispatchers.IO) { block(localTaskUiGateway(ctx)) }
-    } catch (cancel: CancellationException) {
-        throw cancel
-    } catch (_: Exception) {
-        fallback
-    }
-
-    /** The inactive lease shares the exact index registry with Q/local gateway. */
-    suspend fun observeOrdinaryPointer(): Pair<LocalTaskWorkspaceState, InactiveTaskPointerLease?> {
-        val fallback = LocalTaskWorkspaceState.Local(usable = false,message = "本机任务状态无法核对。")
-        val observed = localIo<LocalTaskWorkspaceState>(fallback) { it.restore() }
-        if (observed != LocalTaskWorkspaceState.Legacy) return observed to null
-        val index = pointerIndex ?: return fallback to null
-        val lease = withContext(Dispatchers.IO) {
-            try { index.acquireInactiveLease()?.takeIf(index::verifyInactive) }
-            catch (cancel: CancellationException) { throw cancel }
-            catch (_: Exception) { null }
-        }
-        if (lease != null) return observed to lease
-        val reread = localIo<LocalTaskWorkspaceState>(fallback) { it.restore() }
-        return (if (reread == LocalTaskWorkspaceState.Legacy) fallback else reread) to null
-    }
-    fun pointerStillOrdinary(lease: InactiveTaskPointerLease?): Boolean =
-        lease != null && !lease.isRevoked() && pointerIndex?.isCurrent(lease) == true
-    fun blockOnPointer(observed: LocalTaskWorkspaceState) {
-        setConsentLocal(true)
-        localWorkspace = if (observed == LocalTaskWorkspaceState.Legacy)
-            LocalTaskWorkspaceState.Local(usable = false,message = "本机任务状态已变化，请重新核对。") else observed
-        localResumeReviewRequired = needsLocalTaskResumeReview(localWorkspace)
-    }
     fun currentResetToken() = AiResetToken(mode, sessionGeneration)
 
     val hasImage = currentImages().anyImage || consentState.selection !== ConsentUiSelection.None
@@ -659,8 +613,8 @@ private fun AiWorkspace(
         it === ConsentUiOperationStage.Proposing || it is ConsentUiOperationStage.Preparing ||
             it is ConsentUiOperationStage.Approved || it is ConsentUiOperationStage.Executing
     }
-    fun canResetMode(): Boolean = sessionReady && !busy && !workBusy && !actionBusy && !localBusy &&
-        !localBoundaryActive() && (hasImage || consentState.active != null || workChoice != null ||
+    fun canResetMode(): Boolean = sessionReady && actualResumed() && !busy && !workBusy && !actionBusy &&
+        (hasImage || consentState.active != null || workChoice != null ||
             if (mode == AiMode.Chat) chatTurns.isNotEmpty() || chatSummary.isNotBlank()
             else turns.isNotEmpty())
     val canReset = canResetMode()
@@ -670,39 +624,52 @@ private fun AiWorkspace(
     val density = LocalDensity.current
     var topHeight by remember { mutableStateOf(0.dp) }
     var dockHeight by remember { mutableStateOf(0.dp) }
-    var follow by remember { mutableStateOf(true) }
     val dragging by listState.interactionSource.collectIsDraggedAsState()
-    LaunchedEffect(dragging) {
-        if (dragging) follow = false else if (!listState.canScrollForward) follow = true
+    fun ordinaryChatSurface(): Boolean = guide.visit == null && noSelectedImage() &&
+        workChoice == null && consentState.active == null && consentState.finished == null &&
+        mode == AiMode.Chat
+
+    fun actualConversationTail(): Boolean {
+        val layout = listState.layoutInfo
+        val tail = layout.visibleItemsInfo.firstOrNull { it.key == AiConversationKeys.TAIL }
+        return AiConversationScrollPolicy.genuineTail(listState.canScrollForward,
+            layout.viewportStartOffset, layout.viewportEndOffset, tail?.offset, tail?.size)
     }
-    LaunchedEffect(mode, sessionReady) { follow = true }
-    LaunchedEffect(busy) { if (busy) follow = true }
-    LaunchedEffect(localBoundaryActive()) {
-        if (localBoundaryActive()) {
-            resetRequestedFor = null
-            listState.scrollToItem(0)
+    val tailAtEnd by remember(listState) { derivedStateOf { actualConversationTail() } }
+    val layoutCount by remember(listState) { derivedStateOf { listState.layoutInfo.totalItemsCount } }
+    val unownedScrolling by remember(listState) {
+        derivedStateOf { listState.isScrollInProgress && automaticScrollTicket == null }
+    }
+    val conversationNestedScroll = remember(listState) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (ordinaryChatSurface() && source == NestedScrollSource.UserInput && available.y != 0f) {
+                    conversationScroll = AiConversationScrollPolicy.manualInput(
+                        conversationScroll, towardTail = available.y < 0f)
+                }
+                // No consumed pixels or changes to the user's normal drag/fling mechanics.
+                return Offset.Zero
+            }
         }
     }
-    LaunchedEffect(mode, chatTurns.size, turns.size, busy, streamingTurn, latestThemeFeedback, dockHeight, topHeight, follow) {
-        if (localBoundaryActive() || !follow || dragging ||
-            (chatTurns.isEmpty() && turns.isEmpty() && !busy && latestThemeFeedback == null)) return@LaunchedEffect
-        withFrameNanos { }
-        val count = listState.layoutInfo.totalItemsCount
-        if (count > 0) listState.scrollToItem(count - 1)
+    LaunchedEffect(listState) {
+        snapshotFlow {
+            AiConversationScrollMotion(ordinaryChatSurface(), dragging, listState.isScrollInProgress,
+                automaticScrollTicket != null, actualConversationTail())
+        }.collect { motion ->
+            conversationScroll = if (motion.ordinaryChat)
+                AiConversationScrollPolicy.observeMotion(conversationScroll,
+                    motion.dragging, motion.scrolling, motion.ownAutomaticScroll, motion.genuineTail)
+            else AiConversationScrollPolicy.leaveSurface(conversationScroll)
+        }
     }
+
 
     // 入口初始化：恢复聊天单窗上下文与任务模式会话；外部带图进来直接进入任务模式
     // Restore old disk history only while its actual page/notice remains current. Old image
     // strings are historical presence, never fresh permissions and never auto-loaded remotely.
     LaunchedEffect(initialUri) {
-        if (localWorkspace == LocalTaskWorkspaceState.Loading) {
-            localWorkspace = localIo<LocalTaskWorkspaceState>(
-                LocalTaskWorkspaceState.Local(usable = false, message = "无法恢复本机任务，不会联网发送。")
-            ) { it.restore() }
-            localResumeReviewRequired = needsLocalTaskResumeReview(localWorkspace)
-            setConsentLocal(localBoundaryActive())
-        }
-        if (!sessionReady && !localBoundaryActive() && !historyQuarantined && syncNotice()) {
+        if (!sessionReady && !historyQuarantined && syncNotice()) {
             val expected = boundary.fence(consentState)
             val mark = consentState.auth
             val savedChat = withContext(Dispatchers.IO) {
@@ -712,6 +679,7 @@ private fun AiWorkspace(
             if (syncNotice() && !historyQuarantined && boundary.current(consentState,expected) && savedChat != null) {
                 chatSummary = savedChat.summary
                 chatCompressedUpTo = savedChat.compressedUpTo
+                newScrollHistory(armFollow = conversationScroll.following)
                 chatTurns = savedChat.turns
             }
             if (syncNotice() && !historyQuarantined && boundary.current(consentState,expected)) {
@@ -738,11 +706,7 @@ private fun AiWorkspace(
                 }
             }
         }
-        if (initialUri != null && localBoundaryActive()) {
-            val local = localWorkspace as? LocalTaskWorkspaceState.Local
-            if (local != null && local.usable)
-                localWorkspace = local.copy(message = "已有本机任务，外部选图未进入普通 AI 工作台。")
-        }
+
         sessionReady = true
     }
 
@@ -752,6 +716,7 @@ private fun AiWorkspace(
     LaunchedEffect(sessionReady, ordinaryPersistAllowed, chatSummary, chatCompressedUpTo, chatTurns) {
         if (!sessionReady || !ordinaryPersistAllowed || !noSelectedImage() || !syncNotice()) return@LaunchedEffect
         val mark = consentState.auth ?: return@LaunchedEffect
+        val persistLease = capturePageLease() ?: return@LaunchedEffect
         val summary = chatSummary
         val compressed = chatCompressedUpTo
         val snapshot = chatTurns
@@ -759,7 +724,7 @@ private fun AiWorkspace(
         withContext(Dispatchers.IO) {
             val current = publishedConsent.get()
             if (boundary.canWriteOrdinaryHistory(current,pageOwner,mark,ordinaryPersistGate.get()) &&
-                mark.same(observedWorkbenchAuth()))
+                mark.same(observedWorkbenchAuth()) && pageLeaseCurrent(persistLease))
                 DotChatSessionStore.save(ctx,summary,compressed,snapshot)
         }
         // A disk write already underway is not revocable; never apply its old result to the new page.
@@ -767,13 +732,14 @@ private fun AiWorkspace(
     }
 
     fun resetCurrentMode() {
-        if (!syncNotice() || !actualResumed() || localBoundaryActive()) return
+        if (!syncNotice() || !actualResumed()) return
         clearSelectedWorkbench()
         guide.stop()
         freshResult = null
         input = ""
         status = ""
         if (mode == AiMode.Chat) {
+            newScrollHistory(armFollow = true)
             chatTurns = emptyList()
             chatSummary = ""
             chatCompressedUpTo = 0
@@ -786,188 +752,6 @@ private fun AiWorkspace(
             turns = emptyList()
             if (!historyQuarantined) AiSessionStore.clear(ctx)
             toast(ctx, "已重置当前修图任务")
-        }
-    }
-
-    fun enterLocalMode() {
-        if (!syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy || localBusy || localBoundaryActive()) return
-        val pendingLocal = input
-        setConsentLocal(true)
-        resetRequestedFor = null
-        guide.stop()
-        localInput = pendingLocal
-        input = ""
-        localNeedsClarification = false
-        localResumeReviewRequired = false
-        localWorkspace = LocalTaskWorkspaceState.Local(usable = false)
-        localBusy = true
-        scope.launch {
-            try {
-                val next = localIo(
-                    LocalTaskWorkspaceState.Local(usable = false, message = "无法开启本机任务。不会发送内容。")
-                ) { it.enter() }
-                currentCoroutineContext().ensureActive()
-                localWorkspace = next
-                localResumeReviewRequired = needsLocalTaskResumeReview(next)
-            } finally { localBusy = false }
-        }
-    }
-
-    fun submitLocalText(route: LocalTaskSendRoute, raw: String) {
-        if (!sessionReady || busy || actionBusy || localBusy || localWorkspace == LocalTaskWorkspaceState.Loading) return
-        val previous = localWorkspace as? LocalTaskWorkspaceState.Local
-        if (!syncNotice() || !actualResumed() || (previous != null && (!previous.usable || previous.pendingRevision != null || previous.revisionReviewRequired))) return
-        if (previous == null) setConsentLocal(true)
-        resetRequestedFor = null
-        guide.stop()
-        // No ordinary-session input/history may retain a local task's raw description.
-        input = ""
-        localInput = raw
-        localNeedsClarification = route is LocalTaskSendRoute.Clarify
-        if (previous == null) localWorkspace = LocalTaskWorkspaceState.Local(usable = false)
-        localBusy = true
-        scope.launch {
-            try {
-                val fallback = previous?.copy(usable = false, message = "本机任务处理失败。不会发送内容。")
-                    ?: LocalTaskWorkspaceState.Local(usable = false, message = "本机任务处理失败。不会发送内容。")
-                val next = localIo(fallback) { gateway ->
-                    val entered = previous ?: gateway.enter()
-                    when {
-                        !entered.usable -> entered
-                        previous == null && entered.record != null ->
-                            entered.copy(message = "已恢复本机任务，请核对后再修改。新描述尚未应用。")
-                        route is LocalTaskSendRoute.Draft -> gateway.draft(entered, route.parsed, raw)
-                        route is LocalTaskSendRoute.Clarify -> entered.copy(message = route.message)
-                        else -> entered.copy(message = "没有提交有效本机任务。")
-                    }
-                }
-                currentCoroutineContext().ensureActive()
-                localWorkspace = next
-                if (previous == null) localResumeReviewRequired = needsLocalTaskResumeReview(next)
-                // A failed/stale write or clarification leaves the local draft visible for user action.
-                if (route is LocalTaskSendRoute.Draft && next.usable && next.record != null &&
-                    next.message == null && next.record.scope != previous?.record?.scope
-                ) {
-                    localInput = ""
-                    localNeedsClarification = false
-                    localResumeReviewRequired = false
-                }
-            } finally { localBusy = false }
-        }
-    }
-
-    fun updateLocal(reviewRestored: Boolean = false, reviewChanged: Boolean = false, block: (LocalTaskUiGateway, LocalTaskWorkspaceState.Local) -> LocalTaskWorkspaceState.Local) {
-        val expected = localWorkspace as? LocalTaskWorkspaceState.Local ?: return
-        if (busy || actionBusy || localBusy) return
-        localBusy = true
-        scope.launch {
-            try {
-                val next = localIo(expected.copy(usable = false, message = "无法读取本机任务。不会发送内容。")) {
-                    block(it, expected)
-                }
-                currentCoroutineContext().ensureActive()
-                if (localWorkspace === expected) {
-                    localWorkspace = next
-                    if (reviewRestored || (reviewChanged && next.record?.scope != expected.record?.scope)) {
-                        localResumeReviewRequired = needsLocalTaskResumeReview(next)
-                    }
-                }
-            } finally { localBusy = false }
-        }
-    }
-
-    val localCameraLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.StartActivityForResult()
-    ) {
-        val originalId = openedLocalTaskId
-        openedLocalTaskId = null
-        // Ignore the result extras; only read the task ID already trusted when we launched.
-        val current = localWorkspace as? LocalTaskWorkspaceState.Local
-        if (originalId != null && current?.taskId == originalId) {
-            updateLocal(reviewChanged = true) { gateway, _ -> gateway.refreshOriginal(originalId) }
-        }
-    }
-
-    fun acknowledgeWrittenRevision() {
-        val expected = localWorkspace as? LocalTaskWorkspaceState.Local ?: return
-        if (localBusy || !expected.usable || !expected.revisionReviewRequired || expected.pendingRevision == null) return
-        localBusy = true
-        scope.launch {
-            try {
-                val next = localIo(expected.copy(usable = false, message = "无法再次核对新修订结果。")) {
-                    it.acknowledgeWrittenRevision(expected)
-                }
-                currentCoroutineContext().ensureActive()
-                if (localWorkspace !== expected) return@launch
-                localWorkspace = next
-                // Clear the already-written local input only after an explicit, exact readback review.
-                if (next.usable && next.pendingRevision == null && !next.revisionReviewRequired &&
-                    next.message == null && next.record?.scope == expected.record?.scope
-                ) {
-                    localInput = ""
-                    localNeedsClarification = false
-                    localResumeReviewRequired = false
-                } else if (next.usable) {
-                    localResumeReviewRequired = needsLocalTaskResumeReview(next)
-                }
-            } finally { localBusy = false }
-        }
-    }
-
-    fun openLocalState() {
-        val expected = localWorkspace as? LocalTaskWorkspaceState.Local ?: return
-        if (!canOpenLocalTaskState(expected, busy || actionBusy || localBusy,
-                localPendingInput(), localResumeReviewRequired)) return
-        localBusy = true
-        scope.launch {
-            try {
-                val verified = localIo(expected.copy(usable = false, message = "无法验证本机任务。")) {
-                    it.verifyOpen(expected)
-                }
-                currentCoroutineContext().ensureActive()
-                if (localWorkspace !== expected) return@launch
-                localWorkspace = verified
-                val record = verified.record
-                if (canOpenLocalTaskState(verified, busy || actionBusy, localPendingInput(), localResumeReviewRequired) &&
-                    record != null && verified.message == null && record.scope == expected.record?.scope
-                ) {
-                    openedLocalTaskId = record.task.taskId
-                    try {
-                        localCameraLauncher.launch(Intent(ctx, CameraActivity::class.java)
-                            .putExtra(CameraActivity.EXTRA_PHOTO_TASK_ID, record.task.taskId))
-                    } catch (cancel: CancellationException) {
-                        throw cancel
-                    } catch (_: Exception) {
-                        openedLocalTaskId = null
-                        localWorkspace = verified.copy(message = "本机相机入口暂时无法打开。")
-                    }
-                }
-            } finally { localBusy = false }
-        }
-    }
-
-    fun exitLocalMode() {
-        val expected = localWorkspace as? LocalTaskWorkspaceState.Local ?: return
-        if (localBusy || busy || actionBusy) return
-        exitLocalDialog = false
-        localBusy = true
-        scope.launch {
-            try {
-                val cleared = localIo(false) { it.exit() }
-                currentCoroutineContext().ensureActive()
-                if (localWorkspace !== expected) return@launch
-                if (cleared) {
-                    localInput = ""
-                    input = ""
-                    localNeedsClarification = false
-                    localResumeReviewRequired = false
-                    openedLocalTaskId = null
-                    localWorkspace = LocalTaskWorkspaceState.Legacy
-                    setConsentLocal(false)
-                } else {
-                    localWorkspace = expected.copy(usable = false, message = "本机任务入口未成功解除，仍留在本机模式。")
-                }
-            } finally { localBusy = false }
         }
     }
 
@@ -984,6 +768,7 @@ private fun AiWorkspace(
 
     fun cancelPendingSelection(expected: Any?) {
         if (expected == null || expectedLaunch !== expected || !syncNotice()) return
+        val pageTicket = expectedPagePicker
         when (val pending = expectedLaunch) {
             is ConsentUiLaunchTicket -> {
                 qController?.cancelFreshSelection(pending.qHandle,pending.route)
@@ -992,6 +777,8 @@ private fun AiWorkspace(
             }
             is ConsentUiLocalLaunchTicket -> publishConsent(boundary.cancelLocalSelection(consentState,pending))
         }
+        if (pageTicket != null) admission.cancelPicker(pageOwner,observedPageNotice(),pageTicket)
+        expectedPagePicker = null
         expectedLaunch = null
         legacyEditorAfterPick = null
         earlyPick = null
@@ -1002,6 +789,9 @@ private fun AiWorkspace(
     fun handleWorkbenchPick(result: WorkbenchPickResult) {
         if (!syncNotice()) return
         val pending = expectedLaunch ?: return
+        val pageTicket = expectedPagePicker ?: return
+        if (result.nonce != pageTicket.nonce || result.route.admissionRoute() != pageTicket.route ||
+            !admission.verifyPicker(pageTicket,pageOwner,observedPageNotice())) return
         val decision = when (pending) {
             is ConsentUiLaunchTicket -> boundary.selectionCallback(consentState,pending,pending.qHandle,
                 result.route,result.nonce,actualResumed())
@@ -1009,11 +799,12 @@ private fun AiWorkspace(
                 result.route,result.nonce,actualResumed())
             else -> ConsentUiCallbackDecision.DROP
         }
-        if (decision == ConsentUiCallbackDecision.DROP) return // no stale/absent nonce may mutate a replacement
+        if (decision == ConsentUiCallbackDecision.DROP) return
         if (decision == ConsentUiCallbackDecision.DEFER_UNTIL_RESUMED) {
             earlyPick = result
             return
         }
+        if (workJob != null) { earlyPick = result; return } // only one consumer
         earlyPick = null
         val uri = result.uri
         if (!result.resultOk || uri == null) {
@@ -1021,60 +812,76 @@ private fun AiWorkspace(
             return
         }
         if (pending is ConsentUiLocalLaunchTicket) {
-            expectedLaunch = null // real result returned; a subsequent pause is no longer an expected launch
-            startWork { owner ->
-                val (observed,lease) = observeOrdinaryPointer()
-                if (workJobOwner !== owner || !syncNotice() || !actualResumed() ||
-                    boundary.localSelectionCallback(consentState,pending,result.route,result.nonce,true) !=
-                        ConsentUiCallbackDecision.ACCEPT_CURRENT) return@startWork
-                if (!pointerStillOrdinary(lease) || observed != LocalTaskWorkspaceState.Legacy) {
-                    blockOnPointer(observed)
-                    return@startWork
-                }
-                val next = boundary.completeLocalSelection(consentState,pending,result.route,result.nonce,true,true)
-                if (next.selection !is ConsentUiSelection.LocalPreviewOnly) return@startWork
-                publishConsent(next)
-                if (legacyEditorAfterPick === pending) {
-                    legacyEditorAfterPick = null
-                    publishConsent(boundary.clearSelectionOrReset(consentState,boundary.fence(consentState)))
-                    if (!pointerStillOrdinary(lease)) { blockOnPointer(observed); return@startWork }
-                    // Preserve the ordinary user's direct manual editor action using this exact local pick.
+            val returned = admission.acceptPicker(pageOwner,observedPageNotice(),pageTicket,
+                result.route.admissionRoute(),pageTicket.nonce)
+            if (returned === AgentPagePickerAdmission.DeferUntilResumed) { earlyPick = result; return }
+            val lease = (returned as? AgentPagePickerAdmission.Accepted)?.lease ?: return
+            if (!pageLeaseCurrent(lease) || expectedLaunch !== pending || expectedPagePicker !== pageTicket ||
+                boundary.localSelectionCallback(consentState,pending,result.route,result.nonce,true) !=
+                    ConsentUiCallbackDecision.ACCEPT_CURRENT) return
+            val next = boundary.completeLocalSelection(consentState,pending,result.route,result.nonce,true,true)
+            if (next.selection !is ConsentUiSelection.LocalPreviewOnly) return
+            expectedLaunch = null
+            expectedPagePicker = null
+            publishConsent(next)
+            if (legacyEditorAfterPick === pending) {
+                legacyEditorAfterPick = null
+                publishConsent(boundary.clearSelectionOrReset(consentState,boundary.fence(consentState)))
+                if (!pageLeaseCurrent(lease)) return
+                admission.leaveRoute(pageOwner)
+                foreground.set(false)
+                publishConsent(boundary.pause(consentState,pageOwner,qController,null))
+                revokeQ()
+                try {
                     ctx.startActivity(Intent(ctx,PhotoEditorActivity::class.java)
                         .putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI,uri.toString()))
-                } else {
-                    selectedLocalUri = uri
-                    sourceCandidate = null
-                    workMessage = "已选择本机照片。云端处理需要重新可信选图并明确确认。"
+                } catch (_: Exception) {
+                    val resumed = admission.resume(pageOwner,observedPageNotice())
+                    foreground.set(resumed)
+                    if (resumed) publishConsent(boundary.resume(consentState,pageOwner,qController))
+                    toast(ctx,"无法打开本地编辑器。")
                 }
+            } else {
+                selectedLocalUri = uri
+                sourceCandidate = null
+                workMessage = "已选择本地照片。云端处理需重新选择并明确确认。"
             }
             return
         }
         pending as ConsentUiLaunchTicket
         val controller = qController ?: return
-        expectedLaunch = null // returned from the picker; background now revokes, not preserves launch
+        // Q owns consumption; UI never converts its own foreground Boolean into a fresh lease.
         startWork { owner ->
             val accepted = withContext(Dispatchers.IO) {
-                controller.acceptFreshSelection(pending.qHandle,pending.route,foreground.get())
+                controller.acceptFreshSelection(pending.qHandle,pending.route,foreground.get(),pageTicket.nonce)
             }
             currentCoroutineContext().ensureActive()
             if (workJobOwner !== owner || !syncNotice() || !actualResumed() ||
                 qController !== controller || consentState.launch !== pending ||
+                expectedLaunch !== pending || expectedPagePicker !== pageTicket ||
                 boundary.selectionCallback(consentState,pending,pending.qHandle,result.route,result.nonce,true) !=
-                    ConsentUiCallbackDecision.ACCEPT_CURRENT) return@startWork
-            val candidate = if (accepted == null) null else when (result.route) {
+                ConsentUiCallbackDecision.ACCEPT_CURRENT) return@startWork
+            // Deferred results are not consumed. Retry only the same returned nonce upon real resume.
+            if (accepted == null && admission.verifyPicker(pageTicket,pageOwner,observedPageNotice())) {
+                earlyPick = result
+                return@startWork
+            }
+            val candidate = if (accepted == null || capturePageLease() == null) null else when (result.route) {
                 ConsentFreshSelectionRoute.PICKER -> ConsentLocalImageCandidate.currentMediaResult(uri)
                 ConsentFreshSelectionRoute.EDITOR -> ConsentLocalImageCandidate.currentEditorResult(uri)
             }
             if (accepted != null && candidate == null) { controller.clearSource(); controller.setRemoteEligible(false) }
             val admitted = accepted.takeIf { candidate != null }
             val next = boundary.completeSelection(consentState,pending,pending.qHandle,result.route,result.nonce,true,admitted)
-            publishConsent(next)
             expectedLaunch = null
+            expectedPagePicker = null
+            earlyPick = null
+            publishConsent(next)
             qEligible = admitted != null
             if (admitted != null && next.selection is ConsentUiSelection.Fresh) {
                 selectedLocalUri = uri
                 sourceCandidate = candidate
-                workMessage = "已选择当前照片。联网精修需单独确认。"
+                workMessage = "已选当前照片。上传和精修须单独确认。"
                 AppHaptics.confirm(view)
             } else {
                 selectedLocalUri = null
@@ -1102,69 +909,66 @@ private fun AiWorkspace(
 
     fun launchWorkbenchSelection(route: ConsentFreshSelectionRoute, editorUri: Uri? = null,
         localOnly: Boolean = false, openLegacyEditor: Boolean = false) {
-        if (!syncNotice() || !actualResumed() || !sessionReady || localBoundaryActive() ||
-            busy || actionBusy || localBusy || workJob != null || expectedLaunch != null ||
+        if (!syncNotice() || !actualResumed() || !sessionReady ||
+            busy || actionBusy || workJob != null || expectedLaunch != null ||
             (route == ConsentFreshSelectionRoute.EDITOR && (editorUri == null || selectedLocalUri != editorUri)) ||
             (openLegacyEditor && (!localOnly || route != ConsentFreshSelectionRoute.PICKER || !noSelectedImage()))) return
         val originNotice = consentState.auth
+        val originLease = capturePageLease() ?: return
         ordinaryPersistAllowed = false
         ordinaryPersistGate.set(false)
         guide.stop()
         clearSelectedWorkbench()
         input = ""
-        // An unavailable cloud session may still use the already-permitted in-app local picker;
-        // a Q rejection after beginning never silently falls back to this route.
         val controller = if (!localOnly && consentState.auth?.available == true) ensureQ() else null
-        if (!syncNotice() || originNotice?.same(consentState.auth) != true) return
+        if (!syncNotice() || originNotice?.same(consentState.auth) != true || !pageLeaseCurrent(originLease)) return
         val useLocal = localOnly || consentState.auth?.available != true || controller == null
         val expected = boundary.fence(consentState)
-        startWork { owner ->
-            val (observed,lease) = observeOrdinaryPointer()
-            if (workJobOwner !== owner || !syncNotice() || !actualResumed() ||
-                !boundary.current(consentState,expected)) return@startWork
-            if (observed != LocalTaskWorkspaceState.Legacy || !pointerStillOrdinary(lease)) {
-                blockOnPointer(observed)
-                return@startWork
+        // beginFreshSelection performs only bounded memory operations; keep launch ownership
+        // together on main, and never leave a pending ticket without its exact result nonce.
+        if (useLocal) {
+            val pageTicket = admission.beginPicker(pageOwner,observedPageNotice(),originLease,route.admissionRoute()) ?: return
+            val next = boundary.beginLocalSelection(consentState,expected,route,pageTicket.nonce)
+            val ticket = next.localLaunch
+            if (ticket == null) {
+                admission.cancelPicker(pageOwner,observedPageNotice(),pageTicket)
+                return
             }
-            val nonce = UUID.randomUUID().toString()
-            if (useLocal) {
-                val next = boundary.beginLocalSelection(consentState,expected,route,nonce)
-                val ticket = next.localLaunch ?: return@startWork
-                publishConsent(next)
-                expectedLaunch = ticket
-                if (openLegacyEditor) legacyEditorAfterPick = ticket
-            } else {
-                val q = requireNotNull(controller)
-                val handle = withContext(Dispatchers.IO) { q.beginFreshSelection(route) }
-                currentCoroutineContext().ensureActive()
-                if (workJobOwner !== owner || !syncNotice() || !actualResumed() ||
-                    qController !== q || !boundary.current(consentState,expected)) {
-                    if (handle != null) q.cancelFreshSelection(handle,route)
-                    return@startWork
-                }
-                if (handle == null) {
-                    qEligible = false
-                    workMessage = "选图状态无法确认，请重选或使用本机编辑。"
-                    return@startWork
-                }
+            publishConsent(next)
+            expectedPagePicker = pageTicket
+            expectedLaunch = ticket
+            if (openLegacyEditor) legacyEditorAfterPick = ticket
+        } else {
+            val q = requireNotNull(controller)
+            val handle = q.beginFreshSelection(route)
+            val pageTicket = handle?.let(q::pickerTicketFor)
+            if (handle == null || pageTicket == null || qController !== q || !syncNotice() ||
+                !actualResumed() || !boundary.current(consentState,expected) ||
+                !admission.verifyPicker(pageTicket,pageOwner,observedPageNotice())) {
+                if (handle != null) q.cancelFreshSelection(handle,route)
                 qEligible = false
-                val next = boundary.beginSelection(consentState,expected,handle,route,nonce)
-                val ticket = next.launch
-                if (ticket == null) { q.cancelFreshSelection(handle,route); return@startWork }
-                publishConsent(next)
-                expectedLaunch = ticket
+                workMessage = "选图状态无法确认，请重新选择。"
+                return
             }
-            try {
-                if (route == ConsentFreshSelectionRoute.PICKER)
-                    picker.launch(PhotoPickerActivity.intent(ctx,maxCount = 1)
-                        .putExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST,nonce))
-                else editorLauncher.launch(Intent(ctx,PhotoEditorActivity::class.java)
-                    .putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI,requireNotNull(editorUri).toString())
+            qEligible = false
+            val next = boundary.beginSelection(consentState,expected,handle,route,pageTicket.nonce)
+            val ticket = next.launch
+            if (ticket == null) { q.cancelFreshSelection(handle,route); return }
+            publishConsent(next)
+            expectedPagePicker = pageTicket
+            expectedLaunch = ticket
+        }
+        val nonce = expectedPagePicker?.nonce ?: return
+        try {
+            if (route == ConsentFreshSelectionRoute.PICKER)
+                picker.launch(PhotoPickerActivity.intent(ctx,maxCount = 1)
                     .putExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST,nonce))
-            } catch (_: Exception) {
-                cancelPendingSelection(expectedLaunch)
-                workMessage = "无法打开所选本机页面。"
-            }
+            else editorLauncher.launch(Intent(ctx,PhotoEditorActivity::class.java)
+                .putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI,requireNotNull(editorUri).toString())
+                .putExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST,nonce))
+        } catch (_: Exception) {
+            cancelPendingSelection(expectedLaunch)
+            workMessage = "无法打开选择页面。"
         }
     }
 
@@ -1173,17 +977,34 @@ private fun AiWorkspace(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
-                    foreground.set(true)
                     syncNotice()
-                    publishConsent(boundary.resume(consentState,pageOwner,qController))
-                    earlyPick?.let(::handleWorkbenchPick)
+                    if (guide.visit != null) {
+                        foreground.set(false)
+                        admission.leaveRoute(pageOwner)
+                    } else {
+                        val exact = expectedPagePicker
+                        val resumed = admission.resume(pageOwner,observedPageNotice(),exact)
+                        foreground.set(resumed)
+                        if (resumed) {
+                            publishConsent(boundary.resume(consentState,pageOwner,qController))
+                            earlyPick?.let(::handleWorkbenchPick)
+                        } else {
+                            revokeQ()
+                            clearConsentPresentation()
+                            publishConsent(boundary.pause(consentState,pageOwner,qController,null))
+                        }
+                    }
                 }
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    // Revoke actual wire admission synchronously before presentation or cancellation.
+                    val launchTicket = expectedPagePicker
+                    admission.pause(pageOwner,launchTicket)
+                    val exact = launchTicket?.takeIf(admission::isPickerCurrent)
+                    foreground.set(false)
                     themeForegroundEpoch.invalidate()
                     latestThemeFeedback = null
-                    foreground.set(false)
-                    val qTicket = expectedLaunch as? ConsentUiLaunchTicket
-                    val localTicket = expectedLaunch as? ConsentUiLocalLaunchTicket
+                    val qTicket = if (exact != null) expectedLaunch as? ConsentUiLaunchTicket else null
+                    val localTicket = if (exact != null) expectedLaunch as? ConsentUiLocalLaunchTicket else null
                     val private = privateWorkbenchFrame()
                     val possiblySent = consentState.active?.stage is ConsentUiOperationStage.Executing
                     val next = boundary.pause(consentState,pageOwner,qController,qTicket,localTicket)
@@ -1211,33 +1032,86 @@ private fun AiWorkspace(
         onDispose { lifecycle.removeObserver(observer) }
     }
 
-    fun handleChatAction(action: AiChatAction) {
-        if (!syncNotice() || !actualResumed() || localBoundaryActive() || !noSelectedImage()) return
-        AppHaptics.tap(view)
-        guide.stop()
-        manualShortcut(action)?.let {
-            guide.open(it, false)
-            return
+    // Explicit user handoffs leave the Agent route before presenting another destination.
+    // They grant neither network permission nor a continuation of an old consent.
+    fun departAgentSurface() {
+        val private = privateWorkbenchFrame()
+        val possiblySent = consentState.active?.stage is ConsentUiOperationStage.Executing
+        admission.leaveRoute(pageOwner)
+        foreground.set(false)
+        themeForegroundEpoch.invalidate()
+        latestThemeFeedback = null
+        publishConsent(boundary.pause(consentState,pageOwner,qController,null))
+        revokeQ()
+        clearConsentPresentation()
+        if (private) {
+            input = ""
+            pickedUri = null
+            uploadedUrl = ""
+            currentUrl = ""
+            turns = emptyList()
+            freshResult = null
         }
+        if (possiblySent) pauseUncertainty = true
+        cancelLegacy()
+        ordinaryPersistGate.set(false)
+        ordinaryPersistAllowed = false
+    }
+
+    fun resumeAgentSurfaceAfterManualBack() {
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || consentState.closed) return
+        syncNotice()
+        val resumed = admission.resume(pageOwner,observedPageNotice())
+        foreground.set(resumed)
+        if (resumed) publishConsent(boundary.resume(consentState,pageOwner,qController))
+    }
+
+    fun launchAgentHandoff(intent: Intent) {
+        val lease = capturePageLease() ?: return
+        if (!syncNotice() || !pageLeaseCurrent(lease)) return
+        departAgentSurface()
+        try { ctx.startActivity(intent) } catch (_: Exception) {
+            resumeAgentSurfaceAfterManualBack()
+            toast(ctx,"暂时无法打开目标页面。")
+        }
+    }
+
+    fun openManualShortcut(command: AppShortcut) {
+        if (!syncNotice() || !actualResumed() || !noSelectedImage() || busy || actionBusy ||
+            workJob != null || consentState.active != null || capturePageLease() == null) return
+        departAgentSurface()
+        guide.open(command)
+    }
+    fun closeManualGuide() {
+        if (guide.visit == null) return
+        guide.stop()
+        resumeAgentSurfaceAfterManualBack()
+    }
+
+    fun handleChatAction(action: AiChatAction) {
+        if (!syncNotice() || !actualResumed() || !noSelectedImage() || busy || actionBusy ||
+            workJob != null || capturePageLease() == null) return
+        AppHaptics.tap(view)
+        manualShortcut(action)?.let { openManualShortcut(it); return }
         if (action.type == "prepare" && action.target == "camera") {
             val preset = CapturePreset.entries.firstOrNull { it.key == action.extra }
-            if (preset == null) toast(ctx, "当前版本暂不支持这个拍摄预设")
-            else ctx.startActivity(Intent(ctx, CameraActivity::class.java).putExtra("capturePreset", preset.key))
+            if (preset == null) toast(ctx,"当前版本暂不支持该拍摄预设")
+            else launchAgentHandoff(Intent(ctx,CameraActivity::class.java).putExtra("capturePreset",preset.key))
             return
         }
         when (action.target) {
-            "map", "local_map" -> guide.open(AppShortcut.Map, false)
-            "settings" -> ctx.startActivity(Intent(ctx, SettingsActivity::class.java))
-            "camera" -> ctx.startActivity(Intent(ctx, CameraActivity::class.java))
+            "map", "local_map" -> openManualShortcut(AppShortcut.Map)
+            "settings" -> launchAgentHandoff(Intent(ctx,SettingsActivity::class.java))
+            "camera" -> launchAgentHandoff(Intent(ctx,CameraActivity::class.java))
             "ai_task" -> writeWorkbenchMode(AiMode.Task)
             "photo_editor" -> launchWorkbenchSelection(ConsentFreshSelectionRoute.PICKER,localOnly = true,openLegacyEditor = true)
-            "create_post" -> ctx.startActivity(Intent(ctx, CreatePostActivity::class.java))
-            "search" -> ctx.startActivity(Intent(ctx, FeedSearchActivity::class.java).putExtra("query", action.extra))
-            "gallery" -> ctx.startActivity(Intent(ctx, GalleryActivity::class.java))
-            "my_photos" -> ctx.startActivity(Intent(ctx, MyPhotosActivity::class.java))
-            "my_favorites" -> ctx.startActivity(Intent(ctx, MyFavoritesActivity::class.java))
-            "user_info" -> ctx.startActivity(Intent(ctx, UserInfoActivity::class.java))
-            else -> toast(ctx, "这个入口暂不可用，请更新应用后重试")
+            "create_post" -> launchAgentHandoff(Intent(ctx,CreatePostActivity::class.java))
+            "search" -> launchAgentHandoff(Intent(ctx,FeedSearchActivity::class.java).putExtra("query",action.extra))
+            "gallery" -> launchAgentHandoff(Intent(ctx,GalleryActivity::class.java))
+            "my_photos" -> launchAgentHandoff(Intent(ctx,MyPhotosActivity::class.java))
+            "my_favorites" -> launchAgentHandoff(Intent(ctx,MyFavoritesActivity::class.java))
+            "user_info" -> launchAgentHandoff(Intent(ctx,UserInfoActivity::class.java))
+            else -> toast(ctx,"此入口暂不可用，请手动查看。")
         }
     }
 
@@ -1249,20 +1123,13 @@ private fun AiWorkspace(
     }
 
     fun publishSelectedLocal() {
-        if (!syncNotice() || !actualResumed() || localBoundaryActive() || workJob != null) return
+        if (!syncNotice() || !actualResumed() || workJob != null) return
         val uri = selectedLocalUri ?: return
         val fence = boundary.fence(consentState)
-        startWork { owner ->
-            val (observed,lease) = observeOrdinaryPointer()
-            if (workJobOwner !== owner || !syncNotice() || !actualResumed() ||
-                !boundary.current(consentState,fence) || selectedLocalUri != uri) return@startWork
-            if (observed != LocalTaskWorkspaceState.Legacy || !pointerStillOrdinary(lease)) {
-                blockOnPointer(observed)
-                return@startWork
-            }
-            AppHaptics.tap(view)
-            ctx.startActivity(CreatePostActivity.intent(ctx,uri))
-        }
+        val lease = capturePageLease() ?: return
+        if (!pageLeaseCurrent(lease) || !boundary.current(consentState,fence) || selectedLocalUri != uri) return
+        AppHaptics.tap(view)
+        launchAgentHandoff(CreatePostActivity.intent(ctx,uri)) // only opens the user's explicit publish form
     }
 
     fun discardProposal(controller: ConsentPageController, proposal: ConsentProposalResult) {
@@ -1275,7 +1142,7 @@ private fun AiWorkspace(
 
     fun startConsentOperation(request: ConsentPageRequest, raw: String, expected: ConsentUiFence) {
         if (!syncNotice() || !actualResumed() || !boundary.current(consentState,expected) ||
-            localBoundaryActive() || workJob != null || expectedLaunch != null ||
+            workJob != null || expectedLaunch != null ||
             consentState.selection is ConsentUiSelection.LocalPreviewOnly) return
         val selected = consentState.selection
         if (request == ConsentPageRequest.EDIT && selected !is ConsentUiSelection.Fresh &&
@@ -1481,10 +1348,10 @@ private fun AiWorkspace(
         }
     }
 
-    fun sendLegacyChat(raw: String, approvedPreset: CapturePreset? = null) {
+    fun sendLegacyChat(raw: String, pageLease: AgentPageAdmissionLease, approvedPreset: CapturePreset? = null) {
         val text = raw.trim()
-        if (text.isEmpty() || busy || localBoundaryActive() || !sessionReady ||
-            !syncNotice() || !actualResumed() || !noSelectedImage()) return
+        if (text.isEmpty() || busy || !sessionReady ||
+            !syncNotice() || !actualResumed() || !noSelectedImage() || !pageLeaseCurrent(pageLease)) return
         guide.stop()
         val preset = approvedPreset
         // Actual theme decisions are consumed only by the dedicated local tool below.
@@ -1496,7 +1363,7 @@ private fun AiWorkspace(
         }
         if (shortcut != null || preset != null) {
             if (mode != AiMode.Chat) writeWorkbenchMode(AiMode.Chat)
-            if (!syncNotice() || !actualResumed() || !noSelectedImage()) return
+            if (!syncNotice() || !actualResumed() || !noSelectedImage() || !pageLeaseCurrent(pageLease)) return
         }
         input = ""
         val run = Any()
@@ -1504,18 +1371,21 @@ private fun AiWorkspace(
         val frozenToken = UserManager.token
         legacyRun = run
         publishedLegacyRun.set(run)
-        pauseUncertainty = false
         if (!historyQuarantined) {
             ordinaryPersistGate.set(true)
             ordinaryPersistAllowed = true
         }
         busy = true
+        // The ordinary list is append-only or replaces the last turn with copy().
+        // Keep the pending row's slot until its final success/error occupies the same slot.
+        streamingSlot = chatTurns.size
         fun current(): Boolean = legacyRun === run && syncNotice() && actualResumed() &&
-            boundary.current(consentState,fence) && !localBoundaryActive() && noSelectedImage()
+            boundary.current(consentState,fence) && noSelectedImage() && pageLeaseCurrent(pageLease)
         fun workerCurrent(): Boolean = publishedLegacyRun.get() === run && foreground.get() &&
+            pageLeaseCurrent(pageLease) &&
             publishedConsent.get().let { state ->
                 state.auth?.same(observedWorkbenchAuth()) == true && boundary.current(state,fence) &&
-                    state.local == ConsentUiLocalBoundary.ORDINARY && state.selection === ConsentUiSelection.None &&
+                    state.selection === ConsentUiSelection.None &&
                     state.launch == null && state.localLaunch == null
             }
         if (shortcut != null || preset != null) {
@@ -1544,7 +1414,7 @@ private fun AiWorkspace(
                 } finally {
                     if (legacyRun === run) {
                         legacyRun = null; publishedLegacyRun.set(null); legacyJob = null
-                        streamingTurn = null; busy = false; status = ""
+                        streamingTurn = null; streamingSlot = null; busy = false; status = ""
                     }
                 }
             }
@@ -1582,41 +1452,19 @@ private fun AiWorkspace(
                         }
                     }
                 }
-                var resp = ask(request)
+                val resp = ask(request)
                 if (!current()) return@launch
-                // Preserve the original no-photo chat's client tool only while it remains current.
-                if (resp.need_client_tool == "get_user_location") {
-                    status = resp.tool_reason.ifBlank { "AI 正在请求手机位置" }
-                    var locError = ""
-                    val now = System.currentTimeMillis()
-                    val cacheFresh = userLat != null && userLng != null && now - lastLocateTimeMs <= 3 * 60_000L
-                    if (!cacheFresh) {
-                        if (!LocationHelper.hasPermission(ctx)) locError = "未授予定位权限"
-                        else {
-                            val fix = LocationHelper.locateDetailed(ctx,timeoutMs = 4500L)
-                            if (!current()) return@launch
-                            if (fix != null && !fix.isCoarse) {
-                                userLat = fix.latitude; userLng = fix.longitude; lastLocateTimeMs = now
-                                val geo = LocationHelper.reverseGeocode(ctx,fix.latitude,fix.longitude)
-                                if (!current()) return@launch
-                                if (geo.isNotBlank()) userLocationLabel = geo
-                            } else locError = "暂时未获取 GPS 位置"
-                        }
-                    }
-                    if (!current()) return@launch
-                    status = if (userLat != null) "已定位，正在计算…" else "正在思考…"
-                    resp = ask(request.copy(
-                        latitude = userLat.takeIf { locError.isBlank() },
-                        longitude = userLng.takeIf { locError.isBlank() },
-                        location_name = userLocationLabel,location_attempted = true,location_error = locError))
-                }
-                if (!current()) return@launch
+                // A server hint is not location permission. Do not read GPS or auto-send a
+                // second request. The user can state a city in a new explicit ordinary turn.
+                val reply = if (resp.need_client_tool == "get_user_location")
+                    "需要位置才能继续推荐。你可以直接告诉我城市或地点；本次没有自动定位。"
+                else resp.reply
                 if (resp.context_summary.isNotBlank()) {
                     chatSummary = resp.context_summary
                     if (resp.compressed) chatCompressedUpTo = (chatTurns.size - 2).coerceAtLeast(0)
                 }
                 chatTurns = chatTurns + DotChatTurn(userText = text,
-                    reply = resp.reply.ifBlank { "我刚才没有说清楚，可以再问我一次。" },
+                    reply = reply.ifBlank { "我刚才没有说清楚，可以再问我一次。" },
                     provider = resp.provider,refusedOffTopic = resp.refused_off_topic,failed = false,
                     actions = resp.actions,nearbySpots = resp.nearby_spots,astronomy = resp.astronomy,
                     toolsUsed = (streamingTurn?.toolsUsed.orEmpty() + resp.tools_used).distinct())
@@ -1631,7 +1479,7 @@ private fun AiWorkspace(
             } finally {
                 if (legacyRun === run) {
                     legacyRun = null; publishedLegacyRun.set(null); legacyJob = null
-                    streamingTurn = null; busy = false; status = ""
+                    streamingTurn = null; streamingSlot = null; busy = false; status = ""
                 }
             }
         }
@@ -1666,10 +1514,10 @@ private fun AiWorkspace(
             (!verifyAuthority || (observed?.authEpoch==account.authEpoch &&
                 (observed==null || observed.ownerId==account.userId)))
     } catch (_:Exception) { false }
-    /** Both the T1 UI fence and the real P lease participate; guest is not a remote grant. */
+    /** Both the presentation fence and actual foreground admission participate; guest is not a remote grant. */
     fun themeRouteIdle(images: ConsentUiImagePresence): Boolean =
-        sessionReady && themeForeground() && !localBoundaryActive() && !busy && !actionBusy &&
-            consentState.local == ConsentUiLocalBoundary.ORDINARY && images.allKnown &&
+        sessionReady && themeForeground() && !busy && !actionBusy &&
+            images.allKnown &&
             images.selectionPending == false && consentState.launch == null && consentState.localLaunch == null &&
             expectedLaunch == null && legacyEditorAfterPick == null && consentState.active == null &&
             workChoice == null && workJob == null && legacyRun == null
@@ -1680,10 +1528,10 @@ private fun AiWorkspace(
     fun themeFeedbackCurrent(feedback: LocalThemeFeedback, verifyAuthority: Boolean): Boolean =
         currentThemeScope() == feedback.scope && themeRouteIdle(feedback.images) &&
             currentImages() == feedback.images && boundary.current(consentState,feedback.fence) &&
-            themeForegroundEpoch.isCurrent(feedback.foregroundMark) && pointerStillOrdinary(feedback.pointerLease) &&
+            themeForegroundEpoch.isCurrent(feedback.foregroundMark) && pageLeaseCurrent(feedback.pageLease) &&
             themeAccountCurrent(feedback.account,verifyAuthority) &&
             (!verifyAuthority || themeNoticeCurrent(feedback.fence))
-    LaunchedEffect(sessionGeneration,localWorkspace,consentState,sessionReady) {
+    LaunchedEffect(sessionGeneration,consentState,sessionReady) {
         latestThemeFeedback?.let { if (!themeFeedbackCurrent(it,true)) latestThemeFeedback = null }
     }
 
@@ -1732,18 +1580,18 @@ private fun AiWorkspace(
             themeForegroundEpoch.isCurrent(launch.foregroundMark) && themeAccountCurrent(launch.account,true)
 
     /** Only a recognized Legacy theme candidate may reach this synchronous local setter. */
-    fun handleLocalThemeRequest(request: LegacyDispatchRequest, pointerLease: InactiveTaskPointerLease,
+    fun handleLocalThemeRequest(request: LegacyDispatchRequest, pageLease: AgentPageAdmissionLease,
         launch: ThemeLocalLaunch) {
         val page = launch.scope
         val account = launch.account
-        fun samePageForFeedback() = themeLaunchCurrent(request,launch) && !localBusy &&
-            pointerStillOrdinary(pointerLease)
+        fun samePageForFeedback() = themeLaunchCurrent(request,launch) &&
+            pageLeaseCurrent(pageLease)
         fun currentFence(): ThemeExecutionFence? {
             val now = currentThemeScope() ?: return null
             val images = currentImages()
             return ThemeExecutionFence(now,
                 ordinaryReady = samePageForFeedback() && noThemeSelection(images),
-                foreground = themeForeground(),inactivePointerLeaseCurrent = pointerStillOrdinary(pointerLease),
+                foreground = themeForeground(),currentPageAdmission = pageLeaseCurrent(pageLease),
                 pickedUriPresent = images.pickedUri == true,currentUrlPresent = images.currentUrl == true,
                 uploadedUrlPresent = images.uploadedUrl == true)
         }
@@ -1753,7 +1601,7 @@ private fun AiWorkspace(
             observed?.runtimeMode,observed?.preferenceMode,observed?.settingGeneration,
             directApplyInstalled = true,settingsHandoffInstalled = true)
         val context = ThemeIntentContext(page,ThemeDomain.APP_ACTION,!noThemeSelection(launch.images),
-            localBoundaryActive(),themeForeground(),capability)
+            themeForeground(),capability)
         val decision = themePlanner.plan(request.text,context).decision
         guide.stop()
         var offerSettings = false
@@ -1793,17 +1641,17 @@ private fun AiWorkspace(
         if (input.isNotEmpty() || !themeRouteIdle(launch.images) || currentImages() != launch.images ||
             !sameInputOwner(launch.fence) || !themeNoticeCurrent(launch.fence) ||
             !themeForegroundEpoch.isCurrent(launch.foregroundMark) || !themeAccountCurrent(account,true) ||
-            !pointerStillOrdinary(pointerLease)) return
+            !pageLeaseCurrent(pageLease)) return
         if (previousUnknown) pauseUncertainty = true
         val feedbackScope = currentThemeScope() ?: return
         val actions = if ((offerSettings || directManual) && mayOpen) listOf(AiChatAction(type="app_shortcut",
             target="settings",label="查看外观设置",subtitle="手动选择主题",extra=AppShortcut.ThemeMenu.name)) else emptyList()
-        val feedback = LocalThemeFeedback(feedbackScope,account,pointerLease,launch.foregroundMark,
+        val feedback = LocalThemeFeedback(feedbackScope,account,pageLease,launch.foregroundMark,
             boundary.fence(consentState),currentImages(),DotChatTurn(userText="",reply=reply,actions=actions,
                 toolsUsed=listOf("本机主题")),actions.isNotEmpty())
         if (directManual && mayOpen && noThemeSelection(currentImages()) && themeFeedbackCurrent(feedback,true)) {
             try {
-                ctx.startActivity(Intent(ctx,SettingsActivity::class.java))
+                launchAgentHandoff(Intent(ctx,SettingsActivity::class.java))
                 latestThemeFeedback = null
                 return
             } catch (_: Exception) { /* Keep the exact local handoff card available. */ }
@@ -1811,137 +1659,85 @@ private fun AiWorkspace(
         latestThemeFeedback = feedback
     }
 
-    // Dedicated local route: the T1 no-image legacy dispatcher remains untouched.
-    fun dispatchThemeAfterPointerCheck(route: LocalTaskSendRoute.Legacy, text: String,
+    // Actual direct theme tool: use the exact current page lease, no old-task IO or remote fallback.
+    fun dispatchThemeAfterAdmission(route: AgentRequestRoute.Legacy, text: String,
         images: ConsentUiImagePresence) {
-        if (!syncNotice() || localBusy || !themeRouteIdle(images) || currentImages() != images) {
-            toast(ctx,"当前操作或本机入口尚未核实，主题未修改。")
+        if (!syncNotice() || !themeRouteIdle(images) || currentImages() != images) {
+            toast(ctx,"当前页面状态未核实，主题未修改。")
             return
         }
-        val page = currentThemeScope()
-        val account = currentThemeAccount()
+        val page = currentThemeScope() ?: return
+        val account = currentThemeAccount() ?: return
         val fence = boundary.fence(consentState)
-        if (page == null || account == null || !themeNoticeCurrent(fence)) return
+        val lease = capturePageLease() ?: return
+        if (!themeNoticeCurrent(fence) || !pageLeaseCurrent(lease)) return
         val request = LegacyDispatchRequest(legacyDispatchSnapshot(),route,text)
         val launch = ThemeLocalLaunch(page,account,themeForegroundEpoch.capture(),fence,images)
-        localBusy = true
-        scope.launch {
-            try {
-                val (observed,lease) = observeOrdinaryPointer()
-                currentCoroutineContext().ensureActive()
-                if (!syncNotice() || !themeLaunchCurrent(request,launch)) return@launch
-                if (observed != LocalTaskWorkspaceState.Legacy || lease == null || !pointerStillOrdinary(lease)) {
-                    blockOnPointer(observed)
-                    return@launch
-                }
-                localBusy = false
-                handleLocalThemeRequest(request,lease,launch)
-            } finally { localBusy = false }
-        }
+        if (themeLaunchCurrent(request,launch) && pageLeaseCurrent(lease))
+            handleLocalThemeRequest(request,lease,launch)
     }
 
-    /** A later explicit click needs the SAME inactive pointer lease and fresh actual read. */
+    /** A later explicit click must still own the SAME current page lease. */
     fun openThemeFeedback(feedback: LocalThemeFeedback) {
-        if (latestThemeFeedback !== feedback || !feedback.manualSettings || !syncNotice() || localBusy ||
+        if (latestThemeFeedback !== feedback || !feedback.manualSettings || !syncNotice() ||
             !noThemeSelection(currentImages()) || !themeFeedbackCurrent(feedback,true)) return
-        localBusy = true
-        scope.launch {
-            try {
-                val (observed,lease) = observeOrdinaryPointer()
-                currentCoroutineContext().ensureActive()
-                if (latestThemeFeedback !== feedback || !syncNotice() || !actualResumed() ||
-                    !boundary.current(consentState,feedback.fence)) return@launch
-                if (observed != LocalTaskWorkspaceState.Legacy || lease !== feedback.pointerLease || !pointerStillOrdinary(lease)) {
-                    latestThemeFeedback = null
-                    blockOnPointer(observed)
-                    return@launch
-                }
-                if (!noThemeSelection(currentImages()) || !themeFeedbackCurrent(feedback,true)) return@launch
-                localBusy = false
-                latestThemeFeedback = null
-                try { ctx.startActivity(Intent(ctx,SettingsActivity::class.java)) }
-                catch (_: Exception) { toast(ctx,"外观设置暂时无法打开。") }
-            } finally { localBusy = false }
-        }
+        latestThemeFeedback = null
+        launchAgentHandoff(Intent(ctx,SettingsActivity::class.java))
     }
 
-    /** No-image legacy dispatch only, after the current private-pointer read. */
-    fun dispatchLegacyAfterPointerCheck(route: LocalTaskSendRoute, text: String) {
-        if (!syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy || localBusy ||
-            localBoundaryActive() || !noSelectedImage()) return
+    /** No-image ordinary dispatch only with frozen input, route and actual live admission. */
+    fun dispatchLegacyAfterAdmission(route: AgentRequestRoute, text: String) {
+        if (!syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy ||
+            !noSelectedImage()) return
         if (boundary.routeSend(consentState,route,currentImages()) !is ConsentUiSendDecision.LegacyNoImage) return
         val request = LegacyDispatchRequest(legacyDispatchSnapshot(),route,text)
         val fence = boundary.fence(consentState)
-        localBusy = true
-        scope.launch {
-            try {
-                val restored = localIo<LocalTaskWorkspaceState>(
-                    LocalTaskWorkspaceState.Local(usable = false,message = "本机任务状态无法核验，输入未发送。")
-                ) { it.restore() }
-                currentCoroutineContext().ensureActive()
-                if (!syncNotice() || !actualResumed() || !boundary.current(consentState,fence)) return@launch
-                when (decideLegacyDispatch(request,legacyDispatchSnapshot(),localWorkspace,restored,
-                    readyAndIdle = sessionReady && localBusy && !busy && !actionBusy)) {
-                    LegacyDispatchDecision.REFRESH_LOCAL -> {
-                        setConsentLocal(true)
-                        resetRequestedFor = null
-                        guide.stop()
-                        localInput = ""
-                        localNeedsClarification = false
-                        openedLocalTaskId = null
-                        localWorkspace = (restored as? LocalTaskWorkspaceState.Local)?.let { observed ->
-                            observed.copy(message = observed.message ?: "发现本机任务，请先核对，输入未发送。")
-                        } ?: LocalTaskWorkspaceState.Local(usable = false,message = "无法核验本机任务，输入未发送。")
-                        localResumeReviewRequired = needsLocalTaskResumeReview(localWorkspace)
-                    }
-                    LegacyDispatchDecision.STALE -> if (!localBoundaryActive())
-                        toast(ctx,"会话或选图已变化，本次未发送。")
-                    LegacyDispatchDecision.DISPATCH -> {
-                        if (!boundary.canDispatchLegacy(consentState,fence,request.route,currentImages(),
-                            pointerStillOrdinary = restored == LocalTaskWorkspaceState.Legacy)) return@launch
-                        localBusy = false
-                        when (val approved = request.route) {
-                            is LocalTaskSendRoute.LegacyPreset -> sendLegacyChat(request.text,approvedPreset = approved.preset)
-                            is LocalTaskSendRoute.Legacy -> if (approved.chat) sendLegacyChat(request.text)
-                            else -> Unit
-                        }
-                    }
-                }
-            } finally { localBusy = false }
+        val lease = capturePageLease() ?: return
+        if (decideLegacyDispatch(request,legacyDispatchSnapshot(),pageLeaseCurrent(lease),
+                readyAndIdle = sessionReady && !busy && !actionBusy) != LegacyDispatchDecision.DISPATCH ||
+            !boundary.canDispatchLegacy(consentState,fence,request.route,currentImages(),pageLeaseCurrent(lease))) return
+        when (val approved = request.route) {
+            is AgentRequestRoute.LegacyPreset -> sendLegacyChat(request.text,lease,approved.preset)
+            is AgentRequestRoute.Legacy -> if (approved.chat) sendLegacyChat(request.text,lease)
+            else -> Unit
         }
     }
 
     /** All typed, quick, and voice text passes private preflight before any cloud decision. */
     fun send(raw: String) {
-        if (raw.isBlank() || !syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy || localBusy) return
+        if (raw.isBlank() || !syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy) return
+        // This is an explicit input action, not a busy/stream/layout-triggered follow reset.
+        if (mode == AiMode.Chat && noSelectedImage())
+            conversationScroll = AiConversationScrollPolicy.explicitFollow(conversationScroll)
         latestThemeFeedback = null
-        val local = localWorkspace as? LocalTaskWorkspaceState.Local
-        if (local != null && (!local.usable || local.pendingRevision != null || local.revisionReviewRequired)) return
+        val lease = capturePageLease() ?: return
         val images = currentImages()
-        val route = routeLocalTaskSend(
-            raw = raw,indexReady = localWorkspace != LocalTaskWorkspaceState.Loading,
-            localMode = localBoundaryActive(),activeTask = local?.taskId != null,
-            legacyChatMode = mode == AiMode.Chat,hasLegacyImage = !images.definitelyNone,
-            exactLegacyPreset = { capturePresetFor(raw.trim()) },
-            legacyShortcut = { appShortcutFor(raw.trim()) != null }
-        )
-        // Keep private Draft/Clarify and exact legacy presets first. A recognized APP theme
-        // is consumed here even when its local action is blocked; never reinterpret it as
-        // selected-image consent, pick-a-photo, ordinary transport, or the old Guide.
-        if (route is LocalTaskSendRoute.Legacy) {
+        val route = AgentRequestPreflight.route(raw,!images.definitelyNone,mode == AiMode.Chat,
+            exactPreset = { capturePresetFor(raw.trim()) },
+            ordinaryShortcut = { appShortcutFor(raw.trim()) != null })
+        if (!pageLeaseCurrent(lease)) return
+        // Explicit privacy is a current-turn local answer, never a mode or stored task.
+        // Recognized theme requests are consumed before any remote or selected-image route.
+        if (route is AgentRequestRoute.Legacy) {
             val text = raw.trim()
             val previewPage = currentThemeScope() ?: ThemePageScope(themeWorkspaceId,1L)
             val selected = !noThemeSelection(images)
             val preview = themePlanner.plan(text,ThemeIntentContext(previewPage,ThemeDomain.APP_ACTION,
-                selected,localBoundaryActive(),themeForeground())).decision
+                selected,themeForeground())).decision
             if (handleThemeLocally(text,preview,selected)) {
-                dispatchThemeAfterPointerCheck(route,text,images)
+                dispatchThemeAfterAdmission(route,text,images)
                 return
             }
         }
         when (val routed = boundary.routeSend(consentState,route,images)) {
-            is ConsentUiSendDecision.Local -> submitLocalText(routed.route,raw)
-            is ConsentUiSendDecision.LegacyNoImage -> dispatchLegacyAfterPointerCheck(routed.route,raw.trim())
+            ConsentUiSendDecision.PrivateNotice -> {
+                val priorUnknown = consentState.finished?.let { it.kind == ConsentUiFinishKind.UNKNOWN && it.mayHaveDispatched } == true ||
+                    consentState.active?.stage is ConsentUiOperationStage.Executing
+                writeWorkbenchPrompt("")
+                if (priorUnknown) pauseUncertainty = true
+                workMessage = "已保留你的隐私或画面保护要求。本次不发送内容；可使用本地编辑，或重新说明拍摄需求。"
+            }
+            is ConsentUiSendDecision.LegacyNoImage -> dispatchLegacyAfterAdmission(routed.route,raw.trim())
             ConsentUiSendDecision.SelectPhoto -> workMessage = "请先选择需要处理的本机照片。"
             ConsentUiSendDecision.ReselectForCloud -> workMessage =
                 "本机预览不会联网。云端操作请重新可信选图，或移除图片后普通聊天。"
@@ -1960,6 +1756,55 @@ private fun AiWorkspace(
     val colors = AppColor
     val renderedFence = boundary.fence(consentState)
     val renderedSelection = selectedLocalUri
+
+    fun currentVisibleStream(): DotChatTurn? = streamingTurn?.takeIf {
+        noSelectedImage() &&
+            AiConversationKeys.renderStream(streamingSlot, chatTurns.size)
+    }
+    fun currentVisibleFeedback(): LocalThemeFeedback? =
+        latestThemeFeedback?.takeIf { themeFeedbackCurrent(it, false) }
+
+    fun currentTailIndex(): Int? {
+        if (!ordinaryChatSurface()) return null
+        return AiConversationScrollPolicy.tailIndex(chatTurns.size, chatSummary.isNotBlank(),
+            chatTurns.isEmpty() && !busy, pauseUncertainty, workMessage.isNotBlank(),
+            currentVisibleStream() != null, currentVisibleFeedback() != null)
+    }
+    fun scrollFence(): AiConversationScrollFence? {
+        val mark = consentState.auth ?: return null
+        if (!ordinaryChatSurface() || !sessionReady || !actualResumed() ||
+            !mark.same(observedWorkbenchAuth())) return null
+        return AiConversationScrollFence(conversationScroll.historyEpoch, sessionGeneration,
+            boundary.fence(consentState).revision, mark.sequence)
+    }
+    fun hasChatContent(): Boolean =
+        chatTurns.isNotEmpty() || currentVisibleStream() != null || currentVisibleFeedback() != null || workMessage.isNotBlank() || pauseUncertainty
+
+    val renderedTailIndex = currentTailIndex()
+    // Capture the namespace for this item provider, never a mutable key closure over the next epoch.
+    val renderedConversationEpoch = conversationScroll.historyEpoch
+    LaunchedEffect(conversationScroll, renderedTailIndex, layoutCount, chatTurns, streamingTurn,
+        chatSummary, latestThemeFeedback, dockHeight, topHeight, sessionReady, mode,
+        consentState, sessionGeneration, dragging, unownedScrolling, tailAtEnd) {
+        val ticket = AiConversationScrollPolicy.schedule(conversationScroll, scrollFence(),
+            currentTailIndex(), hasChatContent(), dragging, listState.isScrollInProgress,
+            actualConversationTail()) ?: return@LaunchedEffect
+        // Wait for the new lazy layout; a new user drag, scope change or list shape can
+        // invalidate this request while suspended. Never apply a stale item count.
+        withFrameNanos { }
+        fun stillCurrent() = AiConversationScrollPolicy.canApply(ticket, conversationScroll,
+            scrollFence(), currentTailIndex(), listState.layoutInfo.totalItemsCount, dragging,
+            listState.isScrollInProgress, actualConversationTail())
+        if (!stillCurrent()) return@LaunchedEffect
+        automaticScrollTicket = ticket
+        try {
+            // Last stable sentinel, not the top of the last (potentially very long) reply.
+            // Default scroll priority: a real user drag can still cancel the mutation.
+            if (stillCurrent()) listState.scrollToItem(ticket.tailIndex)
+        } finally {
+            if (automaticScrollTicket === ticket) automaticScrollTicket = null
+        }
+    }
 
     Box(
         Modifier
@@ -1982,64 +1827,19 @@ private fun AiWorkspace(
 
             LazyColumn(
                 state = listState,
-                modifier = Modifier.fillMaxSize().padding(top = topHeight, bottom = dockHeight).clipToBounds(),
+                modifier = Modifier.fillMaxSize().padding(top = topHeight, bottom = dockHeight)
+                    .nestedScroll(conversationNestedScroll).clipToBounds(),
                 contentPadding = PaddingValues(horizontal = Space.l, vertical = Space.m),
                 verticalArrangement = Arrangement.spacedBy(Space.m)
             ) {
-                if (localBoundaryActive()) {
-                    item {
-                        LocalTaskWorkspacePanel(
-                            state = localWorkspace,
-                            busy = localBusy,
-                            pendingInput = localPendingInput(),
-                            reviewRequired = localResumeReviewRequired,
-                            onRetry = { updateLocal(reviewRestored = true) { gateway, expected -> gateway.retry(expected) } },
-                            onReview = {
-                                val current = localWorkspace as? LocalTaskWorkspaceState.Local
-                                if (current?.revisionReviewRequired == true) {
-                                    acknowledgeWrittenRevision()
-                                } else if (!localBusy && !localPendingInput() && current?.usable == true &&
-                                    current.pendingRevision == null && needsLocalTaskResumeReview(current)
-                                ) localResumeReviewRequired = false
-                            },
-                            onEdit = {
-                                val current = localWorkspace as? LocalTaskWorkspaceState.Local
-                                val record = current?.record
-                                if (!localBusy && current?.usable == true && current.pendingRevision == null &&
-                                    !current.revisionReviewRequired && record != null && record.phase in setOf(TaskPhase.DRAFT, TaskPhase.READY, TaskPhase.AWAITING_CONFIRM) &&
-                                    record.approval?.claimed != true
-                                ) {
-                                    localInput = record.history.forTaskDisplay().lastOrNull().orEmpty()
-                                    localNeedsClarification = true
-                                }
-                            },
-                            onDiscardPending = {
-                                val current = localWorkspace as? LocalTaskWorkspaceState.Local
-                                if (!localBusy && current?.pendingRevision == null && current?.revisionReviewRequired != true) {
-                                    localInput = ""
-                                    localNeedsClarification = false
-                                    if (current?.usable == true) localWorkspace = current.copy(message = null)
-                                }
-                            },
-                            onConfirm = {
-                                val current = localWorkspace as? LocalTaskWorkspaceState.Local
-                                if (canContinueLocalTask(current, TaskPhase.DRAFT, busy || actionBusy || localBusy,
-                                        localPendingInput(), localResumeReviewRequired)) {
-                                    updateLocal { gateway, expected -> gateway.confirm(expected) }
-                                }
-                            },
-                            onOpenState = ::openLocalState,
-                            onExit = { exitLocalDialog = true }
-                        )
-                    }
-                } else if (!noSelectedImage() || workChoice != null || consentState.active != null || consentState.finished != null) {
+                if (!noSelectedImage() || workChoice != null || consentState.active != null || consentState.finished != null) {
                     item {
                         WorkbenchSourcePanel(
                             model = displayModel,
                             historical = hasImage && displayModel == null && consentState.selection !is ConsentUiSelection.AcceptedRemote,
                             accepted = consentState.selection is ConsentUiSelection.AcceptedRemote,
                             localOnly = consentState.selection is ConsentUiSelection.LocalPreviewOnly,
-                            enabled = !busy && !workBusy && !actionBusy && !localBusy && expectedLaunch == null,
+                            enabled = !busy && !workBusy && !actionBusy && expectedLaunch == null,
                             onPick = {
                                 if (boundary.current(consentState,renderedFence)) launchWorkbenchSelection(ConsentFreshSelectionRoute.PICKER)
                             },
@@ -2052,7 +1852,7 @@ private fun AiWorkspace(
                                     publishSelectedLocal()
                             },
                             onClear = {
-                                if (syncNotice() && actualResumed() && !localBoundaryActive() &&
+                                if (syncNotice() && actualResumed() &&
                                     boundary.current(consentState,renderedFence)) {
                                     clearSelectedWorkbench()
                                     input = ""
@@ -2126,15 +1926,19 @@ private fun AiWorkspace(
                     consentState.finished?.let { result -> item { WorkbenchFinishedPanel(result) } }
                 } else if (mode == AiMode.Chat) {
                     if (chatSummary.isNotBlank()) {
-                        item { DotMemoryBanner(summary = chatSummary) }
+                        item(key = AiConversationKeys.summary(renderedConversationEpoch)) {
+                            DotMemoryBanner(summary = chatSummary)
+                        }
                     }
                     if (chatTurns.isEmpty() && !busy) {
-                        item {
-                            DotChatEmptyHero(username = UserManager.username,locationLabel = userLocationLabel,
+                        item(key = AiConversationKeys.empty(renderedConversationEpoch)) {
+                            DotChatEmptyHero(username = UserManager.username,locationLabel = "",
                                 onQuickPrompt = { prompt -> if (boundary.current(consentState,renderedFence)) send(prompt) })
                         }
                     }
-                    items(chatTurns) { cTurn ->
+                    itemsIndexed(chatTurns, key = { slot, _ ->
+                        AiConversationKeys.turn(renderedConversationEpoch, slot)
+                    }) { _, cTurn ->
                         TurnUserBubble(cTurn.userText)
                         DotChatAiBlock(
                             turn = if (guide.pending != null && cTurn === chatTurns.lastOrNull())
@@ -2144,14 +1948,14 @@ private fun AiWorkspace(
                                     handleChatAction(act)
                             },
                             onSpotClick = { spot ->
-                                if (syncNotice() && actualResumed() && noSelectedImage() && !localBoundaryActive() &&
+                                if (syncNotice() && actualResumed() && noSelectedImage() &&
                                     boundary.current(consentState,renderedFence) && chatTurns.any { it === cTurn }) {
                                     AppHaptics.tap(view)
                                     guide.stop()
                                     val id = spot.post_id
                                     val destination = if (id != null && id > 0) FeedPostDetailActivity.intent(ctx,id)
                                         else Intent(ctx,FeedSearchActivity::class.java).putExtra("query",spot.name)
-                                    ctx.startActivity(destination)
+                                    launchAgentHandoff(destination)
                                 }
                             }
                         )
@@ -2164,33 +1968,48 @@ private fun AiWorkspace(
                             onQuickPrompt = { prompt -> if (boundary.current(consentState,renderedFence)) send(prompt) })
                     }
                 }
-                if (!localBoundaryActive() && pauseUncertainty) item {
-                    Text("上一次联网操作已停止；已经发送的请求可能仍产生费用，不会自动重试。",
-                        color = AppColor.accent,fontSize = FontSize.label)
-                }
-                if (!localBoundaryActive() && workMessage.isNotBlank()) item {
-                    Text(workMessage,color = AppColor.textSecondary,fontSize = FontSize.label)
-                }
-                streamingTurn?.takeIf { !localBoundaryActive() && noSelectedImage() }?.let { turn ->
-                    item {
+                if (pauseUncertainty)
+                    item(key = "ai_uncertainty_" + renderedConversationEpoch) {
+                        Text("上一次联网操作已停止；已经发送的请求可能仍产生费用，不会自动重试。",
+                            color = AppColor.accent,fontSize = FontSize.label)
+                    }
+                if (workMessage.isNotBlank())
+                    item(key = "ai_work_message_" + renderedConversationEpoch) {
+                        Text(workMessage,color = AppColor.textSecondary,fontSize = FontSize.label)
+                    }
+                currentVisibleStream()?.let { turn ->
+                    val slot = requireNotNull(streamingSlot)
+                    item(key = AiConversationKeys.turn(renderedConversationEpoch, slot)) {
                         TurnUserBubble(turn.userText)
                         DotChatAiBlock(turn, onActionClick = {}, onSpotClick = {}, progress = status)
                     }
                 }
-                latestThemeFeedback?.takeIf { themeFeedbackCurrent(it,false) }?.let { feedback ->
-                    item {
+                currentVisibleFeedback()?.let { feedback ->
+                    item(key = AiConversationKeys.feedback(renderedConversationEpoch)) {
                         DotChatAiBlock(feedback.turn,onActionClick={ action ->
                             if (action.type == "app_shortcut" && action.target == "settings" &&
                                 action.extra == AppShortcut.ThemeMenu.name) openThemeFeedback(feedback)
                         },onSpotClick={})
                     }
                 }
+                if (ordinaryChatSurface())
+                    item(key = AiConversationKeys.TAIL) { Spacer(Modifier.height(1.dp)) }
             }
+        }
+        if (ordinaryChatSurface() && !conversationScroll.following && !conversationScroll.terminal &&
+            !tailAtEnd && hasChatContent()) {
+            TextButton(
+                onClick = {
+                    if (scrollFence() != null)
+                        conversationScroll = AiConversationScrollPolicy.explicitFollow(conversationScroll)
+                },
+                modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = dockHeight + Space.s)
+            ) { Text("回到底", color = AppColor.accent, fontSize = FontSize.label) }
         }
 
         AiTopBar(
             onBack = onBack,
-            working = busy || localBusy || workBusy,
+            working = busy || workBusy,
             onReset = { if (canResetMode()) resetRequestedFor = currentResetToken() },
             mode = mode,
             canReset = canReset,
@@ -2199,7 +2018,7 @@ private fun AiWorkspace(
             }
         )
 
-        resetRequestedFor?.takeIf { !localBoundaryActive() }?.let { requestedToken ->
+        resetRequestedFor?.let { requestedToken ->
             val confirmAllowed = canConfirmAiReset(requestedToken, currentResetToken(), canReset)
             val isChat = requestedToken.mode == AiMode.Chat
             AlertDialog(
@@ -2238,51 +2057,30 @@ private fun AiWorkspace(
         val dockModifier = Modifier.align(Alignment.BottomCenter).onSizeChanged {
             dockHeight = with(density) { it.height.toDp() }
         }
-        if (localBoundaryActive()) {
-            val current = localWorkspace as? LocalTaskWorkspaceState.Local
-            val record = current?.record
-            val editable = record == null || (record.phase in setOf(
-                TaskPhase.DRAFT, TaskPhase.READY, TaskPhase.AWAITING_CONFIRM
-            ) && record.approval?.claimed != true)
-            LocalTaskInputDock(
-                modifier = dockModifier,
-                value = localInput,
-                onValueChange = {
-                    val latest = localWorkspace as? LocalTaskWorkspaceState.Local
-                    if (!localBusy && latest?.usable == true && latest.pendingRevision == null &&
-                        !latest.revisionReviewRequired) localInput = it
-                },
-                enabled = sessionReady && current?.usable == true && current.pendingRevision == null &&
-                    !current.revisionReviewRequired && editable && !localBusy && !busy && !actionBusy,
-                editing = record != null,
-                onSend = { send(localInput) }
-            )
-        } else {
-            // The local dock is separate; it never composes the ordinary voice/attachment controls.
             AiInputDock(
                 backdrop = aiBackdrop,
                 guide = guide,
                 modifier = dockModifier,
                 mode = mode,
-                onModeChange = { if (!localBoundaryActive() && mode != it && !busy && !workBusy &&
+                onModeChange = { if (mode != it && !busy && !workBusy &&
                     boundary.current(consentState,renderedFence)) writeWorkbenchMode(it) },
                 value = input,
-                onValueChange = { if (!localBoundaryActive() && sameInputOwner(renderedFence)) writeWorkbenchPrompt(it) },
-                busy = busy || workBusy || localBusy,
+                onValueChange = { if (sameInputOwner(renderedFence)) writeWorkbenchPrompt(it) },
+                busy = busy || workBusy,
                 needLogin = needLogin,
                 pickedModel = displayModel,
                 selectedImagePresent = hasImage,
                 allowVoice = sessionReady && noSelectedImage() && actualResumed(),
                 canStartVoice = { syncNotice() && actualResumed() && sameInputOwner(renderedFence) &&
-                    noSelectedImage() && !busy && !localBoundaryActive() },
+                    noSelectedImage() && !busy },
                 onVoiceValue = { value ->
                     if (syncNotice() && actualResumed() && sameInputOwner(renderedFence) &&
-                        noSelectedImage() && !localBoundaryActive()) writeWorkbenchPrompt(value)
+                        noSelectedImage()) writeWorkbenchPrompt(value)
                 },
                 onPickImage = { if (boundary.current(consentState,renderedFence))
                     launchWorkbenchSelection(ConsentFreshSelectionRoute.PICKER) },
                 onClearImage = {
-                    if (syncNotice() && actualResumed() && !localBoundaryActive() &&
+                    if (syncNotice() && actualResumed() &&
                         boundary.current(consentState,renderedFence)) {
                         clearSelectedWorkbench()
                         input = ""
@@ -2291,37 +2089,12 @@ private fun AiWorkspace(
                 },
                 onSend = { if (boundary.current(consentState,renderedFence)) send(input) },
                 onLogin = {
-                    if (syncNotice() && actualResumed() && !localBoundaryActive()) ctx.startActivity(Intent(ctx, LoginActivity::class.java))
+                    if (syncNotice() && actualResumed()) launchAgentHandoff(Intent(ctx, LoginActivity::class.java))
                 },
-                localEntryEnabled = sessionReady && !busy && !workBusy && !actionBusy && !localBusy,
-                onEnterLocal = ::enterLocalMode
+                onOpenGuide = ::openManualShortcut
             )
-            if (noSelectedImage()) GuideHost(guide) { message ->
-                if (!syncNotice() || !actualResumed() || localBoundaryActive() || !noSelectedImage() ||
-                    !boundary.current(consentState,renderedFence)) return@GuideHost
-            val last = chatTurns.lastOrNull()
-            if (last?.actions?.firstOrNull()?.type == "app_shortcut") {
-                chatTurns = chatTurns.dropLast(1) + last.copy(reply = message, actions = if (message.startsWith("已完成")) emptyList() else last.actions)
-            }
-                toast(ctx, message)
-            }
-        }
+        if (guide.visit != null) GuideHost(guide,::closeManualGuide)
 
-        if (exitLocalDialog && localBoundaryActive()) {
-            AlertDialog(
-                onDismissRequest = { exitLocalDialog = false },
-                title = { Text("退出本机任务模式？") },
-                text = {
-                    Text("已有任务及本机记录不会删除。未提交的描述将被丢弃，普通AI功能可能联网，但不会带入本机任务文字或历史。")
-                },
-                confirmButton = {
-                    TextButton(onClick = ::exitLocalMode, enabled = !localBusy) { Text("确认退出") }
-                },
-                dismissButton = {
-                    TextButton(onClick = { exitLocalDialog = false }) { Text("取消") }
-                }
-            )
-        }
     }
 }
 
@@ -2718,12 +2491,12 @@ private data class ThemeLocalAccount(val userId: Long,val loggedIn: Boolean,val 
 private class ThemeLocalLaunch(val scope: ThemePageScope,val account: ThemeLocalAccount,val foregroundMark: Any,
     val fence: ConsentUiFence,val images: ConsentUiImagePresence)
 private data class LocalThemeFeedback(val scope: ThemePageScope,val account: ThemeLocalAccount,
-    val pointerLease: InactiveTaskPointerLease,val foregroundMark: Any,val fence: ConsentUiFence,
+    val pageLease: AgentPageAdmissionLease,val foregroundMark: Any,val fence: ConsentUiFence,
     val images: ConsentUiImagePresence,val turn: DotChatTurn,val manualSettings: Boolean)
 
 /**
  * A legacy dispatch may only use the exact ordinary workspace snapshot that preceded the
- * authoritative private-pointer re-read. These are UI source pointers, not image-byte grants.
+ * actual foreground admission check. These are UI source pointers, not image-byte grants.
  */
 internal data class LegacyDispatchSnapshot(
     val mode: AiMode, val generation: Long, val pickedUri: String?,
@@ -2733,29 +2506,23 @@ internal data class LegacyDispatchSnapshot(
     override fun toString() = "LegacyDispatchSnapshot(mode=$mode, generation=$generation, hasImage=$hasImage)"
 }
 internal class LegacyDispatchRequest(
-    val snapshot: LegacyDispatchSnapshot, val route: LocalTaskSendRoute, val text: String
+    val snapshot: LegacyDispatchSnapshot, val route: AgentRequestRoute, val text: String
 ) {
     init {
-        require(text.isNotBlank() && (route is LocalTaskSendRoute.Legacy || route is LocalTaskSendRoute.LegacyPreset))
+        require(text.isNotBlank() && (route is AgentRequestRoute.Legacy || route is AgentRequestRoute.LegacyPreset))
     }
     override fun toString() = "LegacyDispatchRequest(mode=${snapshot.mode}, generation=${snapshot.generation})"
 }
-internal enum class LegacyDispatchDecision { DISPATCH, REFRESH_LOCAL, STALE }
+internal enum class LegacyDispatchDecision { DISPATCH, STALE }
 
 internal fun decideLegacyDispatch(
-    request: LegacyDispatchRequest,
-    current: LegacyDispatchSnapshot,
-    workspace: LocalTaskWorkspaceState,
-    authoritative: LocalTaskWorkspaceState,
-    readyAndIdle: Boolean
-): LegacyDispatchDecision {
-    if (workspace != LocalTaskWorkspaceState.Legacy) return LegacyDispatchDecision.STALE
-    if (authoritative != LocalTaskWorkspaceState.Legacy) return LegacyDispatchDecision.REFRESH_LOCAL
-    if (!readyAndIdle || request.snapshot != current ||
-        (request.route is LocalTaskSendRoute.LegacyPreset && current.hasImage))
-        return LegacyDispatchDecision.STALE
-    return LegacyDispatchDecision.DISPATCH
-}
+    request: LegacyDispatchRequest, current: LegacyDispatchSnapshot,
+    currentPageAdmission: Boolean, readyAndIdle: Boolean
+): LegacyDispatchDecision =
+    if (!currentPageAdmission || !readyAndIdle || request.snapshot != current || current.hasImage ||
+        (request.route is AgentRequestRoute.Legacy && !request.route.chat))
+        LegacyDispatchDecision.STALE else LegacyDispatchDecision.DISPATCH
+
 
 // Only explicit confirmation for this exact workspace revision may clear its session.
 internal data class AiResetToken(val mode: AiMode, val generation: Long)
@@ -2855,8 +2622,7 @@ private fun AiInputDock(
     onClearImage: () -> Unit,
     onSend: () -> Unit,
     onLogin: () -> Unit,
-    localEntryEnabled: Boolean,
-    onEnterLocal: () -> Unit,
+    onOpenGuide: (AppShortcut) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val ctx = LocalContext.current
@@ -2875,14 +2641,7 @@ private fun AiInputDock(
             .imePadding(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-            if (allowVoice) GuideOffer(guide)
-            TextButton(
-                onClick = onEnterLocal,
-                enabled = localEntryEnabled && !voice.active && !busy,
-                modifier = Modifier.align(Alignment.End).heightIn(min = 48.dp)
-            ) {
-                Text("本机任务 · 禁联网", color = AppColor.textPrimary)
-            }
+            if (allowVoice) GuideOffer(guide,onOpenGuide)
             if (!needLogin) {
                 // 聊天 / 任务：药丸玻璃开关，滑块是另一颗小玻璃，弹簧滑过去
                 ModeSwitch(backdrop = backdrop, mode = mode, onChange = onModeChange)

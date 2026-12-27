@@ -1,6 +1,7 @@
 package com.example.mpfor200.server
 
-import android.content.Context
+import com.example.mpfor200.agent.consent.AgentPageAdmission
+import com.example.mpfor200.agent.consent.AgentPageNotice
 import com.example.mpfor200.agent.consent.ConsentAuthInvalidationLease
 import com.example.mpfor200.agent.consent.ConsentAuthProvider
 import com.example.mpfor200.agent.consent.ConsentAuthSnapshot
@@ -11,11 +12,9 @@ import com.example.mpfor200.agent.consent.RemoteImageUrlPolicy
 import com.example.mpfor200.screens.ai.ConsentPageController
 import com.example.mpfor200.screens.ai.ConsentPageRuntime
 import com.example.mpfor200.screens.ai.ConsentPageRuntimeFactory
-import com.example.mpfor200.screens.localtask.LocalTaskUiIndex
 import com.example.mpfor200.tools.UserManager
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
-import java.io.File
 import java.net.URI
 import java.util.concurrent.CancellationException
 
@@ -47,7 +46,7 @@ internal fun configuredConsentOrigin(configuredBase: String, actualBase: HttpUrl
  * a runtime's transport may never adopt a different authority object.
  *
  * The injected form exists for JVM fake tests. Production constructs it only
- * through ApiClient's fixed Context entrypoint; that entrypoint exposes neither
+ * through ApiClient's fixed page-composition entrypoint; that entrypoint exposes neither
  * the factory nor its dependencies to a page, and private consentWire stays private.
  */
 internal class ConsentSessionFactory private constructor(
@@ -55,7 +54,8 @@ internal class ConsentSessionFactory private constructor(
     private val readAuthority: ConsentAuthProvider,
     private val bindLease: (ConsentAuthSnapshot) -> ConsentAuthInvalidationLease?,
     private val getWire: () -> ConsentWirePort,
-    private val offline: () -> Boolean
+    private val offline: () -> Boolean,
+    private val readNotice: () -> AgentPageNotice?
 ) : ConsentPageRuntimeFactory {
 
     override fun currentAuthority(): ConsentAuthSnapshot? = try {
@@ -65,6 +65,11 @@ internal class ConsentSessionFactory private constructor(
     } catch (_: Exception) {
         null
     }
+
+    override fun currentNotice(): AgentPageNotice? = try {
+        readNotice()
+    } catch (cancel: CancellationException) { throw cancel }
+    catch (_: Exception) { null }
 
     override fun open(expectedExact: ConsentAuthSnapshot, page: ConsentPageProvider): ConsentPageRuntime? {
         return try {
@@ -108,46 +113,40 @@ internal class ConsentSessionFactory private constructor(
             authority: ConsentAuthProvider,
             lease: (ConsentAuthSnapshot) -> ConsentAuthInvalidationLease?,
             wire: () -> ConsentWirePort,
-            offline: () -> Boolean
+            offline: () -> Boolean,
+            notice: () -> AgentPageNotice?
         ): ConsentSessionFactory? {
             val origin = configuredConsentOrigin(configuredBase,actualBase) ?: return null
             return try {
                 // Reject unsupported origin configuration before making a controller.
                 RemoteImageUrlPolicy(origin)
-                ConsentSessionFactory(origin,authority,lease,wire,offline)
+                ConsentSessionFactory(origin,authority,lease,wire,offline,notice)
             } catch (_: IllegalArgumentException) {
                 null
             }
         }
 
-        /**
-         * Production composition, called only from the trusted ApiClient entrypoint.
-         * No login, restore, profile request, pointer creation/write, or API invocation.
-         * A guest/unverified authority still gets a controller, but Q rejects its proposal.
-         * Q owns the actual phase pointer leases and the stable published page scope.
-         */
+        /** Production composition from the actual Agent page lifecycle. No task files,
+         * login, profile, network, raw identity or caller-supplied notice provider. */
         internal fun openProduction(
-            context: Context,
+            admission: AgentPageAdmission,
+            pageOwner: Any,
             configuredBase: String,
             actualBase: () -> HttpUrl,
             privateWire: () -> ConsentWirePort,
             offline: () -> Boolean
         ): ConsentPageController? {
             return try {
-                val app = context.applicationContext ?: return null
                 val factory = compose(
                     configuredBase,actualBase(),
                     ConsentAuthProvider { UserManager.consentAuthSnapshot() },
                     { expected -> UserManager.consentAuthInvalidationLease(expected) },
-                    privateWire,offline
+                    privateWire,offline,
+                    { UserManager.consentAuthNoticeNow().let { AgentPageNotice(it,it.sequence,it.terminal) } }
                 ) ?: return null
-                // Exact same app-private root as localTaskUiGateway and the task store.
-                // Construct the index only. Q reads/acquires the inactive lease when
-                // proposing and verifies it again before each actual dispatch phase.
-                val privateRoot: File? = app.noBackupFilesDir
-                if (privateRoot == null || !privateRoot.isAbsolute) return null
-                val index = LocalTaskUiIndex(File(privateRoot,"photo_tasks/v1"))
-                ConsentPageController(factory,index)
+                // No admission is acquired at construction. Q will re-observe the actual
+                // UserManager notice/verified authority and the exact real page epoch.
+                ConsentPageController(factory,admission,pageOwner)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {

@@ -143,34 +143,10 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
         showThemePicker = false
     }
     LaunchedEffect(visit) {
-        if (visit == null) return@LaunchedEffect
-        delay(480)
-        if (visit.stopped) return@LaunchedEffect
-        val command = visit.command
+        if (visit == null || visit.stopped) return@LaunchedEffect
+        // Manual navigation may locate a setting, never change its value or auto-return.
         if (targetingMark) watermarkTarget.bringIntoView()
-        if (!visit.automatic && targetingTheme) showThemePicker = true
-        if (!visit.automatic) return@LaunchedEffect
-        visit.status = command.title
-        when {
-            command == AppShortcut.Settings || command == AppShortcut.MarkMenu -> visit.finish(true)
-            command == AppShortcut.ThemeMenu -> {
-                showThemePicker = true
-                visit.finish(true)
-            }
-            command.theme != null -> {
-                showThemePicker = true
-                delay(1100)
-                if (visit.stopped) return@LaunchedEffect
-                setTheme(command.theme)
-                visit.finish(ThemeRuntime.mode == command.theme && SettingsManager.themeMode == command.theme)
-            }
-            command.watermark != null -> {
-                delay(800)
-                if (visit.stopped) return@LaunchedEffect
-                setWatermark(command.watermark)
-                visit.finish(SettingsManager.watermarkEnabled == command.watermark)
-            }
-        }
+        if (targetingTheme) showThemePicker = true
     }
 
     val themeOptions = remember {

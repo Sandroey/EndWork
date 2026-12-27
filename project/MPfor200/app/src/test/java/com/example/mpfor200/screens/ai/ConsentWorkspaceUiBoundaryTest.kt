@@ -2,8 +2,10 @@ package com.example.mpfor200.screens.ai
 
 import com.example.mpfor200.agent.consent.ConsentEditPresentation
 import com.example.mpfor200.agent.consent.RemoteConsentPhase
-import com.example.mpfor200.screens.localtask.LocalTaskSendRoute
-import com.example.mpfor200.screens.localtask.routeLocalTaskSend
+import com.example.mpfor200.agent.consent.AgentPageAdmission
+import com.example.mpfor200.agent.consent.AgentPageNotice
+import com.example.mpfor200.agent.consent.AgentPagePickerAdmission
+import com.example.mpfor200.agent.consent.AgentPagePickerRoute
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -22,9 +24,8 @@ class ConsentWorkspaceUiBoundaryTest {
     )
     private fun initial(mode: ConsentPageMode = ConsentPageMode.CHAT,
         auth: ConsentUiAuthMark? = ConsentUiAuthMark(Any(),1,true,false),
-        revision: Long = 0L,
-        local: ConsentUiLocalBoundary = ConsentUiLocalBoundary.ORDINARY): ConsentWorkspaceUiState =
-        ui.initial(Any(),Any(),auth,mode,local,resumed = true,initialRevision = revision)
+        revision: Long = 0L): ConsentWorkspaceUiState =
+        ui.initial(Any(),Any(),auth,mode,resumed = true,initialRevision = revision)
 
     private fun beginPicker(state: ConsentWorkspaceUiState, nonce: String = "nonce-one",
         route: ConsentFreshSelectionRoute = ConsentFreshSelectionRoute.PICKER): ConsentWorkspaceUiState =
@@ -92,48 +93,43 @@ class ConsentWorkspaceUiBoundaryTest {
         ConsentEditPresentation("synthetic","edit","fake","fake",1,false,1,128,128))
 
     @Test fun privatePreflightAlwaysWinsEvenForSelectedOrUnknownSources() {
-        val draft = routeLocalTaskSend("帮我拍照，只存手机",true,false,false,true,false) { false }
-        assertTrue(draft is LocalTaskSendRoute.Draft)
-        val clarify = LocalTaskSendRoute.Clarify("synthetic clarification")
+        val privateNotice = AgentRequestPreflight.route("我要拍照，只存手机",false,true)
+        assertSame(AgentRequestRoute.PrivateNotice,privateNotice)
         for (mode in ConsentPageMode.entries) {
             val state = initial(mode)
             for (images in selectedSignals + unclearSignals + absent) {
-                assertSame(draft,(ui.routeSend(state,draft,images) as ConsentUiSendDecision.Local).route)
-                assertSame(clarify,(ui.routeSend(state,clarify,images) as ConsentUiSendDecision.Local).route)
-                assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(state,LocalTaskSendRoute.NotReady,images))
+                assertSame(ConsentUiSendDecision.PrivateNotice,ui.routeSend(state,privateNotice,images))
+                assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(state,AgentRequestRoute.NotReady,images))
             }
         }
     }
 
-    @Test fun latePausedExpectedPickerOrClosedPageCannotStartEvenLocalPreflightWrites() {
-        val draft = routeLocalTaskSend("帮我拍照，只存手机",true,false,false,true,false) { false }
-        assertTrue(draft is LocalTaskSendRoute.Draft)
-        val clarify = LocalTaskSendRoute.Clarify("synthetic")
-        val activeLocal = initial(local = ConsentUiLocalBoundary.LOCAL_OR_UNKNOWN)
-        assertTrue(ui.routeSend(activeLocal,draft,absent) is ConsentUiSendDecision.Local)
+    @Test fun latePausedExpectedPickerOrClosedPageCannotStartEvenPrivateNotice() {
+        val privateNotice = AgentRequestRoute.PrivateNotice
+        val ready = initial()
+        assertSame(ConsentUiSendDecision.PrivateNotice,ui.routeSend(ready,privateNotice,absent))
         val launching = beginPicker(initial())
         val expectedPause = ui.pause(launching,launching.page,launching.controller,launching.launch)
-        val paused = ui.pause(activeLocal,activeLocal.page,activeLocal.controller,null)
-        val exited = ui.exit(activeLocal,activeLocal.page)
+        val paused = ui.pause(ready,ready.page,ready.controller,null)
+        val exited = ui.exit(ready,ready.page)
         for (state in listOf(paused,expectedPause,exited)) {
-            assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(state,draft,absent))
-            assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(state,clarify,absent))
+            assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(state,privateNotice,absent))
             assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(state,
-                LocalTaskSendRoute.Legacy(true),absent.copy(pickedUri = true)))
+                AgentRequestRoute.Legacy(true),absent.copy(pickedUri = true)))
         }
     }
 
     @Test fun anyConcreteImageSourceNeedsExplicitTextOrWorkChoiceNeverLegacy() {
         for (signals in selectedSignals) {
             assertEquals(ConsentUiSendDecision.ConfirmTextOnly,
-                ui.routeSend(initial(),LocalTaskSendRoute.Legacy(true),signals))
+                ui.routeSend(initial(),AgentRequestRoute.Legacy(true),signals))
             for (legacyChatFlag in listOf(false,true)) assertEquals(ConsentUiSendDecision.WorkChoice,
-                ui.routeSend(initial(ConsentPageMode.EDIT),LocalTaskSendRoute.Legacy(legacyChatFlag),signals))
+                ui.routeSend(initial(ConsentPageMode.EDIT),AgentRequestRoute.Legacy(legacyChatFlag),signals))
             assertEquals(ConsentUiSendDecision.Blocked,
-                ui.routeSend(initial(),LocalTaskSendRoute.LegacyPreset(CapturePreset.Night),signals))
+                ui.routeSend(initial(),AgentRequestRoute.LegacyPreset(CapturePreset.Night),signals))
         }
         assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(initial(),
-            LocalTaskSendRoute.Legacy(true),absent.copy(selectionPending = true)))
+            AgentRequestRoute.Legacy(true),absent.copy(selectionPending = true)))
     }
 
     @Test fun unknownPresenceCannotBecomeNoImageOrCloudChoice() {
@@ -141,44 +137,44 @@ class ConsentWorkspaceUiBoundaryTest {
             assertFalse(signals.definitelyNone)
             for (mode in ConsentPageMode.entries) {
                 val state = initial(mode)
-                assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(state,LocalTaskSendRoute.Legacy(true),signals))
+                assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(state,AgentRequestRoute.Legacy(true),signals))
                 assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(state,
-                    LocalTaskSendRoute.LegacyPreset(CapturePreset.Night),signals))
+                    AgentRequestRoute.LegacyPreset(CapturePreset.Night),signals))
                 assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(state,
-                    LocalTaskSendRoute.Legacy(true),signals.copy(currentUrl = true, pickedUri = null)))
+                    AgentRequestRoute.Legacy(true),signals.copy(currentUrl = true, pickedUri = null)))
             }
         }
     }
 
     @Test fun ordinaryNoImageChatAndExactPresetRemainAvailableButEditMustSelect() {
-        val chat = LocalTaskSendRoute.Legacy(true)
-        val preset = LocalTaskSendRoute.LegacyPreset(CapturePreset.Night)
+        val chat = AgentRequestRoute.Legacy(true)
+        val preset = AgentRequestRoute.LegacyPreset(CapturePreset.Night)
         val state = initial(auth = ConsentUiAuthMark(Any(),1,false,false))
         assertSame(chat,(ui.routeSend(state,chat,absent) as ConsentUiSendDecision.LegacyNoImage).route)
         assertSame(preset,(ui.routeSend(state,preset,absent) as ConsentUiSendDecision.LegacyNoImage).route)
         assertEquals(ConsentUiSendDecision.SelectPhoto,ui.routeSend(initial(ConsentPageMode.EDIT),
-            LocalTaskSendRoute.Legacy(false),absent))
+            AgentRequestRoute.Legacy(false),absent))
     }
 
     @Test fun actualWorkspaceSelectionAndPendingLaunchCannotBeMaskedByFalseLegacyFlags() {
         assertEquals(ConsentUiSendDecision.ConfirmTextOnly,ui.routeSend(historical(initial()),
-            LocalTaskSendRoute.Legacy(true),absent))
+            AgentRequestRoute.Legacy(true),absent))
         assertEquals(ConsentUiSendDecision.WorkChoice,ui.routeSend(fresh(initial(ConsentPageMode.EDIT)),
-            LocalTaskSendRoute.Legacy(false),absent))
+            AgentRequestRoute.Legacy(false),absent))
         assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(beginPicker(initial()),
-            LocalTaskSendRoute.Legacy(true),absent))
+            AgentRequestRoute.Legacy(true),absent))
     }
 
-    @Test fun legacyFinalGateRequiresExactFenceAuthoritativePointerAndNoImage() {
+    @Test fun legacyFinalGateRequiresExactFenceLiveAdmissionAndNoImage() {
         val state = initial()
         val fence = ui.fence(state)
-        val route = LocalTaskSendRoute.Legacy(true)
+        val route = AgentRequestRoute.Legacy(true)
         assertTrue(ui.canDispatchLegacy(state,fence,route,absent,true))
         assertFalse(ui.canDispatchLegacy(state,fence,route,absent,false))
         assertFalse(ui.canDispatchLegacy(state,fence,route,absent.copy(currentUrl = true),true))
         val changed = historical(state)
         assertFalse(ui.canDispatchLegacy(changed,fence,route,absent,true))
-        val local = ui.localChanged(state,fence,ConsentUiLocalBoundary.LOCAL_OR_UNKNOWN)
+        val local = ui.pause(state,state.page,state.controller,null)
         assertFalse(ui.canDispatchLegacy(local,ui.fence(local),route,absent,true))
     }
 
@@ -305,13 +301,13 @@ class ConsentWorkspaceUiBoundaryTest {
         assertSame(next,ui.cancelSelection(next,ticket))
     }
 
-    @Test fun promptModeLocalAndResetEventsInvalidateLaunchEvenWhenValuesRepeat() {
+    @Test fun promptModePauseAndResetEventsInvalidateLaunchEvenWhenValuesRepeat() {
         val launching = beginPicker(initial())
         val ticket = requireNotNull(launching.launch)
         val changed = listOf(
             ui.promptWritten(launching,ui.fence(launching)),
             ui.modeWritten(launching,ui.fence(launching),launching.mode),
-            ui.localChanged(launching,ui.fence(launching),ConsentUiLocalBoundary.ORDINARY),
+            ui.pause(launching,launching.page,launching.controller,null),
             ui.clearSelectionOrReset(launching,ui.fence(launching)),
             ui.observeAuth(launching,launching.page,ConsentUiAuthMark(Any(),2,true,false))
         )
@@ -456,14 +452,14 @@ class ConsentWorkspaceUiBoundaryTest {
         assertSame(edit,(accepted.selection as ConsentUiSelection.AcceptedRemote).accepted)
         assertSame(edit,accepted.finished?.accepted)
         assertTrue(requireNotNull(accepted.finished).uploadAccepted)
-        assertEquals(ConsentUiSendDecision.WorkChoice,ui.routeSend(accepted,LocalTaskSendRoute.Legacy(false),absent))
+        assertEquals(ConsentUiSendDecision.WorkChoice,ui.routeSend(accepted,AgentRequestRoute.Legacy(false),absent))
         val (chat,textTicket,textHandle) = executing(directCard(historical(initial())))
         val reply = ConsentPageOutcome.Text("private current reply",true)
         val text = ui.applyOutcome(chat,textTicket,raw,textHandle,reply)
         assertSame(reply,text.finished?.accepted)
         assertTrue(requireNotNull(text.finished).requiresSeparateToolApproval)
         assertTrue(text.selection is ConsentUiSelection.Historical)
-        assertEquals(ConsentUiSendDecision.ConfirmTextOnly,ui.routeSend(text,LocalTaskSendRoute.Legacy(true),absent))
+        assertEquals(ConsentUiSendDecision.ConfirmTextOnly,ui.routeSend(text,AgentRequestRoute.Legacy(true),absent))
         assertNull(text.active)
     }
 
@@ -475,24 +471,24 @@ class ConsentWorkspaceUiBoundaryTest {
         assertEquals(ConsentUiFinishKind.UNKNOWN,unknown.finished?.kind)
         assertTrue(requireNotNull(unknown.finished).mayHaveDispatched)
     }
-    @Test fun acceptedRemoteModeSwitchOrLocalEnterCannotAuthorizeOldResultByUrl() {
+    @Test fun acceptedRemoteModeSwitchOrDepartureCannotAuthorizeOldResultByUrl() {
         val (editing,ticket,handle) = executing(uploadCard())
         val accepted = ui.applyOutcome(editing,ticket,raw,handle,edited())
         val mode = ui.modeWritten(accepted,ui.fence(accepted),ConsentPageMode.EDIT)
         assertTrue(mode.selection is ConsentUiSelection.Historical)
         assertNull(mode.finished)
         assertSame(mode,ui.beginOperation(mode,ui.fence(mode),ConsentPageRequest.EDIT,raw))
-        val local = ui.localChanged(accepted,ui.fence(accepted),ConsentUiLocalBoundary.LOCAL_OR_UNKNOWN)
+        val local = ui.pause(accepted,accepted.page,accepted.controller,null)
         assertSame(ConsentUiSelection.None,local.selection)
         assertNull(local.finished)
-        assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(local,LocalTaskSendRoute.Legacy(true),absent))
+        assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(local,AgentRequestRoute.Legacy(true),absent))
     }
 
-    @Test fun unavailableAuthorityLocalBoundaryAndUnexpectedPauseBlockExplicitCloudOperation() {
+    @Test fun unavailableAuthorityAndUnexpectedPauseBlockExplicitCloudOperation() {
         val unavailable = historical(initial(auth = ConsentUiAuthMark(Any(),1,false,false)))
         assertSame(unavailable,ui.beginOperation(unavailable,ui.fence(unavailable),ConsentPageRequest.TEXT_ONLY,raw))
         val state = historical(initial())
-        val local = ui.localChanged(state,ui.fence(state),ConsentUiLocalBoundary.LOCAL_OR_UNKNOWN)
+        val local = ui.pause(state,state.page,state.controller,null)
         assertSame(local,ui.beginSelection(local,ui.fence(local),ConsentFreshSelectionHandle(),ConsentFreshSelectionRoute.PICKER,"nonce"))
         val paused = ui.pause(state,state.page,state.controller,null)
         assertSame(paused,ui.beginOperation(paused,ui.fence(paused),ConsentPageRequest.TEXT_ONLY,raw))
@@ -540,7 +536,7 @@ class ConsentWorkspaceUiBoundaryTest {
         val selecting = ui.beginLocalSelection(guest,ui.fence(guest),ConsentFreshSelectionRoute.PICKER,"local-one")
         val ticket = requireNotNull(selecting.localLaunch)
         assertNull(selecting.launch)
-        assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(selecting,LocalTaskSendRoute.Legacy(true),absent))
+        assertEquals(ConsentUiSendDecision.Blocked,ui.routeSend(selecting,AgentRequestRoute.Legacy(true),absent))
         assertEquals(ConsentUiCallbackDecision.DROP,ui.localSelectionCallback(selecting,ticket,ticket.route,"wrong",true))
         assertEquals(ConsentUiCallbackDecision.DROP,ui.localSelectionCallback(selecting,ticket,
             ConsentFreshSelectionRoute.EDITOR,ticket.nonce,true))
@@ -566,7 +562,7 @@ class ConsentWorkspaceUiBoundaryTest {
             assertSame(current,ui.beginOperation(current,ui.fence(current),ConsentPageRequest.TEXT_ONLY,raw))
             assertSame(current,ui.beginOperation(current,ui.fence(current),ConsentPageRequest.EDIT,raw))
             assertEquals(if (mode == ConsentPageMode.CHAT) ConsentUiSendDecision.ReselectForCloud
-                else ConsentUiSendDecision.WorkChoice,ui.routeSend(current,LocalTaskSendRoute.Legacy(true),absent))
+                else ConsentUiSendDecision.WorkChoice,ui.routeSend(current,AgentRequestRoute.Legacy(true),absent))
             val reselected = fresh(current)
             assertTrue(reselected.selection is ConsentUiSelection.Fresh)
         }
@@ -649,6 +645,37 @@ class ConsentWorkspaceUiBoundaryTest {
         assertFalse(ui.sameInputOwner(ui.observeAuth(typed,typed.page,ConsentUiAuthMark(Any(),2,true,false)),owner))
     }
 
+    @Test fun guestSelectionUsesExactActualPageNonceAndNeverPromotesToCloudSource() {
+        val state=initial(auth=ConsentUiAuthMark(Any(),1,false,false))
+        val actual=requireNotNull(state.auth).let { AgentPageNotice(it.reference,it.sequence,it.terminal) }
+        val admission=AgentPageAdmission(state.page)
+        assertTrue(admission.resume(state.page,actual))
+        val lease=requireNotNull(admission.acquire(state.page,actual))
+        val picker=requireNotNull(admission.beginPicker(state.page,actual,lease,AgentPagePickerRoute.PICKER))
+        val pending=ui.beginLocalSelection(state,ui.fence(state),ConsentFreshSelectionRoute.PICKER,picker.nonce)
+        val ticket=requireNotNull(pending.localLaunch)
+        assertNull(admission.acquire(state.page,actual))
+        assertTrue(admission.pause(state.page,picker))
+        val paused=ui.pause(pending,pending.page,pending.controller,null,ticket)
+        assertEquals(ConsentUiCallbackDecision.DEFER_UNTIL_RESUMED,
+            ui.localSelectionCallback(paused,ticket,ticket.route,picker.nonce,true))
+        assertSame(AgentPagePickerAdmission.DeferUntilResumed,
+            admission.acceptPicker(state.page,actual,picker,picker.route,picker.nonce))
+        assertTrue(admission.resume(state.page,actual,picker))
+        val resumed=ui.resume(paused,state.page,state.controller)
+        assertSame(AgentPagePickerAdmission.Drop,
+            admission.acceptPicker(state.page,actual,picker,picker.route,"wrong"))
+        val fresh=admission.acceptPicker(state.page,actual,picker,picker.route,picker.nonce)
+        assertTrue(fresh is AgentPagePickerAdmission.Accepted)
+        assertFalse(admission.verify(lease,state.page,actual))
+        val completed=ui.completeLocalSelection(resumed,ticket,ticket.route,picker.nonce,true,true)
+        assertTrue(completed.selection is ConsentUiSelection.LocalPreviewOnly)
+        assertEquals(ConsentUiSendDecision.ReselectForCloud,
+            ui.routeSend(completed,AgentRequestRoute.Legacy(true),absent))
+        assertSame(AgentPagePickerAdmission.Drop,
+            admission.acceptPicker(state.page,actual,picker,picker.route,picker.nonce))
+    }
+
     @Test fun oldHistoryPersistenceRequiresCurrentNoticePageAndExplicitOrdinaryWritePermission() {
         val state = initial()
         val notice = requireNotNull(state.auth)
@@ -656,7 +683,7 @@ class ConsentWorkspaceUiBoundaryTest {
         assertFalse(ui.canWriteOrdinaryHistory(state,state.page,notice,false))
         assertFalse(ui.canWriteOrdinaryHistory(state,Any(),notice,true))
         assertFalse(ui.canWriteOrdinaryHistory(historical(state),state.page,notice,true))
-        val local = ui.localChanged(state,ui.fence(state),ConsentUiLocalBoundary.LOCAL_OR_UNKNOWN)
+        val local = ui.pause(state,state.page,state.controller,null)
         assertFalse(ui.canWriteOrdinaryHistory(local,state.page,notice,true))
         val changed = ui.observeAuth(state,state.page,ConsentUiAuthMark(Any(),2,true,false))
         assertFalse(ui.canWriteOrdinaryHistory(changed,state.page,notice,true))
