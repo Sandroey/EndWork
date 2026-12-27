@@ -107,6 +107,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.geometry.CornerRadius
@@ -150,6 +151,8 @@ import com.amap.api.maps.model.BitmapDescriptorFactory
 import com.amap.api.maps.model.MarkerOptions
 import com.amap.api.maps.model.Marker
 import com.example.mpfor200.screens.map.*
+import com.example.mpfor200.screens.search.*
+import com.example.mpfor200.screens.vision.LocalPhotoLabelReader
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.pow
@@ -207,6 +210,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -387,8 +391,8 @@ fun FeedScreen(
     }
 
     LaunchedEffect(selectedSection) {
-        // Map retains the existing root navigation; do not modify NavOverlay.
-        onLocalModeChanged(false)
+        // The map itself owns the concrete-post navigation request; browsing never hides it.
+        if (selectedSection != FeedSection.LOCAL) onLocalModeChanged(false)
     }
     DisposableEffect(Unit) {
         onDispose { onLocalModeChanged(false) }
@@ -409,7 +413,10 @@ fun FeedScreen(
                     focusPostId = mapFocusPostId,
                     onFocusConsumed = { mapFocusPostId = null },
                     onOpenCameraWithStyle = onOpenCameraWithStyle,
-                    reservedBottom = bottomInset
+                    reservedBottom = bottomInset,
+                    onPostPanelNavigationChanged = { hidden ->
+                        if (selectedSection == FeedSection.LOCAL) onLocalModeChanged(hidden)
+                    }
                 )
             } else {
             Box(
@@ -482,6 +489,7 @@ fun FeedScreen(
                     // 中线地图：首页 ⇄ 地图 的同一个按钮（在地图里变成「回首页」）
                     onMapClick = {
                         if (selectedSection == FeedSection.LOCAL) {
+                            onLocalModeChanged(false)
                             selectedSection = sectionBeforeMap
                         } else {
                             sectionBeforeMap = selectedSection
@@ -1107,6 +1115,8 @@ private fun FeedPostCard(
     )
 }
 
+private data class ClosingMapPanel(val ticket: MapPanelExit, val state: MapCState, val detail: PostItem?)
+
 @Composable
 internal fun LocalFeed(
     modifier: Modifier = Modifier,
@@ -1119,7 +1129,8 @@ internal fun LocalFeed(
     onFocusConsumed: () -> Unit = {},
     /** 拍同款：把滤镜下标交给上层切到相机页 */
     onOpenCameraWithStyle: (Int) -> Unit = {},
-    reservedBottom: Dp = 0.dp
+    reservedBottom: Dp = 0.dp,
+    onPostPanelNavigationChanged: ((Boolean) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1136,7 +1147,7 @@ internal fun LocalFeed(
     val postScope = mapState.sheet.postScope
     val accountToken = UserManager.token
     var postDetail by remember(postScope, accountToken) { mutableStateOf<PostItem?>(null) }
-    var exitingState by remember { mutableStateOf<Pair<MapCState, PostItem?>?>(null) }
+    var exitingState by remember { mutableStateOf<ClosingMapPanel?>(null) }
     var sheetDragging by remember { mutableStateOf(false) }
     var sheetDeltaDp by remember { mutableFloatStateOf(0f) }
     var guidedAutoPending by remember { mutableStateOf(reservedBottom == 0.dp && autoLocate) }
@@ -1147,17 +1158,29 @@ internal fun LocalFeed(
     val thumbnailOrigin = com.example.mpfor200.BuildConfig.IMAGE_BASE_URL.ifBlank { ApiClient.baseUrl }
     val thumbnailLoader = remember(thumbnailOrigin) { MapThumbnailMarkerLoader(thumbnailOrigin) }
     DisposableEffect(thumbnailLoader) { onDispose { thumbnailLoader.close() } }
+    val rootHosted = onPostPanelNavigationChanged != null
+    val latestNavRequest by rememberUpdatedState(onPostPanelNavigationChanged)
+    val systemNavBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+
+    DisposableEffect(Unit) { onDispose { latestNavRequest?.invoke(false) } }
+    SideEffect {
+        // The existing root overlay alone changes visibility, not this map's mounted content.
+        latestNavRequest?.invoke(mapPostPanelGrounded(rootHosted, mapState.sheet, exitingState?.ticket))
+    }
 
     fun updateMap(next: MapCState) {
         val previous = mapState
         if (next === previous) return
-        if (next.sheet.selectionGeneration != previous.sheet.selectionGeneration) {
+        val wasGrounded = mapPostPanelGrounded(rootHosted, previous.sheet, exitingState?.ticket)
+        val closing = mapPanelExit(previous.sheet, next.sheet)
+        if (next.sheet.selectionGeneration != previous.sheet.selectionGeneration || closing != null) {
             sheetDragging = false
             sheetDeltaDp = 0f
-            exitingState = if (next.sheet.anchor == MapSheetAnchor.HIDDEN &&
-                previous.sheet.anchor != MapSheetAnchor.HIDDEN) previous to postDetail else null
+            exitingState = closing?.let { ClosingMapPanel(it, previous, postDetail) }
         }
         mapState = next
+        val grounded = mapPostPanelGrounded(rootHosted, next.sheet, exitingState?.ticket)
+        if (wasGrounded != grounded) latestNavRequest?.invoke(grounded)
     }
 
     fun chooseMarker(tap: MapMarkerTap) {
@@ -1294,10 +1317,10 @@ internal fun LocalFeed(
             .fillMaxSize()
             .background(AppColor.background)
     ) {
-        val safeBottom = reservedBottom.coerceAtMost((maxHeight - 1.dp).coerceAtLeast(0.dp))
-        val available = (maxHeight - safeBottom - 12.dp).coerceAtLeast(1.dp)
-        val fullHeight = (available - 64.dp).coerceAtLeast(minOf(available, 242.dp)).coerceAtMost(available)
-        val halfHeight = (available * .48f).coerceAtLeast(minOf(fullHeight, 242.dp)).coerceAtMost(fullHeight)
+        val grounded = mapPostPanelGrounded(rootHosted, mapState.sheet, exitingState?.ticket)
+        val layout = mapPanelLayout(maxHeight.value, reservedBottom.value, systemNavBottom.value, grounded)
+        val fullHeight = layout.fullHeightDp.dp
+        val halfHeight = layout.halfHeightDp.dp
         val anchor = mapState.sheet.anchor
         val baseHeight = when (anchor) {
             MapSheetAnchor.HIDDEN -> 0.dp
@@ -1308,7 +1331,15 @@ internal fun LocalFeed(
         val sheetHeight by animateDpAsState(dragHeight,
             animationSpec = if (sheetDragging) snap() else spring(dampingRatio = .88f, stiffness = 380f),
             label = "map_sheet_height")
-        val controlsLift = sheetHeight
+        val controlsLift = sheetHeight.coerceAtLeast(0.dp)
+        val closeGeneration = mapState.sheet.selectionGeneration
+        LaunchedEffect(anchor, closeGeneration, sheetHeight <= 0.dp) {
+            val closing = exitingState ?: return@LaunchedEffect
+            if (mapCanFinishPanelExit(mapState.sheet, closing.ticket, closeGeneration, sheetHeight.value)) {
+                exitingState = null
+                latestNavRequest?.invoke(false)
+            }
+        }
         // 地图区域：完全无外层手势，原生交互
         Box(
             Modifier
@@ -1352,7 +1383,7 @@ internal fun LocalFeed(
                 .fillMaxWidth()
                 .padding(horizontal = 18.dp)
                 .padding(
-                    bottom = safeBottom + 22.dp + controlsLift
+                    bottom = layout.controlsBottomBaseDp.dp + controlsLift
                 ),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
@@ -1473,7 +1504,8 @@ internal fun LocalFeed(
         }
         // 底部文章Sheet
         val leaving = anchor == MapSheetAnchor.HIDDEN
-        val rendered = if (leaving) exitingState?.first else mapState
+        val outgoing = exitingState?.takeIf { mapPanelExitIsCurrent(mapState.sheet, it.ticket) }
+        val rendered = if (leaving) outgoing?.state else mapState
         if (rendered != null && (sheetHeight > 1.dp || (sheetDragging && !leaving))) {
             val frozenSheet = rendered.sheet
             val interactive = !leaving
@@ -1492,20 +1524,22 @@ internal fun LocalFeed(
                 sheetDeltaDp = 0f
                 event?.let(::moveSheet)
             }
-            val insetModifier = Modifier.align(Alignment.BottomCenter).padding(bottom = safeBottom + 12.dp)
+            val insetModifier = Modifier.align(Alignment.BottomCenter).padding(bottom = layout.outerBottomDp.dp)
             key(frozenSheet.selectionGeneration) {
                 val post = rendered.post
                 val cluster = frozenSheet.clusterScope
                 if (post != null) {
                     val frozenScope = requireNotNull(frozenSheet.postScope)
                     LocalPostSheet(modifier = insetModifier, post = post,
-                        detail = if (leaving) exitingState?.second else postDetail,
+                        detail = if (leaving) outgoing?.detail else postDetail,
                         expanded = frozenSheet.anchor == MapSheetAnchor.EXPANDED,
                         interactive = interactive, onDrag = ::dragProgress, onDragFinished = ::dragFinished,
                         onExpand = { if (interactive) moveSheet(MapSheetEvent.Expand(frozenSheet.selectionGeneration)) },
                         onCollapse = { if (interactive) moveSheet(MapSheetEvent.Collapse(frozenSheet.selectionGeneration)) },
                         onClose = { if (interactive) moveSheet(MapSheetEvent.Close(frozenSheet.selectionGeneration)) },
-                        height = sheetHeight.coerceAtLeast(1.dp), backdrop = localBackdrop, thumbnailOrigin = thumbnailOrigin,
+                        height = sheetHeight.coerceAtLeast(1.dp), grounded = grounded,
+                        systemContentBottom = layout.contentSystemInsetDp.dp,
+                        backdrop = localBackdrop, thumbnailOrigin = thumbnailOrigin,
                         thumbnailLoader = thumbnailLoader, mirrorGeneration = rendered.mirror?.generation ?: 0L,
                         canFetchThumbnail = interactive && rendered.mirror?.postsById?.get(post.id) == post,
                         selectionStillCurrent = { mapState.sheet.accepts(frozenScope) && UserManager.token == accountToken },
@@ -1939,6 +1973,7 @@ private fun LocalPostSheet(
     modifier: Modifier, post: MapPostResponse, detail: PostItem?, expanded: Boolean,
     interactive: Boolean, onDrag: (Float) -> Unit, onDragFinished: (Float, Boolean) -> Unit,
     onExpand: () -> Unit, onCollapse: () -> Unit, onClose: () -> Unit, height: Dp,
+    grounded: Boolean, systemContentBottom: Dp,
     backdrop: LayerBackdrop? = null, thumbnailOrigin: String,
     thumbnailLoader: MapThumbnailMarkerLoader, mirrorGeneration: Long, canFetchThumbnail: Boolean,
     selectionStillCurrent: () -> Boolean, onSameStyle: (Int) -> Unit = {}
@@ -2000,11 +2035,13 @@ private fun LocalPostSheet(
     val glass = AppColor.backgroundElevated.copy(alpha = .84f)
 
     LiquidGlassSurface(backdrop = backdrop,
-        modifier = modifier.fillMaxWidth().height(height), shape = RoundedCornerShape(28.dp),
+        modifier = modifier.fillMaxWidth().height(height),
+        shape = if (grounded) RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp)
+            else RoundedCornerShape(28.dp),
         tint = glass, lensRefraction = 32.dp, lensAmount = 48.dp, chromaticAberration = true,
         shadowElevation = 18.dp, isDark = AppColor.isDark) {
         Column(Modifier.fillMaxSize().clipToBounds().then(if (expanded) Modifier else drag)
-            .padding(horizontal = 18.dp, vertical = 8.dp)) {
+            .padding(start = 18.dp, top = 8.dp, end = 18.dp, bottom = 8.dp + systemContentBottom)) {
             MapSheetHeader(expanded, interactive, true, onExpand, onCollapse, onClose,
                 modifier = if (expanded) drag else Modifier)
             Text(post.location_name.ifBlank { "摄影作品" }, color = AppColor.textPrimary, fontSize = 20.sp,
@@ -2209,29 +2246,107 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
     val keyboard = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
     val token = UserManager.token
+    val userId = UserManager.userId
     val interactions = rememberFeedInteractions(token)
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     var query by rememberSaveable { mutableStateOf(initialQuery) }
-    var searchType by rememberSaveable { mutableStateOf("综合") }
+    var searchType by rememberSaveable { mutableStateOf(SearchAPublicKind.COMBINED.title) }
     var selectedCity by rememberSaveable { mutableStateOf<String?>(null) }
     var history by remember { mutableStateOf(readSearchHistory(prefs)) }
-    val searchTypes = listOf("综合", "用户", "地点")
+    val searchTypes = SearchAPublicKind.entries.map { it.title }
 
-    var posts by remember(token) { mutableStateOf(listOf<PostItem>()) }
-    var total by remember(token) { mutableIntStateOf(0) }
-    var page by remember(token) { mutableIntStateOf(1) }
-    var hasMore by remember(token) { mutableStateOf(false) }
-    var users by remember(token) { mutableStateOf(listOf<SearchUserItem>()) }
-    var places by remember(token) { mutableStateOf(listOf<SearchPlaceItem>()) }
-
-    var loading by remember { mutableStateOf(false) }
-    var loadingMore by remember { mutableStateOf(false) }
-    var error by remember { mutableStateOf<String?>(null) }
-
-    var hot by remember { mutableStateOf(listOf<SearchSuggestItem>()) }
-    var related by remember { mutableStateOf(listOf<SearchSuggestItem>()) }
-
+    var posts by remember(token, userId) { mutableStateOf(listOf<PostItem>()) }
+    var total by remember(token, userId) { mutableIntStateOf(0) }
+    var page by remember(token, userId) { mutableIntStateOf(1) }
+    var hasMore by remember(token, userId) { mutableStateOf(false) }
+    var users by remember(token, userId) { mutableStateOf(listOf<SearchUserItem>()) }
+    var places by remember(token, userId) { mutableStateOf(listOf<SearchPlaceItem>()) }
+    var loading by remember(token, userId) { mutableStateOf(false) }
+    var loadingMore by remember(token, userId) { mutableStateOf(false) }
+    var error by remember(token, userId) { mutableStateOf<String?>(null) }
+    var pageError by remember(token, userId) { mutableStateOf<String?>(null) }
+    var hot by remember(token, userId) { mutableStateOf(listOf<SearchSuggestItem>()) }
+    var related by remember(token, userId) { mutableStateOf(listOf<SearchSuggestItem>()) }
+    var popularCities by remember(token, userId) { mutableStateOf(listOf<SearchPlaceItem>()) }
+    var hotStatus by remember(token, userId) { mutableStateOf(SearchLandingStatus.LOADING) }
+    var cityStatus by remember(token, userId) { mutableStateOf(SearchLandingStatus.LOADING) }
+    var latestStatus by remember(token, userId) { mutableStateOf(SearchLandingStatus.LOADING) }
+    var latestPosts by remember(token, userId) { mutableStateOf(listOf<SearchLatestPublicPost>()) }
+    val landingRetryJobs = remember { mutableMapOf<SearchLandingSection, Job>() }
+    val publicImageOrigin = com.example.mpfor200.BuildConfig.IMAGE_BASE_URL.ifBlank { ApiClient.baseUrl }
+    var publicGeneration by remember { mutableLongStateOf(0L) }
+    var loadedRequest by remember(token, userId) { mutableStateOf<SearchPublicRequest?>(null) }
+    val accountEpoch = remember { SearchAccountEpoch() }
     val gridState = rememberLazyStaggeredGridState()
+
+    // Deliberately not saveable; restoring or entering the screen never initiates a private read.
+    val localGate = remember { SearchLocalReadGate() }
+    var localJob by remember { mutableStateOf<Job?>(null) }
+    var localTicket by remember { mutableStateOf<SearchLocalReadTicket?>(null) }
+    var localContent by remember { mutableStateOf<SearchLocalContent?>(null) }
+    var localFilter by remember { mutableStateOf<SearchLocalFilter>(SearchLocalFilter.All) }
+
+    fun currentRequest() = SearchPublicRequest(publicGeneration, query,
+        SearchAPublicKind.fromTitle(searchType), selectedCity, accountEpoch.observe(UserManager.token, UserManager.userId))
+    fun accepts(issued: SearchPublicRequest) = searchAAccepts(issued, currentRequest())
+    fun foreground() = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+    fun closeLocalPanel(expected: SearchLocalReadTicket? = null) {
+        if (expected != null && localTicket !== expected) return
+        if (!localGate.close(expected)) return
+        localJob?.cancel()
+        localJob = null
+        localTicket = null
+        localContent = null
+        localFilter = SearchLocalFilter.All
+    }
+    fun readLocalPanel() {
+        // Only this explicit panel-button callback can call the DeviceSample reader.
+        val ticket = localGate.open(currentRequest(), foreground()) ?: return
+        localTicket = ticket
+        localContent = SearchLocalContent.Loading
+        localFilter = SearchLocalFilter.All
+        localJob = scope.launch {
+            currentCoroutineContext().ensureActive()
+            if (!localGate.accepts(ticket, currentRequest(), foreground())) {
+                // A delayed launch must neither read nor close a replacement panel.
+                closeLocalPanel(ticket)
+                return@launch
+            }
+            val result = try {
+                searchALocalContent(LocalPhotoLabelReader.readDeviceSample(context))
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (_: Exception) {
+                SearchLocalContent.Unavailable
+            }
+            currentCoroutineContext().ensureActive()
+            if (localGate.accepts(ticket, currentRequest(), foreground())) {
+                localContent = result
+            }
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP ||
+                event == Lifecycle.Event.ON_DESTROY) closeLocalPanel()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            closeLocalPanel()
+        }
+    }
+    // Dispose only the old account's exact ticket, never a newly opened replacement panel.
+    val localAccountAtComposition = accountEpoch.observe(token, userId)
+    DisposableEffect(localAccountAtComposition) {
+        onDispose {
+            val ticket = localTicket
+            if (ticket != null && ticket.route.account === localAccountAtComposition)
+                closeLocalPanel(ticket)
+        }
+    }
 
     fun rememberQuery(text: String) {
         val q = text.trim()
@@ -2240,109 +2355,248 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
         writeSearchHistory(prefs, history)
     }
 
-    suspend fun loadFirstPage() {
+    fun clearPublicResults() {
+        landingRetryJobs.values.forEach { it.cancel() }
+        landingRetryJobs.clear()
+        loadedRequest = null
+        posts = emptyList()
+        users = emptyList()
+        places = emptyList()
+        total = 0
+        page = 1
+        hasMore = false
+        loading = false
+        loadingMore = false
+        error = null
+        pageError = null
+        related = emptyList()
+        hot = emptyList()
+        popularCities = emptyList()
+        latestPosts = emptyList()
+        hotStatus = SearchLandingStatus.LOADING
+        cityStatus = SearchLandingStatus.LOADING
+        latestStatus = SearchLandingStatus.LOADING
+    }
+
+    fun changePublicRoute(nextQuery: String = query, nextType: String = searchType,
+                          nextCity: String? = selectedCity, retry: Boolean = false) {
+        if (!retry && nextQuery == query && nextType == searchType && nextCity == selectedCity) return
+        // Advance before mutating query/tab/city so a late A -> B -> A cannot match old A.
+        publicGeneration++
+        closeLocalPanel()
+        query = nextQuery
+        searchType = nextType
+        selectedCity = nextCity
+        clearPublicResults()
+        val next = currentRequest()
+        loading = !next.landing
+
+    }
+
+    fun pickPublicKeyword(text: String, keepType: Boolean = false) {
+        changePublicRoute(nextQuery = text, nextType = if (keepType) searchType else SearchAPublicKind.COMBINED.title,
+            nextCity = null)
+        rememberQuery(text)
+    }
+
+    fun pickPublicCity(place: SearchPlaceItem) {
+        changePublicRoute(nextQuery = place.name, nextType = SearchAPublicKind.COMBINED.title, nextCity = place.name)
+        rememberQuery(place.name)
+    }
+
+    fun landingStatus(section: SearchLandingSection): SearchLandingStatus = when (section) {
+        SearchLandingSection.HOT -> hotStatus
+        SearchLandingSection.CITIES -> cityStatus
+        SearchLandingSection.LATEST -> latestStatus
+    }
+
+    fun setLandingStatus(section: SearchLandingSection, status: SearchLandingStatus) {
+        when (section) {
+            SearchLandingSection.HOT -> hotStatus = status
+            SearchLandingSection.CITIES -> cityStatus = status
+            SearchLandingSection.LATEST -> latestStatus = status
+        }
+    }
+
+    suspend fun loadLandingSection(issued: SearchPublicRequest, section: SearchLandingSection) {
+        currentCoroutineContext().ensureActive()
+        if (!accepts(issued) || !searchALandingAllows(issued, section)) return
+        when (section) {
+            SearchLandingSection.HOT -> {
+                val result = try {
+                    withContext(Dispatchers.IO) { ApiClient.api.searchSuggest("", limit = SEARCH_A_PUBLIC_LIMIT) }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) { null }
+                currentCoroutineContext().ensureActive()
+                if (!accepts(issued)) return
+                hot = searchAHotItems(result?.items.orEmpty())
+                hotStatus = searchALandingStatus(result?.let { hot.size })
+            }
+            SearchLandingSection.CITIES -> {
+                val result = try {
+                    withContext(Dispatchers.IO) { ApiClient.api.searchPlaces("", limit = SEARCH_A_PUBLIC_LIMIT) }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) { null }
+                currentCoroutineContext().ensureActive()
+                if (!accepts(issued)) return
+                popularCities = searchACityItems(result.orEmpty())
+                cityStatus = searchALandingStatus(result?.let { popularCities.size })
+            }
+            SearchLandingSection.LATEST -> {
+                // The existing public feed is ordered newest first, not an invented curation.
+                // No local tag, photo, GPS or search history is an input to this GET.
+                val result = try {
+                    withContext(Dispatchers.IO) {
+                        ApiClient.api.getPosts(page = 1, limit = SEARCH_A_LATEST_LIMIT)
+                    }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) { null }
+                currentCoroutineContext().ensureActive()
+                if (!accepts(issued) || !issued.discovery) return
+                latestPosts = searchALatestPosts(result.orEmpty(), publicImageOrigin)
+                latestStatus = searchALandingStatus(result?.let { latestPosts.size })
+            }
+        }
+    }
+
+    suspend fun loadLanding(issued: SearchPublicRequest) {
+        if (!accepts(issued) || !issued.landing) return
+        // Three bounded public reads on the combined landing, independent section states.
+        coroutineScope {
+            SearchLandingSection.entries.filter { searchALandingAllows(issued, it) }.forEach { section ->
+                launch { loadLandingSection(issued, section) }
+            }
+        }
+    }
+
+    fun retryLandingSection(issued: SearchPublicRequest, section: SearchLandingSection) {
+        if (!searchACanRetryLanding(issued, currentRequest(), section, landingStatus(section))) return
+        // Mark synchronously before scheduling so double taps cannot queue duplicate reads.
+        // This does not mutate the route, history, successful sections or the private panel ticket.
+        setLandingStatus(section, SearchLandingStatus.LOADING)
+        landingRetryJobs[section]?.cancel()
+        landingRetryJobs[section] = scope.launch { loadLandingSection(issued, section) }
+    }
+
+
+    suspend fun loadFirstPage(issued: SearchPublicRequest) {
+        if (!accepts(issued)) return
         loading = true
         error = null
         try {
-            when (searchType) {
-                "用户" -> users = withContext(Dispatchers.IO) { ApiClient.api.searchUsers(query) }
-                "地点" -> places = withContext(Dispatchers.IO) { ApiClient.api.searchPlaces(query) }
-                else -> {
+            when (issued.kind) {
+                SearchAPublicKind.PEOPLE -> {
+                    val found = withContext(Dispatchers.IO) { ApiClient.api.searchUsers(issued.query) }
+                    currentCoroutineContext().ensureActive()
+                    if (!accepts(issued)) return
+                    users = found
+                }
+                SearchAPublicKind.PLACES -> {
+                    val found = withContext(Dispatchers.IO) { ApiClient.api.searchPlaces(issued.query) }
+                    currentCoroutineContext().ensureActive()
+                    if (!accepts(issued)) return
+                    places = found
+                }
+                SearchAPublicKind.COMBINED -> {
                     val before = interactions.snapshot()
                     val resp = withContext(Dispatchers.IO) {
-                        ApiClient.api.searchPosts(query, 1, SEARCH_PAGE_SIZE, city = selectedCity)
+                        ApiClient.api.searchPosts(issued.query, 1, SEARCH_PAGE_SIZE, city = issued.city)
                     }
-                    val body = resp.body().orEmpty()
+                    currentCoroutineContext().ensureActive()
+                    if (!accepts(issued)) return
+                    if (!resp.isSuccessful) throw HttpException(resp)
+                    val body = resp.body().orEmpty().distinctBy { it.id }
                     interactions.reconcile(body, before)
                     posts = body
-                    total = resp.headers()["X-Total-Count"]?.toIntOrNull() ?: body.size
+                    total = resp.headers()["X-Total-Count"]?.toIntOrNull()?.takeIf { it >= 0 } ?: body.size
                     hasMore = resp.headers()["X-Has-More"]?.toBooleanStrictOrNull()
                         ?: (body.size >= SEARCH_PAGE_SIZE)
                     page = 1
                 }
             }
-            // 相关搜索：搜风格给地点、搜地点给风格，由后端按公开作品统计
-            related = withContext(Dispatchers.IO) {
-                runCatching { ApiClient.api.searchSuggest(query) }.getOrNull()
-            }?.related.orEmpty()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error = e.message ?: "搜索失败"
+            loadedRequest = issued
+            if (issued.query.isNotBlank()) {
+                val response = try {
+                    withContext(Dispatchers.IO) { ApiClient.api.searchSuggest(issued.query) }
+                } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) { null }
+                currentCoroutineContext().ensureActive()
+                if (accepts(issued)) related = response?.related.orEmpty()
+            }
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            if (accepts(issued)) error = "搜索暂时不可用，请重试"
         } finally {
-            loading = false
+            if (accepts(issued)) loading = false
         }
     }
 
-    suspend fun loadNextPage() {
-        if (loading || loadingMore || !hasMore || searchType != "综合") return
+    suspend fun loadNextPage(issued: SearchPublicRequest, explicitRetry: Boolean = false) {
+        if (!searchACanStartPage(issued, currentRequest(), loadedRequest, page, loading,
+                loadingMore, hasMore, pageError != null, explicitRetry)) return
         loadingMore = true
+        pageError = null
         try {
             val next = page + 1
             val before = interactions.snapshot()
             val resp = withContext(Dispatchers.IO) {
-                ApiClient.api.searchPosts(query, next, SEARCH_PAGE_SIZE, city = selectedCity)
+                ApiClient.api.searchPosts(issued.query, next, SEARCH_PAGE_SIZE, city = issued.city)
             }
-            val body = resp.body().orEmpty()
+            currentCoroutineContext().ensureActive()
+            if (!searchACanApplyPage(issued, currentRequest(), loadedRequest, page, next)) return
+            if (!resp.isSuccessful) throw HttpException(resp)
+            val body = resp.body().orEmpty().distinctBy { it.id }
             interactions.reconcile(body, before)
             val seen = posts.map { it.id }.toSet()
             posts = posts + body.filter { it.id !in seen }
             page = next
             hasMore = resp.headers()["X-Has-More"]?.toBooleanStrictOrNull()
                 ?: (body.size >= SEARCH_PAGE_SIZE)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            error = e.message ?: "加载更多失败"
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            if (accepts(issued)) pageError = "加载更多暂时不可用"
         } finally {
-            loadingMore = false
+            if (accepts(issued)) loadingMore = false
         }
     }
 
-    // 热门标签（空关键词）只在进入页面时拉一次
-    LaunchedEffect(Unit) {
-        hot = withContext(Dispatchers.IO) {
-            runCatching { ApiClient.api.searchSuggest("") }.getOrNull()
-        }?.items.orEmpty()
-    }
-
-    // 防抖：新输入会取消上一个协程，280ms 内不再发请求
-    LaunchedEffect(query, searchType, selectedCity, token) {
-        if (query.isBlank() && selectedCity.isNullOrBlank()) {
-            posts = emptyList()
-            users = emptyList()
-            total = 0
-            hasMore = false
-            page = 1
-            error = null
-            related = emptyList()
-            // 「地点」是浏览型入口：没有关键词时直接给热门城市与热门地名
-            if (searchType == "地点") {
-                loading = true
-                places = withContext(Dispatchers.IO) {
-                    runCatching { ApiClient.api.searchPlaces("") }.getOrDefault(emptyList())
-                }
-                loading = false
-            } else {
-                places = emptyList()
-                loading = false
-            }
-            return@LaunchedEffect
+    val issuedNow = currentRequest()
+    LaunchedEffect(issuedNow) {
+        if (!accepts(issuedNow)) return@LaunchedEffect
+        clearPublicResults()
+        if (issuedNow.landing) {
+            loadLanding(issuedNow)
+        } else {
+            loading = true
+            if (!issuedNow.blank && issuedNow.city == null) delay(280)
+            if (accepts(issuedNow)) loadFirstPage(issuedNow)
         }
-        if (selectedCity == null) delay(280)
-        loadFirstPage()
     }
 
-    // 滑到倒数第三张自动续页（只有"综合"有分页）
-    LaunchedEffect(gridState, query, searchType, hasMore) {
+    LaunchedEffect(gridState, issuedNow, loadedRequest, hasMore, loading, pageError != null) {
+        if (loading || pageError != null || loadedRequest != issuedNow || !hasMore ||
+            issuedNow.kind != SearchAPublicKind.COMBINED) return@LaunchedEffect
         snapshotFlow {
             val info = gridState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-            last >= info.totalItemsCount - 3
-        }
-            .distinctUntilChanged()
-            .collect { nearEnd -> if (nearEnd) loadNextPage() }
+            info.totalItemsCount > 0 && last >= info.totalItemsCount - 3
+        }.distinctUntilChanged().collect { nearEnd -> if (nearEnd) loadNextPage(issuedNow) }
     }
+
+    // A fresh, standalone bounded thumbnail loader belongs only to this discovery route.
+    // Closing/replacing the route cancels old loads; no private image source or original fallback.
+    val latestThumbLoader = if (issuedNow.discovery) {
+        remember(issuedNow, publicImageOrigin) {
+            MapThumbnailMarkerLoader(publicImageOrigin).apply { beginMirror(1L) }
+        }
+    } else null
+    DisposableEffect(latestThumbLoader) { onDispose { latestThumbLoader?.close() } }
 
     Box(Modifier.fillMaxSize()) {
         DynamicAmbientBackground(
@@ -2354,16 +2608,13 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
             modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onBack) {
+            IconButton(onClick = { closeLocalPanel(); onBack() }) {
                 Icon(Icons.Rounded.ArrowBack, contentDescription = "返回", tint = AppColor.textPrimary)
             }
             Spacer(modifier = Modifier.width(2.dp))
             TextField(
                 value = query,
-                onValueChange = {
-                    query = it
-                    selectedCity = null
-                },
+                onValueChange = { changePublicRoute(nextQuery = it, nextCity = null) },
                 modifier = Modifier.weight(1f).height(50.dp),
                 singleLine = true,
                 placeholder = {
@@ -2377,11 +2628,8 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
                 leadingIcon = { Icon(Icons.Rounded.Search, null, tint = AppColor.textMuted) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
-                        IconButton(onClick = {
-                            query = ""
-                            selectedCity = null
-                        }) {
-                            Icon(Icons.Rounded.Close, null, tint = AppColor.textSecondary)
+                        IconButton(onClick = { changePublicRoute(nextQuery = "", nextCity = null) }) {
+                            Icon(Icons.Rounded.Close, "清空搜索", tint = AppColor.textSecondary)
                         }
                     }
                 },
@@ -2411,15 +2659,19 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
         ) {
             searchTypes.forEach { type ->
                 val selected = searchType == type
+                val selectedTab = selected
                 Box(
                     modifier = Modifier
                         .clip(RoundedCornerShape(20.dp))
                         .background(if (selected) AppColor.accentSoft else AppColor.surface)
-                        .clickable {
-                            searchType = type
-                            if (type != "综合") selectedCity = null
+                        .clickable(role = Role.Tab) {
+                            changePublicRoute(nextType = type,
+                                nextCity = if (type == SearchAPublicKind.COMBINED.title) selectedCity else null)
                         }
-                        .padding(horizontal = 18.dp, vertical = 9.dp)
+                        .semantics { this.selected = selectedTab }
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .padding(horizontal = 18.dp, vertical = 9.dp),
+                    contentAlignment = Alignment.Center
                 ) {
                     Text(
                         text = type,
@@ -2441,9 +2693,7 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
                 Text("相关搜索", color = AppColor.textMuted, fontSize = 11.sp)
                 related.forEach { item ->
                     SuggestionChip(item.text, item.count, AppColor.textSecondary) {
-                        selectedCity = null
-                        query = item.text
-                        rememberQuery(item.text)
+                        if (accepts(issuedNow)) pickPublicKeyword(item.text, keepType = true)
                     }
                 }
             }
@@ -2452,26 +2702,59 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
         Spacer(Modifier.height(6.dp))
 
         when {
-            // 综合/用户：空关键词回到落地页；地点则直接展示热门城市与热门地名
-            query.isBlank() && selectedCity.isNullOrBlank() && searchType != "地点" -> SearchLanding(
-                hot = hot,
-                history = history,
-                onPick = { text ->
-                    selectedCity = null
-                    query = text
-                    rememberQuery(text)
-                },
-                onClearHistory = {
-                    history = emptyList()
-                    writeSearchHistory(prefs, history)
-                },
-                onRemoveHistory = { text ->
-                    history = history.filter { it != text }
-                    writeSearchHistory(prefs, history)
-                }
-            )
+            issuedNow.landing -> {
+                val visibleTicket = localTicket?.takeIf { localGate.accepts(it, currentRequest(), foreground()) }
+                SearchLanding(
+                    discovery = issuedNow.discovery,
+                    hot = hot,
+                    cities = popularCities,
+                    hotStatus = hotStatus,
+                    cityStatus = cityStatus,
+                    latestStatus = latestStatus,
+                    latestPosts = latestPosts,
+                    latestLoader = latestThumbLoader,
+                    history = history,
+                    localContent = if (visibleTicket != null) localContent else null,
+                    localFilter = localFilter,
+                    onPickTopic = { text -> if (accepts(issuedNow)) pickPublicKeyword(text) },
+                    onPick = { text -> if (accepts(issuedNow)) pickPublicKeyword(text, keepType = true) },
+                    onPickCity = { city -> if (accepts(issuedNow) && city in popularCities) pickPublicCity(city) },
+                    onLatestPost = { post ->
+                        if (searchACanOpenLatest(issuedNow, currentRequest(), post, latestPosts)) {
+                            context.startActivity(FeedPostDetailActivity.intent(context, post.id.toInt()))
+                        }
+                    },
+                    onMoreCities = {
+                        if (accepts(issuedNow)) changePublicRoute("", SearchAPublicKind.PLACES.title, null)
+                    },
+                    onRetrySection = { section -> retryLandingSection(issuedNow, section) },
+                    onLocalOpen = { if (accepts(issuedNow) && issuedNow.discovery) readLocalPanel() },
+                    onLocalClose = {
+                        if (visibleTicket != null && localGate.accepts(visibleTicket, currentRequest(), foreground()))
+                            closeLocalPanel(visibleTicket)
+                    },
+                    onLocalRetry = {
+                        if (visibleTicket != null && localGate.accepts(visibleTicket, currentRequest(), foreground())) {
+                            closeLocalPanel(visibleTicket)
+                            readLocalPanel()
+                        }
+                    },
+                    onLocalFilter = { filter ->
+                        if (visibleTicket != null && localGate.accepts(visibleTicket, currentRequest(), foreground()) &&
+                            localContent is SearchLocalContent.Loaded) localFilter = filter
+                    },
+                    onClearHistory = {
+                        history = emptyList()
+                        writeSearchHistory(prefs, history)
+                    },
+                    onRemoveHistory = { text ->
+                        history = history.filter { it != text }
+                        writeSearchHistory(prefs, history)
+                    }
+                )
+            }
 
-            loading -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            (loading || (loadedRequest != issuedNow && error == null)) -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = AppColor.accent, strokeWidth = 2.dp)
             }
 
@@ -2480,7 +2763,7 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
                 subtitle = error.orEmpty(),
                 icon = Icons.Rounded.Refresh,
                 actionLabel = "重试",
-                onAction = { scope.launch { loadFirstPage() } }
+                onAction = { changePublicRoute(retry = true) }
             )
 
             searchType == "综合" -> {
@@ -2508,7 +2791,7 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
                                 fontSize = 12.sp,
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(12.dp))
-                                    .clickable { selectedCity = null }
+                                    .clickable { changePublicRoute(nextCity = null) }
                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                             )
                         }
@@ -2533,15 +2816,18 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
                                     post,
                                     interactions,
                                     onClick = {
-                                        rememberQuery(query)
-                                        context.startActivity(
-                                            FeedPostDetailActivity.intent(context, post.id.toInt())
-                                        )
+                                        if (accepts(issuedNow) && loadedRequest == issuedNow &&
+                                            posts.any { it.id == post.id }) {
+                                            rememberQuery(query)
+                                            context.startActivity(
+                                                FeedPostDetailActivity.intent(context, post.id.toInt())
+                                            )
+                                        }
                                     },
                                     flat = false
                                 )
                             }
-                            if (hasMore || loadingMore) {
+                            if (hasMore || loadingMore || pageError != null) {
                                 item(span = StaggeredGridItemSpan.FullLine) {
                                     Box(
                                         modifier = Modifier.fillMaxWidth().padding(vertical = 18.dp),
@@ -2553,6 +2839,15 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
                                                 color = AppColor.textMuted,
                                                 strokeWidth = 2.dp
                                             )
+                                        } else if (pageError != null) {
+                                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                                Text(pageError.orEmpty(), color = AppColor.textSecondary, fontSize = 12.sp)
+                                                TextButton(onClick = {
+                                                    if (accepts(issuedNow)) scope.launch {
+                                                        loadNextPage(issuedNow, explicitRetry = true)
+                                                    }
+                                                }) { Text("重试加载更多", color = AppColor.accent) }
+                                            }
                                         } else {
                                             Text("上滑加载更多", color = AppColor.textMuted, fontSize = 11.sp)
                                         }
@@ -2575,10 +2870,13 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
                     ) {
                         items(users, key = { "search_user_${it.id}" }) { user ->
                             SearchUserCard(user) {
-                                rememberQuery(query)
-                                context.startActivity(
-                                    UserProfileActivity.intent(context, user.id, user.username)
-                                )
+                                if (accepts(issuedNow) && loadedRequest == issuedNow &&
+                                    users.any { it.id == user.id }) {
+                                    rememberQuery(query)
+                                    context.startActivity(
+                                        UserProfileActivity.intent(context, user.id, user.username)
+                                    )
+                                }
                             }
                         }
                     }
@@ -2609,10 +2907,8 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
                             }
                             items(cityItems, key = { "search_city_${it.name}" }) { cityItem ->
                                 SearchCityCard(cityItem) {
-                                    selectedCity = cityItem.name
-                                    query = cityItem.name
-                                    searchType = "综合"
-                                    rememberQuery(cityItem.name)
+                                    if (accepts(issuedNow) && loadedRequest == issuedNow &&
+                                        cityItem in places) pickPublicCity(cityItem)
                                 }
                             }
                         }
@@ -2632,10 +2928,8 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
                             }
                             items(placeItems, key = { "search_place_${it.name}" }) { place ->
                                 SearchPlaceCard(place) {
-                                    selectedCity = null
-                                    query = place.name
-                                    searchType = "综合"
-                                    rememberQuery(place.name)
+                                    if (accepts(issuedNow) && loadedRequest == issuedNow &&
+                                        place in places) pickPublicKeyword(place.name)
                                 }
                             }
                         }
@@ -2647,12 +2941,30 @@ internal fun FeedSearchScreen(initialQuery: String = "", onBack: () -> Unit) {
     }
 }
 
-/** 空关键词时的落地页：热门标签 + 搜索历史 */
+/** Public landing discovery and explicitly opened, private on-device tag panel. */
 @Composable
 private fun SearchLanding(
+    discovery: Boolean,
     hot: List<SearchSuggestItem>,
+    cities: List<SearchPlaceItem>,
+    hotStatus: SearchLandingStatus,
+    cityStatus: SearchLandingStatus,
+    latestStatus: SearchLandingStatus,
+    latestPosts: List<SearchLatestPublicPost>,
+    latestLoader: MapThumbnailMarkerLoader?,
     history: List<String>,
+    localContent: SearchLocalContent?,
+    localFilter: SearchLocalFilter,
+    onPickTopic: (String) -> Unit,
     onPick: (String) -> Unit,
+    onPickCity: (SearchPlaceItem) -> Unit,
+    onLatestPost: (SearchLatestPublicPost) -> Unit,
+    onMoreCities: () -> Unit,
+    onRetrySection: (SearchLandingSection) -> Unit,
+    onLocalOpen: () -> Unit,
+    onLocalClose: () -> Unit,
+    onLocalRetry: () -> Unit,
+    onLocalFilter: (SearchLocalFilter) -> Unit,
     onClearHistory: () -> Unit,
     onRemoveHistory: (String) -> Unit
 ) {
@@ -2660,13 +2972,33 @@ private fun SearchLanding(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 18.dp, end = 18.dp, top = 8.dp, bottom = 30.dp)
     ) {
-        item {
-            Text("热门搜索", color = AppColor.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-            Spacer(Modifier.height(12.dp))
+        if (discovery) {
+            item(key = "public_photo_topics") {
+                Text("摄影题材", color = AppColor.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(4.dp))
+                Text("按题材关键词查找公开作品", color = AppColor.textMuted, fontSize = 12.sp)
+                Spacer(Modifier.height(10.dp))
+                searchAPhotoTopicRows.forEach { topics ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        topics.forEach { topic ->
+                            SearchTopicChip(topic, selected = false, onClick = { onPickTopic(topic) })
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+                Spacer(Modifier.height(14.dp))
+            }
         }
-        item {
+        item(key = "public_hot") {
+            Text("热门搜索", color = AppColor.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+            Spacer(Modifier.height(8.dp))
             if (hot.isEmpty()) {
-                Text("还没有足够的数据，先发几件作品吧", color = AppColor.textMuted, fontSize = 12.sp)
+                SearchLandingStatusLine(hotStatus, "正在加载公开热门", "暂无公开热门标签", "公开热门暂时不可用") {
+                    onRetrySection(SearchLandingSection.HOT)
+                }
             } else {
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -2681,49 +3013,251 @@ private fun SearchLanding(
                     }
                 }
             }
-            Spacer(Modifier.height(28.dp))
+            Spacer(Modifier.height(22.dp))
         }
-        item {
+        if (discovery) {
+            item(key = "public_cities_header") {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("热门城市", color = AppColor.textPrimary, fontSize = 17.sp,
+                        fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                    TextButton(onClick = onMoreCities) {
+                        Text("更多城市", color = AppColor.accent, fontSize = 12.sp)
+                    }
+                }
+                if (cities.isEmpty()) {
+                    SearchLandingStatusLine(cityStatus, "正在加载公开城市", "暂无公开城市数据", "公开城市暂时不可用") {
+                        onRetrySection(SearchLandingSection.CITIES)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
+            items(cities.take(4), key = { "landing_city_${it.name}" }) { city ->
+                SearchCityCard(city) { onPickCity(city) }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+        if (discovery) {
+            item(key = "public_latest_header") {
+                Spacer(Modifier.height(12.dp))
+                Text("最新公开作品", color = AppColor.textPrimary, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Text("按公开发布时间展示 · 最多6条作品", color = AppColor.textMuted, fontSize = 12.sp)
+                Spacer(Modifier.height(10.dp))
+                if (latestPosts.isEmpty()) SearchLandingStatusLine(latestStatus,
+                    "正在加载公开作品", "暂无公开作品", "公开作品暂时不可用") {
+                    onRetrySection(SearchLandingSection.LATEST)
+                }
+            }
+            items(latestPosts.chunked(2), key = { "latest_public_${it.first().id}" }) { pair ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    pair.forEach { post ->
+                        SearchLatestPublicCard(post, latestLoader, Modifier.weight(1f)) { onLatestPost(post) }
+                    }
+                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                }
+                Spacer(Modifier.height(10.dp))
+            }
+        }
+
+        if (discovery) {
+            item(key = "private_local_labels") {
+                Spacer(Modifier.height(12.dp))
+                SearchLocalLabelsPanel(localContent, localFilter, onLocalOpen, onLocalClose,
+                    onLocalRetry, onLocalFilter)
+                Spacer(Modifier.height(24.dp))
+            }
+        }
+        item(key = "history_header") {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    "搜索历史",
-                    color = AppColor.textPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f)
+                    "搜索历史", color = AppColor.textPrimary, fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f)
                 )
                 if (history.isNotEmpty()) {
-                    Text(
-                        "清空",
-                        color = AppColor.textMuted,
-                        fontSize = 12.sp,
-                        modifier = Modifier.clickable { onClearHistory() }.padding(6.dp)
-                    )
+                    TextButton(onClick = onClearHistory) {
+                        Text("清空", color = AppColor.textMuted, fontSize = 12.sp)
+                    }
                 }
             }
             Spacer(Modifier.height(6.dp))
         }
         if (history.isEmpty()) {
-            item {
-                Text("还没有搜索记录", color = AppColor.textMuted, fontSize = 12.sp)
+            item(key = "history_empty") {
+                Text("暂无搜索记录", color = AppColor.textMuted, fontSize = 12.sp)
             }
         } else {
             items(history, key = { "history_$it" }) { text ->
                 Row(
-                    modifier = Modifier.fillMaxWidth().clickable { onPick(text) }.padding(vertical = 13.dp),
+                    modifier = Modifier.fillMaxWidth().clickable(role = Role.Button) { onPick(text) }
+                        .padding(vertical = 13.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(Icons.Rounded.History, null, tint = AppColor.textDisabled, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(12.dp))
                     Text(text, color = AppColor.textSecondary, fontSize = 14.sp, modifier = Modifier.weight(1f))
                     IconButton(onClick = { onRemoveHistory(text) }) {
-                        Icon(Icons.Rounded.DeleteOutline, null, tint = AppColor.textDisabled, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Rounded.DeleteOutline, "移除搜索历史", tint = AppColor.textDisabled,
+                            modifier = Modifier.size(18.dp))
                     }
                 }
             }
         }
     }
 }
+
+@Composable
+private fun SearchLandingStatusLine(status: SearchLandingStatus, loading: String, empty: String,
+                                    unavailable: String, onRetry: () -> Unit) {
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (status == SearchLandingStatus.LOADING) {
+            CircularProgressIndicator(Modifier.size(14.dp), color = AppColor.accent, strokeWidth = 2.dp)
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(when (status) {
+            SearchLandingStatus.LOADING -> loading
+            SearchLandingStatus.UNAVAILABLE -> unavailable
+            SearchLandingStatus.EMPTY, SearchLandingStatus.READY -> empty
+        }, color = AppColor.textMuted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+        if (status == SearchLandingStatus.UNAVAILABLE) {
+            TextButton(onClick = onRetry) { Text("重试", color = AppColor.accent, fontSize = 12.sp) }
+        }
+    }
+}
+
+/** Actual public thumbnail only. A missing or invalid path remains a neutral placeholder. */
+@Composable
+private fun SearchLatestPublicCard(
+    post: SearchLatestPublicPost, loader: MapThumbnailMarkerLoader?,
+    modifier: Modifier = Modifier, onClick: () -> Unit
+) {
+    val key = post.thumbnail
+    val bitmap = if (loader != null && key != null) {
+        val version by loader.cacheVersion.collectAsState()
+        LaunchedEffect(loader, key) {
+            if (loader.cached(key) == null) loader.load(1L, key)
+        }
+        remember(loader, key, version) { loader.cached(key) }
+    } else null
+    Column(modifier.clip(RoundedCornerShape(18.dp)).background(AppColor.surfaceRaised)
+        .clickable(role = Role.Button, onClick = onClick).padding(9.dp)) {
+        Box(Modifier.fillMaxWidth().height(108.dp).clip(RoundedCornerShape(12.dp))
+            .background(AppColor.placeholder), contentAlignment = Alignment.Center) {
+            if (bitmap != null && !bitmap.isRecycled) {
+                Image(bitmap.asImageBitmap(), contentDescription = "公开作品缩略图",
+                    modifier = Modifier.fillMaxSize(), contentScale = ContentScale.Crop)
+            } else {
+                Icon(Icons.Rounded.Place, contentDescription = "暂无可用缩略图",
+                    tint = AppColor.textMuted, modifier = Modifier.size(28.dp))
+            }
+        }
+        Spacer(Modifier.height(7.dp))
+        Text(post.description.ifBlank { post.place }.ifBlank { "摄影作品" },
+            color = AppColor.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium,
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+        val meta = listOf(post.author, post.place).filter { it.isNotBlank() }.distinct().joinToString(" · ")
+        if (meta.isNotBlank()) Text(meta, color = AppColor.textMuted, fontSize = 11.sp,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+
+@Composable
+private fun SearchTopicChip(text: String, selected: Boolean, count: Int? = null, onClick: () -> Unit) {
+    val isSelected = selected
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(18.dp))
+            .background(if (selected) AppColor.accentSoft else AppColor.surfaceRaised)
+            .border(1.dp, AppColor.textMuted.copy(alpha = 0.13f), RoundedCornerShape(18.dp))
+            .clickable(role = Role.Button, onClick = onClick)
+            .then(if (count != null) Modifier.semantics { this.selected = isSelected } else Modifier)
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(text, color = if (selected) AppColor.accent else AppColor.textPrimary,
+            fontSize = 13.sp, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal)
+        if (count != null) {
+            Spacer(Modifier.width(6.dp))
+            Text("$count", color = if (selected) AppColor.accent else AppColor.textMuted, fontSize = 11.sp)
+        }
+    }
+}
+
+/** The private panel has no public-search callback, image loader, URI or account payload. */
+@Composable
+private fun SearchLocalLabelsPanel(
+    content: SearchLocalContent?,
+    filter: SearchLocalFilter,
+    onOpen: () -> Unit,
+    onClose: () -> Unit,
+    onRetry: () -> Unit,
+    onFilter: (SearchLocalFilter) -> Unit
+) {
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(AppColor.surfaceRaised)
+            .padding(horizontal = 14.dp, vertical = 12.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.AutoAwesome, null, tint = AppColor.accent, modifier = Modifier.size(22.dp))
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text("本机智能标签", color = AppColor.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                Text("此设备 · 不联网", color = AppColor.textMuted, fontSize = 12.sp)
+            }
+            TextButton(onClick = if (content == null) onOpen else onClose) {
+                Text(if (content == null) "查看" else "收起", color = AppColor.accent, fontSize = 13.sp)
+            }
+        }
+        if (content == null) {
+            Text("查看此设备已标注照片的有限样本，不读取相册图片，不上传标签。",
+                color = AppColor.textSecondary, fontSize = 12.sp)
+            return@Column
+        }
+        Spacer(Modifier.height(10.dp))
+        val message = when (content) {
+            SearchLocalContent.Loading -> "正在读取已有本机标签…"
+            SearchLocalContent.Disabled -> "本机智能标签功能已关闭。"
+            SearchLocalContent.MissingIndex -> "此设备还没有可用的本机标签索引。"
+            SearchLocalContent.Unavailable -> "本机标签暂时无法读取。"
+            is SearchLocalContent.Loaded -> if (content.samples.isEmpty()) "暂无可用的本机标签样本。"
+                else "本次找到 ${content.samples.size} 张已标注样本，检查候选 ${content.inspected} 条（最多24条，不是全相册统计）。"
+        }
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            if (content == SearchLocalContent.Loading) {
+                CircularProgressIndicator(Modifier.size(16.dp), color = AppColor.accent, strokeWidth = 2.dp)
+                Spacer(Modifier.width(8.dp))
+            }
+            Text(message, color = AppColor.textSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+        }
+        if (content is SearchLocalContent.Loaded && content.samples.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                SearchTopicChip("全部", filter == SearchLocalFilter.All, content.samples.size) { onFilter(SearchLocalFilter.All) }
+                content.topics.forEach { topic ->
+                    val selected = SearchLocalFilter.Topic(topic.topic)
+                    SearchTopicChip(topic.topic.displayName, filter == selected, topic.count) { onFilter(selected) }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text("模型标签 · 仅本机筛选", color = AppColor.textMuted, fontSize = 12.sp)
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                content.labels.forEach { label ->
+                    val selected = SearchLocalFilter.Label(label.key)
+                    SearchTopicChip(label.displayName, filter == selected, label.count) { onFilter(selected) }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text("匹配 ${content.matching(filter).size} 张本机样本", color = AppColor.textPrimary,
+                fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        }
+        if (content != SearchLocalContent.Loading) {
+            TextButton(onClick = onRetry) { Text("重新读取本机标签", color = AppColor.accent, fontSize = 12.sp) }
+        }
+    }
+}
+
 
 @Composable
 private fun SuggestionChip(
@@ -2736,7 +3270,8 @@ private fun SuggestionChip(
         modifier = Modifier
             .clip(RoundedCornerShape(18.dp))
             .background(AppColor.surfaceRaised)
-            .clickable(onClick = onClick)
+            .clickable(role = Role.Button, onClick = onClick)
+            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
             .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {

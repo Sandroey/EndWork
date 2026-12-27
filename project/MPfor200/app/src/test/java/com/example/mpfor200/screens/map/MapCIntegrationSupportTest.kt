@@ -228,6 +228,131 @@ class MapCIntegrationSupportTest {
         assertEquals(6, checks)
     }
 
+    @Test fun rootPostPanelGroundsOnlyConcreteSelectionAndKeepsNavHiddenThroughBackExit() {
+        val published = mirror(1, listOf(row(1, 50.0, 50.0), row(2, 63.0, 50.0), row(3, 300.0, 300.0)))
+        val browse = MapCState().publish(published)
+        assertFalse(mapPostPanelGrounded(true, browse.sheet, null))
+        val cluster = browse.tap(MapMarkerTap(1, MapMarkerKey.Cluster.of(listOf(1, 2))))
+        assertFalse(mapPostPanelGrounded(true, cluster.sheet, null))
+        val post = cluster.choose(requireNotNull(cluster.sheet.clusterScope), 2)
+        assertEquals(MapSheetAnchor.HALF, post.sheet.anchor)
+        assertTrue(mapPostPanelGrounded(true, post.sheet, null))
+        assertFalse(mapPostPanelGrounded(false, post.sheet, null)) // standalone GuidedAction
+
+        val scope = requireNotNull(post.sheet.postScope)
+        val expanded = post.move(MapSheetEvent.Expand(scope.selectionGeneration))
+        assertTrue(expanded.sheet.accepts(scope))
+        assertEquals(MapSheetAnchor.EXPANDED, expanded.sheet.anchor)
+        assertTrue(mapPostPanelGrounded(true, expanded.sheet, null))
+        val half = expanded.move(MapSheetEvent.Back)
+        assertTrue(half.sheet.accepts(scope))
+        assertTrue(mapPostPanelGrounded(true, half.sheet, null))
+
+        val hidden = half.move(MapSheetEvent.Back)
+        val outgoing = requireNotNull(mapPanelExit(half.sheet, hidden.sheet))
+        assertTrue(mapPanelExitIsCurrent(hidden.sheet, outgoing))
+        assertTrue(mapPostPanelGrounded(true, hidden.sheet, outgoing))
+        assertFalse(mapCanFinishPanelExit(hidden.sheet, outgoing, hidden.sheet.selectionGeneration, 0.01f))
+        assertFalse(mapCanFinishPanelExit(hidden.sheet, outgoing, hidden.sheet.selectionGeneration, Float.NaN))
+        assertTrue(mapCanFinishPanelExit(hidden.sheet, outgoing, hidden.sheet.selectionGeneration, 0f))
+        assertFalse(mapPostPanelGrounded(true, hidden.sheet, null))
+        assertSame(hidden, hidden.move(MapSheetEvent.Back))
+    }
+
+    @Test fun closingGenerationRejectsOldCompletionAfterRapidReopenOrDifferentPostOrCluster() {
+        val published = mirror(1, listOf(row(1, 50.0, 50.0), row(2, 200.0, 200.0),
+            row(3, 500.0, 500.0), row(4, 513.0, 500.0)))
+        val browse = MapCState().publish(published)
+        val first = browse.tap(MapMarkerTap(1, MapMarkerKey.Single(1)))
+        val closed = first.move(MapSheetEvent.Close(first.sheet.selectionGeneration))
+        val exit1 = requireNotNull(mapPanelExit(first.sheet, closed.sheet))
+        // A public mirror refresh does not invalidate a still-closing selection.
+        val emptyMirror = closed.publish(mirror(2, emptyList()))
+        assertTrue(mapPanelExitIsCurrent(emptyMirror.sheet, exit1))
+        assertTrue(mapPostPanelGrounded(true, emptyMirror.sheet, exit1))
+        val reopened = closed.tap(MapMarkerTap(1, MapMarkerKey.Single(1)))
+        assertTrue(mapPostPanelGrounded(true, reopened.sheet, exit1))
+        assertFalse(mapCanFinishPanelExit(reopened.sheet, exit1, exit1.hiddenGeneration, 0f))
+        val other = reopened.tap(MapMarkerTap(1, MapMarkerKey.Single(2)))
+        assertEquals(2L, other.post!!.id)
+        assertFalse(mapPanelExitIsCurrent(other.sheet, exit1))
+        val close2 = other.move(MapSheetEvent.Back)
+        val exit2 = requireNotNull(mapPanelExit(other.sheet, close2.sheet))
+        assertFalse(mapCanFinishPanelExit(close2.sheet, exit1, exit1.hiddenGeneration, 0f))
+        assertFalse(mapCanFinishPanelExit(close2.sheet, exit2, exit1.hiddenGeneration, 0f))
+        assertTrue(mapCanFinishPanelExit(close2.sheet, exit2, exit2.hiddenGeneration, 0f))
+
+        val cluster = other.tap(MapMarkerTap(1, MapMarkerKey.Cluster.of(listOf(3, 4))))
+        assertFalse(mapPostPanelGrounded(true, cluster.sheet, exit1))
+        val closeCluster = cluster.move(MapSheetEvent.Back)
+        val exitCluster = requireNotNull(mapPanelExit(cluster.sheet, closeCluster.sheet))
+        assertFalse(mapPostPanelGrounded(true, closeCluster.sheet, exitCluster))
+        assertTrue(mapCanFinishPanelExit(closeCluster.sheet, exitCluster, exitCluster.hiddenGeneration, 0f))
+    }
+
+    @Test fun groundedGeometryConsumesSystemInsetInsideOnceAndNeverUsesHiddenAppNavReserve() {
+        val browse = mapPanelLayout(800f, 100f, 24f, grounded = false)
+        assertEquals(112f, browse.outerBottomDp, .001f)
+        assertEquals(0f, browse.contentSystemInsetDp, .001f)
+        assertEquals(122f, browse.controlsBottomBaseDp, .001f)
+        assertEquals(624f, browse.fullHeightDp, .001f)
+
+        for (system in listOf(0f, 24f, 48f)) {
+            val detail = mapPanelLayout(800f, 100f, system, grounded = true)
+            assertEquals(detail, mapPanelLayout(800f, 220f, system, grounded = true))
+            assertEquals(0f, detail.outerBottomDp, .001f)
+            assertEquals(system, detail.contentSystemInsetDp, .001f)
+            assertEquals(22f, detail.controlsBottomBaseDp, .001f)
+            assertEquals(724f, detail.fullHeightDp, .001f)
+            assertTrue(detail.halfHeightDp >= system)
+            assertTrue(detail.halfHeightDp <= detail.fullHeightDp)
+        }
+        val guided = mapPanelLayout(800f, 0f, 48f, grounded = false)
+        assertEquals(12f, guided.outerBottomDp, .001f)
+        assertEquals(0f, guided.contentSystemInsetDp, .001f)
+        assertEquals(22f, guided.controlsBottomBaseDp, .001f)
+    }
+
+    @Test fun geometryRemainsFiniteBoundedInSmallWindowsAndDuringInsetChanges() {
+        for (height in listOf(1f, 16f, 48f, 180f, 320f, 800f)) {
+            for (reserve in listOf(0f, 90f, 160f, Float.NaN, -4f)) {
+                for (system in listOf(0f, 24f, 48f, 300f, Float.POSITIVE_INFINITY)) {
+                    for (grounded in listOf(false, true)) {
+                        val layout = mapPanelLayout(height, reserve, system, grounded)
+                        assertTrue(layout.outerBottomDp.isFinite() && layout.outerBottomDp >= 0f)
+                        assertTrue(layout.contentSystemInsetDp.isFinite() && layout.contentSystemInsetDp >= 0f)
+                        assertTrue(layout.halfHeightDp >= 1f && layout.halfHeightDp <= layout.fullHeightDp)
+                        assertTrue(layout.fullHeightDp + layout.outerBottomDp <= height + .001f)
+                        assertTrue(layout.contentSystemInsetDp < layout.halfHeightDp)
+                        assertTrue(layout.controlsBottomBaseDp.isFinite() && layout.controlsBottomBaseDp >= 0f)
+                        if (grounded) assertEquals(0f, layout.outerBottomDp, .001f)
+                        else assertEquals(0f, layout.contentSystemInsetDp, .001f)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test fun onlyCurrentActiveFeedOwnerCanHideNavAndOldDisposeCannotReleaseNewOwner() {
+        val gate = MapFeedNavOwnerGate()
+        val first = Any()
+        val second = Any()
+        assertFalse(gate.accepts(first, true))
+        gate.claim(first)
+        assertTrue(gate.accepts(first, true))
+        assertFalse(gate.accepts(first, false))
+        assertFalse(mapRootNavVisible(true, true))
+        assertTrue(mapRootNavVisible(false, true)) // Camera/Profile are never hidden by stale Feed
+        gate.claim(second)
+        assertFalse(gate.release(first))
+        assertFalse(gate.accepts(first, true))
+        assertTrue(gate.accepts(second, true))
+        assertTrue(gate.release(second))
+        assertFalse(gate.accepts(second, true))
+        assertTrue(mapRootNavVisible(true, false))
+    }
+
+
     @Test fun mirrorSharedHardLimitAndIndependentWeightedLruDoNotReplayOldGeneration() {
         val budget = MapThumbMirrorBudget()
         fun key(i: Int) = MapThumbKey(origin + "static/uploads/p" + i + "_t.jpg", 96)

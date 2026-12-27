@@ -50,6 +50,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -77,6 +79,8 @@ import com.example.mpfor200.screens.FeedPostDetailActivity
 import com.example.mpfor200.screens.FeedSearchActivity
 import com.example.mpfor200.screens.FeedScreen
 import com.example.mpfor200.screens.ProfileScreen
+import com.example.mpfor200.screens.map.MapFeedNavOwnerGate
+import com.example.mpfor200.screens.map.mapRootNavVisible
 import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.glass.sweep.SweepCapture
 import com.example.mpfor200.ui.glass.sweep.SweepHandoff
@@ -143,6 +147,8 @@ fun AppContent(
 ) {
     val context = LocalContext.current
     val tabStateHolder = rememberSaveableStateHolder()
+    val feedNavOwner = remember { MapFeedNavOwnerGate() }
+    val latestLocalModeChanged by rememberUpdatedState(onLocalModeChanged)
     // 「拍同款」请求：下标 + 序号（同一款连点两次也要能重新应用）
     var cameraStyleRequest by remember { mutableStateOf(-1) }
     var cameraStyleToken by remember { mutableStateOf(0) }
@@ -178,31 +184,44 @@ fun AppContent(
                 label = "tab_content"
             ) { tab ->
                 when (tab) {
-                    TAB_INDEX_FEED -> FeedScreen(
-                        innerPadding = contentPadding,
-                        navCompact = navCompact,
-                        externalRefreshToken = state.refreshToken,
-                        onOpenPost = { postId ->
-                            context.startActivity(
-                                Intent(context, FeedPostDetailActivity::class.java).apply {
-                                    putExtra(FeedPostDetailActivity.EXTRA_POST_ID, postId)
-                                }
-                            )
-                        },
-                        onCreatePost = onCreatePost,
-                        // 顶栏搜索入口：以前这个回调没人传，按钮是死的（页面存在但进不去）
-                        onOpenSearch = {
-                            context.startActivity(Intent(context, FeedSearchActivity::class.java))
-                        },
-                        onOverlayVisibilityChanged = { state.overlayOpen = it },
-                        onLocalModeChanged = onLocalModeChanged,
-                        onOpenCameraWithStyle = { styleIndex ->
-                            // 拍同款：带上滤镜下标切到相机页
-                            cameraStyleRequest = styleIndex
-                            cameraStyleToken += 1
-                            state.selectedTab = TAB_INDEX_CAMERA
+                    TAB_INDEX_FEED -> {
+                        val owner = remember { Any() }
+                        DisposableEffect(owner) {
+                            feedNavOwner.claim(owner)
+                            latestLocalModeChanged(false)
+                            onDispose {
+                                if (feedNavOwner.release(owner)) latestLocalModeChanged(false)
+                            }
                         }
-                    )
+                        FeedScreen(
+                            innerPadding = contentPadding,
+                            navCompact = navCompact,
+                            externalRefreshToken = state.refreshToken,
+                            onOpenPost = { postId ->
+                                context.startActivity(
+                                    Intent(context, FeedPostDetailActivity::class.java).apply {
+                                        putExtra(FeedPostDetailActivity.EXTRA_POST_ID, postId)
+                                    }
+                                )
+                            },
+                            onCreatePost = onCreatePost,
+                            // 顶栏搜索入口：以前这个回调没人传，按钮是死的（页面存在但进不去）
+                            onOpenSearch = {
+                                context.startActivity(Intent(context, FeedSearchActivity::class.java))
+                            },
+                            onOverlayVisibilityChanged = { state.overlayOpen = it },
+                            onLocalModeChanged = { hidden ->
+                                if (feedNavOwner.accepts(owner, state.selectedTab == TAB_INDEX_FEED))
+                                    latestLocalModeChanged(hidden)
+                            },
+                            onOpenCameraWithStyle = { styleIndex ->
+                                // 拍同款：带上滤镜下标切到相机页
+                                cameraStyleRequest = styleIndex
+                                cameraStyleToken += 1
+                                state.selectedTab = TAB_INDEX_CAMERA
+                            }
+                        )
+                    }
 
                     TAB_INDEX_CAMERA -> CameraScreen(
                         innerPadding = contentPadding,
@@ -274,7 +293,7 @@ fun AppRoot(state: AppNavState) {
             contentAlignment = Alignment.BottomCenter
         ) {
             AnimatedVisibility(
-                visible = !localMode,
+                visible = mapRootNavVisible(state.selectedTab == TAB_INDEX_FEED, localMode),
                 enter = slideInVertically(
                     animationSpec = spring(dampingRatio = 0.82f, stiffness = 380f),
                     initialOffsetY = { it }

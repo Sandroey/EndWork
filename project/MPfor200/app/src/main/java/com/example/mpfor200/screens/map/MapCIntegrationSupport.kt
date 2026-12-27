@@ -123,6 +123,80 @@ internal data class MapCState(
     }
 }
 
+/** The outgoing panel is valid only for the Hidden generation that closed it. */
+internal data class MapPanelExit(
+    val hiddenGeneration: Long,
+    val previous: MapSheetState
+)
+
+internal fun mapPanelExit(previous: MapSheetState, next: MapSheetState): MapPanelExit? =
+    if (previous.anchor != MapSheetAnchor.HIDDEN && next.anchor == MapSheetAnchor.HIDDEN)
+        MapPanelExit(next.selectionGeneration, previous) else null
+
+internal fun mapPanelExitIsCurrent(current: MapSheetState, exit: MapPanelExit?): Boolean =
+    exit != null && current.anchor == MapSheetAnchor.HIDDEN &&
+        current.selectionGeneration == exit.hiddenGeneration
+
+/** Only a concrete post in the main, root-hosted map occupies the bottom navigation area. */
+internal fun mapPostPanelGrounded(rootHosted: Boolean, current: MapSheetState, exit: MapPanelExit?): Boolean =
+    rootHosted && (current.postScope != null ||
+        (mapPanelExitIsCurrent(current, exit) && exit?.previous?.postScope != null))
+
+/** Stale animation completion must not show app navigation over a newly opened panel. */
+internal fun mapCanFinishPanelExit(
+    current: MapSheetState, exit: MapPanelExit?, expectedHiddenGeneration: Long, heightDp: Float
+): Boolean = heightDp.isFinite() && heightDp <= 0f && mapPanelExitIsCurrent(current, exit) &&
+    exit?.hiddenGeneration == expectedHiddenGeneration
+
+internal data class MapPanelLayout(
+    val outerBottomDp: Float,
+    val contentSystemInsetDp: Float,
+    val halfHeightDp: Float,
+    val fullHeightDp: Float,
+    val controlsBottomBaseDp: Float
+)
+
+/** One bottom inset: a grounded detail includes the system inset inside its surface. */
+internal fun mapPanelLayout(
+    viewportDp: Float, rootReservedDp: Float, systemInsetDp: Float, grounded: Boolean
+): MapPanelLayout {
+    val viewport = viewportDp.takeIf { it.isFinite() && it >= 1f } ?: 1f
+    val inset = (if (grounded) systemInsetDp else rootReservedDp)
+        .takeIf { it.isFinite() && it >= 0f }?.coerceAtMost(viewport - 1f) ?: 0f
+    val outerBottom = if (grounded) 0f else (inset + 12f).coerceAtMost(viewport - 1f)
+    val innerBottom = if (grounded) inset else 0f
+    // Retain the original 48%/minimum/near-full body anchors.
+    val available = (viewport - inset - 12f).coerceAtLeast(1f)
+    val maxBody = (available - 64f).coerceAtLeast(minOf(available, 242f)).coerceAtMost(available)
+    val halfBody = (available * .48f).coerceAtLeast(minOf(maxBody, 242f)).coerceAtMost(maxBody)
+    val maxSurface = (viewport - outerBottom).coerceAtLeast(1f)
+    return MapPanelLayout(
+        outerBottom, innerBottom,
+        (halfBody + innerBottom).coerceAtMost(maxSurface),
+        (maxBody + innerBottom).coerceAtMost(maxSurface),
+        if (grounded) 22f else inset + 22f
+    )
+}
+
+/** AppRoot navigation is owned by the currently composed Feed instance, never an old exit. */
+internal class MapFeedNavOwnerGate {
+    private var active: Any? = null
+
+    fun claim(owner: Any) { active = owner }
+
+    fun accepts(owner: Any, feedActive: Boolean): Boolean = feedActive && active === owner
+
+    fun release(owner: Any): Boolean {
+        if (active !== owner) return false
+        active = null
+        return true
+    }
+}
+
+internal fun mapRootNavVisible(feedActive: Boolean, hideForPost: Boolean): Boolean =
+    !feedActive || !hideForPost
+
+
 /** Net travel, not individual animation-frame deltas; clusters cannot expand into a post by dragging. */
 internal fun mapSheetDragEvent(
     sheet: MapSheetState, deltaDp: Float, travelDp: Float, cancelled: Boolean = false
