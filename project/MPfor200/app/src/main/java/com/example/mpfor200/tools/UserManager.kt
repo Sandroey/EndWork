@@ -10,6 +10,7 @@ import com.example.mpfor200.agent.consent.ConsentAuthInvalidationLease
 import com.example.mpfor200.agent.consent.ConsentAuthSnapshot
 import com.example.mpfor200.agent.consent.ConsentAuthTransitionKind
 import com.example.mpfor200.agent.consent.ConsentLegacyIdentity
+import com.example.mpfor200.agent.session.ProcessRestoreOnce
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.LoginRequest
 import com.example.mpfor200.server.PasswordRequest
@@ -42,6 +43,7 @@ object UserManager {
     // Authority for the consent-only route, not for ordinary login/API behavior.
     // Keep every actual identity assignment below inside the short observation boundary.
     private val consentAuth = ConsentAuthEpochPublisher()
+    private val processRestore = ProcessRestoreOnce()
 
     private fun actualConsentIdentity() = ConsentLegacyIdentity(userId, token, isLoggedIn)
 
@@ -58,6 +60,15 @@ object UserManager {
     internal fun consentAuthNoticeNow(): ConsentAuthUiNotice = consentAuth.noticeNow()
 
     fun init(ctx: Context) {
+        // Activity navigation is not a new identity transition. Restore preferences only
+        // once per process, or retain an already verified real in-process identity.
+        // True auth/login/logout/profile transitions continue through the existing publisher.
+        processRestore.restoreIfNeeded(
+            hasVerifiedIdentity = { consentAuthNoticeNow().available && consentAuthSnapshot() != null }
+        ) { restoreFromPreferences(ctx) }
+    }
+
+    private fun restoreFromPreferences(ctx: Context) {
         val transition = consentAuth.begin(ConsentAuthTransitionKind.INIT, ::actualConsentIdentity)
         try {
             val p = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
