@@ -15,6 +15,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.toArgb
 import com.example.mpfor200.R
 import com.example.mpfor200.screens.ai.AiEditScreen
+import com.example.mpfor200.screens.ai.ConsentUiExitGate
 import com.example.mpfor200.ui.glass.sweep.SweepCapture
 import com.example.mpfor200.ui.glass.sweep.SweepHandoff
 import com.example.mpfor200.ui.glass.sweep.SweepHost
@@ -30,6 +31,7 @@ class FeedAiActivity : ComponentActivity() {
         const val EXTRA_IMAGE_URI = "image_uri"
     }
 
+    private val consentExitGate = ConsentUiExitGate()
     private var rippleFinishStarted = false
     private var edgeGestureActive = false
     private var edgeSwipeEdge = BackEventCompat.EDGE_LEFT
@@ -109,6 +111,7 @@ class FeedAiActivity : ComponentActivity() {
                     }
                 ) {
                     AiEditScreen(
+                        exitGate = consentExitGate,
                         initialUri = intent.getStringExtra(EXTRA_IMAGE_URI)
                             ?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() },
                         onBack = { buttonCenter, buttonRadius ->
@@ -137,6 +140,15 @@ class FeedAiActivity : ComponentActivity() {
     }
 
     private fun finishWithRipple(origin: Offset?, startRadius: Float) {
+        // Actual committed exit only. Synchronously seal the page before any screenshot or early return.
+        if (consentExitGate.commit()) {
+            super.finish()
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                @Suppress("DEPRECATION")
+                overridePendingTransition(R.anim.transition_none, R.anim.transition_none)
+            }
+            return
+        }
         if (rippleFinishStarted || isFinishing || isDestroyed || isTaskRoot || isChangingConfigurations ||
             Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
         ) {

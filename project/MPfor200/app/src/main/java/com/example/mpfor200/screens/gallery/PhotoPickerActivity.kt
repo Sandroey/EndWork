@@ -96,6 +96,8 @@ class PhotoPickerActivity : com.example.mpfor200.ui.transition.TransitionActivit
         const val MAX_SELECTION = 9
 
         const val EXTRA_SELECTED_URIS = "extra_selected_uris"
+        /** Optional current in-app AI picker request; other callers do not use this extra. */
+        const val EXTRA_CONSENT_SELECTION_REQUEST = "consent_selection_request"
         private const val EXTRA_MAX_COUNT = "extra_max_count"
 
         /** 启动选图页；结果通过 [EXTRA_SELECTED_URIS] 返回（按选择顺序） */
@@ -109,6 +111,12 @@ class PhotoPickerActivity : com.example.mpfor200.ui.transition.TransitionActivit
         enableEdgeToEdge()
         val maxCount = intent.getIntExtra(EXTRA_MAX_COUNT, MAX_SELECTION)
             .coerceIn(1, MAX_SELECTION)
+        val consentRequest = intent.getStringExtra(EXTRA_CONSENT_SELECTION_REQUEST)?.takeIf { nonce ->
+            maxCount == 1 && runCatching { java.util.UUID.fromString(nonce).toString() == nonce }.getOrDefault(false)
+        }
+        // A canceled result can identify only this exact launch too, without changing old callers.
+        if (consentRequest != null) setResult(RESULT_CANCELED,
+            Intent().putExtra(EXTRA_CONSENT_SELECTION_REQUEST,consentRequest))
         setContent {
             NegativeSpaceTheme {
                 PhotoPickerScreen(
@@ -120,7 +128,9 @@ class PhotoPickerActivity : com.example.mpfor200.ui.transition.TransitionActivit
                             Intent().putStringArrayListExtra(
                                 EXTRA_SELECTED_URIS,
                                 ArrayList(uris.map { it.toString() })
-                            )
+                            ).apply {
+                                if (consentRequest != null) putExtra(EXTRA_CONSENT_SELECTION_REQUEST,consentRequest)
+                            }
                         )
                         finish()
                     }

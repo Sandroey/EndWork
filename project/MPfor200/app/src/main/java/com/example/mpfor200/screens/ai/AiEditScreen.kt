@@ -70,10 +70,13 @@ import androidx.compose.material.icons.rounded.Send
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.MutableState
@@ -82,6 +85,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -117,6 +121,9 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -134,15 +141,28 @@ import com.example.mpfor200.MyFavoritesActivity
 import com.example.mpfor200.MyPhotosActivity
 import com.example.mpfor200.SettingsActivity
 import com.example.mpfor200.UserInfoActivity
-import com.example.mpfor200.imaging.ImageIo
-import com.example.mpfor200.imaging.Watermark
 import com.example.mpfor200.screens.CameraActivity
 import com.example.mpfor200.screens.CreatePostActivity
-import com.example.mpfor200.screens.FeedPhotoViewerActivity
 import com.example.mpfor200.screens.FeedSearchActivity
 import com.example.mpfor200.screens.editor.PhotoEditorActivity
 import com.example.mpfor200.screens.gallery.PhotoPickerActivity
-import com.example.mpfor200.server.AgentEditRequest
+import com.example.mpfor200.agent.task.TaskPhase
+import com.example.mpfor200.agent.consent.ConsentImageSourceSyntax
+import com.example.mpfor200.agent.consent.ConsentJpegPreparationResult
+import com.example.mpfor200.agent.consent.RemoteConsentPayload
+import com.example.mpfor200.agent.consent.RemoteConsentPhase
+import com.example.mpfor200.screens.localtask.LocalTaskInputDock
+import com.example.mpfor200.screens.localtask.LocalTaskSendRoute
+import com.example.mpfor200.screens.localtask.LocalTaskUiGateway
+import com.example.mpfor200.screens.localtask.LocalTaskUiIndex
+import com.example.mpfor200.screens.localtask.InactiveTaskPointerLease
+import com.example.mpfor200.screens.localtask.LocalTaskWorkspacePanel
+import com.example.mpfor200.screens.localtask.LocalTaskWorkspaceState
+import com.example.mpfor200.screens.localtask.canContinueLocalTask
+import com.example.mpfor200.screens.localtask.canOpenLocalTaskState
+import com.example.mpfor200.screens.localtask.needsLocalTaskResumeReview
+import com.example.mpfor200.screens.localtask.localTaskUiGateway
+import com.example.mpfor200.screens.localtask.routeLocalTaskSend
 import com.example.mpfor200.server.AgentPlan
 import com.example.mpfor200.server.AiChatAction
 import com.example.mpfor200.server.AiChatHistoryItem
@@ -162,17 +182,24 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.cos
 import kotlin.math.min
 import kotlin.reflect.KProperty
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.MultipartBody
-import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 import retrofit2.HttpException
@@ -230,14 +257,45 @@ private val CONTINUE_SUGGESTIONS = listOf(
 )
 
 @Composable
-fun AiEditScreen(
+internal fun AiEditScreen(
     initialUri: Uri? = null,
+    exitGate: ConsentUiExitGate? = null,
     onBack: (origin: Offset?, startRadius: Float) -> Unit
-) = GazeHost { AiWorkspace(initialUri, onBack) }
+) = GazeHost { AiWorkspace(initialUri, exitGate, onBack) }
+
+/** Page-owned transient data only; never placed in the legacy session stores. */
+private class WorkbenchChoice(val fence: ConsentUiFence, val raw: String) {
+    override fun toString() = "WorkbenchChoice(redacted)"
+}
+
+private class WorkbenchPreview(
+    val ticket: ConsentUiOperationTicket, val card: ConsentPendingCard, val raw: String,
+    val bitmap: Bitmap, val byteCount: Int, val displayIdentity: Any = Any()
+) {
+    override fun toString() = "WorkbenchPreview(redacted)"
+}
+
+private class WorkbenchPickResult(
+    val route: ConsentFreshSelectionRoute, val nonce: String?, val uri: Uri?, val resultOk: Boolean
+) {
+    override fun toString() = "WorkbenchPickResult(redacted)"
+}
+
+// Never make lifecycle cancellation synchronously close a transport on the UI thread.
+private val workbenchCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2))
+private fun cancelWorkbenchJob(job: Job?) {
+    if (job != null) workbenchCleanupScope.launch { job.cancel() }
+}
+private fun AiMode.consentMode() = if (this == AiMode.Task) ConsentPageMode.EDIT else ConsentPageMode.CHAT
+private fun observedWorkbenchAuth(): ConsentUiAuthMark {
+    val actual = UserManager.consentAuthNoticeNow()
+    return ConsentUiAuthMark(actual,actual.sequence,actual.available,actual.terminal)
+}
 
 @Composable
 private fun AiWorkspace(
     initialUri: Uri?,
+    exitGate: ConsentUiExitGate?,
     onBack: (Offset?, Float) -> Unit
 ) {
     val ctx = LocalContext.current
@@ -276,31 +334,305 @@ private fun AiWorkspace(
     var status by remember { mutableStateOf("") }
     var needLogin by remember { mutableStateOf(!UserManager.isLoggedIn) }
     var sessionReady by remember { mutableStateOf(false) }
+    // Do not render/dispatch ordinary mode until the app-private task pointer has been read.
+    var localWorkspace by remember { mutableStateOf<LocalTaskWorkspaceState>(LocalTaskWorkspaceState.Loading) }
+    var localInput by remember { mutableStateOf("") }
+    var localNeedsClarification by remember { mutableStateOf(false) }
+    var localResumeReviewRequired by remember { mutableStateOf(false) }
+    var localBusy by remember { mutableStateOf(false) }
+    var exitLocalDialog by remember { mutableStateOf(false) }
+    var openedLocalTaskId by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val pageOwner = remember { Any() }
+    val boundary = ConsentWorkspaceUiBoundary
+    val detachedScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
+    var consentState by remember {
+        mutableStateOf(boundary.initial(pageOwner,null,observedWorkbenchAuth(),mode.consentMode(),
+            resumed = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)))
+    }
+    val publishedConsent = remember { AtomicReference(consentState) }
+    val foreground = remember { AtomicBoolean(lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
+    var qController by remember { mutableStateOf<ConsentPageController?>(null) }
+    var qEligible by remember { mutableStateOf(false) }
+    var selectedLocalUri by remember { mutableStateOf<Uri?>(null) }
+    var sourceCandidate by remember { mutableStateOf<ConsentLocalImageCandidate?>(null) }
+    var workChoice by remember { mutableStateOf<WorkbenchChoice?>(null) }
+    var workPreview by remember { mutableStateOf<WorkbenchPreview?>(null) }
+    var workMessage by remember { mutableStateOf("") }
+    var workJob by remember { mutableStateOf<Job?>(null) }
+    var workJobOwner by remember { mutableStateOf<Any?>(null) }
+    var expectedLaunch by remember { mutableStateOf<Any?>(null) }
+    var legacyEditorAfterPick by remember { mutableStateOf<ConsentUiLocalLaunchTicket?>(null) }
+    var earlyPick by remember { mutableStateOf<WorkbenchPickResult?>(null) }
+    var legacyJob by remember { mutableStateOf<Job?>(null) }
+    var legacyRun by remember { mutableStateOf<Any?>(null) }
+    val publishedLegacyRun = remember { AtomicReference<Any?>(null) }
+    var ordinaryPersistAllowed by remember { mutableStateOf(false) }
+    val ordinaryPersistGate = remember { AtomicBoolean(false) }
+    var historyQuarantined by remember { mutableStateOf(false) }
+    var pauseUncertainty by remember { mutableStateOf(false) }
+    val pointerIndex = remember(ctx) { LocalTaskUiIndex(File(ctx.noBackupFilesDir,"photo_tasks/v1")) }
     var resetRequestedFor by remember { mutableStateOf<AiResetToken?>(null) }
+
+    fun publishConsent(next: ConsentWorkspaceUiState) {
+        publishedConsent.set(next)
+        consentState = next
+    }
+    fun actualResumed(): Boolean = foreground.get() &&
+        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !consentState.closed
+
+    fun cancelWork() {
+        val old = workJob
+        workJobOwner = null
+        workJob = null
+        cancelWorkbenchJob(old)
+    }
+    fun cancelLegacy() {
+        val old = legacyJob
+        legacyRun = null
+        publishedLegacyRun.set(null)
+        legacyJob = null
+        streamingTurn = null
+        busy = false
+        status = ""
+        guide.stop()
+        cancelWorkbenchJob(old)
+    }
+    fun clearConsentPresentation(clearSelection: Boolean = true) {
+        cancelWork()
+        workChoice = null
+        workPreview = null // never recycle a bitmap still retained by the previous rendered frame
+        expectedLaunch = null
+        legacyEditorAfterPick = null
+        earlyPick = null
+        workMessage = ""
+        if (clearSelection) {
+            selectedLocalUri = null
+            sourceCandidate = null
+        }
+    }
+    fun revokeQ(reset: Boolean = true) {
+        qController?.setRemoteEligible(false)
+        if (reset) qController?.reset()
+        qEligible = false
+    }
+    fun syncNotice(): Boolean {
+        val mark = observedWorkbenchAuth()
+        val next = boundary.observeAuth(consentState,pageOwner,mark)
+        if (next === consentState) return !consentState.closed
+        // Synchronous presentation fence first. A current old run cannot write into a replacement.
+        publishConsent(next)
+        historyQuarantined = true
+        pauseUncertainty = false
+        ordinaryPersistGate.set(false)
+        ordinaryPersistAllowed = false
+        val old = qController
+        qController = null
+        qEligible = false
+        old?.close()
+        clearConsentPresentation()
+        cancelLegacy()
+        resetRequestedFor = null
+        pickedUri = null
+        uploadedUrl = ""
+        currentUrl = ""
+        turns = emptyList()
+        freshResult = null
+        chatTurns = emptyList()
+        chatSummary = ""
+        chatCompressedUpTo = 0
+        input = ""
+        userLat = null
+        userLng = null
+        userLocationLabel = ""
+        lastLocateTimeMs = 0L
+        needLogin = !UserManager.isLoggedIn
+        // The event that noticed the transition never resumes an old user action.
+        return false
+    }
+    fun ensureQ(): ConsentPageController? {
+        if (!syncNotice() || !actualResumed() || consentState.local != ConsentUiLocalBoundary.ORDINARY ||
+            consentState.auth?.available != true || consentState.localLaunch != null || consentState.launch != null)
+            return null
+        val existing = qController
+        if (existing != null && consentState.controller === existing) {
+            if (!qEligible) { existing.setRemoteEligible(true); qEligible = true }
+            return existing
+        }
+        val created = ApiClient.openConsentSession(ctx) ?: return null
+        val next = boundary.attachController(consentState,boundary.fence(consentState),created)
+        if (next.controller !== created || next.closed) { created.close(); return null }
+        publishConsent(next)
+        qController = created
+        created.changeMode(mode.consentMode())
+        created.setRemoteEligible(true)
+        qEligible = true
+        return created
+    }
+    fun setConsentLocal(local: Boolean) {
+        publishConsent(boundary.localChanged(consentState,boundary.fence(consentState),
+            if (local) ConsentUiLocalBoundary.LOCAL_OR_UNKNOWN else ConsentUiLocalBoundary.ORDINARY))
+        revokeQ()
+        clearConsentPresentation()
+        resetRequestedFor = null
+        if (local) {
+            input = ""
+            pickedUri = null
+            uploadedUrl = ""
+            currentUrl = ""
+            turns = emptyList()
+            freshResult = null
+            cancelLegacy()
+        }
+    }
+    fun clearSelectedWorkbench() {
+        pauseUncertainty = false
+        publishConsent(boundary.clearSelectionOrReset(consentState,boundary.fence(consentState)))
+        revokeQ()
+        clearConsentPresentation()
+        pickedUri = null
+        uploadedUrl = ""
+        currentUrl = ""
+        turns = emptyList()
+        freshResult = null
+        resetRequestedFor = null
+    }
+    fun writeWorkbenchPrompt(raw: String) {
+        if (!syncNotice() || !actualResumed()) return
+        // Typing the next ordinary no-photo draft does not invalidate an already-running ordinary reply.
+        if (legacyRun != null && selectedLocalUri == null && consentState.selection === ConsentUiSelection.None) { input = raw; resetRequestedFor = null; return }
+        publishConsent(boundary.promptWritten(consentState,boundary.fence(consentState)))
+        qController?.changePrompt(raw)
+        clearConsentPresentation(clearSelection = false)
+        input = raw
+        resetRequestedFor = null
+    }
+    fun writeWorkbenchMode(value: AiMode) {
+        if (!syncNotice() || !actualResumed()) return
+        publishConsent(boundary.modeWritten(consentState,boundary.fence(consentState),value.consentMode()))
+        qController?.changeMode(value.consentMode())
+        clearConsentPresentation(clearSelection = false)
+        resetRequestedFor = null
+        mode = value
+        guide.stop()
+    }
+    fun currentImages(): ConsentUiImagePresence = if (!sessionReady)
+        ConsentUiImagePresence(null,null,null,null,null)
+    else ConsentUiImagePresence(pickedUri != null,currentUrl.isNotBlank(),uploadedUrl.isNotBlank(),
+        consentState.selection !== ConsentUiSelection.None || selectedLocalUri != null || turns.isNotEmpty(),
+        consentState.launch != null || consentState.localLaunch != null || expectedLaunch != null || workJob != null)
+    fun noSelectedImage(): Boolean = currentImages().definitelyNone
+    fun sameInputOwner(expected: ConsentUiFence): Boolean = boundary.sameInputOwner(consentState,expected)
+    fun startWork(block: suspend (Any) -> Unit) {
+        cancelWork()
+        val owner = Any()
+        workJobOwner = owner
+        val job = detachedScope.launch(start = CoroutineStart.LAZY) {
+            try { block(owner) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) {
+                if (workJobOwner === owner && syncNotice()) {
+                    val possiblySent = consentState.active?.stage is ConsentUiOperationStage.Executing
+                    publishConsent(boundary.clearSelectionOrReset(consentState,boundary.fence(consentState)))
+                    revokeQ()
+                    clearConsentPresentation()
+                    workMessage = if (possiblySent) "联网操作中断，若已发送可能仍产生费用；不会自动重试。"
+                        else "本次准备中断，未自动发送，请重新确认。"
+                }
+            } finally {
+                if (workJobOwner === owner) { workJobOwner = null; workJob = null }
+            }
+        }
+        workJob = job
+        job.start()
+    }
+    fun workCurrent(owner: Any, ticket: ConsentUiOperationTicket, raw: String): Boolean =
+        workJobOwner === owner && syncNotice() && actualResumed() &&
+            boundary.currentOperation(consentState,ticket,raw)
+    fun currentOnWorker(ticket: ConsentUiOperationTicket, raw: String): Boolean =
+        foreground.get() && publishedConsent.get().let { state ->
+            state.auth?.same(observedWorkbenchAuth()) == true &&
+                boundary.currentOperation(state,ticket,raw)
+        }
+    fun privateWorkbenchFrame(): Boolean = selectedLocalUri != null || workPreview != null || workChoice != null ||
+        ((pickedUri != null || uploadedUrl.isNotBlank() || currentUrl.isNotBlank() || turns.isNotEmpty()) && input.isNotBlank()) ||
+        consentState.selection !== ConsentUiSelection.None || consentState.active != null ||
+        consentState.finished != null || (localWorkspace is LocalTaskWorkspaceState.Local &&
+            ((localWorkspace as? LocalTaskWorkspaceState.Local)?.record != null || localInput.isNotBlank()))
+    fun closeWorkbenchPage(): Boolean {
+        val risk = privateWorkbenchFrame()
+        foreground.set(false)
+        publishConsent(boundary.exit(consentState,pageOwner))
+        pauseUncertainty = false
+        ordinaryPersistGate.set(false)
+        ordinaryPersistAllowed = false
+        val old = qController
+        qController = null
+        qEligible = false
+        old?.close()
+        clearConsentPresentation()
+        cancelLegacy()
+        cancelWorkbenchJob(detachedScope.coroutineContext[Job])
+        return risk
+    }
+    DisposableEffect(exitGate,pageOwner) {
+        exitGate?.claim(pageOwner,::closeWorkbenchPage)
+        onDispose {
+            exitGate?.release(pageOwner)
+            closeWorkbenchPage()
+        }
+    }
+    SideEffect { if (privateWorkbenchFrame()) exitGate?.notePrivateFrame(pageOwner) }
+    LaunchedEffect(pageOwner) { UserManager.consentAuthNotices.collect { syncNotice() } }
+
+    fun localBoundaryActive(): Boolean = localWorkspace != LocalTaskWorkspaceState.Legacy
+    fun localPendingInput(): Boolean = localInput.isNotBlank() || localNeedsClarification
+    suspend fun <T> localIo(fallback: T, block: (LocalTaskUiGateway) -> T): T = try {
+        withContext(Dispatchers.IO) { block(localTaskUiGateway(ctx)) }
+    } catch (cancel: CancellationException) {
+        throw cancel
+    } catch (_: Exception) {
+        fallback
+    }
+
+    /** The inactive lease shares the exact index registry with Q/local gateway. */
+    suspend fun observeOrdinaryPointer(): Pair<LocalTaskWorkspaceState, InactiveTaskPointerLease?> {
+        val fallback = LocalTaskWorkspaceState.Local(usable = false,message = "本机任务状态无法核对。")
+        val observed = localIo<LocalTaskWorkspaceState>(fallback) { it.restore() }
+        if (observed != LocalTaskWorkspaceState.Legacy) return observed to null
+        val lease = withContext(Dispatchers.IO) {
+            try { pointerIndex.acquireInactiveLease()?.takeIf(pointerIndex::verifyInactive) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) { null }
+        }
+        if (lease != null) return observed to lease
+        val reread = localIo<LocalTaskWorkspaceState>(fallback) { it.restore() }
+        return (if (reread == LocalTaskWorkspaceState.Legacy) fallback else reread) to null
+    }
+    fun pointerStillOrdinary(lease: InactiveTaskPointerLease?): Boolean =
+        lease != null && !lease.isRevoked() && pointerIndex.isCurrent(lease)
+    fun blockOnPointer(observed: LocalTaskWorkspaceState) {
+        setConsentLocal(true)
+        localWorkspace = if (observed == LocalTaskWorkspaceState.Legacy)
+            LocalTaskWorkspaceState.Local(usable = false,message = "本机任务状态已变化，请重新核对。") else observed
+        localResumeReviewRequired = needsLocalTaskResumeReview(localWorkspace)
+    }
     fun currentResetToken() = AiResetToken(mode, sessionGeneration)
 
-    val hasImage = pickedUri != null || currentUrl.isNotBlank()
-    fun canResetMode(): Boolean = sessionReady && !busy && !actionBusy && if (mode == AiMode.Chat) {
-        chatTurns.isNotEmpty() || chatSummary.isNotBlank()
-    } else {
-        pickedUri != null || currentUrl.isNotBlank() || turns.isNotEmpty()
+    val hasImage = currentImages().anyImage || consentState.selection !== ConsentUiSelection.None
+    val workBusy = workJob != null || consentState.active?.stage.let {
+        it === ConsentUiOperationStage.Proposing || it is ConsentUiOperationStage.Preparing ||
+            it is ConsentUiOperationStage.Approved || it is ConsentUiOperationStage.Executing
     }
+    fun canResetMode(): Boolean = sessionReady && !busy && !workBusy && !actionBusy && !localBusy &&
+        !localBoundaryActive() && (hasImage || consentState.active != null || workChoice != null ||
+            if (mode == AiMode.Chat) chatTurns.isNotEmpty() || chatSummary.isNotBlank()
+            else turns.isNotEmpty())
     val canReset = canResetMode()
-    /** 显示用的模型：优先服务端地址（结果图），否则本地 URI */
-    val displayModel: Any? = currentUrl
-        .takeIf { it.isNotBlank() }
-        ?.let { ApiClient.resolveImageUrl(it) }
-        ?: pickedUri?.toString()
-    /** 用于长按对比的原图模型：优先服务端已上传原图（跨会话稳定），否则本地 URI */
-    val originalModel: Any? = uploadedUrl
-        .takeIf { it.isNotBlank() }
-        ?.let { ApiClient.resolveImageUrl(it) }
-        ?: pickedUri?.toString()
+    // Only an actually current local callback supplies this model. No legacy/server URL is rendered.
+    val displayModel = selectedLocalUri?.toString()
 
-    // 定位改为按需触发：仅当用户问到附近打卡地、路线或日落/天象时才在 sendChat 中获取 GPS，
-    // 避免普通问答、器材咨询、软件设置或礼貌回复触发不必要的定位。
-
-    // 只跟随最新一条。向上翻历史时不抢滚动，滑回底部后恢复跟随。
     val density = LocalDensity.current
     var topHeight by remember { mutableStateOf(0.dp) }
     var dockHeight by remember { mutableStateOf(0.dp) }
@@ -311,68 +643,97 @@ private fun AiWorkspace(
     }
     LaunchedEffect(mode, sessionReady) { follow = true }
     LaunchedEffect(busy) { if (busy) follow = true }
+    LaunchedEffect(localBoundaryActive()) {
+        if (localBoundaryActive()) {
+            resetRequestedFor = null
+            listState.scrollToItem(0)
+        }
+    }
     LaunchedEffect(mode, chatTurns.size, turns.size, busy, streamingTurn, dockHeight, topHeight, follow) {
-        if (!follow || dragging || (chatTurns.isEmpty() && turns.isEmpty() && !busy)) return@LaunchedEffect
+        if (localBoundaryActive() || !follow || dragging || (chatTurns.isEmpty() && turns.isEmpty() && !busy)) return@LaunchedEffect
         withFrameNanos { }
         val count = listState.layoutInfo.totalItemsCount
         if (count > 0) listState.scrollToItem(count - 1)
     }
 
     // 入口初始化：恢复聊天单窗上下文与任务模式会话；外部带图进来直接进入任务模式
+    // Restore old disk history only while its actual page/notice remains current. Old image
+    // strings are historical presence, never fresh permissions and never auto-loaded remotely.
     LaunchedEffect(initialUri) {
-        if (!sessionReady) {
-            val savedChat = withContext(Dispatchers.IO) { DotChatSessionStore.load(ctx) }
-            if (savedChat != null) {
+        if (localWorkspace == LocalTaskWorkspaceState.Loading) {
+            localWorkspace = localIo<LocalTaskWorkspaceState>(
+                LocalTaskWorkspaceState.Local(usable = false, message = "无法恢复本机任务，不会联网发送。")
+            ) { it.restore() }
+            localResumeReviewRequired = needsLocalTaskResumeReview(localWorkspace)
+            setConsentLocal(localBoundaryActive())
+        }
+        if (!sessionReady && !localBoundaryActive() && !historyQuarantined && syncNotice()) {
+            val expected = boundary.fence(consentState)
+            val mark = consentState.auth
+            val savedChat = withContext(Dispatchers.IO) {
+                if (mark?.same(observedWorkbenchAuth()) == true && boundary.current(publishedConsent.get(),expected))
+                    DotChatSessionStore.load(ctx) else null
+            }
+            if (syncNotice() && !historyQuarantined && boundary.current(consentState,expected) && savedChat != null) {
                 chatSummary = savedChat.summary
                 chatCompressedUpTo = savedChat.compressedUpTo
                 chatTurns = savedChat.turns
             }
-        }
-        if (initialUri != null) {
-            mode = AiMode.Task
-            pickedUri = initialUri
-            uploadedUrl = ""
-            currentUrl = ""
-            turns = emptyList()
-            AiSessionStore.clear(ctx)
-        } else if (!sessionReady) {
-            val saved = withContext(Dispatchers.IO) { AiSessionStore.load(ctx) }
-            if (saved != null) {
-                pickedUri = saved.pickedUri.takeIf { it.isNotBlank() }?.let { Uri.parse(it) }
-                uploadedUrl = saved.uploadedUrl
-                currentUrl = saved.currentUrl
-                turns = saved.turns
+            if (syncNotice() && !historyQuarantined && boundary.current(consentState,expected)) {
+                if (initialUri != null) {
+                    // Intent-provided source is not a current trusted picker callback.
+                    mode = AiMode.Task
+                    publishConsent(boundary.modeWritten(consentState,boundary.fence(consentState),mode.consentMode()))
+                    pickedUri = initialUri
+                    turns = emptyList()
+                } else {
+                    val saved = withContext(Dispatchers.IO) {
+                        if (mark?.same(observedWorkbenchAuth()) == true && boundary.current(publishedConsent.get(),expected))
+                            AiSessionStore.load(ctx) else null
+                    }
+                    if (syncNotice() && !historyQuarantined && boundary.current(consentState,expected) && saved != null) {
+                        pickedUri = saved.pickedUri.takeIf { it.isNotBlank() }?.let(Uri::parse)
+                        uploadedUrl = saved.uploadedUrl
+                        currentUrl = saved.currentUrl
+                        turns = saved.turns
+                    }
+                }
+                if (pickedUri != null || uploadedUrl.isNotBlank() || currentUrl.isNotBlank() || turns.isNotEmpty()) {
+                    publishConsent(boundary.setHistoricalSelection(consentState,boundary.fence(consentState),ConsentUiHistoricalMarker()))
+                }
             }
+        }
+        if (initialUri != null && localBoundaryActive()) {
+            val local = localWorkspace as? LocalTaskWorkspaceState.Local
+            if (local != null && local.usable)
+                localWorkspace = local.copy(message = "已有本机任务，外部选图未进入普通 AI 工作台。")
         }
         sessionReady = true
     }
 
-    // 任务会话自动持久化
-    LaunchedEffect(sessionReady, pickedUri, uploadedUrl, currentUrl, turns) {
-        if (!sessionReady) return@LaunchedEffect
-        val pStr = pickedUri?.toString().orEmpty()
+    // New workbench photo/card/results are memory-only. Do not auto-save or clear the old
+    // ownerless image history when an authority change cleared this page's presentation.
+    // Ordinary no-photo chat writes only after a current explicit ordinary conversation action.
+    LaunchedEffect(sessionReady, ordinaryPersistAllowed, chatSummary, chatCompressedUpTo, chatTurns) {
+        if (!sessionReady || !ordinaryPersistAllowed || !noSelectedImage() || !syncNotice()) return@LaunchedEffect
+        val mark = consentState.auth ?: return@LaunchedEffect
+        val summary = chatSummary
+        val compressed = chatCompressedUpTo
+        val snapshot = chatTurns
+        if (summary.isBlank() && snapshot.isEmpty()) return@LaunchedEffect
         withContext(Dispatchers.IO) {
-            if (pStr.isBlank() && uploadedUrl.isBlank() && currentUrl.isBlank() && turns.isEmpty()) {
-                AiSessionStore.clear(ctx)
-            } else {
-                AiSessionStore.save(ctx, pStr, uploadedUrl, currentUrl, turns)
-            }
+            val current = publishedConsent.get()
+            if (boundary.canWriteOrdinaryHistory(current,pageOwner,mark,ordinaryPersistGate.get()) &&
+                mark.same(observedWorkbenchAuth()))
+                DotChatSessionStore.save(ctx,summary,compressed,snapshot)
         }
-    }
-
-    // 聊天单窗会话与压缩记忆自动持久化
-    LaunchedEffect(sessionReady, chatSummary, chatCompressedUpTo, chatTurns) {
-        if (!sessionReady) return@LaunchedEffect
-        withContext(Dispatchers.IO) {
-            if (chatSummary.isBlank() && chatTurns.isEmpty()) {
-                DotChatSessionStore.clear(ctx)
-            } else {
-                DotChatSessionStore.save(ctx, chatSummary, chatCompressedUpTo, chatTurns)
-            }
-        }
+        // A disk write already underway is not revocable; never apply its old result to the new page.
+        syncNotice()
     }
 
     fun resetCurrentMode() {
+        if (!syncNotice() || !actualResumed() || localBoundaryActive()) return
+        clearSelectedWorkbench()
         guide.stop()
         freshResult = null
         input = ""
@@ -381,34 +742,440 @@ private fun AiWorkspace(
             chatTurns = emptyList()
             chatSummary = ""
             chatCompressedUpTo = 0
-            DotChatSessionStore.clear(ctx)
+            if (!historyQuarantined) DotChatSessionStore.clear(ctx)
             toast(ctx, "已开启新的摄影对话")
         } else {
             pickedUri = null
             uploadedUrl = ""
             currentUrl = ""
             turns = emptyList()
-            AiSessionStore.clear(ctx)
+            if (!historyQuarantined) AiSessionStore.clear(ctx)
             toast(ctx, "已重置当前修图任务")
         }
     }
 
-    val editorPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
-        val first = result.data
-            ?.getStringArrayListExtra(PhotoPickerActivity.EXTRA_SELECTED_URIS)
-            ?.firstOrNull()
-            ?: return@rememberLauncherForActivityResult
-        ctx.startActivity(
-            Intent(ctx, PhotoEditorActivity::class.java).apply {
-                putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI, first)
+    fun enterLocalMode() {
+        if (!syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy || localBusy || localBoundaryActive()) return
+        val pendingLocal = input
+        setConsentLocal(true)
+        resetRequestedFor = null
+        guide.stop()
+        localInput = pendingLocal
+        input = ""
+        localNeedsClarification = false
+        localResumeReviewRequired = false
+        localWorkspace = LocalTaskWorkspaceState.Local(usable = false)
+        localBusy = true
+        scope.launch {
+            try {
+                val next = localIo(
+                    LocalTaskWorkspaceState.Local(usable = false, message = "无法开启本机任务。不会发送内容。")
+                ) { it.enter() }
+                currentCoroutineContext().ensureActive()
+                localWorkspace = next
+                localResumeReviewRequired = needsLocalTaskResumeReview(next)
+            } finally { localBusy = false }
+        }
+    }
+
+    fun submitLocalText(route: LocalTaskSendRoute, raw: String) {
+        if (!sessionReady || busy || actionBusy || localBusy || localWorkspace == LocalTaskWorkspaceState.Loading) return
+        val previous = localWorkspace as? LocalTaskWorkspaceState.Local
+        if (!syncNotice() || !actualResumed() || (previous != null && (!previous.usable || previous.pendingRevision != null || previous.revisionReviewRequired))) return
+        if (previous == null) setConsentLocal(true)
+        resetRequestedFor = null
+        guide.stop()
+        // No ordinary-session input/history may retain a local task's raw description.
+        input = ""
+        localInput = raw
+        localNeedsClarification = route is LocalTaskSendRoute.Clarify
+        if (previous == null) localWorkspace = LocalTaskWorkspaceState.Local(usable = false)
+        localBusy = true
+        scope.launch {
+            try {
+                val fallback = previous?.copy(usable = false, message = "本机任务处理失败。不会发送内容。")
+                    ?: LocalTaskWorkspaceState.Local(usable = false, message = "本机任务处理失败。不会发送内容。")
+                val next = localIo(fallback) { gateway ->
+                    val entered = previous ?: gateway.enter()
+                    when {
+                        !entered.usable -> entered
+                        previous == null && entered.record != null ->
+                            entered.copy(message = "已恢复本机任务，请核对后再修改。新描述尚未应用。")
+                        route is LocalTaskSendRoute.Draft -> gateway.draft(entered, route.parsed, raw)
+                        route is LocalTaskSendRoute.Clarify -> entered.copy(message = route.message)
+                        else -> entered.copy(message = "没有提交有效本机任务。")
+                    }
+                }
+                currentCoroutineContext().ensureActive()
+                localWorkspace = next
+                if (previous == null) localResumeReviewRequired = needsLocalTaskResumeReview(next)
+                // A failed/stale write or clarification leaves the local draft visible for user action.
+                if (route is LocalTaskSendRoute.Draft && next.usable && next.record != null &&
+                    next.message == null && next.record.scope != previous?.record?.scope
+                ) {
+                    localInput = ""
+                    localNeedsClarification = false
+                    localResumeReviewRequired = false
+                }
+            } finally { localBusy = false }
+        }
+    }
+
+    fun updateLocal(reviewRestored: Boolean = false, reviewChanged: Boolean = false, block: (LocalTaskUiGateway, LocalTaskWorkspaceState.Local) -> LocalTaskWorkspaceState.Local) {
+        val expected = localWorkspace as? LocalTaskWorkspaceState.Local ?: return
+        if (busy || actionBusy || localBusy) return
+        localBusy = true
+        scope.launch {
+            try {
+                val next = localIo(expected.copy(usable = false, message = "无法读取本机任务。不会发送内容。")) {
+                    block(it, expected)
+                }
+                currentCoroutineContext().ensureActive()
+                if (localWorkspace === expected) {
+                    localWorkspace = next
+                    if (reviewRestored || (reviewChanged && next.record?.scope != expected.record?.scope)) {
+                        localResumeReviewRequired = needsLocalTaskResumeReview(next)
+                    }
+                }
+            } finally { localBusy = false }
+        }
+    }
+
+    val localCameraLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val originalId = openedLocalTaskId
+        openedLocalTaskId = null
+        // Ignore the result extras; only read the task ID already trusted when we launched.
+        val current = localWorkspace as? LocalTaskWorkspaceState.Local
+        if (originalId != null && current?.taskId == originalId) {
+            updateLocal(reviewChanged = true) { gateway, _ -> gateway.refreshOriginal(originalId) }
+        }
+    }
+
+    fun acknowledgeWrittenRevision() {
+        val expected = localWorkspace as? LocalTaskWorkspaceState.Local ?: return
+        if (localBusy || !expected.usable || !expected.revisionReviewRequired || expected.pendingRevision == null) return
+        localBusy = true
+        scope.launch {
+            try {
+                val next = localIo(expected.copy(usable = false, message = "无法再次核对新修订结果。")) {
+                    it.acknowledgeWrittenRevision(expected)
+                }
+                currentCoroutineContext().ensureActive()
+                if (localWorkspace !== expected) return@launch
+                localWorkspace = next
+                // Clear the already-written local input only after an explicit, exact readback review.
+                if (next.usable && next.pendingRevision == null && !next.revisionReviewRequired &&
+                    next.message == null && next.record?.scope == expected.record?.scope
+                ) {
+                    localInput = ""
+                    localNeedsClarification = false
+                    localResumeReviewRequired = false
+                } else if (next.usable) {
+                    localResumeReviewRequired = needsLocalTaskResumeReview(next)
+                }
+            } finally { localBusy = false }
+        }
+    }
+
+    fun openLocalState() {
+        val expected = localWorkspace as? LocalTaskWorkspaceState.Local ?: return
+        if (!canOpenLocalTaskState(expected, busy || actionBusy || localBusy,
+                localPendingInput(), localResumeReviewRequired)) return
+        localBusy = true
+        scope.launch {
+            try {
+                val verified = localIo(expected.copy(usable = false, message = "无法验证本机任务。")) {
+                    it.verifyOpen(expected)
+                }
+                currentCoroutineContext().ensureActive()
+                if (localWorkspace !== expected) return@launch
+                localWorkspace = verified
+                val record = verified.record
+                if (canOpenLocalTaskState(verified, busy || actionBusy, localPendingInput(), localResumeReviewRequired) &&
+                    record != null && verified.message == null && record.scope == expected.record?.scope
+                ) {
+                    openedLocalTaskId = record.task.taskId
+                    try {
+                        localCameraLauncher.launch(Intent(ctx, CameraActivity::class.java)
+                            .putExtra(CameraActivity.EXTRA_PHOTO_TASK_ID, record.task.taskId))
+                    } catch (cancel: CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        openedLocalTaskId = null
+                        localWorkspace = verified.copy(message = "本机相机入口暂时无法打开。")
+                    }
+                }
+            } finally { localBusy = false }
+        }
+    }
+
+    fun exitLocalMode() {
+        val expected = localWorkspace as? LocalTaskWorkspaceState.Local ?: return
+        if (localBusy || busy || actionBusy) return
+        exitLocalDialog = false
+        localBusy = true
+        scope.launch {
+            try {
+                val cleared = localIo(false) { it.exit() }
+                currentCoroutineContext().ensureActive()
+                if (localWorkspace !== expected) return@launch
+                if (cleared) {
+                    localInput = ""
+                    input = ""
+                    localNeedsClarification = false
+                    localResumeReviewRequired = false
+                    openedLocalTaskId = null
+                    localWorkspace = LocalTaskWorkspaceState.Legacy
+                    setConsentLocal(false)
+                } else {
+                    localWorkspace = expected.copy(usable = false, message = "本机任务入口未成功解除，仍留在本机模式。")
+                }
+            } finally { localBusy = false }
+        }
+    }
+
+    fun validReturnedLocal(route: ConsentFreshSelectionRoute, str: String?): Uri? {
+        if (str.isNullOrBlank()) return null
+        val uri = Uri.parse(str)
+        val valid = when (route) {
+            ConsentFreshSelectionRoute.PICKER -> ConsentImageSourceSyntax.isMediaItem(uri.toString())
+            ConsentFreshSelectionRoute.EDITOR ->
+                ConsentImageSourceSyntax.exactEditorPath(uri.toString(),ctx.cacheDir.absolutePath) != null
+        }
+        return uri.takeIf { valid }
+    }
+
+    fun cancelPendingSelection(expected: Any?) {
+        if (expected == null || expectedLaunch !== expected || !syncNotice()) return
+        when (val pending = expectedLaunch) {
+            is ConsentUiLaunchTicket -> {
+                qController?.cancelFreshSelection(pending.qHandle,pending.route)
+                publishConsent(boundary.cancelSelection(consentState,pending))
+                qEligible = false
             }
-        )
+            is ConsentUiLocalLaunchTicket -> publishConsent(boundary.cancelLocalSelection(consentState,pending))
+        }
+        expectedLaunch = null
+        legacyEditorAfterPick = null
+        earlyPick = null
+        cancelWork()
+        workMessage = "已取消本次选图。"
+    }
+
+    fun handleWorkbenchPick(result: WorkbenchPickResult) {
+        if (!syncNotice()) return
+        val pending = expectedLaunch ?: return
+        val decision = when (pending) {
+            is ConsentUiLaunchTicket -> boundary.selectionCallback(consentState,pending,pending.qHandle,
+                result.route,result.nonce,actualResumed())
+            is ConsentUiLocalLaunchTicket -> boundary.localSelectionCallback(consentState,pending,
+                result.route,result.nonce,actualResumed())
+            else -> ConsentUiCallbackDecision.DROP
+        }
+        if (decision == ConsentUiCallbackDecision.DROP) return // no stale/absent nonce may mutate a replacement
+        if (decision == ConsentUiCallbackDecision.DEFER_UNTIL_RESUMED) {
+            earlyPick = result
+            return
+        }
+        earlyPick = null
+        val uri = result.uri
+        if (!result.resultOk || uri == null) {
+            cancelPendingSelection(pending)
+            return
+        }
+        if (pending is ConsentUiLocalLaunchTicket) {
+            expectedLaunch = null // real result returned; a subsequent pause is no longer an expected launch
+            startWork { owner ->
+                val (observed,lease) = observeOrdinaryPointer()
+                if (workJobOwner !== owner || !syncNotice() || !actualResumed() ||
+                    boundary.localSelectionCallback(consentState,pending,result.route,result.nonce,true) !=
+                        ConsentUiCallbackDecision.ACCEPT_CURRENT) return@startWork
+                if (!pointerStillOrdinary(lease) || observed != LocalTaskWorkspaceState.Legacy) {
+                    blockOnPointer(observed)
+                    return@startWork
+                }
+                val next = boundary.completeLocalSelection(consentState,pending,result.route,result.nonce,true,true)
+                if (next.selection !is ConsentUiSelection.LocalPreviewOnly) return@startWork
+                publishConsent(next)
+                if (legacyEditorAfterPick === pending) {
+                    legacyEditorAfterPick = null
+                    publishConsent(boundary.clearSelectionOrReset(consentState,boundary.fence(consentState)))
+                    if (!pointerStillOrdinary(lease)) { blockOnPointer(observed); return@startWork }
+                    // Preserve the ordinary user's direct manual editor action using this exact local pick.
+                    ctx.startActivity(Intent(ctx,PhotoEditorActivity::class.java)
+                        .putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI,uri.toString()))
+                } else {
+                    selectedLocalUri = uri
+                    sourceCandidate = null
+                    workMessage = "已选择本机照片。云端处理需要重新可信选图并明确确认。"
+                }
+            }
+            return
+        }
+        pending as ConsentUiLaunchTicket
+        val controller = qController ?: return
+        expectedLaunch = null // returned from the picker; background now revokes, not preserves launch
+        startWork { owner ->
+            val accepted = withContext(Dispatchers.IO) {
+                controller.acceptFreshSelection(pending.qHandle,pending.route,foreground.get())
+            }
+            currentCoroutineContext().ensureActive()
+            if (workJobOwner !== owner || !syncNotice() || !actualResumed() ||
+                qController !== controller || consentState.launch !== pending ||
+                boundary.selectionCallback(consentState,pending,pending.qHandle,result.route,result.nonce,true) !=
+                    ConsentUiCallbackDecision.ACCEPT_CURRENT) return@startWork
+            val candidate = if (accepted == null) null else when (result.route) {
+                ConsentFreshSelectionRoute.PICKER -> ConsentLocalImageCandidate.currentMediaResult(uri)
+                ConsentFreshSelectionRoute.EDITOR -> ConsentLocalImageCandidate.currentEditorResult(uri)
+            }
+            if (accepted != null && candidate == null) { controller.clearSource(); controller.setRemoteEligible(false) }
+            val admitted = accepted.takeIf { candidate != null }
+            val next = boundary.completeSelection(consentState,pending,pending.qHandle,result.route,result.nonce,true,admitted)
+            publishConsent(next)
+            expectedLaunch = null
+            qEligible = admitted != null
+            if (admitted != null && next.selection is ConsentUiSelection.Fresh) {
+                selectedLocalUri = uri
+                sourceCandidate = candidate
+                workMessage = "已选择当前照片。联网精修需单独确认。"
+                AppHaptics.confirm(view)
+            } else {
+                selectedLocalUri = null
+                sourceCandidate = null
+                workMessage = "选图权限或页面已变化，请重新选择。"
+            }
+        }
+    }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val uris = result.data?.getStringArrayListExtra(PhotoPickerActivity.EXTRA_SELECTED_URIS).orEmpty()
+        handleWorkbenchPick(WorkbenchPickResult(ConsentFreshSelectionRoute.PICKER,
+            result.data?.getStringExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST),
+            if (uris.size == 1) validReturnedLocal(ConsentFreshSelectionRoute.PICKER,uris.single()) else null,
+            result.resultCode == android.app.Activity.RESULT_OK))
+    }
+
+    val editorLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        handleWorkbenchPick(WorkbenchPickResult(ConsentFreshSelectionRoute.EDITOR,
+            result.data?.getStringExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST),
+            validReturnedLocal(ConsentFreshSelectionRoute.EDITOR,
+                result.data?.getStringExtra(PhotoEditorActivity.EXTRA_RESULT_URI)),
+            result.resultCode == android.app.Activity.RESULT_OK))
+    }
+
+    fun launchWorkbenchSelection(route: ConsentFreshSelectionRoute, editorUri: Uri? = null,
+        localOnly: Boolean = false, openLegacyEditor: Boolean = false) {
+        if (!syncNotice() || !actualResumed() || !sessionReady || localBoundaryActive() ||
+            busy || actionBusy || localBusy || workJob != null || expectedLaunch != null ||
+            (route == ConsentFreshSelectionRoute.EDITOR && (editorUri == null || selectedLocalUri != editorUri)) ||
+            (openLegacyEditor && (!localOnly || route != ConsentFreshSelectionRoute.PICKER || !noSelectedImage()))) return
+        val originNotice = consentState.auth
+        ordinaryPersistAllowed = false
+        ordinaryPersistGate.set(false)
+        guide.stop()
+        clearSelectedWorkbench()
+        input = ""
+        // An unavailable cloud session may still use the already-permitted in-app local picker;
+        // a Q rejection after beginning never silently falls back to this route.
+        val controller = if (!localOnly && consentState.auth?.available == true) ensureQ() else null
+        if (!syncNotice() || originNotice?.same(consentState.auth) != true) return
+        val useLocal = localOnly || consentState.auth?.available != true || controller == null
+        val expected = boundary.fence(consentState)
+        startWork { owner ->
+            val (observed,lease) = observeOrdinaryPointer()
+            if (workJobOwner !== owner || !syncNotice() || !actualResumed() ||
+                !boundary.current(consentState,expected)) return@startWork
+            if (observed != LocalTaskWorkspaceState.Legacy || !pointerStillOrdinary(lease)) {
+                blockOnPointer(observed)
+                return@startWork
+            }
+            val nonce = UUID.randomUUID().toString()
+            if (useLocal) {
+                val next = boundary.beginLocalSelection(consentState,expected,route,nonce)
+                val ticket = next.localLaunch ?: return@startWork
+                publishConsent(next)
+                expectedLaunch = ticket
+                if (openLegacyEditor) legacyEditorAfterPick = ticket
+            } else {
+                val q = requireNotNull(controller)
+                val handle = withContext(Dispatchers.IO) { q.beginFreshSelection(route) }
+                currentCoroutineContext().ensureActive()
+                if (workJobOwner !== owner || !syncNotice() || !actualResumed() ||
+                    qController !== q || !boundary.current(consentState,expected)) {
+                    if (handle != null) q.cancelFreshSelection(handle,route)
+                    return@startWork
+                }
+                if (handle == null) {
+                    qEligible = false
+                    workMessage = "选图状态无法确认，请重选或使用本机编辑。"
+                    return@startWork
+                }
+                qEligible = false
+                val next = boundary.beginSelection(consentState,expected,handle,route,nonce)
+                val ticket = next.launch
+                if (ticket == null) { q.cancelFreshSelection(handle,route); return@startWork }
+                publishConsent(next)
+                expectedLaunch = ticket
+            }
+            try {
+                if (route == ConsentFreshSelectionRoute.PICKER)
+                    picker.launch(PhotoPickerActivity.intent(ctx,maxCount = 1)
+                        .putExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST,nonce))
+                else editorLauncher.launch(Intent(ctx,PhotoEditorActivity::class.java)
+                    .putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI,requireNotNull(editorUri).toString())
+                    .putExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST,nonce))
+            } catch (_: Exception) {
+                cancelPendingSelection(expectedLaunch)
+                workMessage = "无法打开所选本机页面。"
+            }
+        }
+    }
+
+    // Preserve only an already-launched non-grant picker ticket across its expected round trip.
+    DisposableEffect(lifecycle,pageOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    foreground.set(true)
+                    syncNotice()
+                    publishConsent(boundary.resume(consentState,pageOwner,qController))
+                    earlyPick?.let(::handleWorkbenchPick)
+                }
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    foreground.set(false)
+                    val qTicket = expectedLaunch as? ConsentUiLaunchTicket
+                    val localTicket = expectedLaunch as? ConsentUiLocalLaunchTicket
+                    val private = privateWorkbenchFrame()
+                    val possiblySent = consentState.active?.stage is ConsentUiOperationStage.Executing
+                    val next = boundary.pause(consentState,pageOwner,qController,qTicket,localTicket)
+                    publishConsent(next)
+                    if (next.lifecycle != ConsentUiLifecycle.EXPECTED_SELECTION_PAUSE) {
+                        revokeQ()
+                        clearConsentPresentation()
+                        if (private) {
+                            input = ""
+                            pickedUri = null
+                            uploadedUrl = ""
+                            currentUrl = ""
+                            turns = emptyList()
+                            freshResult = null
+                        }
+                        if (possiblySent) pauseUncertainty = true
+                        cancelLegacy()
+                    }
+                }
+                Lifecycle.Event.ON_DESTROY -> closeWorkbenchPage()
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
     }
 
     fun handleChatAction(action: AiChatAction) {
+        if (!syncNotice() || !actualResumed() || localBoundaryActive() || !noSelectedImage()) return
         AppHaptics.tap(view)
         guide.stop()
         manualShortcut(action)?.let {
@@ -425,8 +1192,8 @@ private fun AiWorkspace(
             "map", "local_map" -> guide.open(AppShortcut.Map, false)
             "settings" -> ctx.startActivity(Intent(ctx, SettingsActivity::class.java))
             "camera" -> ctx.startActivity(Intent(ctx, CameraActivity::class.java))
-            "ai_task" -> mode = AiMode.Task
-            "photo_editor" -> editorPicker.launch(PhotoPickerActivity.intent(ctx, maxCount = 1))
+            "ai_task" -> writeWorkbenchMode(AiMode.Task)
+            "photo_editor" -> launchWorkbenchSelection(ConsentFreshSelectionRoute.PICKER,localOnly = true,openLegacyEditor = true)
             "create_post" -> ctx.startActivity(Intent(ctx, CreatePostActivity::class.java))
             "search" -> ctx.startActivity(Intent(ctx, FeedSearchActivity::class.java).putExtra("query", action.extra))
             "gallery" -> ctx.startActivity(Intent(ctx, GalleryActivity::class.java))
@@ -437,409 +1204,487 @@ private fun AiWorkspace(
         }
     }
 
-    val picker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
-        val uris = result.data
-            ?.getStringArrayListExtra(PhotoPickerActivity.EXTRA_SELECTED_URIS)
-            .orEmpty()
-        val first = uris.firstOrNull() ?: return@rememberLauncherForActivityResult
-        pickedUri = Uri.parse(first)
-        uploadedUrl = ""
-        currentUrl = ""
-        turns = emptyList()
+    fun openSelectedInLocalEditor() {
+        val uri = selectedLocalUri ?: return
+        // For an editor output only the actual matching fresh editor result could later feed Q.
+        launchWorkbenchSelection(ConsentFreshSelectionRoute.EDITOR,uri,
+            localOnly = consentState.selection is ConsentUiSelection.LocalPreviewOnly)
     }
 
-    // 专业编辑器精修回传：把精修成片设为当前编辑基图，方便继续 AI 迭代或直接去发布
-    val editorLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
-        val outStr = result.data?.getStringExtra(PhotoEditorActivity.EXTRA_RESULT_URI).orEmpty()
-        if (outStr.isBlank()) return@rememberLauncherForActivityResult
-        pickedUri = Uri.parse(outStr)
-        uploadedUrl = ""
-        currentUrl = ""
-        AppHaptics.confirm(view)
-        toast(ctx, "精修图已载入，可继续 AI 修图或直接发布")
+    fun publishSelectedLocal() {
+        if (!syncNotice() || !actualResumed() || localBoundaryActive() || workJob != null) return
+        val uri = selectedLocalUri ?: return
+        val fence = boundary.fence(consentState)
+        startWork { owner ->
+            val (observed,lease) = observeOrdinaryPointer()
+            if (workJobOwner !== owner || !syncNotice() || !actualResumed() ||
+                !boundary.current(consentState,fence) || selectedLocalUri != uri) return@startWork
+            if (observed != LocalTaskWorkspaceState.Legacy || !pointerStillOrdinary(lease)) {
+                blockOnPointer(observed)
+                return@startWork
+            }
+            AppHaptics.tap(view)
+            ctx.startActivity(CreatePostActivity.intent(ctx,uri))
+        }
     }
 
-    /** 把服务端结果图原始字节写入缓存文件，避免二次压缩损画质 */
-    suspend fun downloadResultToCache(url: String, prefix: String): Uri? = withContext(Dispatchers.IO) {
-        val resolved = ApiClient.resolveImageUrl(url)
-        val bytes = ApiClient.downloadBytes(resolved) ?: return@withContext null
-        runCatching {
-            val file = File(ctx.cacheDir, "${prefix}_${System.currentTimeMillis()}.jpg")
-            file.writeBytes(bytes)
-            Uri.fromFile(file)
-        }.getOrNull()
+    fun discardProposal(controller: ConsentPageController, proposal: ConsentProposalResult) {
+        when (proposal) {
+            is ConsentProposalResult.NeedsPreparation -> controller.cancelPreparation(proposal.handle)
+            is ConsentProposalResult.Confirm -> controller.cancelCard(proposal.card)
+            else -> Unit
+        }
     }
 
-    /** 一键保存 AI 成片至系统相册（遵循设置页水印开关） */
-    fun saveResultToGallery(url: String) {
-        if (actionBusy || url.isBlank()) return
-        actionBusy = true
-        scope.launch {
-            try {
-                val savedUri = withContext(Dispatchers.IO) {
-                    val resolved = ApiClient.resolveImageUrl(url)
-                    val bytes = ApiClient.downloadBytes(resolved) ?: return@withContext null
-                    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return@withContext null
-                    val finalBmp = try {
-                        if (SettingsManager.watermarkEnabled) {
-                            Watermark.apply(
-                                decoded,
-                                Watermark.Style(
-                                    text = UserManager.username.ifBlank { "留白" },
-                                    subText = "留白 · AI 精修"
-                                )
-                            )
-                        } else {
-                            decoded
-                        }
-                    } finally {
-                        if (SettingsManager.watermarkEnabled) decoded.recycle()
+    fun startConsentOperation(request: ConsentPageRequest, raw: String, expected: ConsentUiFence) {
+        if (!syncNotice() || !actualResumed() || !boundary.current(consentState,expected) ||
+            localBoundaryActive() || workJob != null || expectedLaunch != null ||
+            consentState.selection is ConsentUiSelection.LocalPreviewOnly) return
+        val selected = consentState.selection
+        if (request == ConsentPageRequest.EDIT && selected !is ConsentUiSelection.Fresh &&
+            selected !is ConsentUiSelection.AcceptedRemote) {
+            workMessage = "历史或本机预览不能用于云端精修，请重新选择当前照片。"
+            return
+        }
+        val mark = consentState.auth
+        val controller = ensureQ()
+        if (controller == null || mark?.same(consentState.auth) != true) {
+            workMessage = "当前账号或联网状态无法核验，本次没有发送。"
+            return
+        }
+        if (selected is ConsentUiSelection.Historical || selected === ConsentUiSelection.None) {
+            if (request != ConsentPageRequest.TEXT_ONLY || selectedLocalUri != null || !currentImages().anyImage) return
+            // Historical presence only permits a newly confirmed text-only proposal.
+            controller.showHistoricalSelection()
+            publishConsent(boundary.setHistoricalSelection(consentState,boundary.fence(consentState),ConsentUiHistoricalMarker()))
+        } else if (consentState.selection !== selected) return
+        controller.changePrompt(raw)
+        pauseUncertainty = false
+        workChoice = null
+        workPreview = null
+        workMessage = ""
+        val begun = boundary.beginOperation(consentState,boundary.fence(consentState),request,raw)
+        val ticket = begun.active?.ticket
+        if (ticket == null || begun === consentState) {
+            workMessage = "无法确认本次指令或来源，请重新选择。"
+            return
+        }
+        publishConsent(begun)
+        startWork { owner ->
+            val proposal = withContext(Dispatchers.IO) { controller.propose(request) }
+            if (!workCurrent(owner,ticket,raw)) { discardProposal(controller,proposal); return@startWork }
+            val proposedState = boundary.applyProposal(consentState,ticket,raw,proposal)
+            publishConsent(proposedState)
+            when (proposal) {
+                is ConsentProposalResult.Rejected -> {
+                    workMessage = "本次确认未建立：请核对选图、指令及账号状态。未发送。"
+                    return@startWork
+                }
+                ConsentProposalResult.Ignored -> { workMessage = "本次操作已失效。"; return@startWork }
+                is ConsentProposalResult.Confirm -> {
+                    if ((consentState.active?.stage as? ConsentUiOperationStage.Card)?.card !== proposal.card) {
+                        discardProposal(controller,proposal)
+                        workMessage = "确认卡不再有效。"
                     }
-                    try {
-                        ImageIo.saveToMediaStore(ctx, finalBmp)
-                    } finally {
-                        finalBmp.recycle()
-                    }
+                    return@startWork
                 }
-                if (savedUri != null) {
-                    AppHaptics.confirm(view)
-                    toast(ctx, "已保存到相册")
-                } else {
-                    toast(ctx, "保存失败，请检查网络")
-                }
-            } finally {
-                actionBusy = false
+                is ConsentProposalResult.NeedsPreparation -> Unit
+            }
+            val candidate = sourceCandidate
+            val source = (consentState.selection as? ConsentUiSelection.Fresh)?.handle
+            if (candidate == null || source !== proposal.source ||
+                (consentState.active?.stage as? ConsentUiOperationStage.Preparing)?.handle !== proposal.handle) {
+                val outcome = controller.cancelPreparation(proposal.handle)
+                if (workCurrent(owner,ticket,raw))
+                    publishConsent(boundary.applyCancellation(consentState,ticket,raw,proposal.handle,outcome))
+                workMessage = "当前照片来源无法核验。未发送。"
+                return@startWork
+            }
+            val prepared = AndroidConsentJpegPreparer.prepare(ctx,candidate) {
+                currentOnWorker(ticket,raw) && controller.isPreparationCurrent(proposal.handle,proposal.source)
+            }
+            if (!workCurrent(owner,ticket,raw)) {
+                controller.cancelPreparation(proposal.handle); return@startWork
+            }
+            val jpeg = (prepared as? ConsentJpegPreparationResult.Ready)?.jpeg
+            if (jpeg == null) {
+                val outcome = controller.cancelPreparation(proposal.handle)
+                publishConsent(boundary.applyCancellation(consentState,ticket,raw,proposal.handle,outcome))
+                workMessage = "无法生成当前照片的安全 JPEG 预览。未发送。"
+                return@startWork
+            }
+            val result = withContext(Dispatchers.IO) { controller.finishPreparation(proposal.handle,jpeg.copyBytes()) }
+            if (!workCurrent(owner,ticket,raw)) { discardProposal(controller,result); return@startWork }
+            val next = boundary.applyPreparedCard(consentState,ticket,raw,proposal.handle,proposal.source,result)
+            publishConsent(next)
+            val card = (result as? ConsentProposalResult.Confirm)?.card
+            if (card == null || (next.active?.stage as? ConsentUiOperationStage.Card)?.card !== card || !card.includesUpload) {
+                discardProposal(controller,result)
+                workMessage = "冻结照片确认卡无法核验。未发送。"
+                return@startWork
+            }
+            val decoded = withContext(Dispatchers.IO) {
+                val exact = controller.previewJpeg(card) ?: return@withContext null
+                if (!currentOnWorker(ticket,raw) || exact.size != jpeg.byteCount ||
+                    card.jpegBytes != exact.size || RemoteConsentPayload.digestBytes(exact) != jpeg.sha256)
+                    return@withContext null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(exact,0,exact.size,bounds)
+                if (bounds.outWidth != jpeg.width || bounds.outHeight != jpeg.height ||
+                    bounds.outWidth !in 1..2560 || bounds.outHeight !in 1..2560) return@withContext null
+                BitmapFactory.decodeByteArray(exact,0,exact.size)
+            }
+            if (!workCurrent(owner,ticket,raw)) {
+                decoded?.recycle()
+                controller.cancelCard(card)
+                return@startWork
+            }
+            if (decoded == null) {
+                val outcome = controller.cancelCard(card)
+                publishConsent(boundary.applyCancellation(consentState,ticket,raw,card,outcome))
+                workMessage = "冻结 JPEG 无法显示，未开放确认，未发送。"
+            } else {
+                workPreview = WorkbenchPreview(ticket,card,raw,decoded,jpeg.byteCount)
             }
         }
     }
 
-    /** 送入专业编辑器二次精修 */
-    fun sendResultToEditor(url: String) {
-        if (actionBusy || url.isBlank()) return
-        actionBusy = true
-        scope.launch {
-            try {
-                val localUri = downloadResultToCache(url, "ai_refine")
-                if (localUri == null) {
-                    toast(ctx, "图片下载失败，请稍后重试")
-                    return@launch
-                }
-                val intent = Intent(ctx, PhotoEditorActivity::class.java).apply {
-                    putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI, localUri.toString())
-                }
-                editorLauncher.launch(intent)
-            } finally {
-                actionBusy = false
+    fun previewWasDisplayed(preview: WorkbenchPreview) {
+        if (workPreview !== preview || !syncNotice() || !actualResumed() || input != preview.raw) return
+        publishConsent(boundary.markQPreviewDisplayed(consentState,preview.ticket,preview.raw,
+            preview.card,preview.displayIdentity,preview.byteCount))
+    }
+
+    fun approveCurrentConsent(card: ConsentPendingCard) {
+        if (!syncNotice() || !actualResumed() || workJob != null) return
+        val active = consentState.active ?: return
+        val ticket = active.ticket
+        val raw = input
+        val displayed = workPreview?.takeIf { it.card === card }?.displayIdentity
+        if (!boundary.canApprove(consentState,ticket,raw,card,displayed)) return
+        val controller = qController ?: return
+        startWork { owner ->
+            val handle = withContext(Dispatchers.IO) { controller.approve(card) }
+            if (!workCurrent(owner,ticket,raw)) {
+                if (handle != null) controller.cancelExecution(handle)
+                return@startWork
             }
+            if (handle == null) {
+                publishConsent(boundary.promptWritten(consentState,boundary.fence(consentState)))
+                workPreview = null
+                workMessage = "确认已失效，未发送。"
+                return@startWork
+            }
+            val approved = boundary.markApproved(consentState,ticket,raw,card,displayed,handle)
+            val executing = boundary.markExecutionStarted(approved,ticket,raw,handle)
+            if ((executing.active?.stage as? ConsentUiOperationStage.Executing)?.handle !== handle) {
+                controller.cancelExecution(handle)
+                return@startWork
+            }
+            publishConsent(executing)
+            workPreview = null
+            val result = withContext(Dispatchers.IO) { controller.execute(handle) }
+            if (!workCurrent(owner,ticket,raw)) return@startWork
+            val finished = boundary.applyOutcome(consentState,ticket,raw,handle,result)
+            if (finished === consentState) return@startWork
+            publishConsent(finished)
+            if (result is ConsentPageOutcome.Edited) {
+                // Accepted Q source is a server-side proof only. No legacy URL/Coil/GET.
+                selectedLocalUri = null
+                sourceCandidate = null
+                pickedUri = null
+                currentUrl = ""
+                uploadedUrl = ""
+                turns = emptyList()
+                input = "" // Q already cleared raw; do not turn this into a new Q text event.
+            } else if (result is ConsentPageOutcome.Text) input = ""
         }
     }
 
-    /** 一键带图与简要摘要跳转到发布页 */
-    fun publishResult(url: String, captionHint: String) {
-        if (actionBusy || url.isBlank()) return
-        actionBusy = true
-        scope.launch {
-            try {
-                val localUri = downloadResultToCache(url, "ai_publish")
-                if (localUri == null) {
-                    toast(ctx, "图片下载失败，请稍后重试")
-                    return@launch
-                }
-                ctx.startActivity(CreatePostActivity.intent(ctx, localUri, captionHint))
-            } finally {
-                actionBusy = false
-            }
+    fun cancelCurrentConsent(expectedTicket: ConsentUiOperationTicket, expectedHandle: Any) {
+        if (!syncNotice() || !actualResumed()) return
+        val active = consentState.active ?: return
+        val controller = qController ?: return
+        val raw = input
+        val stage = active.stage
+        val stageIdentity = when (stage) {
+            is ConsentUiOperationStage.Preparing -> stage.handle
+            is ConsentUiOperationStage.Card -> stage.card
+            is ConsentUiOperationStage.Approved -> stage.handle
+            is ConsentUiOperationStage.Executing -> stage.handle
+            ConsentUiOperationStage.Proposing -> stage
+        }
+        if (active.ticket !== expectedTicket || stageIdentity !== expectedHandle) return
+        val pair = when (stage) {
+            is ConsentUiOperationStage.Preparing -> stage.handle to controller.cancelPreparation(stage.handle)
+            is ConsentUiOperationStage.Card -> stage.card to controller.cancelCard(stage.card)
+            is ConsentUiOperationStage.Approved -> stage.handle to controller.cancelExecution(stage.handle)
+            is ConsentUiOperationStage.Executing -> stage.handle to controller.cancelExecution(stage.handle)
+            ConsentUiOperationStage.Proposing -> null
+        }
+        if (pair != null) publishConsent(boundary.applyCancellation(consentState,active.ticket,raw,pair.first,pair.second))
+        else {
+            controller.changePrompt(raw)
+            publishConsent(boundary.promptWritten(consentState,boundary.fence(consentState)))
+            workMessage = "已取消本次准备，未授权联网。"
+        }
+        cancelWork()
+        workPreview = null
+        workChoice = null
+    }
+
+    var workPhase by remember { mutableStateOf<RemoteConsentPhase?>(null) }
+    LaunchedEffect(consentState.active?.stage) {
+        workPhase = null
+        val running = consentState.active?.stage as? ConsentUiOperationStage.Executing ?: return@LaunchedEffect
+        val controller = qController ?: return@LaunchedEffect
+        while ((consentState.active?.stage as? ConsentUiOperationStage.Executing)?.handle === running.handle) {
+            workPhase = (controller.view() as? ConsentPageView.Running)?.phase
+            delay(100)
         }
     }
 
-    /** 把本地图压到 2560 上传，返回服务端地址 */
-    suspend fun uploadLocal(uri: Uri): String? {
-        return try {
-            val bytes = withContext(Dispatchers.Default) {
-                val bitmap: Bitmap = ImageIo.decodeSampledFromUri(ctx, uri, maxEdge = 2560)
-                    ?: return@withContext null
-                ImageIo.compressToJpeg(bitmap, maxEdge = 2560, quality = 92)
-            }
-            if (bytes == null) {
-                status = ""
-                toast(ctx, "这张图片读不出来")
-                return null
-            }
-            val part = MultipartBody.Part.createFormData(
-                "file",
-                "ai_edit_${System.currentTimeMillis()}.jpg",
-                bytes.toRequestBody("image/jpeg".toMediaType())
-            )
-            val res = ApiClient.api.uploadImage(file = part)
-            uploadedUrl = res.url
-            res.url
-        } catch (e: Exception) {
-            status = ""
-            toast(ctx, "上传失败：${e.message}")
-            null
-        }
-    }
-
-    fun sendChat(raw: String) {
+    fun sendLegacyChat(raw: String, approvedPreset: CapturePreset? = null) {
         val text = raw.trim()
-        if (text.isEmpty() || busy) return
+        if (text.isEmpty() || busy || localBoundaryActive() || !sessionReady ||
+            !syncNotice() || !actualResumed() || !noSelectedImage()) return
         guide.stop()
-        if (!sessionReady) return
-        val shortcut = appShortcutFor(text)
-        val preset = capturePresetFor(text)
+        val preset = approvedPreset
+        val shortcut = if (preset == null) appShortcutFor(text) else null
+        if (shortcut == null && preset == null && !UserManager.isLoggedIn) {
+            needLogin = true
+            toast(ctx,"登录后可以使用 AI 聊天")
+            return
+        }
         if (shortcut != null || preset != null) {
-            input = ""
-            mode = AiMode.Chat
+            if (mode != AiMode.Chat) writeWorkbenchMode(AiMode.Chat)
+            if (!syncNotice() || !actualResumed() || !noSelectedImage()) return
+        }
+        input = ""
+        val run = Any()
+        val fence = boundary.fence(consentState)
+        val frozenToken = UserManager.token
+        legacyRun = run
+        publishedLegacyRun.set(run)
+        pauseUncertainty = false
+        if (!historyQuarantined) {
+            ordinaryPersistGate.set(true)
+            ordinaryPersistAllowed = true
+        }
+        busy = true
+        fun current(): Boolean = legacyRun === run && syncNotice() && actualResumed() &&
+            boundary.current(consentState,fence) && !localBoundaryActive() && noSelectedImage()
+        fun workerCurrent(): Boolean = publishedLegacyRun.get() === run && foreground.get() &&
+            publishedConsent.get().let { state ->
+                state.auth?.same(observedWorkbenchAuth()) == true && boundary.current(state,fence) &&
+                    state.local == ConsentUiLocalBoundary.ORDINARY && state.selection === ConsentUiSelection.None &&
+                    state.launch == null && state.localLaunch == null
+            }
+        if (shortcut != null || preset != null) {
             val action = preset?.action() ?: requireNotNull(shortcut).let {
-                AiChatAction(type = "app_shortcut", target = if (it == AppShortcut.Map) "map" else "settings",
-                    label = it.title, subtitle = "前往${it.path}", extra = it.name)
+                AiChatAction(type = "app_shortcut",target = if (it == AppShortcut.Map) "map" else "settings",
+                    label = it.title,subtitle = "前往" + it.path,extra = it.name)
             }
             val answer = preset?.advice ?: requireNotNull(shortcut).let {
                 when (it) {
-                    AppShortcut.Map -> "可以从首页进入本地地图，查看社区实拍机位。"
-                    AppShortcut.Settings -> "我找到了设置入口。"
-                    else -> "可以在「${it.path}」中${it.title}。"
+                    AppShortcut.Map -> "你可以从首页进入本地地图，查看实际机位。"
+                    AppShortcut.Settings -> "在我的页面中可以打开设置。"
+                    else -> "可以在" + it.path + "找到" + it.title + "。"
                 }
             }
-            val pending = DotChatTurn(text, "", toolsUsed = listOf("意图识别", if (preset == null) "查找入口" else "匹配拍摄预设"))
+            val pending = DotChatTurn(text,"",toolsUsed = listOf("意图识别",if (preset == null) "应用导航" else "匹配相机预设"))
             streamingTurn = pending
-            busy = true
             status = "正在准备入口…"
             val generation = guide.generation
-            scope.launch {
+            val job = detachedScope.launch(start = CoroutineStart.LAZY) {
                 try {
-                    revealDotText(answer) { streamingTurn = pending.copy(reply = it) }
-                    chatTurns = chatTurns + pending.copy(reply = answer, actions = listOf(action))
-                    if (shortcut != null && guide.generation == generation) guide.offer(shortcut)
+                    revealDotText(answer) { if (current()) streamingTurn = pending.copy(reply = it) }
+                    if (current()) {
+                        chatTurns = chatTurns + pending.copy(reply = answer,actions = listOf(action))
+                        if (shortcut != null && guide.generation == generation) guide.offer(shortcut)
+                    }
                 } finally {
-                    streamingTurn = null
-                    busy = false
-                    status = ""
-                }
-            }
-            return
-        }
-        if (!UserManager.isLoggedIn) {
-            needLogin = true
-            toast(ctx, "登录后才能使用 AI 助手")
-            return
-        }
-        input = ""
-        busy = true
-        status = "正在思考…"
-        streamingTurn = DotChatTurn(userText = text, reply = "")
-        scope.launch {
-            try {
-                // 仅发送压缩水位线之后的近期对话 + 自动压缩后的记忆摘要
-                val recentWindow = chatTurns.drop(chatCompressedUpTo.coerceIn(0, chatTurns.size))
-                val historyPayload = buildList {
-                    recentWindow.forEach { t ->
-                        if (t.userText.isNotBlank()) add(AiChatHistoryItem("user", t.userText))
-                        if (t.reply.isNotBlank() && !t.failed) add(AiChatHistoryItem("assistant", t.reply))
+                    if (legacyRun === run) {
+                        legacyRun = null; publishedLegacyRun.set(null); legacyJob = null
+                        streamingTurn = null; busy = false; status = ""
                     }
                 }
-                val localDateStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-
-                val request = AiChatRequest(message = text, history = historyPayload,
-                    context_summary = chatSummary, local_date = localDateStr)
-                suspend fun ask(body: AiChatRequest) = streamDotReply("Bearer ${UserManager.token}", body) { kind, value ->
-                    val current = streamingTurn ?: return@streamDotReply
-                    when (kind) {
-                        "text" -> streamingTurn = current.copy(reply = value)
-                        "status" -> status = value
-                        "tool" -> {
-                            streamingTurn = current.copy(toolsUsed = (current.toolsUsed + value).distinct())
-                            status = "正在整理结果…"
+            }
+            legacyJob = job
+            job.start()
+            return
+        }
+        status = "正在思考…"
+        streamingTurn = DotChatTurn(userText = text,reply = "")
+        val recentWindow = chatTurns.drop(chatCompressedUpTo.coerceIn(0,chatTurns.size))
+        val historyPayload = buildList {
+            recentWindow.forEach { t ->
+                if (t.userText.isNotBlank()) add(AiChatHistoryItem("user",t.userText))
+                if (t.reply.isNotBlank() && !t.failed) add(AiChatHistoryItem("assistant",t.reply))
+            }
+        }
+        val request = AiChatRequest(message = text,history = historyPayload,context_summary = chatSummary,
+            local_date = SimpleDateFormat("yyyy-MM-dd",Locale.US).format(Date()))
+        val job = detachedScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                suspend fun ask(body: AiChatRequest) = withContext(Dispatchers.IO) {
+                    if (!workerCurrent()) throw CancellationException("Ordinary workspace changed")
+                    streamDotReply("Bearer " + frozenToken,body) { kind,value ->
+                        scope.launch {
+                            if (!current()) return@launch
+                            val showing = streamingTurn ?: return@launch
+                            when (kind) {
+                                "text" -> streamingTurn = showing.copy(reply = value)
+                                "status" -> status = value
+                                "tool" -> {
+                                    streamingTurn = showing.copy(toolsUsed = (showing.toolsUsed + value).distinct())
+                                    status = "正在准备工具…"
+                                }
+                            }
                         }
                     }
                 }
                 var resp = ask(request)
-
-                // 第 2 步：若 Agent 主动发起手机定位工具调用，由端侧执行 GPS 并把结果回传给 Agent 继续推理
+                if (!current()) return@launch
+                // Preserve the original no-photo chat's client tool only while it remains current.
                 if (resp.need_client_tool == "get_user_location") {
-                    status = resp.tool_reason.ifBlank { "AI 正在调用手机定位…" }
+                    status = resp.tool_reason.ifBlank { "AI 正在请求手机位置" }
                     var locError = ""
                     val now = System.currentTimeMillis()
-                    val cacheFresh = userLat != null && userLng != null && (now - lastLocateTimeMs <= 3 * 60_000L)
+                    val cacheFresh = userLat != null && userLng != null && now - lastLocateTimeMs <= 3 * 60_000L
                     if (!cacheFresh) {
-                        if (!LocationHelper.hasPermission(ctx)) {
-                            locError = "未授予定位权限"
-                        } else {
-                            val fix = LocationHelper.locateDetailed(ctx, timeoutMs = 4500L)
+                        if (!LocationHelper.hasPermission(ctx)) locError = "未授予定位权限"
+                        else {
+                            val fix = LocationHelper.locateDetailed(ctx,timeoutMs = 4500L)
+                            if (!current()) return@launch
                             if (fix != null && !fix.isCoarse) {
-                                userLat = fix.latitude
-                                userLng = fix.longitude
-                                lastLocateTimeMs = now
-                                val geo = LocationHelper.reverseGeocode(ctx, fix.latitude, fix.longitude)
+                                userLat = fix.latitude; userLng = fix.longitude; lastLocateTimeMs = now
+                                val geo = LocationHelper.reverseGeocode(ctx,fix.latitude,fix.longitude)
+                                if (!current()) return@launch
                                 if (geo.isNotBlank()) userLocationLabel = geo
-                            } else {
-                                locError = "暂时未获取到 GPS 定位信号"
-                            }
+                            } else locError = "暂时未获取 GPS 位置"
                         }
                     }
-                    status = if (userLat != null) "已定位到当前位置，正在计算…" else "正在思考…"
+                    if (!current()) return@launch
+                    status = if (userLat != null) "已定位，正在计算…" else "正在思考…"
                     resp = ask(request.copy(
                         latitude = userLat.takeIf { locError.isBlank() },
                         longitude = userLng.takeIf { locError.isBlank() },
-                        location_name = userLocationLabel,
-                        location_attempted = true,
-                        location_error = locError
-                    ))
+                        location_name = userLocationLabel,location_attempted = true,location_error = locError))
                 }
-
-                if (resp.compressed && resp.context_summary.isNotBlank()) {
+                if (!current()) return@launch
+                if (resp.context_summary.isNotBlank()) {
                     chatSummary = resp.context_summary
-                    // 后端保留最近 2 轮（4 条消息）原话，其余纳入记忆摘要
-                    chatCompressedUpTo = (chatTurns.size - 2).coerceAtLeast(0)
-                } else if (resp.context_summary.isNotBlank()) {
-                    chatSummary = resp.context_summary
+                    if (resp.compressed) chatCompressedUpTo = (chatTurns.size - 2).coerceAtLeast(0)
                 }
-                chatTurns = chatTurns + DotChatTurn(
-                    userText = text,
-                    reply = resp.reply.ifBlank { "我在听，可以再具体说说你想拍什么。" },
-                    provider = resp.provider,
-                    refusedOffTopic = resp.refused_off_topic,
-                    failed = false,
-                    actions = resp.actions,
-                    nearbySpots = resp.nearby_spots,
-                    astronomy = resp.astronomy,
-                    toolsUsed = (streamingTurn?.toolsUsed.orEmpty() + resp.tools_used).distinct()
-                )
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: HttpException) {
-                val detail = ApiClient.parseAgentError(e.response()?.errorBody()?.string())
-                chatTurns = chatTurns + DotChatTurn(
-                    userText = text,
-                    reply = detail?.message?.ifBlank { null } ?: "请求失败（HTTP ${e.code()}），请稍后再试",
-                    failed = true
-                )
-            } catch (e: Exception) {
-                chatTurns = chatTurns + DotChatTurn(
-                    userText = text,
-                    reply = "网络不太顺畅：${e.message ?: "请检查网络后重试"}",
-                    failed = true
-                )
+                chatTurns = chatTurns + DotChatTurn(userText = text,
+                    reply = resp.reply.ifBlank { "我刚才没有说清楚，可以再问我一次。" },
+                    provider = resp.provider,refusedOffTopic = resp.refused_off_topic,failed = false,
+                    actions = resp.actions,nearbySpots = resp.nearby_spots,astronomy = resp.astronomy,
+                    toolsUsed = (streamingTurn?.toolsUsed.orEmpty() + resp.tools_used).distinct())
+            } catch (cancel: CancellationException) {
+                throw cancel
+            } catch (error: HttpException) {
+                val detail = ApiClient.parseAgentError(error.response()?.errorBody()?.string())
+                if (current()) chatTurns = chatTurns + DotChatTurn(text,
+                    detail?.message?.ifBlank { null } ?: "请求失败，请稍后重新尝试（HTTP "+error.code()+"）。",failed = true)
+            } catch (_: Exception) {
+                if (current()) chatTurns = chatTurns + DotChatTurn(text,"请求未完成，请稍后再试。",failed = true)
             } finally {
-                streamingTurn = null
-                busy = false
-                status = ""
+                if (legacyRun === run) {
+                    legacyRun = null; publishedLegacyRun.set(null); legacyJob = null
+                    streamingTurn = null; busy = false; status = ""
+                }
             }
         }
+        legacyJob = job
+        job.start()
     }
 
-    fun sendTask(raw: String) {
-        val text = raw.trim()
-        if (text.isEmpty() || busy) return
-        if (!UserManager.isLoggedIn) {
-            needLogin = true
-            toast(ctx, "登录后才能用 AI 修图")
-            return
-        }
-        if (!hasImage) {
-            toast(ctx, "请先点击左下角 + 添加一张照片")
-            return
-        }
-        input = ""
-        busy = true
+    fun legacyDispatchSnapshot() = LegacyDispatchSnapshot(
+        mode,sessionGeneration,pickedUri?.toString(),currentUrl,uploadedUrl
+    )
+
+    /** No-image legacy dispatch only, after the current private-pointer read. */
+    fun dispatchLegacyAfterPointerCheck(route: LocalTaskSendRoute, text: String) {
+        if (!syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy || localBusy ||
+            localBoundaryActive() || !noSelectedImage()) return
+        if (boundary.routeSend(consentState,route,currentImages()) !is ConsentUiSendDecision.LegacyNoImage) return
+        val request = LegacyDispatchRequest(legacyDispatchSnapshot(),route,text)
+        val fence = boundary.fence(consentState)
+        localBusy = true
         scope.launch {
             try {
-                val baseUrl = when {
-                    currentUrl.isNotBlank() -> currentUrl
-                    uploadedUrl.isNotBlank() -> uploadedUrl
-                    else -> {
-                        status = "正在上传照片…"
-                        uploadLocal(pickedUri!!) ?: run {
-                            busy = false
-                            return@launch
+                val restored = localIo<LocalTaskWorkspaceState>(
+                    LocalTaskWorkspaceState.Local(usable = false,message = "本机任务状态无法核验，输入未发送。")
+                ) { it.restore() }
+                currentCoroutineContext().ensureActive()
+                if (!syncNotice() || !actualResumed() || !boundary.current(consentState,fence)) return@launch
+                when (decideLegacyDispatch(request,legacyDispatchSnapshot(),localWorkspace,restored,
+                    readyAndIdle = sessionReady && localBusy && !busy && !actionBusy)) {
+                    LegacyDispatchDecision.REFRESH_LOCAL -> {
+                        setConsentLocal(true)
+                        resetRequestedFor = null
+                        guide.stop()
+                        localInput = ""
+                        localNeedsClarification = false
+                        openedLocalTaskId = null
+                        localWorkspace = (restored as? LocalTaskWorkspaceState.Local)?.let { observed ->
+                            observed.copy(message = observed.message ?: "发现本机任务，请先核对，输入未发送。")
+                        } ?: LocalTaskWorkspaceState.Local(usable = false,message = "无法核验本机任务，输入未发送。")
+                        localResumeReviewRequired = needsLocalTaskResumeReview(localWorkspace)
+                    }
+                    LegacyDispatchDecision.STALE -> if (!localBoundaryActive())
+                        toast(ctx,"会话或选图已变化，本次未发送。")
+                    LegacyDispatchDecision.DISPATCH -> {
+                        if (!boundary.canDispatchLegacy(consentState,fence,request.route,currentImages(),
+                            pointerStillOrdinary = restored == LocalTaskWorkspaceState.Legacy)) return@launch
+                        localBusy = false
+                        when (val approved = request.route) {
+                            is LocalTaskSendRoute.LegacyPreset -> sendLegacyChat(request.text,approvedPreset = approved.preset)
+                            is LocalTaskSendRoute.Legacy -> if (approved.chat) sendLegacyChat(request.text)
+                            else -> Unit
                         }
                     }
                 }
-                status = "正在审核写实风格、优化提示词并交由即梦处理…"
-                val resp = withContext(Dispatchers.IO) {
-                    ApiClient.api.agentEdit(
-                        token = "Bearer ${UserManager.token}",
-                        body = AgentEditRequest(
-                            image_url = baseUrl,
-                            instruction = text,
-                            engine = "jimeng"
-                        )
-                    )
-                }
-                status = ""
-                if (resp.output_url.isNotBlank()) currentUrl = resp.output_url
-                val completed = AiTurn(
-                    instruction = text,
-                    reply = resp.reply.ifBlank { "即梦处理完成" },
-                    action = resp.action,
-                    outputUrl = resp.output_url,
-                    plan = resp.plan,
-                    provider = resp.provider,
-                    durationMs = resp.duration_ms,
-                    notes = resp.notes,
-                    rejected = resp.action == "reject",
-                    failed = false
-                )
-                freshResult = completed.takeIf { it.outputUrl.isNotBlank() }
-                turns = turns + completed
-            } catch (e: HttpException) {
-                status = ""
-                val detail = ApiClient.parseAgentError(e.response()?.errorBody()?.string())
-                val code = detail?.code.orEmpty()
-                val reply = when (code) {
-                    "reject" -> detail?.plan?.reply
-                        ?: detail?.message
-                        ?: "审核不通过：该请求涉及画面材质或画风变化，脱离写实摄影风格"
-                    "drift" -> "审核不通过：即梦生成结果偏离真实摄影材质或画风，已自动拦截"
-                    else -> detail?.message ?: "请求失败（HTTP ${e.code()}）"
-                }
-                turns = turns + AiTurn(
-                    instruction = text,
-                    reply = reply,
-                    action = if (code == "reject" || code == "drift") "reject" else "error",
-                    outputUrl = "",
-                    plan = detail?.plan,
-                    provider = "",
-                    durationMs = 0,
-                    notes = emptyList(),
-                    rejected = code == "reject" || code == "drift",
-                    failed = code != "reject" && code != "drift"
-                )
-            } catch (e: Exception) {
-                status = ""
-                turns = turns + AiTurn(
-                    instruction = text,
-                    reply = "网络不太行：${e.message ?: "请稍后再试"}",
-                    action = "error",
-                    outputUrl = "",
-                    plan = null,
-                    provider = "",
-                    durationMs = 0,
-                    notes = emptyList(),
-                    rejected = false,
-                    failed = true
-                )
-            } finally {
-                busy = false
-                status = ""
-            }
+            } finally { localBusy = false }
         }
     }
 
+    /** All typed, quick, and voice text passes private preflight before any cloud decision. */
     fun send(raw: String) {
-        if (mode == AiMode.Chat || (!hasImage && (appShortcutFor(raw) != null || capturePresetFor(raw) != null))) sendChat(raw) else sendTask(raw)
+        if (raw.isBlank() || !syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy || localBusy) return
+        val local = localWorkspace as? LocalTaskWorkspaceState.Local
+        if (local != null && (!local.usable || local.pendingRevision != null || local.revisionReviewRequired)) return
+        val images = currentImages()
+        val route = routeLocalTaskSend(
+            raw = raw,indexReady = localWorkspace != LocalTaskWorkspaceState.Loading,
+            localMode = localBoundaryActive(),activeTask = local?.taskId != null,
+            legacyChatMode = mode == AiMode.Chat,hasLegacyImage = !images.definitelyNone,
+            exactLegacyPreset = { capturePresetFor(raw.trim()) },
+            legacyShortcut = { appShortcutFor(raw.trim()) != null }
+        )
+        when (val routed = boundary.routeSend(consentState,route,images)) {
+            is ConsentUiSendDecision.Local -> submitLocalText(routed.route,raw)
+            is ConsentUiSendDecision.LegacyNoImage -> dispatchLegacyAfterPointerCheck(routed.route,raw.trim())
+            ConsentUiSendDecision.SelectPhoto -> workMessage = "请先选择需要处理的本机照片。"
+            ConsentUiSendDecision.ReselectForCloud -> workMessage =
+                "本机预览不会联网。云端操作请重新可信选图，或移除图片后普通聊天。"
+            ConsentUiSendDecision.WorkChoice, ConsentUiSendDecision.ConfirmTextOnly -> {
+                // The selected prompt is frozen exactly as written, not trimmed/rebuilt from history.
+                writeWorkbenchPrompt(raw)
+                val fence = boundary.fence(consentState)
+                if (routed === ConsentUiSendDecision.WorkChoice) workChoice = WorkbenchChoice(fence,raw)
+                else startConsentOperation(ConsentPageRequest.TEXT_ONLY,raw,fence)
+            }
+            ConsentUiSendDecision.Blocked -> Unit
+        }
     }
 
-    // 顶栏和输入坞要"真的"磨砂掉下面的内容：把列表录进 LayerBackdrop，两条玻璃直接采样它。
-    // 这是 Gemini 那种质感的来源 —— 不是加一层半透明白，而是真的把后面的东西糊掉。
     val aiBackdrop = rememberLayerBackdrop()
     val colors = AppColor
+    val renderedFence = boundary.fence(consentState)
+    val renderedSelection = selectedLocalUri
 
     Box(
         Modifier
@@ -866,17 +1711,152 @@ private fun AiWorkspace(
                 contentPadding = PaddingValues(horizontal = Space.l, vertical = Space.m),
                 verticalArrangement = Arrangement.spacedBy(Space.m)
             ) {
-                if (mode == AiMode.Chat) {
+                if (localBoundaryActive()) {
+                    item {
+                        LocalTaskWorkspacePanel(
+                            state = localWorkspace,
+                            busy = localBusy,
+                            pendingInput = localPendingInput(),
+                            reviewRequired = localResumeReviewRequired,
+                            onRetry = { updateLocal(reviewRestored = true) { gateway, expected -> gateway.retry(expected) } },
+                            onReview = {
+                                val current = localWorkspace as? LocalTaskWorkspaceState.Local
+                                if (current?.revisionReviewRequired == true) {
+                                    acknowledgeWrittenRevision()
+                                } else if (!localBusy && !localPendingInput() && current?.usable == true &&
+                                    current.pendingRevision == null && needsLocalTaskResumeReview(current)
+                                ) localResumeReviewRequired = false
+                            },
+                            onEdit = {
+                                val current = localWorkspace as? LocalTaskWorkspaceState.Local
+                                val record = current?.record
+                                if (!localBusy && current?.usable == true && current.pendingRevision == null &&
+                                    !current.revisionReviewRequired && record != null && record.phase in setOf(TaskPhase.DRAFT, TaskPhase.READY, TaskPhase.AWAITING_CONFIRM) &&
+                                    record.approval?.claimed != true
+                                ) {
+                                    localInput = record.history.forTaskDisplay().lastOrNull().orEmpty()
+                                    localNeedsClarification = true
+                                }
+                            },
+                            onDiscardPending = {
+                                val current = localWorkspace as? LocalTaskWorkspaceState.Local
+                                if (!localBusy && current?.pendingRevision == null && current?.revisionReviewRequired != true) {
+                                    localInput = ""
+                                    localNeedsClarification = false
+                                    if (current?.usable == true) localWorkspace = current.copy(message = null)
+                                }
+                            },
+                            onConfirm = {
+                                val current = localWorkspace as? LocalTaskWorkspaceState.Local
+                                if (canContinueLocalTask(current, TaskPhase.DRAFT, busy || actionBusy || localBusy,
+                                        localPendingInput(), localResumeReviewRequired)) {
+                                    updateLocal { gateway, expected -> gateway.confirm(expected) }
+                                }
+                            },
+                            onOpenState = ::openLocalState,
+                            onExit = { exitLocalDialog = true }
+                        )
+                    }
+                } else if (!noSelectedImage() || workChoice != null || consentState.active != null || consentState.finished != null) {
+                    item {
+                        WorkbenchSourcePanel(
+                            model = displayModel,
+                            historical = hasImage && displayModel == null && consentState.selection !is ConsentUiSelection.AcceptedRemote,
+                            accepted = consentState.selection is ConsentUiSelection.AcceptedRemote,
+                            localOnly = consentState.selection is ConsentUiSelection.LocalPreviewOnly,
+                            enabled = !busy && !workBusy && !actionBusy && !localBusy && expectedLaunch == null,
+                            onPick = {
+                                if (boundary.current(consentState,renderedFence)) launchWorkbenchSelection(ConsentFreshSelectionRoute.PICKER)
+                            },
+                            onLocalEdit = {
+                                if (boundary.current(consentState,renderedFence) && selectedLocalUri == renderedSelection)
+                                    openSelectedInLocalEditor()
+                            },
+                            onPublishLocal = {
+                                if (boundary.current(consentState,renderedFence) && selectedLocalUri == renderedSelection)
+                                    publishSelectedLocal()
+                            },
+                            onClear = {
+                                if (syncNotice() && actualResumed() && !localBoundaryActive() &&
+                                    boundary.current(consentState,renderedFence)) {
+                                    clearSelectedWorkbench()
+                                    input = ""
+                                    if (!historyQuarantined) AiSessionStore.clear(ctx) // explicit user clear, not authority quarantine
+                                }
+                            }
+                        )
+                    }
+                    expectedLaunch?.let { pending -> item {
+                        TextButton(onClick = { cancelPendingSelection(pending) },enabled = !workBusy) {
+                            Text("取消本次选图")
+                        }
+                    } }
+                    workChoice?.let { choice ->
+                        item {
+                            val canCloud = consentState.selection is ConsentUiSelection.Fresh ||
+                                consentState.selection is ConsentUiSelection.AcceptedRemote
+                            WorkbenchChoicePanel(
+                                localAvailable = selectedLocalUri != null,
+                                cloudAvailable = canCloud && consentState.auth?.available == true,
+                                onLocal = {
+                                    if (boundary.current(consentState,choice.fence) && input == choice.raw)
+                                        openSelectedInLocalEditor()
+                                },
+                                onCloud = {
+                                    if (boundary.current(consentState,choice.fence) && input == choice.raw)
+                                        startConsentOperation(ConsentPageRequest.EDIT,choice.raw,choice.fence)
+                                },
+                                onReselect = {
+                                    if (boundary.current(consentState,choice.fence) && input == choice.raw)
+                                        launchWorkbenchSelection(ConsentFreshSelectionRoute.PICKER)
+                                }
+                            )
+                        }
+                    }
+                    consentState.active?.let { op ->
+                        item {
+                            when (val stage = op.stage) {
+                                is ConsentUiOperationStage.Card -> WorkbenchConfirmationPanel(
+                                    card = stage.card,
+                                    preview = workPreview?.takeIf { it.card === stage.card },
+                                    canApprove = !workBusy && boundary.canApprove(consentState,op.ticket,input,stage.card,
+                                        workPreview?.takeIf { it.card === stage.card }?.displayIdentity),
+                                    onPreviewDisplayed = ::previewWasDisplayed,
+                                    onApprove = { approveCurrentConsent(stage.card) },
+                                    onCancel = { cancelCurrentConsent(op.ticket,stage.card) }
+                                )
+                                else -> Column {
+                                    val label = when (op.stage) {
+                                        is ConsentUiOperationStage.Preparing -> "正在本机生成待确认 JPEG，尚未发送"
+                                        is ConsentUiOperationStage.Executing -> when (workPhase) {
+                                            RemoteConsentPhase.UPLOAD -> "正在上传已确认的 JPEG"
+                                            RemoteConsentPhase.EDIT -> "正在执行已确认的即梦精修"
+                                            RemoteConsentPhase.TEXT_ONLY -> "正在处理本次已确认文字"
+                                            else -> "正在执行已确认操作"
+                                        }
+                                        else -> "正在核对本次操作"
+                                    }
+                                    AiBusyCard(label)
+                                    val handle = when (stage) {
+                                        is ConsentUiOperationStage.Preparing -> stage.handle
+                                        is ConsentUiOperationStage.Approved -> stage.handle
+                                        is ConsentUiOperationStage.Executing -> stage.handle
+                                        else -> stage
+                                    }
+                                    TextButton(onClick = { cancelCurrentConsent(op.ticket,handle) }) { Text("停止本次操作") }
+                                }
+                            }
+                        }
+                    }
+                    consentState.finished?.let { result -> item { WorkbenchFinishedPanel(result) } }
+                } else if (mode == AiMode.Chat) {
                     if (chatSummary.isNotBlank()) {
                         item { DotMemoryBanner(summary = chatSummary) }
                     }
                     if (chatTurns.isEmpty() && !busy) {
                         item {
-                            DotChatEmptyHero(
-                                username = UserManager.username,
-                                locationLabel = userLocationLabel,
-                                onQuickPrompt = { prompt -> sendChat(prompt) }
-                            )
+                            DotChatEmptyHero(username = UserManager.username,locationLabel = userLocationLabel,
+                                onQuickPrompt = { prompt -> if (boundary.current(consentState,renderedFence)) send(prompt) })
                         }
                     }
                     items(chatTurns) { cTurn ->
@@ -884,82 +1864,39 @@ private fun AiWorkspace(
                         DotChatAiBlock(
                             turn = if (guide.pending != null && cTurn === chatTurns.lastOrNull())
                                 cTurn.copy(actions = emptyList()) else cTurn,
-                            onActionClick = { act -> handleChatAction(act) },
+                            onActionClick = { act ->
+                                if (boundary.current(consentState,renderedFence) && chatTurns.any { it === cTurn })
+                                    handleChatAction(act)
+                            },
                             onSpotClick = { spot ->
-                                AppHaptics.tap(view)
-                                guide.stop()
-                                val id = spot.post_id
-                                val destination = if (id != null && id > 0) FeedPostDetailActivity.intent(ctx, id)
-                                    else Intent(ctx, FeedSearchActivity::class.java).putExtra("query", spot.name)
-                                ctx.startActivity(destination)
+                                if (syncNotice() && actualResumed() && noSelectedImage() && !localBoundaryActive() &&
+                                    boundary.current(consentState,renderedFence) && chatTurns.any { it === cTurn }) {
+                                    AppHaptics.tap(view)
+                                    guide.stop()
+                                    val id = spot.post_id
+                                    val destination = if (id != null && id > 0) FeedPostDetailActivity.intent(ctx,id)
+                                        else Intent(ctx,FeedSearchActivity::class.java).putExtra("query",spot.name)
+                                    ctx.startActivity(destination)
+                                }
                             }
                         )
                     }
                 } else {
-                    if (turns.isEmpty() && !busy) {
-                        item {
-                            AiEmptyHero(
-                                hasImage = hasImage,
-                                onPickImage = {
-                                    AppHaptics.tap(view)
-                                    picker.launch(PhotoPickerActivity.intent(ctx, maxCount = 1))
-                                },
-                                onQuickPrompt = { prompt -> sendTask(prompt) }
-                            )
-                        }
-                    }
-
-                    if (displayModel != null) {
-                        item {
-                            AiSourceCard(
-                                model = displayModel,
-                                generating = busy,
-                                revealResult = freshResult?.outputUrl == currentUrl,
-                                isResult = currentUrl.isNotBlank(),
-                                canQuickPublish = pickedUri != null && currentUrl.isBlank(),
-                                onPick = {
-                                    AppHaptics.tap(view)
-                                    picker.launch(PhotoPickerActivity.intent(ctx, maxCount = 1))
-                                },
-                                onQuickPublish = {
-                                    pickedUri?.let { uri ->
-                                        AppHaptics.tap(view)
-                                        ctx.startActivity(CreatePostActivity.intent(ctx, uri))
-                                    }
-                                },
-                                onOpen = {
-                                    val url = displayModel.toString()
-                                    if (url.isNotBlank()) {
-                                        AppHaptics.tap(view)
-                                        ctx.startActivity(
-                                            FeedPhotoViewerActivity.intent(ctx, listOf(url), 0)
-                                        )
-                                    }
-                                }
-                            )
-                        }
-                    }
-
-                    items(turns) { turn ->
-                        TurnUserBubble(turn.instruction)
-                        TurnAiCard(
-                            turn = turn,
-                            revealResult = turn === freshResult,
-                            onRevealed = { if (freshResult === turn) freshResult = null },
-                            originalModel = originalModel,
-                            actionBusy = actionBusy,
-                            onOpenImage = { url ->
-                                ctx.startActivity(FeedPhotoViewerActivity.intent(ctx, listOf(url), 0))
-                            },
-                            onSaveToGallery = { url -> saveResultToGallery(url) },
-                            onEditInEditor = { url -> sendResultToEditor(url) },
-                            onPublish = { url, summary -> publishResult(url, summary) }
-                        )
+                    item {
+                        AiEmptyHero(hasImage = false,
+                            onPickImage = { if (boundary.current(consentState,renderedFence))
+                                launchWorkbenchSelection(ConsentFreshSelectionRoute.PICKER) },
+                            onQuickPrompt = { prompt -> if (boundary.current(consentState,renderedFence)) send(prompt) })
                     }
                 }
-
-                if (busy && mode == AiMode.Task) item { AiBusyCard(status.ifBlank { "正在处理…" }) }
-                streamingTurn?.let { turn ->
+                if (!localBoundaryActive() && pauseUncertainty) item {
+                    Text("上一次联网操作已停止；已经发送的请求可能仍产生费用，不会自动重试。",
+                        color = AppColor.accent,fontSize = FontSize.label)
+                }
+                if (!localBoundaryActive() && workMessage.isNotBlank()) item {
+                    Text(workMessage,color = AppColor.textSecondary,fontSize = FontSize.label)
+                }
+                streamingTurn?.takeIf { !localBoundaryActive() && noSelectedImage() }?.let { turn ->
                     item {
                         TurnUserBubble(turn.userText)
                         DotChatAiBlock(turn, onActionClick = {}, onSpotClick = {}, progress = status)
@@ -970,7 +1907,7 @@ private fun AiWorkspace(
 
         AiTopBar(
             onBack = onBack,
-            working = busy,
+            working = busy || localBusy || workBusy,
             onReset = { if (canResetMode()) resetRequestedFor = currentResetToken() },
             mode = mode,
             canReset = canReset,
@@ -979,7 +1916,7 @@ private fun AiWorkspace(
             }
         )
 
-        resetRequestedFor?.let { requestedToken ->
+        resetRequestedFor?.takeIf { !localBoundaryActive() }?.let { requestedToken ->
             val confirmAllowed = canConfirmAiReset(requestedToken, currentResetToken(), canReset)
             val isChat = requestedToken.mode == AiMode.Chat
             AlertDialog(
@@ -1015,36 +1952,92 @@ private fun AiWorkspace(
             )
         }
 
-        AiInputDock(
-            backdrop = aiBackdrop,
-            guide = guide,
-            modifier = Modifier.align(Alignment.BottomCenter).onSizeChanged {
-                dockHeight = with(density) { it.height.toDp() }
-            },
-            mode = mode,
-            onModeChange = { if (mode != it && !busy) { guide.stop(); mode = it } },
-            value = input,
-            onValueChange = { if (guide.pending != null) guide.stop(); input = it },
-            busy = busy,
-            needLogin = needLogin,
-            pickedModel = pickedUri?.toString(),
-            onPickImage = { picker.launch(PhotoPickerActivity.intent(ctx, maxCount = 1)) },
-            onClearImage = {
-                pickedUri = null
-                uploadedUrl = ""
-                currentUrl = ""
-                turns = emptyList()
-                AiSessionStore.clear(ctx)
-            },
-            onSend = { send(input) },
-            onLogin = { ctx.startActivity(Intent(ctx, LoginActivity::class.java)) }
-        )
-        GuideHost(guide) { message ->
+        val dockModifier = Modifier.align(Alignment.BottomCenter).onSizeChanged {
+            dockHeight = with(density) { it.height.toDp() }
+        }
+        if (localBoundaryActive()) {
+            val current = localWorkspace as? LocalTaskWorkspaceState.Local
+            val record = current?.record
+            val editable = record == null || (record.phase in setOf(
+                TaskPhase.DRAFT, TaskPhase.READY, TaskPhase.AWAITING_CONFIRM
+            ) && record.approval?.claimed != true)
+            LocalTaskInputDock(
+                modifier = dockModifier,
+                value = localInput,
+                onValueChange = {
+                    val latest = localWorkspace as? LocalTaskWorkspaceState.Local
+                    if (!localBusy && latest?.usable == true && latest.pendingRevision == null &&
+                        !latest.revisionReviewRequired) localInput = it
+                },
+                enabled = sessionReady && current?.usable == true && current.pendingRevision == null &&
+                    !current.revisionReviewRequired && editable && !localBusy && !busy && !actionBusy,
+                editing = record != null,
+                onSend = { send(localInput) }
+            )
+        } else {
+            // The local dock is separate; it never composes the ordinary voice/attachment controls.
+            AiInputDock(
+                backdrop = aiBackdrop,
+                guide = guide,
+                modifier = dockModifier,
+                mode = mode,
+                onModeChange = { if (!localBoundaryActive() && mode != it && !busy && !workBusy &&
+                    boundary.current(consentState,renderedFence)) writeWorkbenchMode(it) },
+                value = input,
+                onValueChange = { if (!localBoundaryActive() && sameInputOwner(renderedFence)) writeWorkbenchPrompt(it) },
+                busy = busy || workBusy || localBusy,
+                needLogin = needLogin,
+                pickedModel = displayModel,
+                selectedImagePresent = hasImage,
+                allowVoice = sessionReady && noSelectedImage() && actualResumed(),
+                canStartVoice = { syncNotice() && actualResumed() && sameInputOwner(renderedFence) &&
+                    noSelectedImage() && !busy && !localBoundaryActive() },
+                onVoiceValue = { value ->
+                    if (syncNotice() && actualResumed() && sameInputOwner(renderedFence) &&
+                        noSelectedImage() && !localBoundaryActive()) writeWorkbenchPrompt(value)
+                },
+                onPickImage = { if (boundary.current(consentState,renderedFence))
+                    launchWorkbenchSelection(ConsentFreshSelectionRoute.PICKER) },
+                onClearImage = {
+                    if (syncNotice() && actualResumed() && !localBoundaryActive() &&
+                        boundary.current(consentState,renderedFence)) {
+                        clearSelectedWorkbench()
+                        input = ""
+                        if (!historyQuarantined) AiSessionStore.clear(ctx)
+                    }
+                },
+                onSend = { if (boundary.current(consentState,renderedFence)) send(input) },
+                onLogin = {
+                    if (syncNotice() && actualResumed() && !localBoundaryActive()) ctx.startActivity(Intent(ctx, LoginActivity::class.java))
+                },
+                localEntryEnabled = sessionReady && !busy && !workBusy && !actionBusy && !localBusy,
+                onEnterLocal = ::enterLocalMode
+            )
+            if (noSelectedImage()) GuideHost(guide) { message ->
+                if (!syncNotice() || !actualResumed() || localBoundaryActive() || !noSelectedImage() ||
+                    !boundary.current(consentState,renderedFence)) return@GuideHost
             val last = chatTurns.lastOrNull()
             if (last?.actions?.firstOrNull()?.type == "app_shortcut") {
                 chatTurns = chatTurns.dropLast(1) + last.copy(reply = message, actions = if (message.startsWith("已完成")) emptyList() else last.actions)
             }
-            toast(ctx, message)
+                toast(ctx, message)
+            }
+        }
+
+        if (exitLocalDialog && localBoundaryActive()) {
+            AlertDialog(
+                onDismissRequest = { exitLocalDialog = false },
+                title = { Text("退出本机任务模式？") },
+                text = {
+                    Text("已有任务及本机记录不会删除。未提交的描述将被丢弃，普通AI功能可能联网，但不会带入本机任务文字或历史。")
+                },
+                confirmButton = {
+                    TextButton(onClick = ::exitLocalMode, enabled = !localBusy) { Text("确认退出") }
+                },
+                dismissButton = {
+                    TextButton(onClick = { exitLocalDialog = false }) { Text("取消") }
+                }
+            )
         }
     }
 }
@@ -1052,6 +2045,134 @@ private fun AiWorkspace(
 // ============================================================
 // 顶栏
 // ============================================================
+
+@Composable
+private fun WorkbenchSourcePanel(
+    model: String?, historical: Boolean, accepted: Boolean, localOnly: Boolean, enabled: Boolean,
+    onPick: () -> Unit, onLocalEdit: () -> Unit, onPublishLocal: () -> Unit, onClear: () -> Unit
+) {
+    Surface(shape = RoundedCornerShape(Radius.l),color = AppColor.surfaceRaised,
+        modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(Space.l),verticalArrangement = Arrangement.spacedBy(Space.s)) {
+            Text("照片工作台",fontWeight = FontWeight.SemiBold,color = AppColor.textPrimary,fontSize = FontSize.body)
+            when {
+                model != null -> {
+                    MosaicImage(model = model,contentDescription = "当前本机照片预览",contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 230.dp).clip(RoundedCornerShape(Radius.m)))
+                    Text(if (localOnly) "仅本机预览。云端操作需重新可信选图。"
+                        else "本机原图预览。联网前将展示真正待发送的处理后 JPEG。",
+                        color = AppColor.textSecondary,fontSize = FontSize.label)
+                }
+                accepted -> Text("当前服务端精修结果已确认。本版尚未接入安全成片查看、保存或下载。",
+                    color = AppColor.textSecondary,fontSize = FontSize.label)
+                historical -> Text("历史或外部选图未取得当前授权。不会打开旧图片地址；可重新选图。",
+                    color = AppColor.textSecondary,fontSize = FontSize.label)
+                else -> Text("正在等待当前选图。",color = AppColor.textSecondary,fontSize = FontSize.label)
+            }
+            Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.SpaceBetween) {
+                TextButton(onClick = onPick,enabled = enabled) { Text("重新选图") }
+                TextButton(onClick = onClear,enabled = enabled) { Text("移除选图") }
+            }
+            if (model != null) Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.SpaceBetween) {
+                TextButton(onClick = onLocalEdit,enabled = enabled) { Text("本机专业编辑") }
+                TextButton(onClick = onPublishLocal,enabled = enabled) { Text("去发布本机照片") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkbenchChoicePanel(localAvailable: Boolean, cloudAvailable: Boolean,
+    onLocal: () -> Unit,onCloud: () -> Unit,onReselect: () -> Unit) {
+    Surface(shape = RoundedCornerShape(Radius.l),color = AppColor.surfaceRaised,modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(Space.l),verticalArrangement = Arrangement.spacedBy(Space.s)) {
+            Text("选择本次处理方式",fontWeight = FontWeight.SemiBold,color = AppColor.textPrimary)
+            Text("选择不会自动联网或发布。",color = AppColor.textSecondary,fontSize = FontSize.label)
+            if (localAvailable) TextButton(onClick = onLocal) { Text("本机专业编辑（手动调整）") }
+            if (cloudAvailable) TextButton(onClick = onCloud) { Text("即梦云端精修 · 先预览并确认") }
+            else TextButton(onClick = onReselect) { Text("重新可信选择照片后使用云端功能") }
+        }
+    }
+}
+
+@Composable
+private fun WorkbenchConfirmationPanel(card: ConsentPendingCard, preview: WorkbenchPreview?, canApprove: Boolean,
+    onPreviewDisplayed: (WorkbenchPreview) -> Unit,onApprove: () -> Unit,onCancel: () -> Unit) {
+    Surface(shape = RoundedCornerShape(Radius.l),color = AppColor.surfaceRaised,modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(Space.l),verticalArrangement = Arrangement.spacedBy(Space.s)) {
+            Text(if (card.request == ConsentPageRequest.TEXT_ONLY) "仅本次文字联网确认" else "即梦云端精修确认",
+                fontWeight = FontWeight.SemiBold,color = AppColor.textPrimary)
+            if (card.request == ConsentPageRequest.TEXT_ONLY) {
+                Text("只发送下面的当前文字，不附带照片、图片地址、历史、摘要、位置或工具请求。",
+                    color = AppColor.textSecondary,fontSize = FontSize.label)
+            } else if (card.includesUpload) {
+                Text("上传下方重新编码的 JPEG 后执行即梦精修。原始照片、EXIF/GPS 元数据不发送，但照片像素仍可能包含私人信息。",
+                    color = AppColor.textSecondary,fontSize = FontSize.label)
+                if (preview != null && preview.card === card) {
+                    Image(preview.bitmap.asImageBitmap(),contentDescription = "实际待发送 JPEG",
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 230.dp).clip(RoundedCornerShape(Radius.m)))
+                    Text("待发 JPEG：" + preview.bitmap.width + " × " + preview.bitmap.height +
+                        " · " + preview.byteCount + " 字节",color = AppColor.textSecondary,fontSize = FontSize.label)
+                    LaunchedEffect(preview.displayIdentity) {
+                        withFrameNanos { }
+                        onPreviewDisplayed(preview)
+                    }
+                } else Text("等待冻结 JPEG 的真实预览，暂不可确认。",
+                    color = AppColor.textSecondary,fontSize = FontSize.label)
+            } else Text("将使用当前已确认的服务端成片执行新的精修，不重新上传本机照片。",
+                color = AppColor.textSecondary,fontSize = FontSize.label)
+            Text(card.instruction,color = AppColor.textPrimary,fontSize = FontSize.body)
+            Text("联网模型可能产生费用，服务器可能保留已发送内容。本次不会自动发布或重试；已经发送的请求无法保证撤回或退款。",
+                color = AppColor.textSecondary,fontSize = FontSize.label)
+            if (card.previousOutcomeUncertain) Text("此前联网结果未确认，可能已经发送或计费。本次是新的人工授权。",
+                color = AppColor.accent,fontSize = FontSize.label)
+            Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.End) {
+                TextButton(onClick = onCancel) { Text("取消") }
+                TextButton(onClick = onApprove,enabled = canApprove) { Text("同意并开始") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkbenchFinishedPanel(result: ConsentUiFinished) {
+    Surface(shape = RoundedCornerShape(Radius.l),color = AppColor.surfaceRaised,modifier = Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(Space.l),verticalArrangement = Arrangement.spacedBy(Space.s)) {
+            val title = when (result.kind) {
+                ConsentUiFinishKind.EDITED -> "即梦精修已确认完成"
+                ConsentUiFinishKind.TEXT -> "本次文字回复"
+                ConsentUiFinishKind.NOT_SENT -> "本次未发送"
+                ConsentUiFinishKind.UNKNOWN -> "联网结果未确认"
+                ConsentUiFinishKind.SERVER_REJECTED -> "服务端返回拒绝或失败"
+                ConsentUiFinishKind.IGNORED -> "本次操作已失效"
+            }
+            Text(title,color = AppColor.textPrimary,fontWeight = FontWeight.SemiBold)
+            when (val accepted = result.accepted) {
+                is ConsentPageOutcome.Text -> {
+                    Text(accepted.reply,color = AppColor.textPrimary)
+                    if (result.requiresSeparateToolApproval) Text("其他客户端工具未执行，需要单独明确授权。",
+                        color = AppColor.textSecondary,fontSize = FontSize.label)
+                }
+                is ConsentPageOutcome.Edited -> {
+                    val presentation = accepted.presentation
+                    if (presentation.width > 0 && presentation.height > 0)
+                        Text("返回尺寸：" + presentation.width + " × " + presentation.height,
+                            color = AppColor.textSecondary,fontSize = FontSize.label)
+                    Text("本版暂未接入安全成片读回；未自动查看、下载、保存或发布。",
+                        color = AppColor.textSecondary,fontSize = FontSize.label)
+                }
+                else -> {
+                    if (result.uploadAccepted) Text("服务端已接受本次照片上传。",
+                        color = AppColor.textSecondary,fontSize = FontSize.label)
+                    if (result.mayHaveDispatched) Text("请求可能已发送或产生费用，不能保证撤回或退款。",
+                        color = AppColor.textSecondary,fontSize = FontSize.label)
+                    Text("不会自动重新发起联网请求。",color = AppColor.textSecondary,fontSize = FontSize.label)
+                }
+            }
+        }
+    }
+}
 
 @Composable
 private fun AiTopBar(
@@ -1265,109 +2386,6 @@ private fun CapabilityRow(title: String, desc: String) {
 // ============================================================
 
 @Composable
-private fun AiSourceCard(
-    model: Any,
-    generating: Boolean,
-    revealResult: Boolean,
-    isResult: Boolean,
-    canQuickPublish: Boolean,
-    onPick: () -> Unit,
-    onQuickPublish: () -> Unit,
-    onOpen: () -> Unit
-) {
-    Surface(
-        color = AppColor.backgroundElevated,
-        shape = RoundedCornerShape(Radius.xl),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(Modifier.padding(Space.s)) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 420.dp)
-                    .clip(RoundedCornerShape(Radius.l))
-                    .background(AppColor.placeholder)
-                    .clickable(onClick = onOpen)
-            ) {
-                MosaicImage(
-                    model = model,
-                    contentDescription = "当前编辑的图片",
-                    generating = generating,
-                    revealResult = revealResult,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(240.dp)
-                )
-                Row(
-                    Modifier
-                        .align(Alignment.TopStart)
-                        .padding(Space.s)
-                        .clip(RoundedCornerShape(percent = 50))
-                        .background(Color.Black.copy(alpha = 0.55f))
-                        .padding(horizontal = Space.m, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        Icons.Rounded.Image,
-                        contentDescription = null,
-                        tint = Color.White,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Spacer(Modifier.width(Space.xs))
-                    Text(
-                        text = if (isResult) "AI 结果" else "当前图",
-                        color = Color.White,
-                        fontSize = FontSize.caption
-                    )
-                }
-            }
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = Space.s, vertical = Space.s),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = if (isResult) "可以继续在上面改" else "准备好了，说一句话试试",
-                    color = AppColor.textMuted,
-                    fontSize = FontSize.caption,
-                    modifier = Modifier.weight(1f),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (canQuickPublish) {
-                    Text(
-                        text = "去发布",
-                        color = AppColor.accent,
-                        fontSize = FontSize.label,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(percent = 50))
-                            .clickable(onClick = onQuickPublish)
-                            .padding(horizontal = Space.s, vertical = Space.xs)
-                    )
-                }
-                Text(
-                    text = "换一张",
-                    color = AppColor.accent,
-                    fontSize = FontSize.label,
-                    fontWeight = FontWeight.Medium,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(percent = 50))
-                        .clickable(onClick = onPick)
-                        .padding(horizontal = Space.m, vertical = Space.xs)
-                )
-            }
-        }
-    }
-}
-
-// ============================================================
-// 对话
-// ============================================================
-
-@Composable
 private fun TurnUserBubble(text: String) {
     // 用户气泡使用同色相的浅染色。
     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -1384,327 +2402,6 @@ private fun TurnUserBubble(text: String) {
                 fontSize = 15.sp,
                 lineHeight = 23.sp
             )
-        }
-    }
-}
-
-@Composable
-private fun TurnAiCard(
-    turn: AiTurn,
-    revealResult: Boolean,
-    onRevealed: () -> Unit,
-    originalModel: Any?,
-    actionBusy: Boolean,
-    onOpenImage: (String) -> Unit,
-    onSaveToGallery: (String) -> Unit,
-    onEditInEditor: (String) -> Unit,
-    onPublish: (String, String) -> Unit
-) {
-    val view = LocalView.current
-    val scope = rememberCoroutineScope()
-    val palette = AppColor
-    val tone = when {
-        turn.failed -> StatusBadgeTone.Error
-        turn.rejected -> StatusBadgeTone.Warning
-        else -> StatusBadgeTone.Accent
-    }
-    val badge = remember(palette, tone) { palette.statusBadge(tone) }
-    Surface(
-        color = Color.Transparent,
-        shape = RoundedCornerShape(0.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(Modifier.padding(vertical = Space.xs)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Row(
-                    Modifier
-                        .clip(RoundedCornerShape(percent = 50))
-                        .background(badge.container)
-                        .padding(horizontal = Space.s, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = if (turn.rejected || turn.failed) Icons.Rounded.Close else Icons.Rounded.AutoAwesome,
-                        contentDescription = null,
-                        tint = badge.content,
-                        modifier = Modifier.size(13.dp)
-                    )
-                    Spacer(Modifier.width(Space.xs))
-                    Text(
-                        text = ACTION_LABELS[turn.action] ?: turn.action.ifBlank { "处理" },
-                        color = badge.content,
-                        fontSize = if (turn.failed || turn.rejected) FontSize.label else FontSize.caption,
-                        fontWeight = FontWeight.Medium
-                    )
-                }
-                Spacer(Modifier.width(Space.s))
-                val meta = listOfNotNull(
-                    providerLabel(turn.provider).ifBlank { null },
-                    if (turn.durationMs > 0) "${turn.durationMs / 1000.0}".let { "${it.take(4)}s" } else null
-                ).joinToString(" · ")
-                if (meta.isNotBlank()) {
-                    Text(meta, color = AppColor.activeHintText, fontSize = FontSize.caption)
-                }
-            }
-
-            Spacer(Modifier.height(Space.s))
-            Text(
-                text = turn.reply,
-                color = AppColor.textPrimary,
-                fontSize = 16.sp,
-                lineHeight = 27.sp,
-                fontWeight = FontWeight.Normal
-            )
-
-            val plan = turn.plan
-            if (plan != null && !turn.failed) {
-                Spacer(Modifier.height(Space.m))
-                PlanRows(plan, turn.action)
-            }
-
-            if (turn.outputUrl.isNotBlank()) {
-                Spacer(Modifier.height(Space.m))
-                val resolvedOut = ApiClient.resolveImageUrl(turn.outputUrl)
-                var comparing by remember(turn.outputUrl) { mutableStateOf(false) }
-                var skipNextTap by remember(turn.outputUrl) { mutableStateOf(false) }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(260.dp)
-                        .clip(RoundedCornerShape(Radius.l))
-                        .background(AppColor.placeholder)
-                        .pointerInput(resolvedOut, originalModel) {
-                            detectTapGestures(
-                                onPress = {
-                                    skipNextTap = false
-                                    val holdJob = if (originalModel != null) {
-                                        scope.launch {
-                                            delay(150L)
-                                            skipNextTap = true
-                                            comparing = true
-                                            AppHaptics.detent(view)
-                                        }
-                                    } else {
-                                        null
-                                    }
-                                    tryAwaitRelease()
-                                    holdJob?.cancel()
-                                    if (comparing) {
-                                        comparing = false
-                                        AppHaptics.lightTap(view)
-                                    }
-                                },
-                                onTap = {
-                                    if (!skipNextTap) {
-                                        AppHaptics.tap(view)
-                                        onOpenImage(resolvedOut)
-                                    }
-                                    skipNextTap = false
-                                }
-                            )
-                        }
-                ) {
-                    MosaicImage(
-                        model = resolvedOut,
-                        contentDescription = "处理结果",
-                        revealResult = revealResult,
-                        onSettled = { onRevealed() },
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
-                    )
-                    if (comparing && originalModel != null) {
-                        AsyncImage(
-                            model = originalModel,
-                            contentDescription = "原图对比",
-                            contentScale = ContentScale.Crop,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                    }
-                    if (originalModel != null) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopStart)
-                                .padding(Space.s)
-                                .clip(RoundedCornerShape(percent = 50))
-                                .background(
-                                    if (comparing) AppColor.accent
-                                    else PhotoOverlayText.container
-                                )
-                                .padding(horizontal = 10.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = if (comparing) "原图" else "长按对比原图",
-                                color = if (comparing) AppColor.accentOn else PhotoOverlayText.content,
-                                fontSize = FontSize.caption,
-                                fontWeight = FontWeight.Medium
-                            )
-                        }
-                    }
-                }
-
-                // 出片闭环动作条：一键保存相册 / 送去专业编辑器精修 / 一键带图发布
-                Spacer(Modifier.height(Space.s))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(Space.s)
-                ) {
-                    ResultActionPill(
-                        label = "保存相册",
-                        icon = Icons.Rounded.Download,
-                        enabled = !actionBusy,
-                        primary = false,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            AppHaptics.tap(view)
-                            onSaveToGallery(turn.outputUrl)
-                        }
-                    )
-                    ResultActionPill(
-                        label = "专业精修",
-                        icon = Icons.Rounded.Tune,
-                        enabled = !actionBusy,
-                        primary = false,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            AppHaptics.tap(view)
-                            onEditInEditor(turn.outputUrl)
-                        }
-                    )
-                    ResultActionPill(
-                        label = "去发布",
-                        icon = Icons.Rounded.Publish,
-                        enabled = !actionBusy,
-                        primary = true,
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            AppHaptics.tap(view)
-                            val hint = turn.reply
-                                .takeIf { !turn.rejected && !turn.failed && it.isNotBlank() }
-                                .orEmpty()
-                                .take(80)
-                            onPublish(turn.outputUrl, hint)
-                        }
-                    )
-                }
-            }
-
-            if (turn.notes.isNotEmpty()) {
-                Spacer(Modifier.height(Space.s))
-                // Gemini 的 ○ 悬挂缩进：圆点是空心的，正文和上面一行左对齐
-                turn.notes.forEach { note ->
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 4.dp)
-                    ) {
-                        Box(
-                            Modifier
-                                .padding(top = 8.dp)
-                                .size(6.dp)
-                                .clip(CircleShape)
-                                .border(1.1.dp, AppColor.textMuted.copy(alpha = 0.7f), CircleShape)
-                        )
-                        Spacer(Modifier.width(14.dp))
-                        Text(
-                            text = note,
-                            color = AppColor.textSecondary,
-                            fontSize = 14.sp,
-                            lineHeight = 23.sp
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun ResultActionPill(
-    label: String,
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    enabled: Boolean,
-    primary: Boolean,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    val bg = if (primary) AppColor.accentSoft else AppColor.surfaceRaised
-    val fg = if (primary) AppColor.accent else AppColor.textPrimary
-    val borderColor = if (primary) AppColor.accent.copy(alpha = 0.35f) else AppColor.stroke.copy(alpha = 0.6f)
-    Row(
-        modifier = modifier
-            .clip(RoundedCornerShape(percent = 50))
-            .background(bg)
-            .border(0.7.dp, borderColor, RoundedCornerShape(percent = 50))
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = Space.s, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = fg.copy(alpha = if (enabled) 1f else 0.45f),
-            modifier = Modifier.size(15.dp)
-        )
-        Spacer(Modifier.width(5.dp))
-        Text(
-            text = label,
-            color = fg.copy(alpha = if (enabled) 1f else 0.45f),
-            fontSize = FontSize.caption,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1
-        )
-    }
-}
-
-/** 把计划摊开给用户看：优化后的即梦提示词、目标对象、拒绝原因 */
-@Composable
-private fun PlanRows(plan: AgentPlan, action: String) {
-    val rows = buildList {
-        when (action) {
-            "reject" -> {
-                if (plan.reason.isNotBlank()) add("原因" to plan.reason)
-            }
-            else -> {
-                if (plan.target.isNotBlank()) add("对象" to plan.target)
-                if (plan.edit_prompt.isNotBlank()) {
-                    add("提示词" to plan.edit_prompt)
-                } else {
-                    if (plan.preset.isNotBlank()) add("预设" to plan.preset)
-                    if (plan.strength > 0.0) add("强度" to "${(plan.strength * 100).toInt()}%")
-                }
-            }
-        }
-        if (plan.source.isNotBlank()) {
-            add("审核" to if (plan.source == "llm") "写实通过 · 大模型优化" else if (plan.source == "guard") "写实红线拦截" else "本地规则优化")
-        }
-    }
-    if (rows.isEmpty()) return
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(Radius.m))
-            .background(AppColor.surfaceSunken)
-            .padding(horizontal = Space.m, vertical = Space.s),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        rows.forEach { (label, value) ->
-            Row {
-                Text(
-                    text = label,
-                    color = AppColor.textMuted,
-                    fontSize = FontSize.caption,
-                    modifier = Modifier.width(46.dp)
-                )
-                Text(
-                    text = value,
-                    color = AppColor.textSecondary,
-                    fontSize = FontSize.caption,
-                    lineHeight = 17.sp,
-                    modifier = Modifier.weight(1f)
-                )
-            }
         }
     }
 }
@@ -1733,6 +2430,42 @@ private fun AiBusyCard(status: String) {
 
 /** 底部「聊天 / 工作」两个视图 */
 internal enum class AiMode { Chat, Task }
+
+/**
+ * A legacy dispatch may only use the exact ordinary workspace snapshot that preceded the
+ * authoritative private-pointer re-read. These are UI source pointers, not image-byte grants.
+ */
+internal data class LegacyDispatchSnapshot(
+    val mode: AiMode, val generation: Long, val pickedUri: String?,
+    val currentUrl: String, val uploadedUrl: String
+) {
+    val hasImage: Boolean get() = pickedUri != null || currentUrl.isNotBlank() || uploadedUrl.isNotBlank()
+    override fun toString() = "LegacyDispatchSnapshot(mode=$mode, generation=$generation, hasImage=$hasImage)"
+}
+internal class LegacyDispatchRequest(
+    val snapshot: LegacyDispatchSnapshot, val route: LocalTaskSendRoute, val text: String
+) {
+    init {
+        require(text.isNotBlank() && (route is LocalTaskSendRoute.Legacy || route is LocalTaskSendRoute.LegacyPreset))
+    }
+    override fun toString() = "LegacyDispatchRequest(mode=${snapshot.mode}, generation=${snapshot.generation})"
+}
+internal enum class LegacyDispatchDecision { DISPATCH, REFRESH_LOCAL, STALE }
+
+internal fun decideLegacyDispatch(
+    request: LegacyDispatchRequest,
+    current: LegacyDispatchSnapshot,
+    workspace: LocalTaskWorkspaceState,
+    authoritative: LocalTaskWorkspaceState,
+    readyAndIdle: Boolean
+): LegacyDispatchDecision {
+    if (workspace != LocalTaskWorkspaceState.Legacy) return LegacyDispatchDecision.STALE
+    if (authoritative != LocalTaskWorkspaceState.Legacy) return LegacyDispatchDecision.REFRESH_LOCAL
+    if (!readyAndIdle || request.snapshot != current ||
+        (request.route is LocalTaskSendRoute.LegacyPreset && current.hasImage))
+        return LegacyDispatchDecision.STALE
+    return LegacyDispatchDecision.DISPATCH
+}
 
 // Only explicit confirmation for this exact workspace revision may clear its session.
 internal data class AiResetToken(val mode: AiMode, val generation: Long)
@@ -1822,20 +2555,26 @@ private fun AiInputDock(
     busy: Boolean,
     needLogin: Boolean,
     pickedModel: String?,
+    selectedImagePresent: Boolean,
+    allowVoice: Boolean,
+    canStartVoice: () -> Boolean,
+    onVoiceValue: (String) -> Unit,
     mode: AiMode,
     onModeChange: (AiMode) -> Unit,
     onPickImage: () -> Unit,
     onClearImage: () -> Unit,
     onSend: () -> Unit,
     onLogin: () -> Unit,
+    localEntryEnabled: Boolean,
+    onEnterLocal: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val ctx = LocalContext.current
-    val voice = rememberVoiceInput(mode, enabled = !busy && !needLogin && guide.visit == null,
+    val voice = rememberVoiceInput(mode, enabled = allowVoice && !busy && !needLogin && guide.visit == null,
         onStart = { guide.stop() }) { transcript ->
         val draft = value + transcript
         if (draft.length > 300) toast(ctx, "输入最多 300 字，超出的语音内容未添加")
-        onValueChange(draft.take(300))
+        if (allowVoice) onVoiceValue(draft.take(300))
     }
     // 底部：聊天/任务 分段 + 一颗大胶囊（严格照 Gemini 图二）
     Column(
@@ -1846,7 +2585,14 @@ private fun AiInputDock(
             .imePadding(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-            GuideOffer(guide)
+            if (allowVoice) GuideOffer(guide)
+            TextButton(
+                onClick = onEnterLocal,
+                enabled = localEntryEnabled && !voice.active && !busy,
+                modifier = Modifier.align(Alignment.End).heightIn(min = 48.dp)
+            ) {
+                Text("本机任务 · 禁联网", color = AppColor.textPrimary)
+            }
             if (!needLogin) {
                 // 聊天 / 任务：药丸玻璃开关，滑块是另一颗小玻璃，弹簧滑过去
                 ModeSwitch(backdrop = backdrop, mode = mode, onChange = onModeChange)
@@ -1908,7 +2654,7 @@ private fun AiInputDock(
             ) {
                 // 工作模式保留选图与缩略图，语音识别后仍由用户确认发送。
                 if (mode == AiMode.Task) {
-                    if (pickedModel == null) {
+                    if (!selectedImagePresent) {
                         Box(
                             Modifier
                                 .size(44.dp)
@@ -1925,14 +2671,15 @@ private fun AiInputDock(
                         }
                     } else {
                         Box(Modifier.padding(end = Space.xs)) {
-                            MosaicImage(
+                            if (pickedModel != null) MosaicImage(
                                 model = pickedModel,
                                 contentDescription = "已选照片",
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .size(40.dp)
                                     .clip(RoundedCornerShape(Radius.s))
-                            )
+                            ) else Icon(Icons.Rounded.Image,contentDescription = "历史或未授权的照片",
+                                tint = AppColor.textSecondary,modifier = Modifier.size(40.dp))
                             Box(
                                 Modifier
                                     .align(Alignment.TopEnd)
@@ -1988,7 +2735,9 @@ private fun AiInputDock(
                     )
                 }
 
-                if (!busy) VoiceStartButton(voice)
+                if (!busy && allowVoice) IconButton(onClick = { if (canStartVoice()) voice.request() }) {
+                    Icon(Icons.Rounded.Mic,contentDescription = "语音输入",tint = AppColor.textPrimary)
+                }
                 val enabled = value.isNotBlank() && !busy
                 val alpha by animateFloatAsState(if (enabled) 1f else 0.30f, label = "send_alpha")
                 val dockView = LocalView.current

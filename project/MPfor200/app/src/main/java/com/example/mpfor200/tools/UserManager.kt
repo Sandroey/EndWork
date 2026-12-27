@@ -4,11 +4,18 @@ import android.content.Context
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.example.mpfor200.agent.consent.ConsentAuthEpochPublisher
+import com.example.mpfor200.agent.consent.ConsentAuthUiNotice
+import com.example.mpfor200.agent.consent.ConsentAuthInvalidationLease
+import com.example.mpfor200.agent.consent.ConsentAuthSnapshot
+import com.example.mpfor200.agent.consent.ConsentAuthTransitionKind
+import com.example.mpfor200.agent.consent.ConsentLegacyIdentity
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.LoginRequest
 import com.example.mpfor200.server.PasswordRequest
 import com.example.mpfor200.server.RegisterRequest
 import com.example.mpfor200.server.UserData
+import kotlinx.coroutines.flow.StateFlow
 
 object UserManager {
 
@@ -32,19 +39,58 @@ object UserManager {
     var token by mutableStateOf("")
     var userId by mutableStateOf(0L)
 
+    // Authority for the consent-only route, not for ordinary login/API behavior.
+    // Keep every actual identity assignment below inside the short observation boundary.
+    private val consentAuth = ConsentAuthEpochPublisher()
+
+    private fun actualConsentIdentity() = ConsentLegacyIdentity(userId, token, isLoggedIn)
+
+    internal fun consentAuthSnapshot(): ConsentAuthSnapshot? =
+        consentAuth.current(::actualConsentIdentity)
+
+    internal fun consentAuthInvalidationLease(expected: ConsentAuthSnapshot): ConsentAuthInvalidationLease? =
+        consentAuth.bindInvalidation(expected, ::actualConsentIdentity)
+
+    /** UI invalidation only: no auth credentials and no legacy tuple reads. */
+    internal val consentAuthNotices: StateFlow<ConsentAuthUiNotice>
+        get() = consentAuth.notices
+
+    internal fun consentAuthNoticeNow(): ConsentAuthUiNotice = consentAuth.noticeNow()
+
     fun init(ctx: Context) {
-        val p = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
-        token = p.getString("token", "") ?: ""
-        if (token.isNotEmpty()) {
-            isLoggedIn = true
-            username = p.getString("username", "") ?: ""
-            bio = p.getString("bio", "") ?: ""
-            email = p.getString("email", "") ?: ""
-            phone = p.getString("phone", "") ?: ""
-            location = p.getString("location", "") ?: ""
-            accountId = p.getString("account_id", "") ?: ""
-            avatarUrl = p.getString("avatar_url", "") ?: ""
-            userId = p.getLong("user_id", 0)
+        val transition = consentAuth.begin(ConsentAuthTransitionKind.INIT, ::actualConsentIdentity)
+        try {
+            val p = ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            val restoredToken = p.getString("token", "") ?: ""
+            consentAuth.observeLegacyMutation(transition, ::actualConsentIdentity) { token = restoredToken }
+            if (token.isNotEmpty()) {
+                consentAuth.observeLegacyMutation(transition, ::actualConsentIdentity) { isLoggedIn = true }
+                username = p.getString("username", "") ?: ""
+                bio = p.getString("bio", "") ?: ""
+                email = p.getString("email", "") ?: ""
+                phone = p.getString("phone", "") ?: ""
+                location = p.getString("location", "") ?: ""
+                accountId = p.getString("account_id", "") ?: ""
+                avatarUrl = p.getString("avatar_url", "") ?: ""
+                val restoredOwner = p.getLong("user_id", 0)
+                val receipt = consentAuth.observeLegacyMutation(transition, ::actualConsentIdentity) {
+                    userId = restoredOwner
+                }
+                // Extra consistency read only for the sidecar. Never treat prefs alone
+                // as server proof, nor change the ordinary restore on failure.
+                val consistent = runCatching {
+                    val stored = p.all
+                    stored["token"] == restoredToken && stored["user_id"] == restoredOwner &&
+                        stored["logged_in"] == true
+                }.getOrDefault(false)
+                consentAuth.finishInit(transition,receipt,
+                    ConsentLegacyIdentity(restoredOwner,restoredToken,true),consistent,::actualConsentIdentity)
+            } else {
+                consentAuth.abandon(transition)
+            }
+        } catch (failure: Throwable) {
+            consentAuth.abandon(transition)
+            throw failure
         }
     }
 
@@ -66,7 +112,9 @@ object UserManager {
     suspend fun fetchProfile() {
         if (token.isEmpty()) return
         try {
-            val user = ApiClient.api.getProfile("Bearer $token")
+            val requestToken = token
+            val restoreAnchor = consentAuth.captureRestoreProfile(requestToken, ::actualConsentIdentity)
+            val user = ApiClient.api.getProfile("Bearer $requestToken")
             username = user.username
             bio = user.bio
             email = user.email
@@ -74,15 +122,19 @@ object UserManager {
             location = user.location
             accountId = user.account_id
             avatarUrl = user.avatar_url
-            userId = user.id
+            consentAuth.observeLegacyMutation(null, ::actualConsentIdentity) { userId = user.id }
+            consentAuth.finishRestoreProfile(restoreAnchor,requestToken,user.id,::actualConsentIdentity)
         } catch (_: Exception) {}
     }
 
     suspend fun login(ctx: Context, e: String, pw: String): Result<String> {
+        val transition = consentAuth.begin(ConsentAuthTransitionKind.LOGIN, ::actualConsentIdentity)
         return try {
             val res = ApiClient.api.login(LoginRequest(e, pw))
-            token = res.token
-            userId = res.user.id
+            consentAuth.observeLegacyMutation(transition, ::actualConsentIdentity) {
+                token = res.token
+                userId = res.user.id
+            }
             username = res.user.username
             bio = res.user.bio
             email = res.user.email
@@ -90,19 +142,28 @@ object UserManager {
             location = res.user.location
             accountId = res.user.account_id
             avatarUrl = res.user.avatar_url
-            isLoggedIn = true
+            val receipt = consentAuth.observeLegacyMutation(transition, ::actualConsentIdentity) {
+                isLoggedIn = true
+            }
             saveLocal(ctx)
+            consentAuth.finishServer(transition,receipt,
+                ConsentLegacyIdentity(res.user.id,res.token,true),::actualConsentIdentity)
             Result.success("登录成功")
         } catch (e: Exception) {
             Result.failure(e)
+        } finally {
+            consentAuth.abandon(transition)
         }
     }
 
     suspend fun register(ctx: Context, u: String, e: String, pw: String, ph: String): Result<String> {
+        val transition = consentAuth.begin(ConsentAuthTransitionKind.REGISTER, ::actualConsentIdentity)
         return try {
             val res = ApiClient.api.register(RegisterRequest(u, e, pw, ph))
-            token = res.token
-            userId = res.user.id
+            consentAuth.observeLegacyMutation(transition, ::actualConsentIdentity) {
+                token = res.token
+                userId = res.user.id
+            }
             username = res.user.username
             bio = res.user.bio
             email = res.user.email
@@ -110,11 +171,17 @@ object UserManager {
             location = res.user.location
             accountId = res.user.account_id
             avatarUrl = res.user.avatar_url
-            isLoggedIn = true
+            val receipt = consentAuth.observeLegacyMutation(transition, ::actualConsentIdentity) {
+                isLoggedIn = true
+            }
             saveLocal(ctx)
+            consentAuth.finishServer(transition,receipt,
+                ConsentLegacyIdentity(res.user.id,res.token,true),::actualConsentIdentity)
             Result.success("注册成功")
         } catch (e: Exception) {
             Result.failure(e)
+        } finally {
+            consentAuth.abandon(transition)
         }
     }
 
@@ -146,16 +213,23 @@ object UserManager {
     }
 
     fun logout(ctx: Context) {
-        ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().clear().apply()
-        isLoggedIn = false
-        token = ""
-        username = ""
-        bio = ""
-        email = ""
-        phone = ""
-        location = ""
-        accountId = ""
-        avatarUrl = ""
-        userId = 0
+        val transition = consentAuth.begin(ConsentAuthTransitionKind.LOGOUT, ::actualConsentIdentity)
+        try {
+            ctx.getSharedPreferences(PREF, Context.MODE_PRIVATE).edit().clear().apply()
+            consentAuth.observeLegacyMutation(transition, ::actualConsentIdentity) {
+                isLoggedIn = false
+                token = ""
+            }
+            username = ""
+            bio = ""
+            email = ""
+            phone = ""
+            location = ""
+            accountId = ""
+            avatarUrl = ""
+            consentAuth.observeLegacyMutation(transition, ::actualConsentIdentity) { userId = 0 }
+        } finally {
+            consentAuth.abandon(transition)
+        }
     }
 }

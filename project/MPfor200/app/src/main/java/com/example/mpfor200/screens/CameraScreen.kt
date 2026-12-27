@@ -10,6 +10,14 @@ import com.example.mpfor200.screens.vision.visionPrefs
 import android.Manifest
 import android.content.ContentValues
 import android.content.Context
+import com.example.mpfor200.screens.localtask.localTaskUiGateway
+import com.example.mpfor200.agent.task.validTaskId
+import com.example.mpfor200.screens.localtask.LocalCameraEntry
+import com.example.mpfor200.screens.localtask.LocalTaskCameraPlaceholder
+import com.example.mpfor200.screens.localtask.resolveLocalCameraEntry
+import com.example.mpfor200.screens.localtask.canInterruptLocalEntry
+import com.example.mpfor200.screens.localtask.interruptLocalCameraEntry
+import com.example.mpfor200.screens.localtask.trustedRecordOrNull
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -237,8 +245,105 @@ private val EV_VALUES: List<Float> = EV_OPTIONS.map { it.toFloat() }
 /** 默认档必须落在 0.0EV —— 改造前默认下标是 0，等于一进相机就欠曝两档。 */
 private val EV_DEFAULT_INDEX: Int = EV_OPTIONS.indexOf("0.0").coerceAtLeast(0)
 class CameraActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
+    companion object {
+        const val EXTRA_PHOTO_TASK_ID = "photo_task_id"
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // An explicit extra, even null or malformed, is never the legacy camera route.
+        val explicitTask = runCatching { intent.hasExtra(EXTRA_PHOTO_TASK_ID) }.getOrDefault(true)
+        if (explicitTask) {
+            enableEdgeToEdge()
+            val taskId = runCatching { intent.getStringExtra(EXTRA_PHOTO_TASK_ID) }.getOrNull()
+            setContent {
+                NegativeSpaceTheme {
+                    var entry by remember { mutableStateOf<LocalCameraEntry>(LocalCameraEntry.Loading) }
+                    var statusBusy by remember { mutableStateOf(false) }
+                    var statusNotice by remember { mutableStateOf<String?>(null) }
+                    val statusScope = rememberCoroutineScope()
+                    suspend fun readState() = try {
+                        withContext(Dispatchers.IO) {
+                            resolveLocalCameraEntry(true, taskId) { id ->
+                                localTaskUiGateway(this@CameraActivity).resolveActiveRecord(id)
+                            }
+                        }
+                    } catch (cancel: kotlinx.coroutines.CancellationException) {
+                        throw cancel
+                    } catch (_: Exception) {
+                        LocalCameraEntry.Rejected("无法读取本机任务，请重新读取或返回任务卡。")
+                    }
+                    LaunchedEffect(taskId) {
+                        val initial = readState()
+                        currentCoroutineContext().ensureActive()
+                        entry = initial
+                    }
+                    LocalTaskCameraPlaceholder(
+                        entry = entry,
+                        busy = statusBusy,
+                        notice = statusNotice,
+                        onReload = if (taskId != null && validTaskId(taskId)) ({
+                            if (!statusBusy && entry != LocalCameraEntry.Loading) {
+                                statusBusy = true
+                                statusNotice = null
+                                statusScope.launch {
+                                    try {
+                                        val refreshed = readState()
+                                        currentCoroutineContext().ensureActive()
+                                        entry = refreshed
+                                    } finally { statusBusy = false }
+                                }
+                            }
+                        }) else null,
+                        onInterrupt = { requested ->
+                            val frozen = entry
+                            if (taskId == requested.ref.taskId &&
+                                canInterruptLocalEntry(frozen, requested, statusBusy)
+                            ) {
+                                statusBusy = true
+                                statusNotice = null
+                                statusScope.launch {
+                                    try {
+                                        val updated = try {
+                                            withContext(Dispatchers.IO) {
+                                                interruptLocalCameraEntry(frozen, requested) { expected ->
+                                                    localTaskUiGateway(this@CameraActivity).interruptActiveRecord(expected)
+                                                }
+                                            }
+                                        } catch (cancel: kotlinx.coroutines.CancellationException) {
+                                            throw cancel
+                                        } catch (_: Exception) {
+                                            LocalCameraEntry.Rejected("中断结果尚未核实，请重新读取本机记录。不会自动重试。")
+                                        }
+                                        currentCoroutineContext().ensureActive()
+                                        if (entry === frozen) {
+                                            entry = updated
+                                            if (updated.trustedRecordOrNull() != null) {
+                                                statusNotice = "已结束上次处理记录。请核对当前状态；未启动其他操作。"
+                                            }
+                                        }
+                                    } finally { statusBusy = false }
+                                }
+                            }
+                        },
+                        onReturn = {
+                            // This is a private ID only; the caller always rereads its own launch ID.
+                            val record = entry.trustedRecordOrNull()
+                            if (record != null && record.task.taskId == taskId) {
+                                setResult(android.app.Activity.RESULT_OK,
+                                    Intent().putExtra(EXTRA_PHOTO_TASK_ID, record.task.taskId))
+                            } else setResult(android.app.Activity.RESULT_CANCELED)
+                            finish()
+                        }
+                    )
+                }
+            }
+            // A-stage state inspection only. Never construct CameraScreen, request camera/location
+            // permissions, use actual image/gallery IO, or fall through to cloud/ordinary capture.
+            return
+        }
+
         SettingsManager.init(this)
         UserManager.init(this)
         enableEdgeToEdge()

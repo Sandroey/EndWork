@@ -964,6 +964,19 @@ object ApiClient {
 
     val api: ApiService by lazy { retrofit.create(ApiService::class.java) }
 
+    // Consent-only wire factory; no production UI/auth publisher calls it in this package.
+    // A narrow clone shares configured trust/base/offline policy, not the legacy dynamic auth.
+    private val consentWire: ConsentWirePort by lazy {
+        ConsentWire.create(client, retrofit, moshi)
+    }
+
+    // Fixed composition root only; no raw wire, identity or endpoint injection by the page.
+    internal fun openConsentSession(context: android.content.Context):
+        com.example.mpfor200.screens.ai.ConsentPageController? =
+        ConsentSessionFactory.openProduction(
+            context,baseUrl,{ retrofit.baseUrl() },{ consentWire },{ offlineCheck() }
+        )
+
     // BODY 日志会先把整段流读完，也不应记录用户对话。
     internal val streamingApi: ApiService by lazy {
         val http = client.newBuilder().apply { interceptors().removeAll { it is HttpLoggingInterceptor } }.build()
