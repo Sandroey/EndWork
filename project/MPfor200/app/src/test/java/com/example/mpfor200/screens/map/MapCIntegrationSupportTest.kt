@@ -8,7 +8,13 @@ import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.Response
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -381,4 +387,180 @@ class MapCIntegrationSupportTest {
         cache.clear()
         assertEquals(0L, cache.totalBytes())
     }
+
+    @Test fun closeRevokesSynchronouslyButAllSocketCleanupRunsOffCallerAndContinuesAfterFailure() {
+        val lifetime = MapThumbnailLifetime()
+        val caller = Thread.currentThread()
+        val worker = AtomicReference<Thread>()
+        val localClears = AtomicInteger()
+        val actions = AtomicInteger()
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val completed = CountDownLatch(1)
+        val lockHeldByWorker = AtomicBoolean()
+        val inline = AtomicBoolean()
+        val cache = MapThumbLru<String, Int> { it }
+        cache.put("cached", 1)
+        val failed = mutableSetOf("failed")
+        fun observeWorker() {
+            if (Thread.currentThread() === caller) inline.set(true)
+            if (Thread.holdsLock(lifetime.budgetLock)) lockHeldByWorker.set(true)
+            actions.incrementAndGet()
+        }
+        try {
+            assertTrue(lifetime.closeOnce({
+                assertSame(caller, Thread.currentThread())
+                assertTrue(Thread.holdsLock(lifetime.budgetLock))
+                assertTrue(lifetime.closed)
+                localClears.incrementAndGet()
+                cache.clear()
+                failed.clear()
+            }, {
+                observeWorker()
+                worker.set(Thread.currentThread())
+                entered.countDown()
+                release.await(5, TimeUnit.SECONDS)
+                throw IOException("synthetic TLS cleanup failure")
+            }, { observeWorker() }, { observeWorker(); completed.countDown() }))
+            assertTrue(lifetime.closed)
+            assertEquals(1, localClears.get())
+            assertEquals(0L, cache.totalBytes())
+            assertTrue(failed.isEmpty())
+            assertTrue(entered.await(5, TimeUnit.SECONDS))
+            assertNotSame(caller, worker.get())
+            // The disposal call returned even while the fake transport was blocked.
+            assertEquals(1L, completed.count)
+            assertFalse(lifetime.closeOnce({ fail("Duplicate logical close") }, { fail("Duplicate cleanup") }))
+        } finally {
+            release.countDown()
+        }
+        assertTrue(completed.await(5, TimeUnit.SECONDS))
+        assertEquals(3, actions.get())
+        assertFalse(inline.get())
+        assertFalse(lockHeldByWorker.get())
+    }
+
+    @Test fun concurrentCloseClearsAndSchedulesCleanupOnlyOnce() {
+        val lifetime = MapThumbnailLifetime()
+        val callers = Executors.newFixedThreadPool(4)
+        val start = CountDownLatch(1)
+        val completed = CountDownLatch(1)
+        val localClears = AtomicInteger()
+        val actionCalls = AtomicInteger()
+        val inline = AtomicBoolean()
+        try {
+            val outcomes = (1..12).map {
+                callers.submit<Boolean> {
+                    start.await(5, TimeUnit.SECONDS)
+                    val caller = Thread.currentThread()
+                    lifetime.closeOnce({ localClears.incrementAndGet() }, {
+                        if (Thread.currentThread() === caller) inline.set(true)
+                        actionCalls.incrementAndGet()
+                        completed.countDown()
+                    })
+                }
+            }
+            start.countDown()
+            assertEquals(1, outcomes.count { it.get(5, TimeUnit.SECONDS) })
+            assertTrue(completed.await(5, TimeUnit.SECONDS))
+            assertTrue(lifetime.closed)
+            assertEquals(1, localClears.get())
+            assertEquals(1, actionCalls.get())
+            assertFalse(inline.get())
+        } finally {
+            start.countDown()
+            callers.shutdownNow()
+        }
+    }
+
+    @Test fun singleCallCancellationUsesTheSharedOffCallerSocketCleanup() {
+        val caller = Thread.currentThread()
+        val actual = AtomicReference<Thread>()
+        val completed = CountDownLatch(1)
+        scheduleMapThumbnailSocketCleanup({
+            actual.set(Thread.currentThread())
+            completed.countDown()
+        })
+        assertTrue(completed.await(5, TimeUnit.SECONDS))
+        assertNotSame(caller, actual.get())
+    }
+
+    @Test fun cancelledSupersededAndClosedThumbnailRequestsCannotPassEitherWireGate() {
+        val lifetime = MapThumbnailLifetime()
+        val budget = MapThumbMirrorBudget()
+        val active = AtomicBoolean(true)
+        budget.begin(1L)
+        val gate = MapThumbnailRequestGate {
+            active.get() && !lifetime.closed && budget.isCurrent(1L)
+        }
+        val request = Request.Builder().url(origin + "static/uploads/p1_t.jpg").get()
+            .tag(MapThumbnailRequestGate::class.java, gate).build()
+        val application = mapThumbnailOfflineInterceptor { lifetime.closed }
+        val network = mapThumbnailOfflineInterceptor { lifetime.closed }
+        var applicationProceeds = 0
+        var exchangeProceeds = 0
+        fun chain(onProceed: (Request) -> Response) = object : Interceptor.Chain {
+            override fun request() = request
+            override fun proceed(request: Request): Response = onProceed(request)
+            override fun connection(): Connection? = null
+            override fun call(): Call = error("No real call")
+            override fun connectTimeoutMillis() = 0
+            override fun readTimeoutMillis() = 0
+            override fun writeTimeoutMillis() = 0
+            override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+        }
+        fun attempt(beforeExchange: () -> Unit = {}): Response = application.intercept(chain {
+            assertSame(request, it)
+            applicationProceeds++
+            beforeExchange()
+            network.intercept(chain { actual ->
+                assertSame(request, actual)
+                assertEquals("GET", actual.method)
+                assertNull(actual.header("Authorization"))
+                exchangeProceeds++
+                Response.Builder().request(actual).protocol(Protocol.HTTP_1_1)
+                    .code(204).message("synthetic only").build()
+            })
+        })
+        assertEquals(204, attempt().code)
+        assertEquals(1, applicationProceeds)
+        assertEquals(1, exchangeProceeds)
+        active.set(false)
+        assertTrue(runCatching { attempt() }.exceptionOrNull() is IOException)
+        assertEquals(1, applicationProceeds)
+        active.set(true)
+        assertTrue(runCatching { attempt { active.set(false) } }.exceptionOrNull() is IOException)
+        assertEquals(2, applicationProceeds)
+        assertEquals(1, exchangeProceeds)
+        active.set(true)
+        assertTrue(runCatching { attempt { budget.begin(2L) } }.exceptionOrNull() is IOException)
+        assertEquals(3, applicationProceeds)
+        assertEquals(1, exchangeProceeds)
+        assertTrue(runCatching { attempt() }.exceptionOrNull() is IOException)
+        assertEquals(3, applicationProceeds)
+        // New mirror cannot make a terminal lifetime live again.
+        assertTrue(lifetime.closeOnce({}))
+        budget.begin(3L)
+        assertTrue(runCatching { attempt() }.exceptionOrNull() is IOException)
+        assertEquals(3, applicationProceeds)
+        assertEquals(1, exchangeProceeds)
+    }
+
+    @Test fun actualLoaderCloseIsIdempotentAndCannotReopenOrApplyLateCacheState() = runBlocking {
+        // Non-networkable source; even a broken guard cannot contact a real endpoint.
+        val loader = MapThumbnailMarkerLoader("not-an-http-origin")
+        val key = MapThumbKey("not-a-url", 96)
+        loader.beginMirror(1L)
+        loader.close()
+        loader.close()
+        loader.beginMirror(2L)
+        assertNull(loader.load(1L, key))
+        assertNull(loader.load(2L, key))
+        assertNull(loader.cached(key))
+        assertTrue(loader.cachedKeys().isEmpty())
+        assertEquals(0L, loader.cacheVersion.value)
+    }
+
 }

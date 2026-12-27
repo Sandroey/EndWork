@@ -8,6 +8,10 @@ import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
 import com.example.mpfor200.server.ApiClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,10 +42,47 @@ private class MapThumbnailOfflineException : IOException("Map thumbnail network 
 private fun mapThumbnailOffline(check: () -> Boolean): Boolean =
     try { check() } catch (_: Exception) { true }
 
+/** A process-local tag (never a wire header) rejects a cancelled or superseded thumbnail call. */
+internal class MapThumbnailRequestGate(val isCurrent: () -> Boolean)
+
 /** The same live gate is installed at both application and network exchange boundaries. */
 internal fun mapThumbnailOfflineInterceptor(check: () -> Boolean): Interceptor = Interceptor { chain ->
-    if (mapThumbnailOffline(check)) throw MapThumbnailOfflineException()
-    chain.proceed(chain.request())
+    val request = chain.request()
+    val gate = request.tag(MapThumbnailRequestGate::class.java)
+    if (mapThumbnailOffline(check) || (gate != null && mapThumbnailOffline { !gate.isCurrent() }))
+        throw MapThumbnailOfflineException()
+    chain.proceed(request)
+}
+
+// OkHttp cancellation and idle TLS eviction may synchronously close sockets. Never perform
+// either on Compose's disposal/cancellation thread. Shared IO workers outlive a disposed page.
+private val mapThumbnailCleanupScope =
+    CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(3))
+
+internal fun scheduleMapThumbnailSocketCleanup(vararg actions: () -> Unit) =
+    mapThumbnailCleanupScope.launch {
+        // Cleanup is best effort; one transport failure must not skip later resource release.
+        // A cancelled/disposed UI coroutine cannot cancel these independent cleanup operations.
+        actions.forEach { action -> try { action() } catch (_: Exception) { } }
+    }
+
+/** Terminal lifetime and the same mirror/admission lock used by the loader. */
+internal class MapThumbnailLifetime {
+    val budgetLock = Any()
+    @Volatile var closed = false
+        private set
+
+    fun closeOnce(clearLocal: () -> Unit, vararg transportCleanup: () -> Unit): Boolean {
+        val revoked = synchronized(budgetLock) {
+            if (closed) false else {
+                closed = true
+                clearLocal()
+                true
+            }
+        }
+        if (revoked) scheduleMapThumbnailSocketCleanup(*transportCleanup)
+        return revoked
+    }
 }
 
 private data class ThumbnailFetch(val bitmap: Bitmap? = null, val recordFailure: Boolean = false)
@@ -55,43 +96,58 @@ internal class MapThumbnailMarkerLoader(private val configuredOrigin: String) {
     private val cache = MapThumbLru<MapThumbKey, Bitmap> { it.allocationByteCount }
     private val permits = Semaphore(3)
     private val mirrorBudget = MapThumbMirrorBudget()
-    private val budgetLock = Any()
-    @Volatile private var closed = false
+    private val lifetime = MapThumbnailLifetime()
+    private val budgetLock = lifetime.budgetLock
     private val failed = linkedSetOf<MapThumbKey>()
     private val _cacheVersion = MutableStateFlow(0L)
     val cacheVersion: StateFlow<Long> = _cacheVersion.asStateFlow()
 
     fun beginMirror(next: Long) = synchronized(budgetLock) {
-        if (!closed) mirrorBudget.begin(next)
+        if (!lifetime.closed) mirrorBudget.begin(next)
     }
-    private fun isCurrent(expected: Long) = !closed && mirrorBudget.isCurrent(expected)
+    private fun isCurrent(expected: Long) = !lifetime.closed && mirrorBudget.isCurrent(expected)
     private fun reserve(expected: Long, key: MapThumbKey): Boolean = synchronized(budgetLock) {
-        !closed && key !in failed && mirrorBudget.reserve(expected, key)
+        !lifetime.closed && key !in failed && mirrorBudget.reserve(expected, key)
     }
     private val offline = { ApiClient.offlineCheck() }
+    private val wireDenied = { lifetime.closed || offline() }
     private val dispatcher = Dispatcher().apply { maxRequests = 3; maxRequestsPerHost = 3 }
     private val client = OkHttpClient.Builder()
         .dispatcher(dispatcher)
-        .addInterceptor(mapThumbnailOfflineInterceptor(offline))
-        .addNetworkInterceptor(mapThumbnailOfflineInterceptor(offline))
+        .addInterceptor(mapThumbnailOfflineInterceptor(wireDenied))
+        .addNetworkInterceptor(mapThumbnailOfflineInterceptor(wireDenied))
         .followRedirects(false).followSslRedirects(false).retryOnConnectionFailure(false)
         .connectTimeout(3, TimeUnit.SECONDS).readTimeout(3, TimeUnit.SECONDS)
         .callTimeout(4, TimeUnit.SECONDS).build()
 
-    fun cachedKeys() = cache.keys() + synchronized(budgetLock) { failed.toSet() }
-    fun cached(key: MapThumbKey?): Bitmap? = key?.let(cache::get)
+    fun cachedKeys(): Set<MapThumbKey> = synchronized(budgetLock) {
+        if (lifetime.closed) emptySet() else cache.keys() + failed
+    }
+    fun cached(key: MapThumbKey?): Bitmap? = synchronized(budgetLock) {
+        if (lifetime.closed) null else key?.let(cache::get)
+    }
+    private fun cachedFor(expected: Long, key: MapThumbKey): Bitmap? = synchronized(budgetLock) {
+        if (isCurrent(expected)) cache.get(key) else null
+    }
 
     suspend fun load(expectedGeneration: Long, key: MapThumbKey): Bitmap? {
         if (!isCurrent(expectedGeneration)) return null
-        cache.get(key)?.let { return it }
+        cachedFor(expectedGeneration, key)?.let { return it }
         if (publicMapThumbnailUrl(key.url, configuredOrigin) != key.url || mapThumbnailOffline(offline) ||
             !reserve(expectedGeneration, key)) return null
         return permits.withPermit {
             if (!isCurrent(expectedGeneration) || mapThumbnailOffline(offline)) return@withPermit null
-            cache.get(key)?.let { return@withPermit it }
+            cachedFor(expectedGeneration, key)?.let { return@withPermit it }
             val result = suspendCancellableCoroutine<ThumbnailFetch> { continuation ->
-                val call = client.newCall(Request.Builder().url(key.url).get().build())
-                continuation.invokeOnCancellation { call.cancel() }
+                val requestGate = MapThumbnailRequestGate {
+                    continuation.isActive && isCurrent(expectedGeneration)
+                }
+                val call = client.newCall(Request.Builder().url(key.url).get()
+                    .tag(MapThumbnailRequestGate::class.java, requestGate).build())
+                continuation.invokeOnCancellation {
+                    // Even a single RealCall.cancel may close an active TLS socket.
+                    scheduleMapThumbnailSocketCleanup({ call.cancel() })
+                }
                 try {
                     synchronized(budgetLock) {
                         if (!continuation.isActive || !isCurrent(expectedGeneration) ||
@@ -105,7 +161,9 @@ internal class MapThumbnailMarkerLoader(private val configuredOrigin: String) {
                             }
                             override fun onResponse(call: Call, response: Response) {
                                 val bitmap = try {
-                                    response.use { if (continuation.isActive) decodeBoundedThumbnail(it, key.edgePx) else null }
+                                    response.use {
+                                        if (requestGate.isCurrent()) decodeBoundedThumbnail(it, key.edgePx) else null
+                                    }
                                 } catch (_: Exception) { null }
                                 if (continuation.isActive) continuation.resume(
                                     ThumbnailFetch(bitmap, recordFailure = bitmap == null))
@@ -133,14 +191,13 @@ internal class MapThumbnailMarkerLoader(private val configuredOrigin: String) {
     }
 
     fun close() {
-        synchronized(budgetLock) {
-            closed = true
-            cache.clear()
-            failed.clear()
-        }
-        client.dispatcher.cancelAll()
-        client.connectionPool.evictAll()
-        client.dispatcher.executorService.shutdown()
+        // Reject new/late work immediately on the caller; no socket operation holds this lock.
+        lifetime.closeOnce(
+            { cache.clear(); failed.clear() },
+            { client.dispatcher.cancelAll() },
+            { client.connectionPool.evictAll() },
+            { client.dispatcher.executorService.shutdown() }
+        )
     }
 }
 
