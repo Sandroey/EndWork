@@ -73,6 +73,10 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.AccessTime
+import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.BookmarkBorder
@@ -112,6 +116,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.graphics.graphicsLayer
@@ -119,6 +124,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -151,6 +157,7 @@ import com.amap.api.maps.model.BitmapDescriptorFactory
 import com.amap.api.maps.model.MarkerOptions
 import com.amap.api.maps.model.Marker
 import com.example.mpfor200.screens.map.*
+import com.example.mpfor200.screens.feed.*
 import com.example.mpfor200.screens.search.*
 import com.example.mpfor200.screens.vision.LocalPhotoLabelReader
 import kotlin.math.abs
@@ -164,6 +171,8 @@ import com.example.mpfor200.ui.glass.AmbientStyle
 import com.example.mpfor200.ui.glass.DynamicAmbientBackground
 import com.example.mpfor200.ui.glass.LiquidGlassBox
 import com.example.mpfor200.ui.glass.LiquidGlassSurface
+import com.example.mpfor200.ui.glass.LiquidGlassMenuPopup
+import com.example.mpfor200.ui.glass.LiquidMenuAction
 import com.example.mpfor200.ui.glass.ProgressiveTopGlass
 import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.GlassRole
@@ -366,6 +375,85 @@ fun FeedScreen(
     var selectedSection by rememberSaveable { mutableStateOf(FeedSection.DISCOVER) }
     // 顶部地图按钮是双向的：进地图前记住原先停在哪一栏，退回来时回到那一栏
     var sectionBeforeMap by rememberSaveable { mutableStateOf(FeedSection.DISCOVER) }
+    var homeFilter by rememberSaveable {
+        mutableStateOf(if (selectedSection == FeedSection.FOLLOWING) HomeFeedFilter.FOLLOWING else HomeFeedFilter.ALL)
+    }
+    val observedNotice = UserManager.consentAuthNotices.collectAsState().value
+    val observedToken = UserManager.token
+    val observedUser = UserManager.userId
+    val observedLoggedIn = UserManager.isLoggedIn
+    val sampleOwner = remember(observedNotice, observedToken, observedUser, observedLoggedIn) { Any() }
+    val sampleGate = remember(sampleOwner) { HomeFeedSampleGate(sampleOwner) }
+    var routeEpoch by remember(sampleOwner) { mutableStateOf(Any()) }
+    var publicTicket by remember(sampleOwner) {
+        mutableStateOf(if (selectedSection == FeedSection.DISCOVER && homeFilter.source == HomeFeedSource.PUBLIC)
+            sampleGate.beginPublisher(sampleOwner) else null)
+    }
+    var hotSnapshot by remember(sampleOwner) { mutableStateOf<List<PostItem>>(emptyList()) }
+    var showHomeFilterMenu by remember { mutableStateOf(false) }
+    var menuMorphActive by remember { mutableStateOf(false) }
+    var feedRootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var filterTriggerBounds by remember { mutableStateOf<Rect?>(null) }
+    var filterTriggerCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    fun refreshFilterBounds() {
+        val root = feedRootCoords
+        val target = filterTriggerCoords
+        filterTriggerBounds = if (root != null && root.isAttached && target != null && target.isAttached)
+            root.localBoundingBoxOf(target, clipBounds = false) else null
+    }
+
+    fun feedAccountCurrent(): Boolean =
+        UserManager.consentAuthNoticeNow() === observedNotice &&
+            UserManager.token == observedToken && UserManager.userId == observedUser &&
+            UserManager.isLoggedIn == observedLoggedIn
+
+    fun leavePublicPublisher() {
+        publicTicket?.let(sampleGate::retire)
+        publicTicket = null
+    }
+
+    fun enterPublicPublisherIfNeeded() {
+        if (selectedSection == FeedSection.DISCOVER && homeFilter.source == HomeFeedSource.PUBLIC &&
+            publicTicket == null && feedAccountCurrent()) {
+            publicTicket = sampleGate.beginPublisher(sampleOwner)
+        }
+    }
+
+    fun selectHomeFilter(next: HomeFeedFilter) {
+        showHomeFilterMenu = false
+        if (selectedSection == FeedSection.LOCAL || !feedAccountCurrent() || next == homeFilter) return
+        if (homeFeedSourceChanges(homeFilter, next)) {
+            leavePublicPublisher()
+            routeEpoch = Any()
+            if (next == HomeFeedFilter.POPULAR) {
+                // Freeze exactly what public pages already succeeded in loading.
+                hotSnapshot = if (!observedNotice.terminal) sampleGate.freezePopular(sampleOwner) else emptyList()
+            }
+        }
+        homeFilter = next
+        selectedSection = if (next == HomeFeedFilter.FOLLOWING) FeedSection.FOLLOWING else FeedSection.DISCOVER
+        enterPublicPublisherIfNeeded()
+    }
+
+    fun enterMap() {
+        showHomeFilterMenu = false
+        if (selectedSection == FeedSection.LOCAL) return
+        sectionBeforeMap = selectedSection
+        leavePublicPublisher()
+        routeEpoch = Any()
+        selectedSection = FeedSection.LOCAL
+    }
+
+    fun leaveMap() {
+        showHomeFilterMenu = false
+        onLocalModeChanged(false)
+        routeEpoch = Any()
+        selectedSection = sectionBeforeMap
+        if (selectedSection == FeedSection.FOLLOWING) homeFilter = HomeFeedFilter.FOLLOWING
+        else if (homeFilter == HomeFeedFilter.FOLLOWING) homeFilter = HomeFeedFilter.ALL
+        enterPublicPublisherIfNeeded()
+    }
 
     // 从首页卡片的地址点进来时，记住要定位的那条作品，交给本地地图消费
     var mapFocusPostId by remember { mutableStateOf<Long?>(null) }
@@ -397,11 +485,26 @@ fun FeedScreen(
     DisposableEffect(Unit) {
         onDispose { onLocalModeChanged(false) }
     }
+    DisposableEffect(sampleGate) {
+        onDispose { sampleGate.close() }
+    }
+    BackHandler(enabled = showHomeFilterMenu) { showHomeFilterMenu = false }
+    LaunchedEffect(navCompact, selectedSection, sampleOwner) { showHomeFilterMenu = false }
+    val homeLifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(homeLifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP)
+                showHomeFilterMenu = false
+        }
+        homeLifecycle.addObserver(observer)
+        onDispose { homeLifecycle.removeObserver(observer) }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
             .background(AppColor.background)
+            .onGloballyPositioned { feedRootCoords = it; refreshFilterBounds() }
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             if (selectedSection == FeedSection.LOCAL) {
@@ -429,7 +532,8 @@ fun FeedScreen(
                     modifier = Modifier.fillMaxSize()
                 )
                 AnimatedContent(
-                    targetState = selectedSection,
+                    targetState = HomeFeedRouteEntry(homeFilter.source, sampleOwner, routeEpoch, publicTicket),
+                    contentKey = { it.source },
                     transitionSpec = {
                         (fadeIn() + slideInHorizontally { it / 8 }) togetherWith
                                 (fadeOut() + slideOutHorizontally { -it / 8 })
@@ -440,33 +544,61 @@ fun FeedScreen(
                         // 顶部留白只由列表的 contentPadding 负责（gridTopPadding），
                         // 这里再加一次 topInset 会让第一张卡片离顶栏多空出 47dp
                         .padding(bottom = 18.dp)
-                ) { section ->
-                    saveableStateHolder.SaveableStateProvider(key = "feed_${section.name}") {
-                        when (section) {
-                            FeedSection.FOLLOWING -> FollowingFeed(
+                ) { route ->
+                    val source = route.source
+                    saveableStateHolder.SaveableStateProvider(key = "feed_${source.name}") {
+                        val issuedPublisher = route.publisher
+                        fun sourceCurrent(): Boolean =
+                            feedAccountCurrent() && selectedSection != FeedSection.LOCAL &&
+                                route.matches(homeFilter.source, sampleOwner, routeEpoch)
+                        val openPost: (PostItem) -> Unit = { post ->
+                            if (sourceCurrent() && post.id in 1L..Int.MAX_VALUE.toLong()) onOpenPost(post.id.toInt())
+                        }
+                        val openMap: (PostItem) -> Unit = { post ->
+                            if (sourceCurrent()) {
+                                mapFocusPostId = post.id
+                                enterMap()
+                            }
+                        }
+                        when (source) {
+                            HomeFeedSource.FOLLOWING -> FollowingFeed(
                                 modifier = Modifier.fillMaxSize(),
                                 refreshToken = refreshToken,
                                 contentTopPadding = gridTopPadding,
                                 contentBottomPadding = gridBottomPadding,
-                                onPostClick = { post -> onOpenPost(post.id.toInt()) },
-                                onOpenMap = { post ->
-                                    mapFocusPostId = post.id
-                                    selectedSection = FeedSection.LOCAL
+                                onPostClick = openPost,
+                                onOpenMap = openMap,
+                                sourceKey = route.epoch,
+                                isSourceCurrent = { sourceCurrent() && homeFeedAllowsNetwork(source, observedLoggedIn) }
+                            )
+                            HomeFeedSource.PUBLIC -> DiscoverFeed(
+                                modifier = Modifier.fillMaxSize(),
+                                refreshToken = refreshToken,
+                                contentTopPadding = gridTopPadding,
+                                contentBottomPadding = gridBottomPadding,
+                                onPostClick = openPost,
+                                onOpenMap = openMap,
+                                onCreatePost = onCreatePost,
+                                sourceKey = issuedPublisher,
+                                isSourceCurrent = {
+                                    sourceCurrent() && homeFeedAllowsNetwork(source, observedLoggedIn) &&
+                                        issuedPublisher != null && sampleGate.accepts(issuedPublisher, sampleOwner)
+                                },
+                                onSampleLoaded = { posts ->
+                                    if (sourceCurrent() && !observedNotice.terminal && issuedPublisher != null)
+                                        sampleGate.publish(issuedPublisher, sampleOwner, posts)
                                 }
                             )
-                            FeedSection.DISCOVER -> DiscoverFeed(
+                            HomeFeedSource.POPULAR -> PopularFeed(
+                                posts = if (route.owner === sampleOwner && feedAccountCurrent())
+                                    hotSnapshot else emptyList(),
                                 modifier = Modifier.fillMaxSize(),
-                                refreshToken = refreshToken,
                                 contentTopPadding = gridTopPadding,
                                 contentBottomPadding = gridBottomPadding,
-                                onPostClick = { post -> onOpenPost(post.id.toInt()) },
-                                onOpenMap = { post ->
-                                    mapFocusPostId = post.id
-                                    selectedSection = FeedSection.LOCAL
-                                },
-                                onCreatePost = onCreatePost
+                                onPostClick = openPost,
+                                onOpenMap = openMap,
+                                onOpenAll = { if (sourceCurrent()) selectHomeFilter(HomeFeedFilter.ALL) }
                             )
-                            FeedSection.LOCAL -> Unit
                         }
                     }
                 }
@@ -484,17 +616,21 @@ fun FeedScreen(
                     hidden = navCompact,
                     statusInset = topInset,
                     // 左侧「导航」图标：暂无抽屉，沿用原来的悬浮 AI 面板入口，避免变成死按钮
-                    onMenuClick = { showAiAssistant = true },
+                    onMenuClick = {
+                        if (selectedSection == FeedSection.LOCAL) showAiAssistant = true
+                        else if (!navCompact && filterTriggerCoords?.isAttached == true &&
+                            filterTriggerBounds != null && feedAccountCurrent()) showHomeFilterMenu = !showHomeFilterMenu
+                    },
+                    homeFilter = homeFilter,
+                    menuMorphActive = menuMorphActive,
+                    onMenuPositioned = { coords ->
+                        filterTriggerCoords = coords
+                        refreshFilterBounds()
+                    },
                     onSearchClick = onOpenSearch,
                     // 中线地图：首页 ⇄ 地图 的同一个按钮（在地图里变成「回首页」）
                     onMapClick = {
-                        if (selectedSection == FeedSection.LOCAL) {
-                            onLocalModeChanged(false)
-                            selectedSection = sectionBeforeMap
-                        } else {
-                            sectionBeforeMap = selectedSection
-                            selectedSection = FeedSection.LOCAL
-                        }
+                        if (selectedSection == FeedSection.LOCAL) leaveMap() else enterMap()
                     },
                     inMap = selectedSection == FeedSection.LOCAL
                 )
@@ -504,6 +640,44 @@ fun FeedScreen(
         // 发布入口已移到下方导航条最右侧（navigation/NavOverlay 里的 PostEntryButton）：
         // 收起态是独立圆形按钮，下滑时展开成圆角矩形文字按钮，所以页面里不再放悬浮 FAB。
 
+        if (selectedSection != FeedSection.LOCAL || menuMorphActive) {
+            val view = LocalView.current
+            val menuItems = HomeFeedFilter.entries.map { filter ->
+                LiquidMenuAction(
+                    label = filter.label,
+                    icon = if (homeFilter == filter) Icons.Rounded.Check else when (filter) {
+                        HomeFeedFilter.ALL -> Icons.Rounded.Home
+                        HomeFeedFilter.FOLLOWING -> Icons.Rounded.Person
+                        HomeFeedFilter.LATEST -> Icons.Rounded.AccessTime
+                        HomeFeedFilter.POPULAR -> Icons.Rounded.LocalFireDepartment
+                    },
+                    tint = if (homeFilter == filter) AppColor.accent else null,
+                    selected = homeFilter == filter
+                ) { selectHomeFilter(filter) }
+            }
+            LiquidGlassMenuPopup(
+                expanded = showHomeFilterMenu && selectedSection != FeedSection.LOCAL,
+                anchorBounds = filterTriggerBounds,
+                backdrop = feedBackdrop,
+                items = menuItems,
+                triggerIcon = Icons.Rounded.MoreHoriz,
+                triggerIconSize = 18.dp,
+                triggerIconTint = AppColor.textPrimary,
+                onToggleTrigger = {
+                    if (!navCompact && selectedSection != FeedSection.LOCAL && feedAccountCurrent()) {
+                        AppHaptics.lightTap(view)
+                        showHomeFilterMenu = !showHomeFilterMenu
+                    }
+                },
+                onDismiss = { showHomeFilterMenu = false },
+                onMorphActiveChange = { menuMorphActive = it },
+                pageBg = AppColor.background,
+                menuWidth = 212.dp,
+                itemHeight = 48.dp,
+                triggerContentDescription = "作品筛选，当前${homeFilter.label}",
+                modifier = Modifier.zIndex(8f)
+            )
+        }
         AiAssistantPanel(
             visible = showAiAssistant,
             onDismiss = { showAiAssistant = false },
@@ -533,6 +707,9 @@ private fun CompactFeedTopBar(
     onMenuClick: () -> Unit,
     onSearchClick: () -> Unit,
     onMapClick: () -> Unit,
+    homeFilter: HomeFeedFilter = HomeFeedFilter.ALL,
+    menuMorphActive: Boolean = false,
+    onMenuPositioned: (LayoutCoordinates) -> Unit = {},
     /** 当前是否已经在地图里：中线按钮要在「去地图」和「回首页」之间切换 */
     inMap: Boolean = false
 ) {
@@ -569,12 +746,41 @@ private fun CompactFeedTopBar(
                     .height(TopBarRowHeight)
                     .padding(horizontal = 12.dp)
             ) {
-                BarIcon(
-                    icon = Icons.Rounded.Menu,
-                    description = "导航",
-                    onClick = onMenuClick,
-                    modifier = Modifier.align(Alignment.CenterStart)
-                )
+                if (inMap) {
+                    BarIcon(
+                        icon = Icons.Rounded.Menu,
+                        description = "导航",
+                        onClick = onMenuClick,
+                        modifier = Modifier.align(Alignment.CenterStart)
+                    )
+                } else {
+                    val view = LocalView.current
+                    IconButton(
+                        onClick = { AppHaptics.lightTap(view); onMenuClick() },
+                        enabled = !menuMorphActive,
+                        modifier = Modifier.align(Alignment.CenterStart).size(48.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier.size(36.dp)
+                                .onGloballyPositioned(onMenuPositioned)
+                                .graphicsLayer { alpha = if (menuMorphActive) 0f else 1f },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier.size(23.dp)
+                                    .border(1.5.dp, AppColor.textPrimary, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.MoreHoriz,
+                                    contentDescription = "作品筛选，当前${homeFilter.label}",
+                                    tint = AppColor.textPrimary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
 
                 // 中线按钮：首页态画出细线地图（点我去地图），地图态变成「回首页」
                 Box(
@@ -774,27 +980,36 @@ private fun PostGridSection(
     onPostClick: (PostItem) -> Unit,
     onOpenMap: (PostItem) -> Unit = {},
     /** 分页拉取：page 从 1 开始，返回空或不足一页即视为到底 */
-    load: suspend (page: Int) -> List<PostItem>
+    load: suspend (page: Int) -> List<PostItem>,
+    sourceKey: Any? = null,
+    isSourceCurrent: () -> Boolean = { true },
+    onSampleLoaded: (List<PostItem>) -> Unit = {}
 ) {
     val token = UserManager.token
     val interactions = rememberFeedInteractions(token)
-    var posts by remember(token) { mutableStateOf(listOf<PostItem>()) }
+    var posts by remember(token, sourceKey) { mutableStateOf(listOf<PostItem>()) }
     /** 是否成功加载过至少一次。没成功过就一直转圈，不显示空态 */
-    var loadedOnce by remember(token) { mutableStateOf(false) }
-    var attempt by remember(token) { mutableIntStateOf(0) }
+    var loadedOnce by remember(token, sourceKey) { mutableStateOf(false) }
+    var attempt by remember(token, sourceKey) { mutableIntStateOf(0) }
 
     // ---- 分页状态 ----
-    var nextPage by remember(token) { mutableIntStateOf(2) }     // 第 1 页由首屏加载负责
-    var endReached by remember(token) { mutableStateOf(false) }  // 已经到底
-    var loadingMore by remember(token) { mutableStateOf(false) }
+    var nextPage by remember(token, sourceKey) { mutableIntStateOf(2) }     // 第 1 页由首屏加载负责
+    var endReached by remember(token, sourceKey) { mutableStateOf(false) }  // 已经到底
+    var loadingMore by remember(token, sourceKey) { mutableStateOf(false) }
     val listState = rememberLazyListState()
+    var requestEpoch by remember(token, sourceKey) { mutableStateOf(Any()) }
+    var firstPagePending by remember(token, sourceKey) { mutableStateOf(false) }
+    fun requestCurrent(epoch: Any) = requestEpoch === epoch && isSourceCurrent() && token == UserManager.token
 
     suspend fun loadMore() {
-        if (loadingMore || endReached || !loadedOnce) return
+        val issued = requestEpoch
+        if (!requestCurrent(issued) || firstPagePending || loadingMore || endReached || !loadedOnce) return
         loadingMore = true
         try {
             val beforeRequest = interactions.snapshot()
             val more = load(nextPage)
+            currentCoroutineContext().ensureActive()
+            if (!requestCurrent(issued)) return
             if (more.isEmpty()) {
                 endReached = true          // 空页 = 到底
             } else {
@@ -803,44 +1018,58 @@ private fun PostGridSection(
                 val fresh = more.filterNot { it.id in existing }
                 interactions.reconcile(fresh, beforeRequest)
                 posts = posts + fresh
+                onSampleLoaded(posts)
                 nextPage += 1
                 if (more.size < PAGE_SIZE) endReached = true
             }
+        } catch (cancel: CancellationException) {
+            throw cancel
         } catch (_: Exception) {
             // 失败不清空已有内容，下次滑到底再试
         } finally {
-            loadingMore = false
+            if (requestEpoch === issued) loadingMore = false
         }
     }
 
     // 登录身份变化后重新拉取点赞和收藏标记。
     // refreshToken 变化（发布成功后回来）或静默重试也会重新拉取第一页。
     // 失败时【不显示任何报错】：隔 2.5 秒自己再试，服务一回来列表就出现了。
-    LaunchedEffect(refreshToken, attempt, token) {
+    LaunchedEffect(refreshToken, attempt, token, sourceKey) {
+        if (!isSourceCurrent()) return@LaunchedEffect
+        val issued = Any()
+        requestEpoch = issued
+        firstPagePending = true
+        loadingMore = false
         val beforeRequest = interactions.snapshot()
-        val result = runCatching { load(1) }
+        val result = try { Result.success(load(1)) } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (error: Exception) { Result.failure(error) }
+        currentCoroutineContext().ensureActive()
+        if (!requestCurrent(issued)) return@LaunchedEffect
+        firstPagePending = false
         result.onSuccess {
             interactions.reconcile(it, beforeRequest)
             posts = it
+            onSampleLoaded(posts)
             loadedOnce = true
             nextPage = 2
             endReached = it.size < PAGE_SIZE
         }
         if (result.isFailure) {
             delay(2500)
-            attempt += 1
+            if (requestCurrent(issued)) attempt += 1
         }
     }
 
     // 滑到接近底部就自动续拉；底部会先显示「向上滑，继续加载」的提示条
-    val shouldLoadMore by remember(token) {
+    val shouldLoadMore by remember(token, sourceKey) {
         derivedStateOf {
             val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
             posts.isNotEmpty() && last >= posts.size - 2
         }
     }
-    LaunchedEffect(shouldLoadMore, posts.size, token) {
-        if (shouldLoadMore) loadMore()
+    LaunchedEffect(shouldLoadMore, posts.size, token, sourceKey, firstPagePending) {
+        if (shouldLoadMore && !firstPagePending) loadMore()
     }
 
     Box(modifier = modifier.fillMaxSize()) {
@@ -951,8 +1180,12 @@ private fun DiscoverFeed(
     contentBottomPadding: Dp = 128.dp,
     onPostClick: (PostItem) -> Unit,
     onOpenMap: (PostItem) -> Unit = {},
-    onCreatePost: () -> Unit = {}
+    onCreatePost: () -> Unit = {},
+    sourceKey: Any? = null,
+    isSourceCurrent: () -> Boolean = { true },
+    onSampleLoaded: (List<PostItem>) -> Unit = {}
 ) {
+    val bearer = if (UserManager.isLoggedIn) "Bearer ${UserManager.token}" else null
     PostGridSection(
         modifier = modifier,
         refreshToken = refreshToken,
@@ -966,11 +1199,14 @@ private fun DiscoverFeed(
         onOpenMap = onOpenMap,
         load = { it ->
             ApiClient.api.getPosts(
-                token = if (UserManager.isLoggedIn) "Bearer ${UserManager.token}" else null,
+                token = bearer,
                 page = it,
                 limit = PAGE_SIZE
             )
-        }
+        },
+        sourceKey = sourceKey,
+        isSourceCurrent = isSourceCurrent,
+        onSampleLoaded = onSampleLoaded
     )
 }
 
@@ -981,7 +1217,9 @@ private fun FollowingFeed(
     contentTopPadding: Dp = 88.dp,
     contentBottomPadding: Dp = 128.dp,
     onPostClick: (PostItem) -> Unit,
-    onOpenMap: (PostItem) -> Unit = {}
+    onOpenMap: (PostItem) -> Unit = {},
+    sourceKey: Any? = null,
+    isSourceCurrent: () -> Boolean = { true }
 ) {
     if (!UserManager.isLoggedIn) {
         Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -993,6 +1231,7 @@ private fun FollowingFeed(
         }
         return
     }
+    val bearer = "Bearer ${UserManager.token}"
     PostGridSection(
         modifier = modifier,
         refreshToken = refreshToken,
@@ -1002,8 +1241,55 @@ private fun FollowingFeed(
         emptySubtitle = "去「发现」看看，找到想关注的人",
         onPostClick = onPostClick,
         onOpenMap = onOpenMap,
-        load = { page -> ApiClient.api.getFollowingPosts("Bearer ${UserManager.token}", page = page, limit = PAGE_SIZE) }
+        load = { page -> ApiClient.api.getFollowingPosts(bearer, page = page, limit = PAGE_SIZE) },
+        sourceKey = sourceKey,
+        isSourceCurrent = isSourceCurrent
     )
+}
+
+@Composable
+private fun PopularFeed(
+    posts: List<PostItem>,
+    modifier: Modifier,
+    contentTopPadding: Dp,
+    contentBottomPadding: Dp,
+    onPostClick: (PostItem) -> Unit,
+    onOpenMap: (PostItem) -> Unit,
+    onOpenAll: () -> Unit
+) {
+    // A static, already loaded public snapshot: no loader, retry, live ranking
+    // or near-end pagination effect belongs to this view.
+    val interactions = rememberFeedInteractions(UserManager.token)
+    if (posts.isEmpty()) {
+        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+            EmptyState(title = "还没有已加载的公开作品",
+                subtitle = "先查看全部，再按已加载作品的点赞和浏览量排序",
+                actionLabel = "查看全部", onAction = onOpenAll)
+        }
+        return
+    }
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(top = contentTopPadding, bottom = contentBottomPadding)
+    ) {
+        item(key = "popular_sample_scope") {
+            Text(
+                "已加载${posts.size}条作品 · 按点赞/浏览量",
+                color = AppColor.textSecondary, fontSize = FontSize.caption,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)
+            )
+        }
+        itemsIndexed(posts, key = { _, post -> post.id }) { index, post ->
+            Column {
+                FeedPostCard(post = post, interactions = interactions,
+                    onClick = { onPostClick(post) }, onOpenMap = onOpenMap)
+                if (index != posts.lastIndex) HorizontalDivider(
+                    thickness = 0.6.dp, color = AppColor.divider,
+                    modifier = Modifier.padding(vertical = Space.m)
+                )
+            }
+        }
+    }
 }
 
 /**

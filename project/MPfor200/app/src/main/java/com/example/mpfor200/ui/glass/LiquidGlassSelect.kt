@@ -53,6 +53,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -85,6 +87,7 @@ data class LiquidMenuAction(
     val label: String,
     val icon: ImageVector,
     val tint: Color? = null,
+    val selected: Boolean? = null,
     val onClick: () -> Unit
 )
 
@@ -758,7 +761,9 @@ fun LiquidGlassMenuPopup(
     surfaceBase: Color = AppColor.backgroundElevated,
     textColor: Color = AppColor.textPrimary,
     onPhotoBackdrop: Boolean = false,
-    menuWidth: Dp = 204.dp
+    menuWidth: Dp = 204.dp,
+    itemHeight: Dp = 46.dp,
+    triggerContentDescription: String = "更多"
 ) {
     val density = LocalDensity.current
     val view = LocalView.current
@@ -808,7 +813,6 @@ fun LiquidGlassMenuPopup(
 
     if (p <= 0.004f || bounds == null) return
 
-    val itemHeight = 46.dp
     val menuVerticalPad = 6.dp
     val menuFullHeightDp = itemHeight * items.size + menuVerticalPad * 2
     val gapDp = 16.dp
@@ -1028,7 +1032,7 @@ fun LiquidGlassMenuPopup(
         ) {
             Icon(
                 imageVector = triggerIcon,
-                contentDescription = "更多",
+                contentDescription = triggerContentDescription,
                 tint = triggerIconTint,
                 modifier = Modifier.size(triggerIconSize)
             )
@@ -1065,6 +1069,7 @@ fun LiquidGlassMenuPopup(
                                 transformOrigin = TransformOrigin(0.5f, 0.15f)
                             }
                             .clip(RoundedCornerShape(13.dp))
+                            .then(item.selected?.let { chosen -> Modifier.semantics { selected = chosen } } ?: Modifier)
                             .clickable(
                                 enabled = expanded && itemT > 0.25f,
                                 interactionSource = remember { MutableInteractionSource() },
