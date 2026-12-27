@@ -1,6 +1,8 @@
 package com.example.mpfor200.screens.ai
 
 import com.example.mpfor200.ui.theme.ThemeRuntime
+import com.example.mpfor200.agent.appintent.ThemeDecision
+import com.example.mpfor200.agent.appintent.ThemeIssue
 
 /** 自动执行只接受本机识别出的单个明确请求，服务端卡片和历史消息均不能启动倒计时。 */
 internal enum class AppShortcut(val title: String, val path: String, val theme: String? = null, val watermark: Boolean? = null) {
@@ -55,3 +57,35 @@ internal fun appShortcutFor(message: String): AppShortcut? {
     }
     return command
 }
+
+// Theme actions now have their own contextual, trusted local dispatch. This helper
+// preserves all other legacy shortcuts and cannot restart the old automatic theme Guide.
+internal fun ordinaryNonThemeShortcutFor(message:String):AppShortcut? =
+    appShortcutFor(message)?.takeUnless { it.theme!=null || it==AppShortcut.ThemeMenu }
+
+private fun AppShortcut?.isLegacyTheme()=this?.let { it.theme!=null || it==AppShortcut.ThemeMenu }==true
+
+/**
+ * Do not convert an ordinary image-color edit into an app theme. In an image workspace
+ * an explicit app-theme noun (or a phrase the old theme shortcut would intercept)
+ * is handled locally as clarification, not forwarded to a new cloud route. The
+ * selected image's actual processing/consent decision remains its existing route.
+ */
+internal fun handleThemeLocally(message:String,decision:ThemeDecision,selectedImagePresent:Boolean):Boolean {
+    val oldTheme=appShortcutFor(message).isLegacyTheme()
+    if(decision==ThemeDecision.NotApplicable) return oldTheme
+    if(decision==ThemeDecision.Unsupported(ThemeIssue.SYSTEM_SETTING_UNSUPPORTED) ||
+        selectedImagePresent && decision==ThemeDecision.Clarify(ThemeIssue.SELECTED_OR_PHOTO_CONTEXT)) {
+        val compact=message.filterNot(Char::isWhitespace).lowercase(java.util.Locale.ROOT)
+        val appThemeNoun=listOf("主题","界面","外观","浅色模式","深色模式","暗色模式","明亮模式","暗黑模式",
+            "跟随系统","lightmode","darkmode","lighttheme","darktheme","androidtheme","iostheme").any(compact::contains)
+        // General OS settings / camera permission questions retain their original route.
+        return oldTheme || appThemeNoun
+    }
+    return true
+}
+
+/** Only these explicit user navigation requests directly open the fixed settings page. */
+internal fun explicitlyOpenThemeSettings(message:String):Boolean =
+    message.replace(Regex("[\\s，,。！!？?]+"),"") in
+        setOf("打开主题设置","打开外观","查看主题设置","进入主题设置")
