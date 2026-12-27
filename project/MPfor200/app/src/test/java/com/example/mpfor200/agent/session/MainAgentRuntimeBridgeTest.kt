@@ -28,7 +28,8 @@ class MainAgentRuntimeBridgeTest {
         fun token(surface: MainAgentRuntimeBridge.ForegroundSurface) = requireNotNull(surface.conversationToken())
         fun complete(surface: MainAgentRuntimeBridge.ForegroundSurface, token: AgentConversationToken,
             user: String = "想拍夜景", answer: String = "可以先找构图。") {
-            val turn = requireNotNull(surface.observeOrdinaryStarted(token))
+            val turn = requireNotNull(surface.observeOrdinaryStarted(token,user))
+            assertTrue(surface.markOrdinaryAttemptStarted(token,turn))
             assertTrue(surface.observeOrdinaryCompleted(token, turn, user, answer))
         }
         fun go(from: Any, to: Any) {
@@ -77,7 +78,7 @@ class MainAgentRuntimeBridgeTest {
         assertSame(token, h.token(returned))
         assertEquals(listOf("想拍夜景", "可以先找构图。"), returned.conversationSnapshot(token)!!.messages.map { it.text })
         assertNull(first.conversationSnapshot(token))
-        assertNull(first.observeOrdinaryStarted(token))
+        assertNull(first.observeOrdinaryStarted(token,"stale"))
     }
 
     @Test fun duplicateLifecycleAndStableReadsDoNotManufactureWakeOrGreeting() {
@@ -210,7 +211,8 @@ class MainAgentRuntimeBridgeTest {
         val ai = h.open(AgentSessionActivityRole.ASSISTANT)
         val first = h.current(ai)
         val token = h.token(first)
-        val ticket = requireNotNull(first.observeOrdinaryStarted(token))
+        val ticket = requireNotNull(first.observeOrdinaryStarted(token,"旧问题"))
+        assertTrue(first.markOrdinaryAttemptStarted(token,ticket))
         val old = requireNotNull(h.notice)
         val next = AgentSessionNotice(Any(), 2)
         var reads = 0
@@ -237,7 +239,7 @@ class MainAgentRuntimeBridgeTest {
         val token = h.token(surface)
         val forged = MainAgentRuntimeBridge.ForegroundSurface(h.bridge, surface.handle)
         assertNull(forged.conversationToken())
-        assertNull(forged.observeOrdinaryStarted(token))
+        assertNull(forged.observeOrdinaryStarted(token,"stale"))
         assertNull(forged.conversationSnapshot(token))
     }
 
@@ -246,7 +248,8 @@ class MainAgentRuntimeBridgeTest {
         val ai = h.open(AgentSessionActivityRole.ASSISTANT)
         val first = h.current(ai)
         val token = h.token(first)
-        val ticket = requireNotNull(first.observeOrdinaryStarted(token))
+        val ticket = requireNotNull(first.observeOrdinaryStarted(token,"旧"))
+        assertTrue(first.markOrdinaryAttemptStarted(token,ticket))
         val other = h.create(AgentSessionActivityRole.OTHER)
         h.start(other); h.resume(other)
         assertNull(h.bridge.foregroundSurface(ai))
@@ -258,7 +261,8 @@ class MainAgentRuntimeBridgeTest {
         assertSame(token, h.token(current))
         assertFalse(current.observeOrdinaryCompleted(token, ticket, "旧", "旧"))
         h.complete(current, token)
-        assertEquals(2, current.conversationSnapshot(token)!!.messages.size)
+        assertEquals(3, current.conversationSnapshot(token)!!.messages.size)
+        assertEquals(AgentTimelineStage.UNKNOWN_POSSIBLE_SEND,current.conversationSnapshot(token)!!.entries.first().stage)
     }
 
     @Test fun unexpectedAndOldLifecycleCallbacksCannotResurrectOrRemoveNewSurface() {
@@ -293,7 +297,7 @@ class MainAgentRuntimeBridgeTest {
             try {
                 assertNull(h.bridge.foregroundSurface(ai))
                 assertNull(first.conversationToken())
-                assertNull(first.observeOrdinaryStarted(token))
+                assertNull(first.observeOrdinaryStarted(token,"stale"))
                 assertFalse(h.bridge.activityPaused(ai))
                 h.bridge.noticeChanged()
             } catch (t: Throwable) { failure.set(t) }
@@ -398,13 +402,91 @@ class MainAgentRuntimeBridgeTest {
         assertNull(foreground.completeSuggestionOpen(token, ticket))
     }
 
+    @Test fun actualToolReceiptSurvivesTargetBackIntoSameSessionWithoutLiveAction() {
+        val h=Harness()
+        val ai=h.open(AgentSessionActivityRole.ASSISTANT)
+        val source=h.current(ai)
+        val token=h.token(source)
+        val tool=requireNotNull(source.observeNoImageToolAccepted(token,AgentTimelineKind.CAMERA_RECIPE,"拍南京夜景"))
+        assertEquals("拍南京夜景",source.conversationSnapshot(token)!!.entries.single().messages.single().text)
+        assertTrue(source.recordToolEvent(token,tool,AgentTimelineEvent.PREPARED))
+        assertTrue(source.recordToolEvent(token,tool,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        assertTrue(source.recordToolEvent(token,tool,AgentTimelineEvent.HANDOFF_REQUESTED))
+        val target=h.create(AgentSessionActivityRole.OTHER)
+        h.go(ai,target)
+        assertNull(source.conversationToken())
+        assertNull(h.current(target).conversationSnapshot(token))
+        h.go(target,ai)
+        val returned=h.current(ai)
+        assertSame(token,h.token(returned))
+        val visible=MainAgentPresentation.visibleEntries(returned.conversationSnapshot(token)!!).single()
+        assertEquals(tool.entryId,visible.id)
+        assertEquals(AgentTimelineStage.HANDOFF_REQUESTED,visible.stage)
+        assertFalse(returned.recordToolEvent(token,tool,AgentTimelineEvent.THEME_LIGHT_APPLIED))
+        assertFalse(source.recordToolEvent(token,tool,AgentTimelineEvent.HANDOFF_REQUESTED))
+    }
+
+    @Test fun actualProtectedExecutionPauseRecordsUnknownEvenWhenUIIsNoLongerMounted() {
+        val h=Harness()
+        val ai=h.open(AgentSessionActivityRole.ASSISTANT)
+        val source=h.current(ai)
+        val token=h.token(source)
+        val tool=requireNotNull(source.observeProtectedToolAccepted(token,AgentTimelineKind.CLOUD_REFINE))
+        assertTrue(source.recordToolEvent(token,tool,AgentTimelineEvent.Q_EXECUTION_STARTED))
+        h.pause(ai); h.stop(ai)
+        h.start(ai); h.resume(ai)
+        val returned=h.current(ai)
+        assertNotSame(source,returned)
+        assertEquals(AgentTimelineStage.UNKNOWN_POSSIBLE_SEND,returned.conversationSnapshot(token)!!.entries.single().stage)
+        assertFalse(returned.recordToolEvent(token,tool,AgentTimelineEvent.Q_IMAGE_RESULT_REPORTED))
+        assertTrue(MainAgentPresentation.ordinaryModelHistory(returned.conversationSnapshot(token)!!).isEmpty())
+    }
+
+    @Test fun actualNoticeChangesDuringToolReceiptRejectOldResultAndClearOldCommand() {
+        val h=Harness()
+        val ai=h.open(AgentSessionActivityRole.ASSISTANT)
+        val source=h.current(ai)
+        val token=h.token(source)
+        val tool=requireNotNull(source.observeNoImageToolAccepted(token,AgentTimelineKind.THEME,"浅色模式"))
+        assertTrue(source.recordToolEvent(token,tool,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        val old=requireNotNull(h.notice)
+        val next=AgentSessionNotice(Any(),2)
+        var reads=0
+        h.overrideRead={ if (++reads==1) old else next }
+        assertFalse(source.recordToolEvent(token,tool,AgentTimelineEvent.THEME_LIGHT_APPLIED))
+        h.notice=next; h.overrideRead=null
+        val current=h.current(ai)
+        val currentToken=h.token(current)
+        assertNotSame(token,currentToken)
+        assertTrue(current.conversationSnapshot(currentToken)!!.entries.isEmpty())
+        assertFalse(current.recordToolEvent(currentToken,tool,AgentTimelineEvent.THEME_LIGHT_APPLIED))
+    }
+
+    @Test fun invalidActualTerminalOrdinaryReplyWakesForVisibleFailureNotOldResult() {
+        val h=Harness()
+        val ai=h.open(AgentSessionActivityRole.ASSISTANT)
+        val surface=h.current(ai)
+        val token=h.token(surface)
+        val turn=requireNotNull(surface.observeOrdinaryStarted(token,"用户命令"))
+        assertTrue(surface.markOrdinaryAttemptStarted(token,turn))
+        val before=h.bridge.changes.value
+        assertFalse(surface.observeOrdinaryCompleted(token,turn,"用户命令",""))
+        assertNotSame(before,h.bridge.changes.value)
+        val after=h.bridge.changes.value
+        assertFalse(surface.observeOrdinaryCompleted(token,turn,"用户命令","late"))
+        assertSame(after,h.bridge.changes.value)
+        val entry=surface.conversationSnapshot(token)!!.entries.single()
+        assertEquals(AgentTimelineStage.FAILED,entry.stage)
+        assertEquals("用户命令",entry.messages.single().text)
+    }
+
     @Test fun newConversationExplicitlyRotatesTokenAndInvalidatesOldTurn() {
         val h = Harness()
         val ai = h.open(AgentSessionActivityRole.ASSISTANT)
         val surface = h.current(ai)
         val token = h.token(surface)
         h.complete(surface, token)
-        val turn = requireNotNull(surface.observeOrdinaryStarted(token))
+        val turn = requireNotNull(surface.observeOrdinaryStarted(token,"旧"))
         val next = requireNotNull(surface.newConversation(token))
         assertNotSame(token, next)
         assertSame(next, h.token(surface))

@@ -40,7 +40,8 @@ class MainAgentSessionTest {
             token = requireNotNull(main.conversationToken(active,notice))
         }
         fun observeTurn(user: String, reply: String): Boolean {
-            val pending = requireNotNull(main.observeOrdinaryStarted(active,notice,token))
+            val pending = main.observeOrdinaryStarted(active,notice,token,user) ?: return false
+            assertTrue(main.markOrdinaryAttemptStarted(active,notice,token,pending))
             return main.observeOrdinaryCompleted(active,notice,token,pending,user,reply)
         }
         fun snapshot() = requireNotNull(main.conversationSnapshot(active,notice,token))
@@ -106,14 +107,17 @@ class MainAgentSessionTest {
     @Test fun oldCompletedSourceCannotAppendInAnotherForegroundEpochOrNewConversation() {
         val s=Scenario(AgentSessionActivityRole.ASSISTANT)
         val token=s.token
-        val old=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,token))
+        val old=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,token,"old"))
+        assertEquals(listOf("old"),s.snapshot().messages.map { it.text })
         assertTrue(s.main.activityPaused(s.active))
         assertTrue(s.main.activityResumed(s.active))
-        val fresh=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,token))
+        val fresh=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,token,"new"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,token,fresh))
         assertFalse(s.main.observeOrdinaryCompleted(s.active,s.notice,token,old,"old","late"))
         assertTrue(s.main.observeOrdinaryCompleted(s.active,s.notice,token,fresh,"new","actual"))
         assertFalse(s.main.observeOrdinaryCompleted(s.active,s.notice,token,fresh,"new","duplicate"))
-        assertEquals(2,s.snapshot().messages.size)
+        assertEquals(listOf("old","new","actual"),s.snapshot().messages.map { it.text })
+        assertEquals(AgentTimelineStage.CANCELLED,s.snapshot().entries.first().stage)
         val next=requireNotNull(s.main.newConversation(s.active,s.notice,token))
         assertNotSame(token,next)
         assertNull(s.main.conversationSnapshot(s.active,s.notice,token))
@@ -127,7 +131,7 @@ class MainAgentSessionTest {
         assertTrue(s.observeTurn("前账号消息","旧回复"))
         val oldToken=s.token
         val oldNotice=s.notice
-        val old=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token))
+        val old=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"private"))
         // A wrapper for the same actual notice is not a new conversation.
         assertTrue(s.main.observeNotice(AgentSessionNotice(oldNotice.reference,oldNotice.sequence)))
         assertSame(oldToken,s.main.conversationToken(s.active,s.notice))
@@ -137,7 +141,8 @@ class MainAgentSessionTest {
         assertFalse(s.main.observeNotice(oldNotice))
         assertSame(s.token,s.main.conversationToken(s.active,s.notice))
         assertFalse(s.main.observeOrdinaryCompleted(s.active,oldNotice,oldToken,old,"private","late"))
-        val current=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token))
+        val current=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"fresh"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,current))
         assertFalse(s.main.cancelOrdinaryObservation(s.active,oldNotice,oldToken,old))
         assertTrue(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,current,"fresh","current"))
     }
@@ -177,7 +182,8 @@ class MainAgentSessionTest {
 
     @Test fun multiResumedActivityIsAmbiguousAndDoesNotGiveOrdinaryObservation() {
         val s=Scenario(AgentSessionActivityRole.ASSISTANT)
-        val old=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token))
+        val old=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"old"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,old))
         val other=requireNotNull(s.main.registerActivity(AgentSessionActivityRole.OTHER))
         assertTrue(s.main.activityStarted(other)); assertTrue(s.main.activityResumed(other))
         assertNull(s.main.conversationToken(s.active,s.notice))
@@ -187,6 +193,7 @@ class MainAgentSessionTest {
         assertSame(s.token,s.main.conversationToken(s.active,s.notice))
         assertFalse(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,old,"old","late"))
         assertTrue(s.observeTurn("fresh","completed"))
+        assertEquals(AgentTimelineStage.UNKNOWN_POSSIBLE_SEND,s.snapshot().entries.first().stage)
     }
 
     @Test fun greetingIsProcessLocalOneTimeAndNeverClaimsAnUnknownAction() {
@@ -228,18 +235,24 @@ class MainAgentSessionTest {
 
     @Test fun invalidOrUnknownOrdinaryObservationCannotReplayOrStorePartialText() {
         val s=Scenario(AgentSessionActivityRole.ASSISTANT)
-        val o=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token))
-        assertNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token))
+        val o=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"u"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,o))
+        assertNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"duplicate"))
         assertFalse(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,o,"u",""))
         assertFalse(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,o,"u","later"))
         assertFalse(s.observeTurn("x".repeat(8001),"reply"))
         assertFalse(s.observeTurn("user","x".repeat(16001)))
         assertFalse(s.observeTurn("bad"+Char(0xD800),"reply"))
         assertFalse(s.observeTurn("bad"+Char(0),"reply"))
-        val cancelled=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token))
+        val cancelled=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"cancelled"))
         assertTrue(s.main.cancelOrdinaryObservation(s.active,s.notice,s.token,cancelled))
-        assertFalse(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,cancelled,"u","late"))
-        assertTrue(s.snapshot().messages.isEmpty())
+        assertFalse(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,cancelled,"cancelled","late"))
+        // Accepted valid user commands remain visible; no invalid/late reply or invalid
+        // user text was retained and none of these entries is completed model history.
+        assertEquals(listOf("u","user","cancelled"),s.snapshot().messages.map { it.text })
+        assertEquals(listOf(AgentTimelineStage.FAILED,AgentTimelineStage.FAILED,AgentTimelineStage.CANCELLED),
+            s.snapshot().entries.map { it.stage })
+        assertTrue(MainAgentPresentation.ordinaryModelHistory(s.snapshot()).isEmpty())
         assertTrue(s.observeTurn("合法📷","实际答复"))
     }
 
@@ -509,14 +522,188 @@ class MainAgentSessionTest {
         assertEquals(1,messages.size)
         assertEquals(1,s.snapshot().messages.size)
         val turns=ConcurrentLinkedQueue<AgentOrdinaryTurnObservation>()
-        race { s.main.observeOrdinaryStarted(s.active,s.notice,s.token)?.let(turns::add) }
+        race { s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"user")?.let(turns::add) }
         assertEquals(1,turns.size)
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,turns.single()))
         val receipts=ConcurrentLinkedQueue<Boolean>()
         race {
             receipts.add(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,turns.single(),"user","reply"))
         }
         assertEquals(1,receipts.count { it })
         assertEquals(3,s.snapshot().messages.size)
+    }
+
+    @Test fun acceptedOrdinaryCommandIsVisibleImmediatelyWithoutBecomingModelHistory() {
+        val s=Scenario(AgentSessionActivityRole.ASSISTANT)
+        val turn=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"真实用户问题"))
+        val accepted=s.snapshot().entries.single()
+        assertEquals(turn.entryId,accepted.id)
+        assertEquals(AgentTimelineStage.ACCEPTED,accepted.stage)
+        assertEquals(listOf("真实用户问题"),accepted.messages.map { it.text })
+        assertTrue(MainAgentPresentation.ordinaryModelHistory(s.snapshot()).isEmpty())
+        assertFalse(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,turn,"真实用户问题","不能提前完成"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,turn))
+        assertFalse(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,turn))
+        assertFalse(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,turn,"另一请求","旧结果"))
+        assertTrue(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,turn,"真实用户问题","实际回复"))
+        val completed=s.snapshot().entries.single()
+        assertEquals(accepted.id,completed.id)
+        assertEquals(AgentTimelineStage.COMPLETED,completed.stage)
+        assertEquals(AgentTimelineStage.ACCEPTED,accepted.stage) // old immutable snapshot not mutated
+        assertEquals(listOf("真实用户问题","实际回复"),MainAgentPresentation.ordinaryModelHistory(s.snapshot()).map { it.text })
+    }
+
+    @Test fun actualOrdinaryFailureRemainsVisibleAndDoesNotBecomeAReplyOrReplay() {
+        val s=Scenario(AgentSessionActivityRole.ASSISTANT)
+        val turn=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"原始普通问题"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,turn))
+        assertTrue(s.main.observeOrdinaryFailed(s.active,s.notice,s.token,turn))
+        assertFalse(s.main.observeOrdinaryFailed(s.active,s.notice,s.token,turn))
+        assertFalse(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,turn,"原始普通问题","迟到"))
+        s.go(AgentSessionActivityRole.OTHER); s.go(AgentSessionActivityRole.ASSISTANT)
+        val entry=s.snapshot().entries.single()
+        assertEquals(turn.entryId,entry.id)
+        assertEquals(AgentTimelineStage.FAILED,entry.stage)
+        assertEquals("原始普通问题",entry.messages.single().text)
+        assertTrue(MainAgentPresentation.ordinaryModelHistory(s.snapshot()).isEmpty())
+    }
+
+    @Test fun actualThemeCommandAndVerifiedReceiptRemainOneEntryAcrossNavigation() {
+        val s=Scenario(AgentSessionActivityRole.ASSISTANT)
+        val token=s.token
+        val theme=requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
+            AgentTimelineKind.THEME,"切换浅色模式"))
+        assertEquals("切换浅色模式",s.snapshot().entries.single().messages.single().text)
+        assertEquals(AgentTimelineStage.ACCEPTED,s.snapshot().entries.single().stage)
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,theme,AgentTimelineEvent.THEME_LIGHT_APPLIED))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,theme,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,theme,AgentTimelineEvent.Q_IMAGE_RESULT_REPORTED))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,theme,AgentTimelineEvent.THEME_LIGHT_APPLIED))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,theme,AgentTimelineEvent.THEME_DARK_APPLIED))
+        s.go(AgentSessionActivityRole.OTHER); s.go(AgentSessionActivityRole.ASSISTANT)
+        assertSame(token,s.token)
+        val entry=s.snapshot().entries.single()
+        assertEquals(theme.entryId,entry.id)
+        assertEquals(AgentTimelineStage.VERIFIED,entry.stage)
+        assertEquals(listOf(AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.LOCAL_ACTION_STARTED,
+            AgentTimelineEvent.THEME_LIGHT_APPLIED),entry.events)
+        assertTrue(MainAgentPresentation.ordinaryModelHistory(s.snapshot()).isEmpty())
+    }
+
+    @Test fun protectedWorkCannotStoreRawCommandAndOnlyMatchingActualOutcomeSettles() {
+        val s=Scenario(AgentSessionActivityRole.ASSISTANT)
+        assertNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,AgentTimelineKind.CLOUD_REFINE,
+            "private source URI and text"))
+        assertNull(s.main.observeProtectedToolAccepted(s.active,s.notice,s.token,AgentTimelineKind.THEME))
+        val text=requireNotNull(s.main.observeProtectedToolAccepted(s.active,s.notice,s.token,AgentTimelineKind.SELECTED_TEXT))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,text,AgentTimelineEvent.Q_EXECUTION_STARTED))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,text,AgentTimelineEvent.Q_IMAGE_RESULT_REPORTED))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,text,AgentTimelineEvent.Q_TEXT_RETURNED))
+        val image=requireNotNull(s.main.observeProtectedToolAccepted(s.active,s.notice,s.token,AgentTimelineKind.CLOUD_REFINE))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,image,AgentTimelineEvent.Q_EXECUTION_STARTED))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,image,AgentTimelineEvent.Q_TEXT_RETURNED))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,image,AgentTimelineEvent.Q_UPLOAD_ACCEPTED_EDIT_UNKNOWN))
+        val snapshot=s.snapshot()
+        assertEquals(listOf(AgentTimelineStage.RESULT_REPORTED,AgentTimelineStage.UNKNOWN_POSSIBLE_SEND),
+            snapshot.entries.map { it.stage })
+        assertTrue(snapshot.messages.all { it.origin == AgentSessionMessageOrigin.TOOL_COMMAND })
+        assertFalse(snapshot.messages.any { it.text.contains("private source") })
+        assertTrue(MainAgentPresentation.ordinaryModelHistory(snapshot).isEmpty())
+    }
+
+    @Test fun preparedEntryStaysReadOnlyWhenANewRealTurnSupersedesIt() {
+        val s=Scenario(AgentSessionActivityRole.ASSISTANT)
+        val proposal=requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
+            AgentTimelineKind.CAMERA_RECIPE,"喜欢尼康风格，想拍照"))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,proposal,AgentTimelineEvent.PREPARED))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,proposal,AgentTimelineEvent.PREPARED))
+        val next=requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"换个问题"))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,proposal,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,next))
+        assertTrue(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,next,"换个问题","当前回复"))
+        assertEquals(listOf(AgentTimelineStage.PREPARED,AgentTimelineStage.COMPLETED),s.snapshot().entries.map { it.stage })
+        assertEquals(listOf("换个问题","当前回复"),MainAgentPresentation.ordinaryModelHistory(s.snapshot()).map { it.text })
+    }
+
+    @Test fun actualHandoffRecordsRequestNotTargetSuccess() {
+        val s=Scenario(AgentSessionActivityRole.ASSISTANT)
+        val route=requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
+            AgentTimelineKind.CAMERA_PRESET,"拍人像"))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,route,AgentTimelineEvent.PREPARED))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,route,AgentTimelineEvent.HANDOFF_REQUESTED))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,route,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,route,AgentTimelineEvent.HANDOFF_REQUESTED))
+        s.go(AgentSessionActivityRole.OTHER)
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,route,AgentTimelineEvent.THEME_LIGHT_APPLIED))
+        s.go(AgentSessionActivityRole.ASSISTANT)
+        val entry=s.snapshot().entries.single()
+        assertEquals(route.entryId,entry.id)
+        assertEquals(AgentTimelineStage.HANDOFF_REQUESTED,entry.stage)
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,route,AgentTimelineEvent.HANDOFF_REQUESTED))
+    }
+
+    @Test fun actualBackgroundInterruptionPreservesVisibleToolAndRejectsLateResult() {
+        val s=Scenario(AgentSessionActivityRole.ASSISTANT)
+        val cloud=requireNotNull(s.main.observeProtectedToolAccepted(s.active,s.notice,s.token,AgentTimelineKind.CLOUD_REFINE))
+        assertNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"不能同时发送"))
+        assertNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,AgentTimelineKind.THEME,"不能同时执行"))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,cloud,AgentTimelineEvent.Q_EXECUTION_STARTED))
+        s.go(AgentSessionActivityRole.OTHER); s.go(AgentSessionActivityRole.ASSISTANT)
+        assertEquals(AgentTimelineStage.UNKNOWN_POSSIBLE_SEND,s.snapshot().entries.single().stage)
+        val current=requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,AgentTimelineKind.THEME,"深色模式"))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,cloud,AgentTimelineEvent.Q_IMAGE_RESULT_REPORTED))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,current,AgentTimelineEvent.THEME_DARK_ALREADY_SET))
+        assertEquals(listOf(AgentTimelineStage.UNKNOWN_POSSIBLE_SEND,AgentTimelineStage.ALREADY_SET),
+            s.snapshot().entries.map { it.stage })
+    }
+
+    @Test fun privacyAndLocalEditorHaveOnlyTypedCurrentReceipts() {
+        val s=Scenario(AgentSessionActivityRole.ASSISTANT)
+        val privacy=requireNotNull(s.main.observeProtectedToolAccepted(s.active,s.notice,s.token,AgentTimelineKind.PRIVACY_NOTICE))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,privacy,AgentTimelineEvent.Q_EXECUTION_STARTED))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,privacy,AgentTimelineEvent.PRIVACY_NOT_SENT))
+        val local=requireNotNull(s.main.observeProtectedToolAccepted(s.active,s.notice,s.token,AgentTimelineKind.LOCAL_EDITOR))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,local,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,local,AgentTimelineEvent.HANDOFF_REQUESTED))
+        assertEquals(listOf(AgentTimelineStage.NOT_SENT,AgentTimelineStage.HANDOFF_REQUESTED),s.snapshot().entries.map { it.stage })
+        assertTrue(MainAgentPresentation.ordinaryModelHistory(s.snapshot()).isEmpty())
+    }
+
+    @Test fun realNoticeChangeClearsToolReceiptAndOldObservationCannotPoisonFresh() {
+        val s=Scenario(AgentSessionActivityRole.ASSISTANT)
+        val oldToken=s.token
+        val oldNotice=s.notice
+        val old=requireNotNull(s.main.observeProtectedToolAccepted(s.active,s.notice,s.token,AgentTimelineKind.CLOUD_REFINE))
+        s.observeNewNotice()
+        assertTrue(s.snapshot().entries.isEmpty())
+        val fresh=requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,AgentTimelineKind.THEME,"浅色模式"))
+        assertFalse(s.main.recordToolEvent(s.active,oldNotice,oldToken,old,AgentTimelineEvent.Q_NOT_SENT))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,old,AgentTimelineEvent.Q_NOT_SENT))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,fresh,AgentTimelineEvent.THEME_LIGHT_ALREADY_SET))
+        assertEquals(fresh.entryId,s.snapshot().entries.single().id)
+    }
+
+    @Test fun timelineCapacityEvictsWholeToolEntriesAndSnapshotsStayImmutable() {
+        val s=Scenario(AgentSessionActivityRole.ASSISTANT)
+        repeat(60) {
+            val tool=requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
+                AgentTimelineKind.THEME,"浅色模式 "+it))
+            assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,tool,AgentTimelineEvent.THEME_LIGHT_ALREADY_SET))
+        }
+        val snapshot=s.snapshot()
+        assertEquals(48,snapshot.entries.size)
+        assertEquals("浅色模式 12",snapshot.entries.first().messages.single().text)
+        assertTrue(snapshot.entries.all { it.events.size == 2 && it.stage == AgentTimelineStage.ALREADY_SET })
+        assertEquals(snapshot.entries.size,snapshot.entries.map { it.id }.distinct().size)
+        try {
+            (snapshot.entries.first().events as MutableList<AgentTimelineEvent>).clear()
+            fail("Events must be immutable")
+        } catch (_: UnsupportedOperationException) { }
+        try {
+            (snapshot.entries as MutableList<AgentTimelineEntry>).clear()
+            fail("Entries must be immutable")
+        } catch (_: UnsupportedOperationException) { }
+        assertTrue(MainAgentPresentation.ordinaryModelHistory(snapshot).isEmpty())
     }
 
     private fun race(block: () -> Unit) {

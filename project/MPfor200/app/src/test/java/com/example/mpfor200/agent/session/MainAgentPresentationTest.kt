@@ -1,0 +1,171 @@
+package com.example.mpfor200.agent.session
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class MainAgentPresentationTest {
+    private class Scenario {
+        val main=MainAgentSession { 1_000L }
+        var notice=AgentSessionNotice(Any(),1)
+        val ai=requireNotNull(main.registerActivity(AgentSessionActivityRole.ASSISTANT))
+        var token:AgentConversationToken
+        init {
+            assertTrue(main.observeNotice(notice))
+            assertTrue(main.activityStarted(ai))
+            assertTrue(main.activityResumed(ai))
+            token=requireNotNull(main.conversationToken(ai,notice))
+        }
+        fun snapshot()=requireNotNull(main.conversationSnapshot(ai,notice,token))
+        fun visible()=MainAgentPresentation.visibleEntries(snapshot())
+        fun history()=MainAgentPresentation.ordinaryModelHistory(snapshot())
+        fun ordinary(user:String,reply:String) {
+            val turn=requireNotNull(main.observeOrdinaryStarted(ai,notice,token,user))
+            assertTrue(main.markOrdinaryAttemptStarted(ai,notice,token,turn))
+            assertTrue(main.observeOrdinaryCompleted(ai,notice,token,turn,user,reply))
+        }
+        fun local(kind:AgentTimelineKind,raw:String,event:AgentTimelineEvent): AgentToolObservation {
+            val op=requireNotNull(main.observeNoImageToolAccepted(ai,notice,token,kind,raw))
+            assertTrue(main.recordToolEvent(ai,notice,token,op,event))
+            return op
+        }
+        fun redactedTool(kind:AgentTimelineKind,events:List<AgentTimelineEvent>): AgentToolObservation {
+            val op=requireNotNull(main.observeProtectedToolAccepted(ai,notice,token,kind))
+            events.forEach { assertTrue(main.recordToolEvent(ai,notice,token,op,it)) }
+            return op
+        }
+    }
+
+    @Test fun ordinaryUserVisibleAtAcceptanceAndRealAssistantCompletesSameStableRow() {
+        val s=Scenario()
+        val turn=requireNotNull(s.main.observeOrdinaryStarted(s.ai,s.notice,s.token,"南京在哪里拍照？"))
+        val accepted=s.visible().single()
+        assertEquals(turn.entryId,accepted.id)
+        assertEquals(accepted.id,accepted.userMessageId)
+        assertEquals("南京在哪里拍照？",accepted.userText)
+        assertNull(accepted.assistantText)
+        assertNull(accepted.assistantMessageId)
+        assertEquals(listOf(AgentTimelineEvent.ACCEPTED),accepted.steps.map { it.event })
+        assertTrue(s.history().isEmpty())
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.ai,s.notice,s.token,turn))
+        assertTrue(s.history().isEmpty())
+        assertTrue(s.main.observeOrdinaryCompleted(s.ai,s.notice,s.token,turn,"南京在哪里拍照？","真实普通回复"))
+        val settled=s.visible().single()
+        assertEquals(accepted.id,settled.id)
+        assertEquals(accepted.userMessageId,settled.userMessageId)
+        assertNotNull(settled.assistantMessageId)
+        assertEquals("真实普通回复",settled.assistantText)
+        assertEquals(AgentTimelineStage.COMPLETED,settled.stage)
+        assertNull(accepted.assistantText) // previous snapshot stays immutable
+    }
+
+    @Test fun modelHistoryContainsOnlyActualCompletedOrdinaryPairsInOrder() {
+        val s=Scenario()
+        assertNotNull(s.main.claimColdGreeting(s.ai,s.notice,s.token))
+        s.ordinary("第一个问题","第一个实际答复")
+        s.local(AgentTimelineKind.THEME,"我想用浅色模式",AgentTimelineEvent.THEME_LIGHT_ALREADY_SET)
+        s.redactedTool(AgentTimelineKind.PRIVACY_NOTICE,listOf(AgentTimelineEvent.PRIVACY_NOT_SENT))
+        s.redactedTool(AgentTimelineKind.SELECTED_TEXT,listOf(AgentTimelineEvent.Q_EXECUTION_STARTED,AgentTimelineEvent.Q_TEXT_RETURNED))
+        s.redactedTool(AgentTimelineKind.CLOUD_REFINE,listOf(AgentTimelineEvent.Q_EXECUTION_STARTED,AgentTimelineEvent.Q_IMAGE_RESULT_REPORTED))
+        s.ordinary("第二个问题","第二个实际答复")
+        val pending=requireNotNull(s.main.observeOrdinaryStarted(s.ai,s.notice,s.token,"未完成"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.ai,s.notice,s.token,pending))
+        assertTrue(s.main.observeOrdinaryFailed(s.ai,s.notice,s.token,pending))
+        val model=s.history()
+        assertEquals(listOf("第一个问题","第一个实际答复","第二个问题","第二个实际答复"),model.map { it.text })
+        assertEquals(listOf(AgentSessionMessageRole.USER,AgentSessionMessageRole.ASSISTANT,
+            AgentSessionMessageRole.USER,AgentSessionMessageRole.ASSISTANT),model.map { it.role })
+        assertEquals(8,s.visible().size)
+    }
+
+    @Test fun preparedAndHandoffRowsDoNotClaimTargetExecution() {
+        val s=Scenario()
+        val op=s.local(AgentTimelineKind.CAMERA_RECIPE,"想去南京拍照，喜欢尼康风格",AgentTimelineEvent.PREPARED)
+        val prepared=s.visible().single()
+        assertEquals(AgentTimelineStage.PREPARED,prepared.stage)
+        assertTrue(prepared.steps.last().text.contains("尚未执行"))
+        assertTrue(s.main.recordToolEvent(s.ai,s.notice,s.token,op,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        assertTrue(s.main.recordToolEvent(s.ai,s.notice,s.token,op,AgentTimelineEvent.HANDOFF_REQUESTED))
+        val sent=s.visible().single()
+        assertEquals(prepared.id,sent.id)
+        assertEquals(AgentTimelineStage.HANDOFF_REQUESTED,sent.stage)
+        assertTrue(sent.steps.last().text.contains("尚未核实"))
+        assertTrue(s.history().isEmpty())
+    }
+
+    @Test fun actualCloudStatusIsRedactedAndNotClaimedViewedSavedOrFree() {
+        val s=Scenario()
+        s.redactedTool(AgentTimelineKind.CLOUD_REFINE,listOf(AgentTimelineEvent.Q_EXECUTION_STARTED,
+            AgentTimelineEvent.Q_IMAGE_RESULT_REPORTED))
+        s.redactedTool(AgentTimelineKind.CLOUD_REFINE,listOf(AgentTimelineEvent.Q_EXECUTION_STARTED,
+            AgentTimelineEvent.Q_UPLOAD_ACCEPTED_EDIT_UNKNOWN))
+        val rows=s.visible()
+        assertTrue(rows.all { it.userText!!.contains("不保留原指令或照片") && it.assistantText == null })
+        assertEquals(AgentTimelineStage.RESULT_REPORTED,rows[0].stage)
+        assertTrue(rows[0].steps.last().text.contains("尚未核实查看或保存"))
+        assertEquals(AgentTimelineStage.UNKNOWN_POSSIBLE_SEND,rows[1].stage)
+        assertTrue(rows[1].steps.last().text.contains("可能产生费用"))
+        assertTrue(rows[1].steps.last().text.contains("不会自动重试"))
+        assertTrue(s.history().isEmpty())
+    }
+
+    @Test fun cancelledBeforeAttemptAndInterruptedAfterStartRemainDifferentVisibleFacts() {
+        val s=Scenario()
+        val first=requireNotNull(s.main.observeOrdinaryStarted(s.ai,s.notice,s.token,"尚未开始"))
+        assertTrue(s.main.cancelOrdinaryObservation(s.ai,s.notice,s.token,first))
+        val second=requireNotNull(s.main.observeOrdinaryStarted(s.ai,s.notice,s.token,"可能发送"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.ai,s.notice,s.token,second))
+        assertTrue(s.main.cancelOrdinaryObservation(s.ai,s.notice,s.token,second))
+        val rows=s.visible()
+        assertEquals(listOf(AgentTimelineStage.CANCELLED,AgentTimelineStage.UNKNOWN_POSSIBLE_SEND),rows.map { it.stage })
+        assertTrue(rows[0].steps.last().text.contains("未开始"))
+        assertTrue(rows[1].steps.last().text.contains("可能已发送"))
+        assertNull(rows[0].assistantText)
+        assertNull(rows[1].assistantText)
+        assertTrue(s.history().isEmpty())
+    }
+
+    @Test fun projectionRejectsMalformedOrNonOrdinaryPairsEvenWithCompletedStatus() {
+        val goodUser=AgentSessionMessage(1,AgentSessionMessageRole.USER,AgentSessionMessageOrigin.ORDINARY,"u")
+        val goodAssistant=AgentSessionMessage(2,AgentSessionMessageRole.ASSISTANT,AgentSessionMessageOrigin.ORDINARY,"a")
+        val tool=AgentSessionMessage(3,AgentSessionMessageRole.USER,AgentSessionMessageOrigin.TOOL_COMMAND,"tool")
+        val events=listOf(AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.ORDINARY_ATTEMPT_STARTED,AgentTimelineEvent.ORDINARY_COMPLETED)
+        val invalid=listOf(
+            AgentTimelineEntry(1,AgentTimelineKind.THEME,listOf(goodUser,goodAssistant),events),
+            AgentTimelineEntry(2,AgentTimelineKind.ORDINARY,listOf(tool,goodAssistant),events),
+            AgentTimelineEntry(3,AgentTimelineKind.ORDINARY,listOf(goodAssistant,goodUser),events),
+            AgentTimelineEntry(4,AgentTimelineKind.ORDINARY,listOf(goodUser,goodAssistant),listOf(AgentTimelineEvent.ORDINARY_COMPLETED)),
+            AgentTimelineEntry(5,AgentTimelineKind.ORDINARY,listOf(goodUser),events))
+        assertTrue(MainAgentPresentation.ordinaryModelHistory(AgentConversationSnapshot(AgentConversationToken(),invalid)).isEmpty())
+    }
+
+    @Test fun presentationAndHistoryAreImmutableAndDoNotExposeTextInDebugStrings() {
+        val s=Scenario()
+        s.ordinary("private ordinary text","private ordinary reply")
+        val rows=s.visible()
+        val history=s.history()
+        assertFalse(rows.single().toString().contains("private"))
+        assertFalse(history.first().toString().contains("private"))
+        try { (rows as MutableList<AgentVisibleTimelineEntry>).clear(); fail("Immutable rows required") }
+        catch (_: UnsupportedOperationException) { }
+        try { (rows.single().steps as MutableList<AgentVisibleTimelineStep>).clear(); fail("Immutable steps required") }
+        catch (_: UnsupportedOperationException) { }
+        try { (history as MutableList<AgentOrdinaryModelMessage>).clear(); fail("Immutable model history required") }
+        catch (_: UnsupportedOperationException) { }
+        assertEquals(1,s.visible().size)
+        assertEquals(2,s.history().size)
+    }
+
+    @Test fun conversationReplacedByActualNoticeCannotProvidePreviousModelOrVisibleHistory() {
+        val s=Scenario()
+        s.ordinary("旧身份问题","旧身份回复")
+        s.local(AgentTimelineKind.THEME,"深色模式",AgentTimelineEvent.THEME_DARK_ALREADY_SET)
+        val old=s.token
+        s.notice=AgentSessionNotice(Any(),2)
+        assertTrue(s.main.observeNotice(s.notice))
+        assertNull(s.main.conversationSnapshot(s.ai,s.notice,old))
+        s.token=requireNotNull(s.main.conversationToken(s.ai,s.notice))
+        assertNotSame(old,s.token)
+        assertTrue(s.visible().isEmpty())
+        assertTrue(s.history().isEmpty())
+    }
+}

@@ -178,17 +178,44 @@ internal class MainAgentRuntimeBridge(
         fun claimColdGreeting(expected: AgentConversationToken): AgentSessionMessage? =
             bridge.mutate(this, null, { it != null }) { activity, notice -> claimColdGreeting(activity, notice, expected) }
 
-        fun observeOrdinaryStarted(expected: AgentConversationToken): AgentOrdinaryTurnObservation? =
-            bridge.mutate(this, null, { it != null }) { activity, notice -> observeOrdinaryStarted(activity, notice, expected) }
+        fun observeOrdinaryStarted(expected: AgentConversationToken, userText: String): AgentOrdinaryTurnObservation? =
+            bridge.mutate(this, null, { it != null }) { activity, notice ->
+                observeOrdinaryStarted(activity,notice,expected,userText)
+            }
+
+        fun markOrdinaryAttemptStarted(expected: AgentConversationToken, observation: AgentOrdinaryTurnObservation): Boolean =
+            bridge.mutate(this,false,{ it }) { activity,notice ->
+                markOrdinaryAttemptStarted(activity,notice,expected,observation)
+            }
 
         fun observeOrdinaryCompleted(expected: AgentConversationToken, observation: AgentOrdinaryTurnObservation,
             userText: String, assistantText: String): Boolean =
-            bridge.mutate(this, false, { it }) { activity, notice ->
-                observeOrdinaryCompleted(activity, notice, expected, observation, userText, assistantText)
+            bridge.completeOrdinary(this,expected,observation,userText,assistantText)
+
+        fun observeOrdinaryFailed(expected: AgentConversationToken, observation: AgentOrdinaryTurnObservation): Boolean =
+            bridge.mutate(this,false,{ it }) { activity,notice ->
+                observeOrdinaryFailed(activity,notice,expected,observation)
             }
 
         fun cancelOrdinaryObservation(expected: AgentConversationToken, observation: AgentOrdinaryTurnObservation): Boolean =
             bridge.mutate(this, false, { it }) { activity, notice -> cancelOrdinaryObservation(activity, notice, expected, observation) }
+
+        fun observeNoImageToolAccepted(expected: AgentConversationToken, kind: AgentTimelineKind,
+            visibleUserText: String): AgentToolObservation? =
+            bridge.mutate(this,null,{ it != null }) { activity,notice ->
+                observeNoImageToolAccepted(activity,notice,expected,kind,visibleUserText)
+            }
+
+        fun observeProtectedToolAccepted(expected: AgentConversationToken, kind: AgentTimelineKind): AgentToolObservation? =
+            bridge.mutate(this,null,{ it != null }) { activity,notice ->
+                observeProtectedToolAccepted(activity,notice,expected,kind)
+            }
+
+        fun recordToolEvent(expected: AgentConversationToken, observation: AgentToolObservation,
+            event: AgentTimelineEvent): Boolean =
+            bridge.mutate(this,false,{ it }) { activity,notice ->
+                recordToolEvent(activity,notice,expected,observation,event)
+            }
 
         fun setProactiveEnabled(expected: AgentConversationToken, enabled: Boolean): Boolean =
             bridge.mutate(this, false, { it }) { activity, notice -> setProactiveEnabled(activity, notice, expected, enabled) }
@@ -232,6 +259,18 @@ internal class MainAgentRuntimeBridge(
             entry.homeVisible = visible
             signal()
             true
+        }
+
+    private fun completeOrdinary(surface: ForegroundSurface, expected: AgentConversationToken,
+        observation: AgentOrdinaryTurnObservation, userText: String, assistantText: String): Boolean =
+        access(surface,false) { _,notice ->
+            val before = session.conversationSnapshot(surface.handle,notice,expected)?.entries?.lastOrNull()
+            val result = session.observeOrdinaryCompleted(surface.handle,notice,expected,observation,userText,assistantText)
+            val after = session.conversationSnapshot(surface.handle,notice,expected)?.entries?.lastOrNull()
+            // Invalid actual terminal text settles as FAILED rather than accepting it or
+            // losing the user's command. Wake for that change too, not stale/duplicate results.
+            if (result || (before != null && after != null && after.id == before.id && after.stage != before.stage)) signal()
+            result
         }
 
     private fun <T> read(surface: ForegroundSurface, fallback: T,

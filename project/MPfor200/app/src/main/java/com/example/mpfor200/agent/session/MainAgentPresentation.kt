@@ -1,0 +1,85 @@
+package com.example.mpfor200.agent.session
+
+import java.util.Collections
+
+/** Display data only. No action payload, route authority, source or consent can be restored. */
+internal class AgentVisibleTimelineStep internal constructor(
+    val event: AgentTimelineEvent, val text: String
+) {
+    override fun toString() = "AgentVisibleTimelineStep(redacted)"
+}
+
+internal class AgentVisibleTimelineEntry internal constructor(
+    val id: Long, val kind: AgentTimelineKind, val stage: AgentTimelineStage,
+    val userMessageId: Long?, val userText: String?, val assistantMessageId: Long?,
+    val assistantText: String?, steps: List<AgentVisibleTimelineStep>
+) {
+    val steps: List<AgentVisibleTimelineStep> = Collections.unmodifiableList(steps.toList())
+    override fun toString() = "AgentVisibleTimelineEntry(redacted)"
+}
+
+/** Intentionally different from a visible timeline item. An actual ordinary transport
+ * may use only this projection after its own live page/privacy/admission checks. */
+internal class AgentOrdinaryModelMessage internal constructor(
+    val role: AgentSessionMessageRole, val text: String
+) {
+    override fun toString() = "AgentOrdinaryModelMessage(redacted)"
+}
+
+internal object MainAgentPresentation {
+    /** Immutable read-only history. The caller rechecks the actual surface/notice and drops old
+     * snapshots on change; current live buttons/previews belong only to the actual page. */
+    fun visibleEntries(snapshot: AgentConversationSnapshot): List<AgentVisibleTimelineEntry> =
+        Collections.unmodifiableList(snapshot.entries.map { entry ->
+            val user = entry.messages.singleOrNull { it.role == AgentSessionMessageRole.USER }
+            val assistant = entry.messages.singleOrNull { it.role == AgentSessionMessageRole.ASSISTANT }
+            AgentVisibleTimelineEntry(entry.id,entry.kind,entry.stage,user?.id,user?.text,
+                assistant?.id,assistant?.text,entry.events.map { AgentVisibleTimelineStep(it,label(it)) })
+        })
+
+    /** Only exact completed ordinary pairs from this current conversation. An accepted
+     * command, failed/unknown turn, local tool receipt, protected workbench operation,
+     * cold greeting or public-browse suggestion is NEVER automatically model history. */
+    fun ordinaryModelHistory(snapshot: AgentConversationSnapshot): List<AgentOrdinaryModelMessage> =
+        Collections.unmodifiableList(snapshot.entries.flatMap { entry ->
+            if (entry.kind != AgentTimelineKind.ORDINARY ||
+                entry.events != listOf(AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.ORDINARY_ATTEMPT_STARTED,
+                    AgentTimelineEvent.ORDINARY_COMPLETED) || entry.messages.size != 2 ||
+                entry.messages.any { it.origin != AgentSessionMessageOrigin.ORDINARY } ||
+                entry.messages[0].role != AgentSessionMessageRole.USER ||
+                entry.messages[1].role != AgentSessionMessageRole.ASSISTANT)
+                emptyList()
+            else entry.messages.map { AgentOrdinaryModelMessage(it.role,it.text) }
+        })
+
+    private fun label(event: AgentTimelineEvent): String = when (event) {
+        AgentTimelineEvent.ACCEPTED -> "已接受本次请求"
+        AgentTimelineEvent.ORDINARY_ATTEMPT_STARTED -> "已开始请求流程，不代表已发送"
+        AgentTimelineEvent.ORDINARY_COMPLETED -> "已收到回复"
+        AgentTimelineEvent.ORDINARY_FAILED -> "请求未完成，不会自动重试"
+        AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT -> "已停止，未开始操作流程"
+        AgentTimelineEvent.INTERRUPTED_POSSIBLE_SEND -> "请求已中断，可能已发送，不会自动重试"
+        AgentTimelineEvent.LOCAL_ACTION_STARTED -> "已开始本机操作流程"
+        AgentTimelineEvent.PREPARED -> "方案已准备，尚未执行"
+        AgentTimelineEvent.HANDOFF_REQUESTED -> "已请求打开目标页，尚未核实目标操作结果"
+        AgentTimelineEvent.HANDOFF_FAILED -> "未能打开目标页，不会自动重试"
+        AgentTimelineEvent.THEME_LIGHT_APPLIED -> "已核实切换到浅色模式"
+        AgentTimelineEvent.THEME_DARK_APPLIED -> "已核实切换到深色模式"
+        AgentTimelineEvent.THEME_SYSTEM_APPLIED -> "已核实切换到跟随系统"
+        AgentTimelineEvent.THEME_LIGHT_ALREADY_SET -> "已核实当前为浅色模式，未重复设置"
+        AgentTimelineEvent.THEME_DARK_ALREADY_SET -> "已核实当前为深色模式，未重复设置"
+        AgentTimelineEvent.THEME_SYSTEM_ALREADY_SET -> "已核实当前为跟随系统，未重复设置"
+        AgentTimelineEvent.LOCAL_NOT_APPLIED -> "本次没有应用修改"
+        AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN -> "本机操作结果尚未核实，不会自动重复"
+        AgentTimelineEvent.LOCAL_EXPLANATION -> "本次提供了本地说明，没有执行修改"
+        AgentTimelineEvent.Q_EXECUTION_STARTED -> "用户已确认，开始本次联网操作流程，不代表已发送"
+        AgentTimelineEvent.Q_TEXT_RETURNED -> "本次仅文字请求已返回回复，原指令和回复不自动进入普通对话上下文"
+        AgentTimelineEvent.Q_IMAGE_RESULT_REPORTED -> "云端已返回结果状态，尚未核实查看或保存成片"
+        AgentTimelineEvent.Q_UPLOAD_ACCEPTED_EDIT_UNKNOWN -> "已有上传成功证据，精修结果尚未确认，可能产生费用，不会自动重试"
+        AgentTimelineEvent.Q_NOT_SENT -> "已核实本次未发送"
+        AgentTimelineEvent.Q_FAILED -> "本次联网操作失败，不会自动重试"
+        AgentTimelineEvent.Q_UNKNOWN_POSSIBLE_SEND -> "联网操作结果尚未确认，可能已发送或产生费用，不会自动重试"
+        AgentTimelineEvent.PRIVACY_NOT_SENT -> "本次未发送内容，保留隐私或画面保护要求"
+        AgentTimelineEvent.LOCAL_MESSAGE -> "本机提示"
+    }
+}
