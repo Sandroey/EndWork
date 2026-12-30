@@ -1,6 +1,11 @@
 package com.example.mpfor200.screens
 
 import android.Manifest
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.draw.clip
+import com.example.mpfor200.ui.effects.AgentRimNotice
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.net.Uri
@@ -132,6 +137,7 @@ internal fun AgentRecipeCameraScreen(
     var showOriginal by remember(controller) { mutableStateOf(false) }
     var resultBitmap by remember(controller) { mutableStateOf<Bitmap?>(null) }
     var recordedSettings by remember(controller) { mutableStateOf<AgentTimelineEvent?>(null) }
+    var metering by remember(controller) { mutableStateOf<RecipeMetering?>(null) }
     var actionVisual by remember(controller) { mutableStateOf<AgentActionVisualState?>(null) }
     var mountedCurrent by remember(controller) { mutableStateOf(false) }
     val stagedHost = rememberAgentStagedVisualHost(controller)
@@ -417,6 +423,7 @@ internal fun AgentRecipeCameraScreen(
                     RecipeCameraPhase.CAPTURE_FAILED,RecipeCameraPhase.RENDER_FAILED,RecipeCameraPhase.SAVE_FAILED,
                     RecipeCameraPhase.SAVE_UNKNOWN)) {
                 val observation = port.observation(applying)
+                metering = if (observation == null) null else port.metering(applying)
                 if (observation != null) {
                     if (controller.observeReadback(applying,observation)) {
                         applyFinalSetupEvidence(controller.view().readback == RecipeSettingsStatus.SETTINGS_VERIFIED)
@@ -626,31 +633,43 @@ internal fun AgentRecipeCameraScreen(
             }
             val desired = String.format(Locale.ROOT,"%+.1f",recipe.desiredEvTenths / 10.0)
             val actual = state.resolution?.let { String.format(Locale.ROOT,"%+.2f",it.deviceEv) }
+            val currentStep = RecipeSetupStep.entries.firstOrNull { it.event == actionVisual?.event }
             Surface(shape = RoundedCornerShape(22.dp),color = AppColor.backgroundElevated) {
-                Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp,vertical = 8.dp),
+                Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp,vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally) {
-                    // Actual semantic parameter labels; no simulated click or slider.
-                    // The user can distinguish a request from each real verified setter.
-                    Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.SpaceEvenly) {
-                        Text("后置 4:3" + setupSuffix(setupOutcomes[RecipeSetupStep.BIND]),
-                            fontSize = 11.sp,color = AppColor.textPrimary)
-                        Text("1×" + setupSuffix(setupOutcomes[RecipeSetupStep.ZOOM]),
-                            modifier = Modifier.agentVisualAnchor(stagedHost,AgentVisualTarget.CAMERA_ZOOM,setupIdentity),
-                            fontSize = 11.sp,color = AppColor.textPrimary)
-                        Text("自动曝光/白平衡" + setupSuffix(setupOutcomes[RecipeSetupStep.CONTROL_RESET]),
-                            modifier = Modifier.agentVisualAnchor(stagedHost,AgentVisualTarget.CAMERA_AUTO,setupIdentity),
-                            fontSize = 11.sp,color = AppColor.textPrimary)
+                    // Stable, measured controls. Focus and markers follow the real
+                    // CameraX calls and receipts; no timer can advance the sequence.
+                    Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        RecipeControl("滤镜",recipe.localLookLabel + " " + recipe.strengthPercent + "%",
+                            currentStep == RecipeSetupStep.LOOK,setupOutcomes[RecipeSetupStep.LOOK],
+                            Modifier.weight(1.45f).agentVisualAnchor(stagedHost,AgentVisualTarget.CAMERA_LOOK,setupIdentity),
+                            setting = recipe.strengthPercent / 100f)
+                        RecipeControl("白平衡","自动",currentStep == RecipeSetupStep.CONTROL_RESET,
+                            setupOutcomes[RecipeSetupStep.CONTROL_RESET],
+                            Modifier.weight(.95f).agentVisualAnchor(stagedHost,AgentVisualTarget.CAMERA_AUTO,setupIdentity))
+                        RecipeControl("焦段","1×",currentStep == RecipeSetupStep.ZOOM,
+                            setupOutcomes[RecipeSetupStep.ZOOM],
+                            Modifier.weight(.75f).agentVisualAnchor(stagedHost,AgentVisualTarget.CAMERA_ZOOM,setupIdentity))
+                        RecipeControl("曝光 EV",if (configured) actual ?: desired else desired,
+                            currentStep == RecipeSetupStep.EV,setupOutcomes[RecipeSetupStep.EV],
+                            Modifier.weight(1f).agentVisualAnchor(stagedHost,AgentVisualTarget.CAMERA_EXPOSURE,setupIdentity),
+                            setting = (((state.resolution?.deviceEv?.toFloat() ?: recipe.desiredEvTenths / 10f)
+                                + 2f) / 4f).coerceIn(0f,1f), neutral = .5f)
                     }
-                    Text("EV 建议 $desired" + (actual?.let { " · 设备 " + it } ?: "") +
-                        setupSuffix(setupOutcomes[RecipeSetupStep.EV]),
-                        modifier = Modifier.agentVisualAnchor(stagedHost,AgentVisualTarget.CAMERA_EXPOSURE,setupIdentity),
+                    val detail = when (currentStep) {
+                        RecipeSetupStep.BIND -> "打开后置相机 · 4:3"
+                        RecipeSetupStep.LOOK -> "选择" + recipe.localLookLabel + " · 强度 " + recipe.strengthPercent + "%"
+                        RecipeSetupStep.CONTROL_RESET -> "快门、ISO、白平衡交给相机自动调节"
+                        RecipeSetupStep.ZOOM -> "切换到 1×"
+                        RecipeSetupStep.EV -> "曝光补偿 $desired EV" + (actual?.let { " · 设备档位 $it" } ?: "")
+                        RecipeSetupStep.READBACK -> "核对滤镜、焦段与曝光"
+                        null -> if (configured && !busy) metering?.let { "实时测光 · " + it.label() }
+                            ?: "快门与 ISO 自动" else "后置 4:3 · 快门与 ISO 自动"
+                    }
+                    Text(detail, Modifier.padding(top = 6.dp).testTag("recipeControlDetail"),
                         fontSize = 12.sp,color = AppColor.textPrimary)
-                    Text(recipe.localLookLabel + " " + recipe.strengthPercent + "%" +
-                        setupSuffix(setupOutcomes[RecipeSetupStep.LOOK]),
-                        modifier = Modifier.agentVisualAnchor(stagedHost,AgentVisualTarget.CAMERA_LOOK,setupIdentity),
-                        fontSize = 11.sp,color = AppColor.textPrimary)
-                    Text(if (configured) "应用参数已读回 · 本机单拍" else "以上是本次请求参数，等待设备核验",
-                        color = if (configured) AppColor.accent else AppColor.textSecondary,fontSize = 11.sp)
+                    Text("单拍 · 不启用 HDR 和夜景合成",
+                        fontSize = 11.sp,color = AppColor.textSecondary)
                 }
             }
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp),
@@ -727,6 +746,10 @@ internal fun AgentRecipeCameraScreen(
         if (mountedCurrent && authority.isCurrent()) {
             AgentActionVisualOverlay(actionVisual,reducedMotion = false,
                 modifier = Modifier.matchParentSize(),stagedHost = stagedHost)
+            if (configured && state.canShutter && state.phase == RecipeCameraPhase.READY &&
+                recordedSettings == AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED && actionVisual == null) {
+                AgentRimNotice(controller,"已调好，按快门拍照",156.dp,Modifier.matchParentSize())
+            }
             SuccessCelebrationOverlay(celebrationPulse,reducedMotion = false,modifier = Modifier.matchParentSize())
         }
     }
@@ -749,13 +772,26 @@ internal fun AgentRecipeCameraScreen(
     }
 }
 
-private fun setupSuffix(outcome: RecipeSetupOutcome?): String = when (outcome) {
-    RecipeSetupOutcome.VERIFIED -> " · 已核验"
-    RecipeSetupOutcome.ALREADY_SET -> " · 已是目标"
-    RecipeSetupOutcome.PARTIAL -> " · 待核验"
-    RecipeSetupOutcome.NOT_APPLIED -> " · 未执行"
-    RecipeSetupOutcome.UNKNOWN -> " · 未确认"
-    null -> ""
+@Composable
+private fun RecipeControl(label: String, value: String, active: Boolean,
+    outcome: RecipeSetupOutcome?, modifier: Modifier, setting: Float = 1f, neutral: Float = 0f) {
+    val background by animateColorAsState(if (active) AppColor.accentSoft else Color.Transparent,
+        tween(150),label = "参数焦点")
+    val completed = outcome == RecipeSetupOutcome.VERIFIED || outcome == RecipeSetupOutcome.ALREADY_SET
+    val progress by animateFloatAsState(if (completed || active) setting else neutral,
+        tween(260),label = "参数刻度")
+    Column(modifier.clip(RoundedCornerShape(12.dp)).background(background)
+        .padding(horizontal = 3.dp,vertical = 5.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(label + (if (completed) " ✓" else ""),color = if (active || completed) AppColor.accent
+            else AppColor.textSecondary,fontSize = 10.sp,maxLines = 1)
+        Text(value,fontWeight = FontWeight.Medium,color = AppColor.textPrimary,fontSize = 12.sp,
+            maxLines = 1,overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+        Box(Modifier.fillMaxWidth().padding(top = 4.dp).height(2.dp)
+            .clip(RoundedCornerShape(2.dp)).background(AppColor.stroke)) {
+            Spacer(Modifier.fillMaxHeight().fillMaxWidth(progress)
+                .background(if (completed || active) AppColor.accent else AppColor.textSecondary))
+        }
+    }
 }
 
 private fun recipeCameraStatus(state: RecipeCameraView): String = when (state.phase) {

@@ -747,7 +747,7 @@ private fun NearbySpotsCard(
 }
 
 @Composable
-private fun ChatActionCard(
+internal fun ChatActionCard(
     action: AiChatAction,
     onClick: () -> Unit
 ) {

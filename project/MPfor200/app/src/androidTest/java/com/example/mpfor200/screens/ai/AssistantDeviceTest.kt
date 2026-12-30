@@ -38,101 +38,72 @@ import kotlin.math.sin
 class AssistantDeviceTest {
     @get:Rule val compose = createComposeRule()
 
-    @Test fun leavingChatDoesNotReplayPendingAction() {
-        val guide = GuideSession()
-        var showing by mutableStateOf(true)
-        var returned = false
-        compose.setContent { if (showing) GuideExecution(guide) { returned = true } }
-        compose.mainClock.autoAdvance = false
-        compose.runOnIdle { guide.offer(AppShortcut.Dark) }
-        compose.mainClock.advanceTimeBy(2500)
-        compose.runOnIdle { showing = false }
-        compose.mainClock.advanceTimeBy(100)
-        compose.runOnIdle { showing = true }
-        compose.mainClock.advanceTimeBy(7000)
-        compose.waitForIdle()
-        assertNull(guide.pending)
-        assertNull(guide.visit)
-        assertFalse(returned)
-    }
-
-    @Test fun unresponsiveMapNeverReportsSuccess() {
-        val guide = GuideSession()
-        var message = ""
-        compose.setContent { GuideExecution(guide) { message = it } }
-        compose.mainClock.autoAdvance = false
-        compose.runOnIdle { guide.open(AppShortcut.Map, true) }
-        compose.mainClock.advanceTimeBy(12500)
-        compose.waitForIdle()
-        assertNull(guide.visit)
-        assertTrue(message.contains("未能确认"))
-    }
-
-    @Test fun cancelManualAndAutomaticSettingsReturn() {
-        val guide = GuideSession()
-        val originalWatermark = SettingsManager.watermarkEnabled
-        val originalTheme = ThemeRuntime.mode
-        var message = ""
+    @Test fun openingTheWorkTabNeverConfirmsAndLeavingDoesNotReplay() {
+        val original = ThemeRuntime.mode
+        var visible by mutableStateOf(true)
+        var work by mutableStateOf(false)
+        var confirmations = 0
+        val plan = AgentWorkPlan.theme("深色模式")
         compose.setContent {
             NegativeSpaceTheme {
-                Box(Modifier.fillMaxSize().statusBarsPadding()) {
-                    GuideOffer(guide)
-                    GuideHost(guide) { message = it }
+                if (visible) {
+                    if (work) AgentWorkPanel(plan,false,Modifier,
+                        onConfirm = { confirmations++ },onCancel = { work = false })
+                    else AgentWorkHint(plan.title,onOpen = { work = true },onDismiss = { visible = false })
                 }
             }
         }
-        compose.mainClock.autoAdvance = false
-        fun advance(ms: Long) {
-            compose.mainClock.advanceTimeBy(ms)
-            compose.waitForIdle()
-        }
-        fun offer(command: AppShortcut) {
-            compose.runOnIdle { guide.offer(command) }
-            advance(64)
-        }
-        try {
-            val change = if (originalWatermark) AppShortcut.MarkOff else AppShortcut.MarkOn
-            offer(change)
-            compose.onNodeWithText("5 秒后开始").assertIsDisplayed()
-            advance(4100)
-            assertNull(guide.visit)
-            compose.onNodeWithContentDescription("取消自动操作").performClick()
-            advance(1600)
-            assertNull(guide.visit)
-            assertEquals(originalWatermark, SettingsManager.watermarkEnabled)
-            offer(change)
-            compose.onNodeWithContentDescription("手动跳转").performClick()
-            advance(6200)
-            compose.onNodeWithText("署名水印").assertExists()
-            assertEquals(originalWatermark, SettingsManager.watermarkEnabled)
-            compose.runOnIdle { guide.stop() }
-            advance(600)
-            offer(change)
-            advance(4900)
-            assertNull(guide.visit)
-            advance(610)
-            compose.onNodeWithTag("guidedDestination").assertIsDisplayed()
-            advance(1800)
-            assertEquals(!originalWatermark, SettingsManager.watermarkEnabled)
-            advance(1400)
-            assertNull(guide.visit)
-            assertTrue(message.contains("已完成"))
-            val theme = if (originalTheme == ThemeRuntime.DARK) AppShortcut.Light else AppShortcut.Dark
-            offer(theme)
-            compose.onNodeWithText("自动操作？").performClick()
-            advance(850)
-            compose.onNodeWithTag("guidedDestination").assertExists()
-            advance(2850)
-            assertEquals(theme.theme, SettingsManager.themeMode)
-            assertTrue(message.contains(theme.title))
-            assertNull(guide.visit)
-        } finally {
-            compose.runOnUiThread {
-                guide.stop()
-                SettingsManager.watermarkEnabled = originalWatermark
-                ThemeRuntime.set(originalTheme)
+        compose.onNodeWithText("在「工作」中查看并确认").performClick()
+        compose.onNodeWithTag("agentWorkConfirm").assertIsDisplayed()
+        compose.mainClock.advanceTimeBy(7000)
+        compose.runOnIdle { visible = false }
+        compose.waitForIdle()
+        compose.runOnIdle { visible = true }
+        compose.waitForIdle()
+        assertEquals(0,confirmations)
+        assertEquals(original,ThemeRuntime.mode)
+        compose.onNodeWithText("取消").performClick()
+        compose.onNodeWithTag("agentWorkConfirm").assertDoesNotExist()
+        assertEquals(0,confirmations)
+    }
+
+    @Test fun runningCameraWorkCannotBeConfirmedAgainAndCanBeStopped() {
+        var running by mutableStateOf(false)
+        var starts = 0
+        var stopped = false
+        val plan = AgentWorkPlan("相机","胶片","后置 1×","确认调节相机")
+        compose.setContent {
+            NegativeSpaceTheme {
+                AgentWorkPanel(plan,running,Modifier,onConfirm = { starts++; running = true },
+                    onCancel = { stopped = true })
             }
         }
+        compose.onNodeWithTag("agentWorkConfirm").performClick()
+        compose.onNodeWithTag("agentWorkConfirm").assertIsNotEnabled()
+        compose.onNodeWithText("停止").performClick()
+        assertEquals(1,starts)
+        assertTrue(stopped)
+    }
+
+    @Test fun watermarkGuideLocatesTheSettingWithoutChangingOrLeavingIt() {
+        val guide = GuideSession()
+        val original = SettingsManager.watermarkEnabled
+        compose.setContent {
+            NegativeSpaceTheme {
+                GuideHost(guide) { guide.stop() }
+            }
+        }
+        compose.runOnIdle { guide.open(AppShortcut.MarkMenu) }
+        compose.waitUntil(5000) {
+            compose.onAllNodesWithTag("agentRimNotice").fetchSemanticsNodes().isNotEmpty()
+        }
+        compose.onNodeWithText("署名水印").assertIsDisplayed()
+        compose.mainClock.advanceTimeBy(6000)
+        assertNotNull(guide.visit)
+        assertEquals(original,SettingsManager.watermarkEnabled)
+        compose.onNodeWithContentDescription("返回").performClick()
+        compose.waitForIdle()
+        assertNull(guide.visit)
     }
 
     // 合成渐变图片，不读取相册、不打开相机或麦克风。

@@ -55,6 +55,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -78,12 +79,21 @@ import androidx.compose.ui.unit.sp
 import com.example.mpfor200.tools.SettingsManager
 import com.example.mpfor200.screens.ai.GuidedVisit
 import com.example.mpfor200.screens.ai.AppShortcut
+import com.example.mpfor200.screens.ai.AppSettingKind
+import com.example.mpfor200.screens.ai.AppSettingTarget
 import com.example.mpfor200.agent.appintent.LocalThemeSettingsPort
 import com.example.mpfor200.agent.appintent.ThemeExecutionResult
 import com.example.mpfor200.agent.appintent.ThemeMode
 import com.example.mpfor200.agent.appintent.ThemePortReadback
 import com.example.mpfor200.agent.session.AgentTimelineEvent
 import com.example.mpfor200.ui.effects.AgentActionVisualBoundary
+import com.example.mpfor200.ui.effects.AgentFocusTapOverlay
+import com.example.mpfor200.ui.effects.AgentRimNotice
+import com.example.mpfor200.ui.effects.AgentNavigationRim
+import com.example.mpfor200.ui.effects.AgentTopStatusPill
+import com.example.mpfor200.ui.effects.visualEffectsForeground
+import com.example.mpfor200.ui.effects.visualMotionAllowed
+import kotlinx.coroutines.delay
 import com.example.mpfor200.ui.effects.AgentActionVisualOverlay
 import com.example.mpfor200.ui.effects.AgentActionVisualRun
 import com.example.mpfor200.ui.effects.AgentStagedVisualTicket
@@ -135,7 +145,7 @@ class SettingsActivity : com.example.mpfor200.ui.transition.TransitionActivity()
 
 @Composable
 internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
-    var loaded by remember { mutableStateOf(false) }
+    var loaded by remember(visit) { mutableStateOf(visit != null) }
     val ctx = LocalContext.current
     val view = LocalView.current
     val guideUi = visit?.themeTarget
@@ -143,12 +153,23 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
     var guidedCancelled by remember(visit) { mutableStateOf(false) }
     var guidedFinished by remember(visit) { mutableStateOf(false) }
     var guidedVisualTick by remember(visit) { mutableStateOf(Any()) }
+    var guidedStatusText by remember(visit) { mutableStateOf("") }
+    var locatedSetting by remember(visit) { mutableStateOf<AppSettingTarget?>(null) }
+    var locatingSetting by remember(visit) { mutableStateOf(false) }
+    var settingActionFocused by remember(visit) { mutableStateOf<AppSettingTarget?>(null) }
+    var settingActionDone by remember(visit) { mutableStateOf(false) }
+    var locatedThemeMenu by remember(visit) { mutableStateOf(false) }
+    var locatingThemeMenu by remember(visit) { mutableStateOf(false) }
+    var themeMenuSettled by remember(visit) { mutableStateOf(false) }
+    val settingRowCoords = remember(visit) { mutableStateMapOf<AppSettingTarget, LayoutCoordinates>() }
+    val settingControlCoords = remember(visit) { mutableStateMapOf<AppSettingTarget, LayoutCoordinates>() }
     var themeRowCoords by remember(visit) { mutableStateOf<LayoutCoordinates?>(null) }
     var themeTriggerCoords by remember(visit) { mutableStateOf<LayoutCoordinates?>(null) }
     var guidedMenuCoords by remember(visit) { mutableStateOf<LayoutCoordinates?>(null) }
     var guidedOptionCoords by remember(visit) { mutableStateOf<LayoutCoordinates?>(null) }
     var guidedOptionReady by remember(visit) { mutableStateOf(false) }
     fun stopGuided() {
+        visit?.interrupt()
         if (guideUi != null && !guidedCancelled && !guidedFinished) {
             guidedCancelled = true
             guideUi.cancel()
@@ -174,14 +195,36 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
     var themeSnapJolt by remember { mutableFloatStateOf(0f) }
     var themeMorphActive by remember { mutableStateOf(false) }
     val settingsBackdrop = rememberLayerBackdrop()
-    val watermarkTarget = remember { BringIntoViewRequester() }
+    val settingRequesters = remember { AppSettingTarget.entries.associateWith { BringIntoViewRequester() } }
     val themeTarget = remember { BringIntoViewRequester() }
-    val targetingMark = visit?.command?.watermark != null || visit?.command == AppShortcut.MarkMenu
+    val settingActionUi = visit?.settingAction
+    val activeSettingTarget: AppSettingTarget? = visit?.settingTarget
+        ?: if (visit?.command?.watermark != null || visit?.command == AppShortcut.MarkMenu) AppSettingTarget.WATERMARK else null
     val targetingTheme = visit?.command?.theme != null || visit?.command == AppShortcut.ThemeMenu
+    fun applySettingToggle(target: AppSettingTarget, value: Boolean) {
+        when (target) {
+            AppSettingTarget.CLOUD_FILTERS -> {
+                cloudFilters = value
+                SettingsManager.cloudCameraFilters = value
+            }
+            AppSettingTarget.WATERMARK -> {
+                watermarkEnabled = value
+                SettingsManager.watermarkEnabled = value
+            }
+            AppSettingTarget.AUTO_LOCATION -> {
+                autoTagLocation = value
+                SettingsManager.autoTagLocation = value
+            }
+            AppSettingTarget.AUTO_PUBLISH -> {
+                autoPublish = value
+                SettingsManager.autoPublish = value
+            }
+            else -> Unit
+        }
+    }
     fun setWatermark(value: Boolean) {
         stopGuided()
-        watermarkEnabled = value
-        SettingsManager.watermarkEnabled = value
+        applySettingToggle(AppSettingTarget.WATERMARK, value)
     }
     fun setTheme(value: String) {
         ThemeRuntime.set(value)
@@ -191,11 +234,101 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
         AppHaptics.lightTap(view)
         showThemePicker = !showThemePicker
     }
-    LaunchedEffect(visit) {
-        if (visit == null || visit.stopped || guideUi != null) return@LaunchedEffect
-        // Manual navigation may locate a setting, never change its value or auto-return.
-        if (targetingMark) watermarkTarget.bringIntoView()
-        if (targetingTheme) showThemePicker = true
+    val resumed = visualEffectsForeground()
+    LaunchedEffect(visit,loaded,visit?.navigationSettled,visit?.interrupted,resumed) {
+        if (visit == null || visit.stopped || guideUi != null || visit.interrupted ||
+            !loaded || !resumed || !visit.navigationSettled) return@LaunchedEffect
+        val motion = visualMotionAllowed(ctx, false)
+        if (targetingTheme && !locatedThemeMenu) {
+            // Ambiguous theme inquiry: step-by-step scroll and expand options, never modify value.
+            locatingThemeMenu = true
+            guidedStatusText = "正在定位「主题」入口…"
+            try {
+                val expandedReady = withTimeoutOrNull(3500) {
+                    while (themeRowCoords?.isAttached != true) withFrameNanos { }
+                    themeTarget.bringIntoView()
+                    while (!guidedNodeVisible(rootCoords, themeRowCoords)) withFrameNanos { }
+                    if (motion) delay(320L)
+                    if (visit.stopped || visit.interrupted || !visit.navigationSettled) return@withTimeoutOrNull false
+                    guidedStatusText = "正在展开主题选项卡…"
+                    showThemePicker = true
+                    while (!themeMenuSettled || guidedMenuCoords?.isAttached != true) withFrameNanos { }
+                    !visit.stopped && !visit.interrupted && visit.navigationSettled
+                } == true
+                locatedThemeMenu = expandedReady
+            } finally {
+                locatingThemeMenu = false
+                if (!locatedThemeMenu) guidedStatusText = ""
+            }
+            return@LaunchedEffect
+        }
+        val target = activeSettingTarget ?: return@LaunchedEffect
+        val requester = settingRequesters.getValue(target)
+        val explicitAction = settingActionUi?.takeIf {
+            it.plan.target == target && it.plan.desiredToggle != null && target.kind == AppSettingKind.TOGGLE
+        }
+        if (explicitAction != null) {
+            if (settingActionDone) return@LaunchedEffect
+            val desired = requireNotNull(explicitAction.plan.desiredToggle)
+            val verb = explicitAction.plan.actionVerb()
+            locatingSetting = true
+            guidedStatusText = "正在定位「${target.title}」…"
+            var applied = false
+            try {
+                val located = withTimeoutOrNull(3500) {
+                    while (settingRowCoords[target]?.isAttached != true) withFrameNanos { }
+                    requester.bringIntoView()
+                    while (!guidedNodeVisible(rootCoords, settingRowCoords[target])) withFrameNanos { }
+                    !visit.stopped && !visit.interrupted && visit.navigationSettled
+                } == true
+                if (!located || visit.stopped || visit.interrupted) return@LaunchedEffect
+                // Focus + ripple directly on the switch so user watches the agent operate it
+                settingActionFocused = target
+                guidedStatusText = "正在$verb「${target.title}」…"
+                if (motion) delay(440L)
+                if (visit.stopped || visit.interrupted || !visit.navigationSettled) return@LaunchedEffect
+                applySettingToggle(target, desired)
+                AppHaptics.confirm(view)
+                val verified = target.readToggle() == desired
+                settingActionFocused = null
+                settingActionDone = true
+                applied = true
+                explicitAction.onApplied(verified)
+                if (verified) {
+                    guidedStatusText = "已$verb「${target.title}」，正在返回对话"
+                    if (motion) delay(660L)
+                    if (!visit.stopped && !visit.interrupted && explicitAction.canReturn() &&
+                        guidedRootVisible(rootCoords) && view.isShown) {
+                        visit.returning = true
+                    }
+                }
+            } finally {
+                settingActionFocused = null
+                locatingSetting = false
+                if (!applied) {
+                    explicitAction.onCancelled()
+                    guidedStatusText = ""
+                }
+            }
+            return@LaunchedEffect
+        }
+        if (locatedSetting == target) return@LaunchedEffect
+        // Location-only request: scroll & locate, never toggle or return to chat.
+        locatingSetting = true
+        guidedStatusText = "正在定位「${target.title}」…"
+        try {
+            val found = withTimeoutOrNull(3000) {
+                while (settingRowCoords[target]?.isAttached != true) withFrameNanos { }
+                requester.bringIntoView()
+                while (!guidedNodeVisible(rootCoords, settingRowCoords[target])) withFrameNanos { }
+                if (motion) delay(340L)
+                !visit.stopped && !visit.interrupted && visit.navigationSettled
+            } == true
+            if (found) locatedSetting = target
+        } finally {
+            locatingSetting = false
+            if (locatedSetting == null) guidedStatusText = ""
+        }
     }
 
     val themeOptions = remember {
@@ -278,15 +411,36 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
             host.complete(ticket,outcome)
             if (active === ticket) active = null
         }
+        val targetModeLabel = when (ui.permit.action.target) {
+            ThemeMode.DARK -> "深色模式"
+            ThemeMode.LIGHT -> "浅色模式"
+            ThemeMode.SYSTEM -> "跟随系统"
+        }
         try {
+            guidedStatusText = "正在打开外观设置…"
             // No synthetic delay or simulated input. Wait for the actual destination
             // transition/attachment and its measured settings row before real scrolling.
-            if (!awaitActual({ actualGuidedMount() && themeRowCoords?.isAttached == true },false) ||
-                !ui.mount(exactVisit,::actualGuidedMount)) return@LaunchedEffect
+            if (!awaitActual({ actualGuidedMount() && themeRowCoords?.isAttached == true },false)) {
+                android.util.Log.w("GuidedTheme", "mount wait timed out")
+                return@LaunchedEffect
+            }
+            if (!ui.mount(exactVisit,::actualGuidedMount)) {
+                android.util.Log.w("GuidedTheme", "ui.mount rejected")
+                return@LaunchedEffect
+            }
             guidedVisualTick = Any()
+            // Wait until the overlay root is genuinely mounted & measured before starting the 650ms gate clock.
+            if (!awaitActual({ host.hasRoot() },true)) {
+                android.util.Log.w("GuidedTheme", "overlay root not ready")
+                return@LaunchedEffect
+            }
+            guidedStatusText = "正在定位「主题」入口…"
             val scroll = beginActual(AgentVisualStep.THEME_SETTINGS_SCROLL,null) {
                 themeRowCoords?.isAttached == true
-            } ?: return@LaunchedEffect
+            } ?: run {
+                android.util.Log.w("GuidedTheme", "scroll stage failed")
+                return@LaunchedEffect
+            }
             if (!host.isInvokedCurrent(scroll) || !actualGuidedCurrent()) return@LaunchedEffect
             if (withTimeoutOrNull(3000L) { themeTarget.bringIntoView(); true } != true ||
                 !awaitActual(::rowVisible,true) || !host.isInvokedCurrent(scroll))
@@ -294,9 +448,17 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
             completeActual(scroll,AgentVisualStepOutcome.VERIFIED)
             if (!observeGuide(AgentTimelineEvent.THEME_ROW_LOCATED)) return@LaunchedEffect
 
+            if (!awaitActual({ rowVisible() && host.hasAnchor(AgentVisualTarget.THEME_CONTROL, ui.observation) }, true)) {
+                android.util.Log.w("GuidedTheme", "theme control anchor not ready")
+                return@LaunchedEffect
+            }
+            guidedStatusText = "正在展开主题选项卡…"
             val control = beginActual(AgentVisualStep.THEME_CONTROL_OPEN,AgentVisualTarget.THEME_CONTROL) {
                 rowVisible() && !showThemePicker
-            } ?: return@LaunchedEffect
+            } ?: run {
+                android.util.Log.w("GuidedTheme", "control open stage failed")
+                return@LaunchedEffect
+            }
             if (!host.isInvokedCurrent(control) || !actualGuidedCurrent() || !rowVisible() ||
                 showThemePicker) return@LaunchedEffect
             // Same actual handler as the visible trigger; never synthesize a touch event.
@@ -304,11 +466,15 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
             completeActual(control,AgentVisualStepOutcome.HANDOFF_REQUESTED)
             if (!awaitActual({ showThemePicker && guidedNodeVisible(rootCoords,guidedMenuCoords) },true) ||
                 !observeGuide(AgentTimelineEvent.THEME_MENU_OPENED)) return@LaunchedEffect
-            if (!awaitActual(::optionVisible,true) ||
+            if (!awaitActual({ optionVisible() && host.hasAnchor(AgentVisualTarget.THEME_MODE_OPTION, ui.observation) },true) ||
                 !observeGuide(AgentTimelineEvent.THEME_OPTION_READY)) return@LaunchedEffect
 
+            guidedStatusText = "正在选择「$targetModeLabel」…"
             val option = beginActual(AgentVisualStep.THEME_MODE_SELECT,AgentVisualTarget.THEME_MODE_OPTION,::optionVisible)
-                ?: return@LaunchedEffect
+                ?: run {
+                    android.util.Log.w("GuidedTheme", "option select stage failed")
+                    return@LaunchedEffect
+                }
             // This exact drawn option may dismiss as a result of the actual setter.
             // Before physical change require the visible option; afterwards only the
             // fresh visit/authority and actual preference/runtime readback settle it.
@@ -335,18 +501,29 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                 ThemeExecutionResult.Unknown -> AgentVisualStepOutcome.UNKNOWN
             }
             completeActual(option,outcome)
-            ui.finish(result)
+            val verified = ui.finish(result)
             finished = true
             guidedFinished = true
+            if (verified) {
+                showThemePicker = false
+                guidedStatusText = "已切换到$targetModeLabel，正在返回对话"
+                // Leave the applied appearance visible while the real selector folds.
+                // Taking over, leaving the app or changing identity cancels only the return.
+                if (!ui.reducedMotion()) delay(640L)
+                if (!exactVisit.stopped && !exactVisit.interrupted && ui.canReturn() &&
+                    guidedRootVisible(rootCoords) && view.isShown) exactVisit.returning = true
+            }
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            android.util.Log.w("GuidedTheme", "guided theme exception", e)
             // A real failure stays in the visible Settings page for manual control.
         } finally {
             active?.let(host::cancel)
             if (!finished) {
                 ui.cancel()
                 guidedCancelled = true
+                guidedStatusText = ""
             }
         }
     }
@@ -354,7 +531,8 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
     Box(
         Modifier
             .fillMaxSize()
-            .then(if (guideUi != null && !guidedCancelled && !guidedFinished) Modifier.pointerInput(guideUi) {
+            .then(if (visit != null && visit.navigationSettled && !visit.interrupted &&
+                (guideUi != null || activeSettingTarget != null || targetingTheme)) Modifier.pointerInput(visit) {
                 // Observe real manual contact without consuming it. The normal controls
                 // still receive their original gesture/selection.
                 awaitEachGesture {
@@ -420,7 +598,7 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .then(if (guideUi != null) Modifier.bringIntoViewRequester(themeTarget)
+                            .then(if (guideUi != null || targetingTheme) Modifier.bringIntoViewRequester(themeTarget)
                                 .onGloballyPositioned { themeRowCoords = it } else Modifier)
                             .background(if (targetingTheme) AppColor.accentSoft else Color.Transparent)
                             .clickable(remember { MutableInteractionSource() }, null) {
@@ -450,7 +628,7 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                                 !guidedCancelled && !guidedFinished) Modifier.agentVisualAnchor(
                                 guidedHost,AgentVisualTarget.THEME_CONTROL,guideUi.observation) else Modifier,
                             onPositioned = { coords ->
-                                if (guideUi != null) themeTriggerCoords = coords
+                                if (guideUi != null || targetingTheme) themeTriggerCoords = coords
                                 val root = rootCoords
                                 if (root != null && root.isAttached && coords.isAttached) {
                                     themeTriggerBounds = root.localBoundingBoxOf(coords, clipBounds = false)
@@ -468,40 +646,51 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                         title = if (cloudFilters) "拍摄滤镜 · 云端处理" else "拍摄滤镜 · 本地处理",
                         subtitle = if (cloudFilters) "上传照片与提示词至即梦。成功后替换原片，分辨率可能降低，失败保留原片"
                             else "在手机上套用滤镜。开启后上传至即梦，成功后替换原片",
-                        checked = cloudFilters
+                        checked = cloudFilters,
+                        modifier = Modifier.bringIntoViewRequester(settingRequesters.getValue(AppSettingTarget.CLOUD_FILTERS))
+                            .onGloballyPositioned { if (activeSettingTarget == AppSettingTarget.CLOUD_FILTERS) settingRowCoords[AppSettingTarget.CLOUD_FILTERS] = it }
+                            .background(if (activeSettingTarget == AppSettingTarget.CLOUD_FILTERS && visit?.interrupted == false) AppColor.accentSoft else Color.Transparent),
+                        switchModifier = if (activeSettingTarget == AppSettingTarget.CLOUD_FILTERS) Modifier.onGloballyPositioned { settingControlCoords[AppSettingTarget.CLOUD_FILTERS] = it } else Modifier
                     ) {
                         stopGuided()
-                        cloudFilters = it
-                        SettingsManager.cloudCameraFilters = it
+                        applySettingToggle(AppSettingTarget.CLOUD_FILTERS, it)
                     }
                     Divider()
                     ToggleRow(
                         title = "署名水印",
                         subtitle = "出片时在右下角压上「留白」与账号名，随图幅等比",
                         checked = watermarkEnabled,
-                        modifier = Modifier.bringIntoViewRequester(watermarkTarget)
-                            .background(if (targetingMark) AppColor.accentSoft else Color.Transparent),
+                        modifier = Modifier.bringIntoViewRequester(settingRequesters.getValue(AppSettingTarget.WATERMARK))
+                            .onGloballyPositioned { if (activeSettingTarget == AppSettingTarget.WATERMARK) settingRowCoords[AppSettingTarget.WATERMARK] = it }
+                            .background(if (activeSettingTarget == AppSettingTarget.WATERMARK && visit?.interrupted == false) AppColor.accentSoft else Color.Transparent),
+                        switchModifier = if (activeSettingTarget == AppSettingTarget.WATERMARK) Modifier.onGloballyPositioned { settingControlCoords[AppSettingTarget.WATERMARK] = it } else Modifier,
                         onChange = ::setWatermark
                     )
                     Divider()
                     ToggleRow(
                         title = "自动记录拍摄地点",
                         subtitle = "拍照时自动写入 GPS 位置信息，用于本地地图标记",
-                        checked = autoTagLocation
+                        checked = autoTagLocation,
+                        modifier = Modifier.bringIntoViewRequester(settingRequesters.getValue(AppSettingTarget.AUTO_LOCATION))
+                            .onGloballyPositioned { if (activeSettingTarget == AppSettingTarget.AUTO_LOCATION) settingRowCoords[AppSettingTarget.AUTO_LOCATION] = it }
+                            .background(if (activeSettingTarget == AppSettingTarget.AUTO_LOCATION && visit?.interrupted == false) AppColor.accentSoft else Color.Transparent),
+                        switchModifier = if (activeSettingTarget == AppSettingTarget.AUTO_LOCATION) Modifier.onGloballyPositioned { settingControlCoords[AppSettingTarget.AUTO_LOCATION] = it } else Modifier
                     ) {
                         stopGuided()
-                        autoTagLocation = it
-                        SettingsManager.autoTagLocation = it
+                        applySettingToggle(AppSettingTarget.AUTO_LOCATION, it)
                     }
                     Divider()
                     ToggleRow(
                         title = "自动发布作品",
                         subtitle = "AI 拍摄处理完成后自动发布到社区",
-                        checked = autoPublish
+                        checked = autoPublish,
+                        modifier = Modifier.bringIntoViewRequester(settingRequesters.getValue(AppSettingTarget.AUTO_PUBLISH))
+                            .onGloballyPositioned { if (activeSettingTarget == AppSettingTarget.AUTO_PUBLISH) settingRowCoords[AppSettingTarget.AUTO_PUBLISH] = it }
+                            .background(if (activeSettingTarget == AppSettingTarget.AUTO_PUBLISH && visit?.interrupted == false) AppColor.accentSoft else Color.Transparent),
+                        switchModifier = if (activeSettingTarget == AppSettingTarget.AUTO_PUBLISH) Modifier.onGloballyPositioned { settingControlCoords[AppSettingTarget.AUTO_PUBLISH] = it } else Modifier
                     ) {
                         stopGuided()
-                        autoPublish = it
-                        SettingsManager.autoPublish = it
+                        applySettingToggle(AppSettingTarget.AUTO_PUBLISH, it)
                     }
                 }
                 Spacer(Modifier.height(10.dp))
@@ -511,7 +700,10 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                 SectionCard {
                     ActionRow(
                         title = "清除图片缓存",
-                        subtitle = if (cacheClearing) "正在清理…" else "当前占用 ${formatBytes(cacheBytes)}"
+                        subtitle = if (cacheClearing) "正在清理…" else "当前占用 ${formatBytes(cacheBytes)}",
+                        modifier = Modifier.bringIntoViewRequester(settingRequesters.getValue(AppSettingTarget.CLEAR_CACHE))
+                            .onGloballyPositioned { if (activeSettingTarget == AppSettingTarget.CLEAR_CACHE) settingRowCoords[AppSettingTarget.CLEAR_CACHE] = it }
+                            .background(if (activeSettingTarget == AppSettingTarget.CLEAR_CACHE && visit?.interrupted == false) AppColor.accentSoft else Color.Transparent)
                     ) {
                         stopGuided()
                         if (!cacheClearing) {
@@ -529,7 +721,10 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                             "版本 $versionName · 离线降级模拟已开启"
                         } else {
                             "版本 $versionName · 毕业设计"
-                        }
+                        },
+                        modifier = Modifier.bringIntoViewRequester(settingRequesters.getValue(AppSettingTarget.ABOUT))
+                            .onGloballyPositioned { if (activeSettingTarget == AppSettingTarget.ABOUT) settingRowCoords[AppSettingTarget.ABOUT] = it }
+                            .background(if (activeSettingTarget == AppSettingTarget.ABOUT && visit?.interrupted == false) AppColor.accentSoft else Color.Transparent)
                     ) {
                         stopGuided()
                         showAboutDialog = true
@@ -560,12 +755,15 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
             guidedOptionModifier = if (guideUi != null && guidedHost != null &&
                 !guidedCancelled && !guidedFinished) Modifier.agentVisualAnchor(
                 guidedHost,AgentVisualTarget.THEME_MODE_OPTION,guideUi.observation) else Modifier,
-            onGuidedMenuPositioned = if (guideUi != null && !guidedCancelled && !guidedFinished) ({ coords ->
+            onGuidedMenuPositioned = if ((guideUi != null || targetingTheme) && !guidedCancelled && !guidedFinished) ({ coords ->
                 guidedMenuCoords = coords
             }) else null,
             onGuidedOptionPositioned = if (guideUi != null && !guidedCancelled && !guidedFinished) ({ coords,ready ->
                 guidedOptionCoords = coords
                 guidedOptionReady = ready
+            }) else null,
+            onMenuSettledChange = if (targetingTheme && guideUi == null) ({ settled ->
+                themeMenuSettled = settled
             }) else null
         )
 
@@ -600,6 +798,53 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
         if (showDiagnosticsDialog) {
             DiagnosticsDialog(onDismiss = { showDiagnosticsDialog = false })
         }
+        if (visit != null && !visit.stopped && !visit.interrupted && resumed) {
+            val activeLocating = locatingSetting || locatingThemeMenu ||
+                (guidedFinished && guideUi?.canReturn() == true) ||
+                (settingActionDone && settingActionUi?.canReturn() == true)
+            AgentNavigationRim(activeLocating, Modifier.matchParentSize())
+            if (settingActionFocused != null) {
+                val focusTarget = settingActionFocused!!
+                val focusRect = guidedTargetRect(rootCoords, settingControlCoords[focusTarget] ?: settingRowCoords[focusTarget])
+                AgentFocusTapOverlay(
+                    targetRect = focusRect,
+                    cornerRadius = if (settingControlCoords[focusTarget] != null) 20.dp else 16.dp,
+                    modifier = Modifier.matchParentSize()
+                )
+            }
+            if (activeLocating && guidedStatusText.isNotBlank()) {
+                AgentTopStatusPill(
+                    message = guidedStatusText,
+                    ready = guidedFinished || settingActionDone,
+                    modifier = Modifier.align(Alignment.TopCenter)
+                )
+            }
+            val foundSetting = locatedSetting
+            if (foundSetting != null && settingActionUi == null) {
+                val controlCoords = settingControlCoords[foundSetting]
+                val targetRect = guidedTargetRect(rootCoords, controlCoords ?: settingRowCoords[foundSetting])
+                AgentRimNotice(
+                    owner = visit,
+                    message = foundSetting.locateHint,
+                    bottom = 28.dp,
+                    modifier = Modifier.matchParentSize(),
+                    targetRect = targetRect,
+                    targetCornerRadius = if (controlCoords != null) 20.dp else 16.dp,
+                    persistUntilDismissed = true
+                )
+            } else if (locatedThemeMenu && targetingTheme && guideUi == null) {
+                val targetRect = guidedTargetRect(rootCoords, guidedMenuCoords ?: themeTriggerCoords)
+                AgentRimNotice(
+                    owner = visit,
+                    message = "已展开「主题」选项，请选择你想要的外观",
+                    bottom = 28.dp,
+                    modifier = Modifier.matchParentSize(),
+                    targetRect = targetRect,
+                    targetCornerRadius = 20.dp,
+                    persistUntilDismissed = true
+                )
+            }
+        }
         if (guideUi != null && guidedHost != null && !guidedCancelled && !guidedFinished) {
             // Stage receipts wake the actual mounted target visual, not a historical
             // or source-page approximation of the operation.
@@ -615,16 +860,32 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                 modifier=Modifier.matchParentSize(),stagedHost=guidedHost,
                 continuityRef=guideUi.observation,
                 continuityVisible=visual != null && actualGuidedCurrent())
+            if (visual != null && guidedStatusText.isNotBlank()) {
+                AgentTopStatusPill(
+                    message = guidedStatusText,
+                    ready = false,
+                    modifier = Modifier.align(Alignment.TopCenter)
+                )
+            }
         }
     }
 }
+
+private fun guidedTargetRect(root: LayoutCoordinates?, target: LayoutCoordinates?): Rect? = try {
+    if (root == null || target == null || !root.isAttached || !target.isAttached ||
+        target.size.width <= 0 || target.size.height <= 0) null
+    else root.localBoundingBoxOf(target, clipBounds = false).takeIf { r ->
+        r.left.isFinite() && r.top.isFinite() && r.right.isFinite() && r.bottom.isFinite() &&
+            r.width > 0f && r.height > 0f
+    }
+} catch (_: Exception) { null }
 
 /** Real measured destination and exact child clipping. No visual rectangle is input authority. */
 private fun guidedRootVisible(root: LayoutCoordinates?): Boolean = try {
     if (root == null || !root.isAttached || root.size.width <= 0 || root.size.height <= 0) false
     else root.boundsInWindow().let { r ->
-        r.width.isFinite() && r.height.isFinite() && r.width + 1f >= root.size.width &&
-            r.height + 1f >= root.size.height
+        r.width.isFinite() && r.height.isFinite() &&
+            r.width >= root.size.width * 0.5f && r.height >= root.size.height * 0.5f
     }
 } catch (_:Exception) { false }
 
@@ -636,10 +897,11 @@ private fun guidedNodeVisible(root: LayoutCoordinates?,node: LayoutCoordinates?)
         val clip=root.localBoundingBoxOf(node,clipBounds=true)
         val window=node.boundsInWindow()
         full.left.isFinite() && full.top.isFinite() && full.right.isFinite() && full.bottom.isFinite() &&
-            full.width > 0f && full.height > 0f && full.left >= -1f && full.top >= -1f &&
-            full.right <= root.size.width+1f && full.bottom <= root.size.height+1f &&
-            clip.width + 1f >= full.width && clip.height + 1f >= full.height &&
-            window.width + 1f >= full.width && window.height + 1f >= full.height
+            full.width > 0f && full.height > 0f &&
+            full.left >= -4f && full.top >= -4f &&
+            full.right <= root.size.width + 4f && full.bottom <= root.size.height + 4f &&
+            clip.width + 2f >= full.width * 0.85f && clip.height + 2f >= full.height * 0.85f &&
+            window.width > 0f && window.height > 0f
     }
 } catch (_:Exception) { false }
 
@@ -683,6 +945,7 @@ private fun ToggleRow(
     subtitle: String,
     checked: Boolean,
     modifier: Modifier = Modifier,
+    switchModifier: Modifier = Modifier,
     onChange: (Boolean) -> Unit
 ) {
     Row(
@@ -696,20 +959,22 @@ private fun ToggleRow(
             Spacer(Modifier.height(3.dp))
             Text(subtitle, fontSize = 12.sp, color = SMuted, lineHeight = 16.sp)
         }
-        LiquidGlassSwitch(
-            checked = checked,
-            onCheckedChange = onChange,
-            surfaceColor = SSurface,
-            accessibilityLabel = title
-        )
+        Box(switchModifier) {
+            LiquidGlassSwitch(
+                checked = checked,
+                onCheckedChange = onChange,
+                surfaceColor = SSurface,
+                accessibilityLabel = title
+            )
+        }
     }
 }
 
 @Composable
-private fun ActionRow(title: String, subtitle: String, onClick: () -> Unit) {
+private fun ActionRow(title: String, subtitle: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val view = LocalView.current
     Row(
-        Modifier
+        modifier
             .fillMaxWidth()
             .clickable(remember { MutableInteractionSource() }, null) {
                 AppHaptics.tap(view)

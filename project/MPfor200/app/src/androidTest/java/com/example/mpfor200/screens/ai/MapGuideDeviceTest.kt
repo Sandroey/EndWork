@@ -2,6 +2,8 @@ package com.example.mpfor200.screens.ai
 
 import androidx.activity.compose.setContent
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
 import com.example.mpfor200.MainActivity
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import org.junit.Assert.assertNull
@@ -13,17 +15,18 @@ import org.junit.Test
 class MapGuideDeviceTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
 
-    @Test fun opensLocalMapThenReturnsAfterTheMapLoadedCallback() {
+    @Test fun mapGuideStaysOnTheMapUntilTheUserReturns() {
         val guide = GuideSession()
-        var message = ""
         compose.runOnUiThread {
-            guide.open(AppShortcut.Map, true)
             compose.activity.setContent {
-                NegativeSpaceTheme { GuideHost(guide) { message = it } }
+                NegativeSpaceTheme { GuideHost(guide) { guide.stop() } }
             }
+            guide.open(AppShortcut.Map)
         }
-        compose.waitUntil(18000) { message.isNotEmpty() }
-        assertTrue(message, message.contains("已完成"))
+        compose.waitUntil(18000) { guide.visit?.navigationSettled == true }
+        assertTrue(guide.visit?.command == AppShortcut.Map)
+        compose.onNodeWithText("返回").performClick()
+        compose.waitForIdle()
         assertNull(guide.visit)
     }
 }

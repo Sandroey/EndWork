@@ -139,7 +139,8 @@ internal class AndroidRecipeCameraPort(
 
     private data class Frame(
         val number: Long, val receivedAt: Long, val ae: Int?, val awb: Int?,
-        val aeLock: Boolean?, val awbLock: Boolean?, val flash: Int?
+        val aeLock: Boolean?, val awbLock: Boolean?, val flash: Int?,
+        val iso: Int?, val exposureNs: Long?
     )
     private class Bound(
         val identity: Any, val provider: ProcessCameraProvider, val camera: Camera,
@@ -244,7 +245,9 @@ internal class AndroidRecipeCameraPort(
                     frames.set(Frame(result.frameNumber,SystemClock.elapsedRealtime(),
                         result.get(CaptureResult.CONTROL_AE_MODE),result.get(CaptureResult.CONTROL_AWB_MODE),
                         result.get(CaptureResult.CONTROL_AE_LOCK),result.get(CaptureResult.CONTROL_AWB_LOCK),
-                        result.get(CaptureResult.FLASH_MODE) ?: request.get(CaptureRequest.FLASH_MODE)))
+                        result.get(CaptureResult.FLASH_MODE) ?: request.get(CaptureRequest.FLASH_MODE),
+                        result.get(CaptureResult.SENSOR_SENSITIVITY),
+                        result.get(CaptureResult.SENSOR_EXPOSURE_TIME)))
                 }
             })
         val preview = previewBuilder.build().also { it.surfaceProvider = view.surfaceProvider }
@@ -499,6 +502,15 @@ internal class AndroidRecipeCameraPort(
         observeChecked(ticket)
     } catch (cancel: CancellationException) { throw cancel }
       catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
+
+    /** Optional preview telemetry, never a manual override or evidence of a saved shot. */
+    fun metering(ticket: RecipeApplyTicket): RecipeMetering? {
+        val b = bound ?: return null
+        if (b.applyTicket !== ticket || !boundCurrent(b) || !controller.applyCurrent(ticket)) return null
+        val frame = b.frames.get() ?: return null
+        return RecipeMetering.fresh(frame.number,b.appliedFrame,SystemClock.elapsedRealtime() - frame.receivedAt,
+            frame.iso,frame.exposureNs)
+    }
 
     private fun observeChecked(ticket: RecipeApplyTicket): RecipeReadback? {
         val b = bound ?: return null

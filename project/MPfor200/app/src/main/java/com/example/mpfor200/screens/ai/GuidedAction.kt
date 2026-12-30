@@ -5,13 +5,8 @@ import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.core.updateTransition
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowForward
-import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -22,7 +17,6 @@ import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.mpfor200.SettingsContent
@@ -30,6 +24,7 @@ import com.example.mpfor200.agent.appintent.GuidedThemeTarget
 import com.example.mpfor200.agent.appintent.GuidedThemeTargetFence
 import com.example.mpfor200.agent.appintent.ThemeActionExecutor
 import com.example.mpfor200.agent.appintent.ThemeExecutionResult
+import com.example.mpfor200.agent.appintent.ThemeMode
 import com.example.mpfor200.agent.session.AgentConversationToken
 import com.example.mpfor200.agent.session.AgentTimelineEvent
 import com.example.mpfor200.agent.session.AgentToolObservation
@@ -54,27 +49,49 @@ internal class GuidedThemeVisitUi(
     val fence: () -> GuidedThemeTargetFence?,
     val record: (AgentTimelineEvent) -> Boolean,
     val liveEntry: () -> AgentVisibleTimelineEntry?,
-    val finish: (ThemeExecutionResult) -> Unit,
+    val finish: (ThemeExecutionResult) -> Boolean,
+    val canReturn: () -> Boolean,
     val cancel: () -> Unit
 ) {
     val owner: Any get() = permit.targetOwner
     override fun toString() = "GuidedThemeVisitUi(redacted)"
 }
 
-internal class GuidedVisit(val command: AppShortcut, val themeTarget: GuidedThemeVisitUi? = null) {
+internal fun themeReturnVerified(event: AgentTimelineEvent, target: ThemeMode): Boolean = when (target) {
+    ThemeMode.DARK -> event == AgentTimelineEvent.THEME_DARK_APPLIED || event == AgentTimelineEvent.THEME_DARK_ALREADY_SET
+    ThemeMode.LIGHT -> event == AgentTimelineEvent.THEME_LIGHT_APPLIED || event == AgentTimelineEvent.THEME_LIGHT_ALREADY_SET
+    ThemeMode.SYSTEM -> event == AgentTimelineEvent.THEME_SYSTEM_APPLIED || event == AgentTimelineEvent.THEME_SYSTEM_ALREADY_SET
+}
+
+internal class GuidedVisit(
+    val command: AppShortcut,
+    val themeTarget: GuidedThemeVisitUi? = null,
+    val settingTarget: AppSettingTarget? = null,
+    val settingAction: GuidedSettingVisitUi? = null
+) {
     var stopped by mutableStateOf(false)
+    var returning by mutableStateOf(false)
+    var interrupted by mutableStateOf(false)
+    fun interrupt() {
+        interrupted = true
+        returning = false
+        themeTarget?.cancel?.invoke()
+        settingAction?.onCancelled?.invoke()
+    }
     var navigationSettled by mutableStateOf(false)
         internal set
 }
 internal class GuideSession {
-    var pending by mutableStateOf<AppShortcut?>(null)
-        private set
     var visit by mutableStateOf<GuidedVisit?>(null)
         private set
-    var generation by mutableIntStateOf(0)
-        private set
-    fun offer(command: AppShortcut) { stop(); pending = command }
     fun open(command: AppShortcut) { stop(); visit = GuidedVisit(command) }
+
+    /** Open Settings focused on a specific AppSettingTarget (locate-only if [action] is null,
+     * or explicitly confirmed step-by-step toggle + auto-return when [action] is provided). */
+    fun openSetting(target: AppSettingTarget, action: GuidedSettingVisitUi? = null) {
+        stop()
+        visit = GuidedVisit(AppShortcut.Settings, settingTarget = target, settingAction = action)
+    }
 
     /** Explicit source action already passed its actual frame and fresh local guard.
      * Bind the new actual visit only; the theme target still needs a real mount. */
@@ -88,40 +105,15 @@ internal class GuideSession {
     }
 
     /** Manual target control or real lifecycle loss cancels work without navigating back. */
-    fun cancelThemeTarget() { visit?.themeTarget?.cancel?.invoke() }
+    fun cancelThemeTarget() { visit?.interrupt() }
 
     fun stop() {
-        generation++
-        pending = null
         val old = visit
         old?.stopped = true
         old?.navigationSettled = false
         visit = null
         old?.themeTarget?.cancel?.invoke()
-    }
-}
-
-@Composable
-internal fun GuideOffer(guide: GuideSession, onOpen: (AppShortcut) -> Unit) {
-    val command = guide.pending ?: return
-    val generation = guide.generation
-    val shape = RoundedCornerShape(21.dp)
-    val colors = AppColor
-    Row(Modifier.fillMaxWidth().padding(bottom = 10.dp).clip(shape)
-        .background(colors.backgroundElevated).border(1.dp, colors.stroke, shape).padding(6.dp)
-        .testTag("guideOffer"), verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).clip(shape).clickable {
-            if (guide.pending === command && guide.generation == generation) onOpen(command)
-        }.padding(horizontal = 10.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f)) {
-                Text(command.title, color = colors.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                Text("前往" + command.path, fontSize = 11.sp, color = colors.textSecondary)
-            }
-            Icon(Icons.Rounded.ArrowForward, "打开", tint = colors.accent, modifier = Modifier.size(18.dp))
-        }
-        IconButton(onClick = { if (guide.pending === command && guide.generation == generation) guide.stop() }) {
-            Icon(Icons.Rounded.Close, "关闭", tint = colors.textSecondary, modifier = Modifier.size(19.dp))
-        }
+        old?.settingAction?.onCancelled?.invoke()
     }
 }
 
@@ -130,7 +122,16 @@ internal fun GuideHost(guide: GuideSession, onBack: () -> Unit) {
     val visit = guide.visit
     // The host stays mounted at null in the chat, so the first real destination
     // is a null -> visit transition instead of a fresh, already-target composition.
-    val transition = updateTransition(visit,label = "应用内跳转")
+    // Keep the same Settings composition while it slides away. Only a verified
+    // successful theme visit may return automatically, never a location-only guide.
+    val transition = updateTransition(visit?.takeUnless { it.returning },label = "应用内跳转")
+    val left = !transition.isRunning && transition.currentState == null
+    LaunchedEffect(visit,visit?.returning,left) {
+        if (visit != null && visit.returning && guide.visit === visit && left) {
+            if (visit.themeTarget?.canReturn() == true || visit.settingAction?.canReturn() == true) onBack()
+            else visit.returning = false
+        }
+    }
     var mountedVisit by remember { mutableStateOf<GuidedVisit?>(null) }
     var mountedCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
     BackHandler(visit != null) { if (guide.visit === visit) onBack() }
@@ -173,10 +174,23 @@ internal fun GuideHost(guide: GuideSession, onBack: () -> Unit) {
             if (visit != null && guide.visit === visit && !visit.stopped)
                 visit.navigationSettled = settled
         }
+        val transitioning = currentMounted && (transition.isRunning || transition.currentState !== transition.targetState)
         AgentNavigationRim(
-            visible = currentMounted && (transition.isRunning || transition.currentState !== transition.targetState),
+            visible = transitioning,
             modifier = Modifier.matchParentSize()
         )
+        if (transitioning && visit != null && !visit.interrupted) {
+            val pillMessage = when {
+                visit.returning -> "已切换完成，正在返回对话…"
+                visit.command == AppShortcut.Map -> "正在打开本地地图…"
+                else -> "正在打开设置…"
+            }
+            com.example.mpfor200.ui.effects.AgentTopStatusPill(
+                message = pillMessage,
+                ready = visit.returning,
+                modifier = Modifier.align(Alignment.TopCenter)
+            )
+        }
     }
 }
 

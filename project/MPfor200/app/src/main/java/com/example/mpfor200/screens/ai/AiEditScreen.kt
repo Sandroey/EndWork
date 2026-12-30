@@ -1,11 +1,17 @@
 package com.example.mpfor200.screens.ai
 
 import android.animation.ValueAnimator
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalFocusManager
+import com.example.mpfor200.ui.effects.AgentNavigationRim
 import android.app.Activity
 import com.example.mpfor200.agent.session.*
 import com.example.mpfor200.agent.orchestration.*
 import com.example.mpfor200.agent.photography.AgentCameraLaunchRegistry
 import com.example.mpfor200.agent.photography.AgentCameraLaunchTicket
+import com.example.mpfor200.agent.photography.RecipeClarification
 import com.example.mpfor200.ui.effects.AgentActionVisualRun
 import com.example.mpfor200.ui.effects.AgentActionVisualBoundary
 import com.example.mpfor200.ui.effects.AgentActionVisualOverlay
@@ -112,6 +118,7 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -349,6 +356,10 @@ private class ActualQueuedOrdinary(
 private class ActualSourceVisualStage(
     val tool: ActualMainTool, val ticket: AgentStagedVisualTicket
 )
+/** Only this live page can consume an offer. Tab changes never authorize execution. */
+private class LiveWorkOffer(val tool: ActualMainTool, val plan: AgentWorkPlan, val launch: () -> Unit) {
+    val confirmation = WorkConfirmation(tool.token,tool.observation.entryId,tool.kind)
+}
 private class LiveCameraCard(
     val proposal: MainCameraProposal, val context: MainIntentContext,
     val tool: ActualMainTool, val lease: AgentPageAdmissionLease
@@ -434,6 +445,9 @@ private fun AiWorkspace(
         streamingSlot = null
     }
     val guide = remember { GuideSession() }
+    val focusManager = LocalFocusManager.current
+    var workOpen by remember { mutableStateOf(false) }
+    var workOffer by remember { mutableStateOf<LiveWorkOffer?>(null) }
     val themeWorkspaceId = remember { "theme_page_" + UUID.randomUUID() }
     val themeExecutor = remember(themeWorkspaceId) { ThemeActionExecutor(themeWorkspaceId) }
     val themePlanner = remember { ThemeIntentPlanner() }
@@ -506,6 +520,9 @@ private fun AiWorkspace(
     var mainSurface by remember { mutableStateOf<MainAgentRuntimeBridge.ForegroundSurface?>(null) }
     var mainToken by remember { mutableStateOf<AgentConversationToken?>(null) }
     var mainSnapshot by remember { mutableStateOf<AgentConversationSnapshot?>(null) }
+    // Keep only plain local replies, scoped to one conversation. Typing a new
+    // prompt invalidates the action without deleting its answer from the chat.
+    val localAnswers = remember(mainToken) { mutableStateMapOf<Long,String>() }
     var mainNotice by remember { mutableStateOf<ConsentUiAuthMark?>(null) }
     var visualRun by remember { mutableStateOf<AgentActionVisualRun?>(null) }
     var ordinaryObservation by remember { mutableStateOf<ActualMainOrdinary?>(null) }
@@ -561,6 +578,8 @@ private fun AiWorkspace(
     }
     fun invalidateCards(resetContinuity: Boolean, retainDeparture: Boolean = false) {
         cancelStagedSource()
+        workOffer = null
+        if (resetContinuity) workOpen = false
         if (!retainDeparture) cancelPendingCamera()
         cameraCard = null
         preparedLocalTool = null
@@ -569,6 +588,7 @@ private fun AiWorkspace(
         if (resetContinuity) { previousCamera = null; continuityBoundary = Any(); quoteDraft = null }
     }
     fun dropLiveHistory() {
+        workOffer = null
         visualRun = null
         liveOrdinary = null
         preparedLocalTurn = null
@@ -754,6 +774,7 @@ private fun AiWorkspace(
                     sourceStage = null
                     sourceStageJob = null
                     stagedVisualHost.cancel(ticket)
+                    if (workOffer?.tool === tool) workOffer = null
                     recordTool(tool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
                 }
             }
@@ -1652,11 +1673,57 @@ private fun AiWorkspace(
         }
     }
 
-    fun openManualShortcut(command: AppShortcut) {
+    fun openGuidedSetting(plan: AppSettingPlan, suppliedTool: ActualMainTool? = null) {
         cancelStagedSource()
         if (!syncNotice() || !actualResumed() || !noSelectedImage() || busy || actionBusy ||
             workJob != null || consentState.active != null || capturePageLease() == null) return
-        val supplied = preparedLocalTool?.takeIf {
+        val tool = suppliedTool ?: beginTool(AgentTimelineKind.APP_NAVIGATION,
+            "${plan.actionVerb()}${plan.target.title}") ?: return
+        if (!recordTool(tool, AgentTimelineEvent.LOCAL_ACTION_STARTED)) return
+        departAgentSurface()
+        try {
+            val actionUi = if (plan.isLocateOnly) null else {
+                var settled = false
+                GuidedSettingVisitUi(
+                    plan = plan,
+                    reducedMotion = { !pacedMotionAllowed() },
+                    onApplied = { verified ->
+                        if (!settled) {
+                            settled = true
+                            localAnswers[tool.observation.entryId] = if (verified) {
+                                plan.appliedReceipt()
+                            } else {
+                                "「${plan.target.title}」状态尚未核实，请在设置中确认。"
+                            }
+                        }
+                    },
+                    onCancelled = {
+                        if (!settled) {
+                            settled = true
+                            localAnswers[tool.observation.entryId] =
+                                "已停止自动操作「${plan.target.title}」，你可以手动调整。"
+                        }
+                    },
+                    canReturn = {
+                        !ownerActivity.isFinishing && !ownerActivity.isDestroyed &&
+                            lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                            plan.target.readToggle() == plan.desiredToggle
+                    }
+                )
+            }
+            guide.openSetting(plan.target, actionUi)
+            recordTool(tool, if (guide.visit != null) AgentTimelineEvent.HANDOFF_REQUESTED else AgentTimelineEvent.HANDOFF_FAILED)
+        } catch (_: Exception) {
+            recordTool(tool, AgentTimelineEvent.HANDOFF_FAILED)
+            resumeAgentSurfaceAfterManualBack()
+        }
+    }
+
+    fun openManualShortcut(command: AppShortcut, suppliedTool: ActualMainTool? = null) {
+        cancelStagedSource()
+        if (!syncNotice() || !actualResumed() || !noSelectedImage() || busy || actionBusy ||
+            workJob != null || consentState.active != null || capturePageLease() == null) return
+        val supplied = suppliedTool ?: preparedLocalTool?.takeIf {
             preparedLocalTurn?.actions?.any { a -> a.extra==command.name } == true
         }
         val tool = supplied ?: beginTool(AgentTimelineKind.APP_NAVIGATION,"打开"+command.title) ?: return
@@ -1693,7 +1760,18 @@ private fun AiWorkspace(
         manualShortcut(action)?.let { openManualShortcut(it); return }
         when (action.target) {
             "map", "local_map" -> openManualShortcut(AppShortcut.Map)
-            "settings" -> launchAgentHandoff(Intent(ctx,SettingsActivity::class.java))
+            "settings" -> {
+                val hintText = listOf(action.label, action.subtitle, action.extra,
+                    mainSnapshot?.entries?.lastOrNull()?.messages?.firstOrNull()?.text.orEmpty())
+                    .joinToString(" ")
+                val inferred = AppSettingPlanner.inferTargetForLocate(hintText)
+                when {
+                    inferred != null -> openGuidedSetting(AppSettingPlan(inferred, desiredToggle = null))
+                    listOf("主题", "外观", "深色", "浅色").any(hintText::contains) ->
+                        openManualShortcut(AppShortcut.ThemeMenu)
+                    else -> openManualShortcut(AppShortcut.Settings)
+                }
+            }
             "camera" -> launchAgentHandoff(Intent(ctx,CameraActivity::class.java))
             "ai_task" -> writeWorkbenchMode(AiMode.Task)
             "photo_editor" -> launchWorkbenchSelection(ConsentFreshSelectionRoute.PICKER,localOnly = true,openLegacyEditor = true)
@@ -1971,13 +2049,43 @@ private fun AiWorkspace(
             !noSelectedImage() || !pageLeaseCurrent(pageLease)) return
         guide.stop()
         val preset = approvedPreset
-        val shortcut = if (preset == null) ordinaryNonThemeShortcutFor(text) else null
+        val settingPlan = if (preset == null && quoted == null && queued == null) AppSettingPlanner.plan(text) else null
+        val shortcut = if (preset == null && settingPlan == null) ordinaryNonThemeShortcutFor(text) else null
         if (quoted != null && (queued != null || preset != null || shortcut != null ||
             input != raw || !quoteDraftCurrent(quoted) || quoted.lease !== pageLease)) return
         if (queued != null && (shortcut != null || preset != null)) return
-        if (shortcut == null && preset == null && !UserManager.isLoggedIn) {
+        if (settingPlan == null && shortcut == null && preset == null && !UserManager.isLoggedIn) {
             needLogin = true
             toast(ctx,"登录后可以使用 AI 聊天")
+            return
+        }
+        if (settingPlan != null) {
+            if (mode != AiMode.Chat) writeWorkbenchMode(AiMode.Chat)
+            if (!syncNotice() || !actualResumed() || !noSelectedImage() || !pageLeaseCurrent(pageLease)) return
+            val tool = beginTool(AgentTimelineKind.APP_NAVIGATION, text) ?: return
+            // If user explicitly asked to toggle a setting that is already in that exact state,
+            // report honestly without redundant navigation.
+            val currentVal = if (!settingPlan.isLocateOnly) settingPlan.target.readToggle() else null
+            if (!settingPlan.isLocateOnly && currentVal == settingPlan.desiredToggle) {
+                input = ""
+                localAnswers[tool.observation.entryId] = settingPlan.alreadySetReply()
+                recordTool(tool, AgentTimelineEvent.LOCAL_EXPLANATION)
+                return
+            }
+            val workPlan = AgentWorkPlan.setting(settingPlan)
+            if (!recordTool(tool, AgentTimelineEvent.PREPARED)) return
+            input = ""
+            localAnswers[tool.observation.entryId] = workPlan.answer
+            workOffer = LiveWorkOffer(tool, workPlan) {
+                fun current() = pageLeaseCurrent(pageLease) && noSelectedImage() && actualResumed()
+                stageLocalSource(tool, AgentVisualStep.OPEN_SETTING_OR_MAP, stillCurrent = ::current) { visible ->
+                    if (current() && visible()) openGuidedSetting(settingPlan, tool)
+                    if (foreground.get()) {
+                        recordTool(tool, AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+                        AgentVisualStepOutcome.NOT_APPLIED
+                    } else AgentVisualStepOutcome.HANDOFF_REQUESTED
+                }
+            }
             return
         }
         if (shortcut != null || preset != null) {
@@ -1992,19 +2100,26 @@ private fun AiWorkspace(
                 AiChatAction(type="app_shortcut",target=if(it==AppShortcut.Map) "map" else "settings",
                     label=it.title,subtitle="前往"+it.path,extra=it.name)
             }
-            val answer = if(preset!=null) "已准备现有普通相机模式入口。进入后由设备确认实际参数；本次尚未应用或核验参数。"
-                else requireNotNull(shortcut).let {
-                when (it) {
-                    AppShortcut.Map -> "你可以从首页进入本地地图，查看实际机位。"
-                    AppShortcut.Settings -> "在我的页面中可以打开设置。"
-                    else -> "可以从"+it.path+"找到"+it.title+"。"
-                }
-            }
+            val plan = if (preset != null) AgentWorkPlan(preset.title, preset.advice,
+                preset.detail + "。由你按快门。", "打开相机")
+                else AgentWorkPlan.shortcut(requireNotNull(shortcut))
             if (!recordTool(tool,AgentTimelineEvent.PREPARED)) return
             input = ""
+            val turn = DotChatTurn(text,plan.answer,actions=listOf(action))
             preparedLocalTool = tool
-            preparedLocalTurn = DotChatTurn(text,answer,actions=listOf(action))
-            if (shortcut != null) guide.offer(shortcut)
+            preparedLocalTurn = turn
+            workOffer = LiveWorkOffer(tool,plan) {
+                fun current() = preparedLocalTool === tool && preparedLocalTurn === turn &&
+                    pageLeaseCurrent(pageLease) && noSelectedImage() && actualResumed()
+                val step = if (preset == null) AgentVisualStep.OPEN_SETTING_OR_MAP else AgentVisualStep.OPEN_PRESET
+                stageLocalSource(tool,step,stillCurrent = ::current) { visible ->
+                    if (current() && visible()) handleChatAction(action)
+                    if (foreground.get()) {
+                        recordTool(tool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+                        AgentVisualStepOutcome.NOT_APPLIED
+                    } else AgentVisualStepOutcome.HANDOFF_REQUESTED
+                }
+            }
             return
         }
 
@@ -2338,7 +2453,14 @@ private fun AiWorkspace(
         val context = ThemeIntentContext(page,ThemeDomain.APP_ACTION,!noThemeSelection(launch.images),
             themeForeground(),capability)
         val decision = themePlanner.plan(request.text,context).decision
-        val tool=if(noThemeSelection(launch.images)) beginTool(AgentTimelineKind.THEME,request.text) ?: return else null
+        val ambiguousThemeGuide = noThemeSelection(launch.images) && (
+            decision is ThemeDecision.ManualHandoff ||
+                (decision is ThemeDecision.Explain && decision.manualRoute != null)
+            )
+        val tool = if (noThemeSelection(launch.images)) beginTool(
+            if (ambiguousThemeGuide) AgentTimelineKind.APP_NAVIGATION else AgentTimelineKind.THEME,
+            request.text
+        ) ?: return else null
         fun themeResultEvent(result:ThemeExecutionResult): AgentTimelineEvent = when(result) {
             is ThemeExecutionResult.Applied -> when(result.receipt.actual) {
                 ThemeMode.LIGHT -> AgentTimelineEvent.THEME_LIGHT_APPLIED
@@ -2399,8 +2521,8 @@ private fun AiWorkspace(
             fun liveFence(): GuidedThemeTargetFence? =
                 if (terminalSettled) null else targetFence()?.takeIf(permit::current)
 
-            fun settle(result: ThemeExecutionResult?) {
-                if (terminalSettled) return
+            fun settle(result: ThemeExecutionResult?): Boolean {
+                if (terminalSettled) return false
                 // A current runtime/notice read can wake another observer. Own this
                 // terminal before any such reentry; cancellation never waits on a read.
                 terminalSettled = true
@@ -2421,8 +2543,19 @@ private fun AiWorkspace(
                 mountedCheck = null
                 targetLease = null
                 // The runtime itself rejects lost/foreign/old Activity, notice or token.
-                // No old card is resurrected and the actual Settings page stays open.
-                actualTool.surface.recordToolEvent(actualTool.token,actualTool.observation,event)
+                val recorded = actualTool.surface.recordToolEvent(actualTool.token,actualTool.observation,event)
+                return recorded && stillCurrent && themeReturnVerified(event,action.target)
+            }
+
+            fun canReturn(): Boolean {
+                val visit = exactVisit ?: return false
+                return terminalSettled && guide.visit === visit && !visit.stopped &&
+                    !visit.interrupted && !ownerActivity.isFinishing && !ownerActivity.isDestroyed &&
+                    lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                    sourceNotice.same(observedPageNotice()) &&
+                    AndroidMainAgentRuntime.foregroundSurface(ownerActivity) === actualTool.surface &&
+                    actualTool.surface.conversationToken() === actualTool.token &&
+                    ThemeRuntime.mode == action.target.id && SettingsManager.themeMode == action.target.id
             }
 
             val target = GuidedThemeVisitUi(
@@ -2464,7 +2597,8 @@ private fun AiWorkspace(
                         actualTool.surface.activeLocalToolEntry(actualTool.token,actualTool.observation)
                             ?.takeIf { liveFence() != null }
                 },
-                finish = { result -> settle(result) },
+                finish = ::settle,
+                canReturn = ::canReturn,
                 cancel = { settle(null) }
             )
             if (!sourceCurrent() || !sourceNotice.same(observedPageNotice())) {
@@ -2496,7 +2630,7 @@ private fun AiWorkspace(
                 }
                 // User command is already recorded as its stable accepted row. Clear only
                 // this deliberately departed, image-free composer; no new input or Q grant.
-                input = ""
+                if (input.trim() == request.text && input.isNotEmpty()) input = ""
                 return AgentVisualStepOutcome.HANDOFF_REQUESTED
             } catch (_: Exception) {
                 target.cancel()
@@ -2509,10 +2643,32 @@ private fun AiWorkspace(
         // A true local action now takes the user to Settings and visibly operates on
         // the real target. Never fall through to a hidden direct setter in the chat.
         if (decision is ThemeDecision.DirectApply) {
-            if (tool == null) return
-            stageLocalSource(tool,AgentVisualStep.THEME_CHANGE,
-                stillCurrent = { samePageForFeedback() && currentFence()?.admits(page) == true },
-                invoke = { visualCurrent -> openGuidedTheme(decision.action,tool,visualCurrent) })
+            if (tool == null || !recordTool(tool,AgentTimelineEvent.PREPARED)) return
+            workOffer = LiveWorkOffer(tool,AgentWorkPlan.theme(themeModeName(decision.action.target))) {
+                stageLocalSource(tool,AgentVisualStep.THEME_CHANGE,
+                    stillCurrent = { samePageForFeedback() && currentFence()?.admits(page) == true },
+                    invoke = { visualCurrent -> openGuidedTheme(decision.action,tool,visualCurrent) })
+            }
+            return
+        }
+        // Ambiguous theme question/request: give concrete steps in chat and offer
+        // a work handoff that opens Settings and expands the theme picker without changing it.
+        if (ambiguousThemeGuide && tool != null) {
+            if (!recordTool(tool,AgentTimelineEvent.PREPARED)) return
+            val lead = if (decision is ThemeDecision.Explain && decision.kind != ThemeExplanation.HOW &&
+                decision.kind != ThemeExplanation.WHERE) localThemeReply(decision) else null
+            val plan = AgentWorkPlan.themeGuide(lead)
+            workOffer = LiveWorkOffer(tool,plan) {
+                fun current() = samePageForFeedback() && currentFence()?.admits(page) == true &&
+                    noSelectedImage() && actualResumed()
+                stageLocalSource(tool,AgentVisualStep.OPEN_SETTING_OR_MAP,stillCurrent = ::current) { visible ->
+                    if (current() && visible()) openManualShortcut(AppShortcut.ThemeMenu,tool)
+                    if (foreground.get()) {
+                        recordTool(tool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+                        AgentVisualStepOutcome.NOT_APPLIED
+                    } else AgentVisualStepOutcome.HANDOFF_REQUESTED
+                }
+            }
             return
         }
         fun presentThemeReply(): AgentVisualStepOutcome {
@@ -2589,6 +2745,8 @@ private fun AiWorkspace(
             toast(ctx,"当前页面状态未核实，主题未修改。")
             return
         }
+        // Clearing a composer changes sessionGeneration. Freeze the request afterwards.
+        if (noThemeSelection(images) && input.trim() == text && input.isNotEmpty()) input = ""
         val page = currentThemeScope() ?: return
         val account = currentThemeAccount() ?: return
         val fence = boundary.fence(consentState)
@@ -2606,50 +2764,6 @@ private fun AiWorkspace(
             !noThemeSelection(currentImages()) || !themeFeedbackCurrent(feedback,true)) return
         latestThemeFeedback = null
         launchAgentHandoff(Intent(ctx,SettingsActivity::class.java))
-    }
-
-    /** Capture planning uses current actual ordinary page only; no model-proposed
-     * authority, old card metadata or other conversation evidence is re-executed. */
-    fun tryCameraIntent(raw: String, lease: AgentPageAdmissionLease): Boolean {
-        if (!actualResumed() || !noSelectedImage() || mode!=AiMode.Chat || !pageLeaseCurrent(lease)) return false
-        val (surface,token)=currentMain() ?: return true
-        val notice=observedPageNotice()?.takeIf { it.valid && !it.terminal } ?: return true
-        val mainScope=MainAgentScope(token,pageOwner,notice.reference,continuityBoundary,
-            presentationFence,requestOrdinal,Any())
-        val current=MainIntentContext(mainScope,true,MainAgentSurface.ASSISTANT,MainAgentSource.KNOWN_NONE,
-            true,cameraInventory,previousCamera=previousCamera)
-        when(val answer=MainAgentIntent.plan(raw,current).decision) {
-            is MainIntentDecision.CameraSuggested -> {
-                val tool=beginTool(AgentTimelineKind.CAMERA_RECIPE,raw) ?: return true
-                if(!answer.proposal.canOfferHandoff(current) || tool.surface!==surface ||
-                    tool.token!==token || !pageLeaseCurrent(lease) || !recordTool(tool,AgentTimelineEvent.PREPARED))
-                    return true
-                input=""
-                previousCamera=answer.continuation
-                cameraCard=LiveCameraCard(answer.proposal,current,tool,lease)
-                return true
-            }
-            is MainIntentDecision.Clarify -> {
-                previousCamera=null
-                beginTool(AgentTimelineKind.CAMERA_RECIPE,raw)?.let {
-                    recordTool(it,AgentTimelineEvent.LOCAL_EXPLANATION)
-                }
-                workMessage="如果想使用摄影风格，请明确拍摄需求、风格或参数；本次未打开相机。"
-                return true
-            }
-            MainIntentDecision.CameraWorkerUnavailable -> {
-                previousCamera=null
-                workMessage="当前摄影执行入口尚未就绪，本次未打开相机。"
-                return true
-            }
-            is MainIntentDecision.Blocked, MainIntentDecision.PrivacyNotice,
-            MainIntentDecision.ExistingSelectedOrWorkbench -> {
-                previousCamera=null
-                workMessage="当前请求无法安全核验，本次未打开相机。"
-                return true
-            }
-            else -> { previousCamera=null; return false }
-        }
     }
 
     fun cameraCurrent(card: LiveCameraCard): Boolean {
@@ -2718,6 +2832,62 @@ private fun AiWorkspace(
             stillCurrent = { cameraCurrent(card) },
             invoke = { visualCurrent -> performCameraRecipe(card,visualCurrent) })
     }
+
+    /** Capture planning uses current actual ordinary page only; no model-proposed
+     * authority, old card metadata or other conversation evidence is re-executed. */
+    fun tryCameraIntent(raw: String, lease: AgentPageAdmissionLease): Boolean {
+        if (!actualResumed() || !noSelectedImage() || mode!=AiMode.Chat || !pageLeaseCurrent(lease)) return false
+        val (surface,token)=currentMain() ?: return true
+        val notice=observedPageNotice()?.takeIf { it.valid && !it.terminal } ?: return true
+        val mainScope=MainAgentScope(token,pageOwner,notice.reference,continuityBoundary,
+            presentationFence,requestOrdinal,Any())
+        val current=MainIntentContext(mainScope,true,MainAgentSurface.ASSISTANT,MainAgentSource.KNOWN_NONE,
+            true,cameraInventory,previousCamera=previousCamera)
+        when(val answer=MainAgentIntent.plan(raw,current).decision) {
+            is MainIntentDecision.CameraSuggested -> {
+                val tool=beginTool(AgentTimelineKind.CAMERA_RECIPE,raw) ?: return true
+                if(!answer.proposal.canOfferHandoff(current) || tool.surface!==surface ||
+                    tool.token!==token || !pageLeaseCurrent(lease) || !recordTool(tool,AgentTimelineEvent.PREPARED))
+                    return true
+                input=""
+                previousCamera=answer.continuation
+                val camera = LiveCameraCard(answer.proposal,current,tool,lease)
+                cameraCard = camera
+                workOffer = LiveWorkOffer(tool,AgentWorkPlan.camera(answer.proposal.recipe)) {
+                    openCameraRecipe(camera)
+                }
+                return true
+            }
+            is MainIntentDecision.Clarify -> {
+                previousCamera=null
+                beginTool(AgentTimelineKind.CAMERA_RECIPE,raw)?.let {
+                    recordTool(it,AgentTimelineEvent.LOCAL_EXPLANATION)
+                }
+                input = ""
+                workMessage = when (answer.reason) {
+                    RecipeClarification.UNSUPPORTED_CONTROL ->
+                        "本次预设使用单拍，快门和 ISO 随光线自动调整。如需手动参数、HDR 或夜景合成，请使用普通相机。"
+                    RecipeClarification.CONFLICTING_PREFERENCES ->
+                        "这几种偏好无法同时应用。你更想保留哪一种？"
+                    else -> "可以再说说想拍的场景、风格或参数吗？"
+                }
+                return true
+            }
+            MainIntentDecision.CameraWorkerUnavailable -> {
+                previousCamera=null
+                workMessage="当前摄影执行入口尚未就绪，本次未打开相机。"
+                return true
+            }
+            is MainIntentDecision.Blocked, MainIntentDecision.PrivacyNotice,
+            MainIntentDecision.ExistingSelectedOrWorkbench -> {
+                previousCamera=null
+                workMessage="当前请求无法安全核验，本次未打开相机。"
+                return true
+            }
+            else -> { previousCamera=null; return false }
+        }
+    }
+
 
     /** No-image ordinary dispatch only with frozen input, route and actual live admission. */
     fun dispatchLegacyAfterAdmission(route: AgentRequestRoute, text: String) {
@@ -2888,7 +3058,7 @@ private fun AiWorkspace(
         val images = currentImages()
         val route = AgentRequestPreflight.route(raw,!images.definitelyNone,mode == AiMode.Chat,
             exactPreset = { capturePresetFor(raw.trim()) },
-            ordinaryShortcut = { appShortcutFor(raw.trim()) != null })
+            ordinaryShortcut = { appShortcutFor(raw.trim()) != null || AppSettingPlanner.plan(raw.trim()) != null })
         if (!pageLeaseCurrent(lease)) return
         if (route is AgentRequestRoute.Legacy && route.chat && mode == AiMode.Chat &&
             noSelectedImage() && consentState.selection === ConsentUiSelection.None) {
@@ -3037,6 +3207,8 @@ private fun AiWorkspace(
             actual.role,actual.displayedText) ?: return
         if (mainSurface !== surface || mainToken !== token || !pageLeaseCurrent(lease) ||
             observedPageNotice()?.reference !== notice.reference) return
+        invalidateCards(false)
+        workOpen = false
         quoteDraft = ActualQuoteDraft(surface,token,selected,lease,notice.reference,continuityBoundary)
         AppHaptics.lightTap(view)
     }
@@ -3058,6 +3230,48 @@ private fun AiWorkspace(
         currentRows().isNotEmpty() || currentVisibleFeedback()!=null || workMessage.isNotBlank() || pauseUncertainty
 
     val renderedRows=currentRows()
+    var dismissedHint by remember(mainToken) { mutableStateOf<Any?>(null) }
+    val activeOffer = workOffer?.takeIf { offer ->
+        val tool = offer.tool
+        actualResumed() && tool.surface === mainSurface && tool.token === mainToken &&
+            noSelectedImage() && quoteDraft == null && renderedRows.any {
+                it.entry.id == tool.observation.entryId && it.entry.stage == AgentTimelineStage.PREPARED
+            }
+    }
+    fun dismissOffer(offer: LiveWorkOffer) {
+        if (workOffer !== offer) return
+        val wasRunning = sourceStage != null
+        invalidateCards(false)
+        workOpen = false
+        if (!wasRunning) recordTool(offer.tool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+        else refreshMain()
+    }
+    fun confirmOffer(offer: LiveWorkOffer) {
+        if (!workOpen || sourceStage != null || workOffer !== offer ||
+            !syncNotice() || !actualResumed() || !noSelectedImage() || busy || actionBusy ||
+            workJob != null || quoteDraft != null || consentState.active != null ||
+            capturePageLease() == null || workOffer !== offer) return
+        val tool = offer.tool
+        val (surface,token) = currentMain() ?: return
+        val current = surface.conversationSnapshot(token)
+        if (surface !== tool.surface || token !== tool.token || workOffer !== offer ||
+            !offer.confirmation.claim(workOpen,current)) return
+        AppHaptics.confirm(view)
+        offer.launch()
+        if (sourceStage == null && workOffer === offer) dismissOffer(offer)
+    }
+    LaunchedEffect(activeOffer) {
+        if (activeOffer != null && activeOffer === workOffer) {
+            focusManager.clearFocus()
+            val ids = renderedRows.mapTo(mutableSetOf()) { it.entry.id }
+            localAnswers.keys.filterNot { it in ids }.forEach { localAnswers.remove(it) }
+            localAnswers[activeOffer.tool.observation.entryId] = activeOffer.plan.answer
+        }
+    }
+    BackHandler(enabled = workOpen && guide.visit == null) {
+        if (sourceStage != null) activeOffer?.let(::dismissOffer)
+        else workOpen = false
+    }
     val renderedQuoteToken = mainToken
     val renderedQuoteSurface = mainSurface
     val renderedQuote = quoteDraft?.takeIf { quoteDraftCurrent(it) }
@@ -3078,7 +3292,8 @@ private fun AiWorkspace(
         actualResumed() && it.surface === mainSurface && it.token === mainToken
     }?.let { it.surface.activeLocalToolEntry(it.token,it.observation) }
     val visualState=AgentActionVisualBoundary.current(prepRun,mainSurface,mainToken,actualResumed(),prepEntry)
-        ?: AgentActionVisualBoundary.current(visualRun,mainSurface,mainToken,actualResumed(),
+        ?: AgentActionVisualBoundary.current(visualRun?.takeUnless { it.kind == AgentTimelineKind.ORDINARY },
+            mainSurface,mainToken,actualResumed(),
             renderedRows.firstOrNull { it.entry.id==visualRun?.entryId }?.entry)
     val renderedTailIndex = currentTailIndex()
     // Capture the namespace for this item provider, never a mutable key closure over the next epoch.
@@ -3256,41 +3471,28 @@ private fun AiWorkspace(
                     }
                     items(renderedRows,key={ it.key(renderedConversationEpoch) }) { row ->
                         val entry=row.entry
-                        val staged=sourceStage?.takeIf {
-                            it.tool.observation.entryId==entry.id && it.tool.surface===mainSurface &&
-                                it.tool.token===mainToken && entry.stage==AgentTimelineStage.PREPARED
-                        }
                         entry.userText?.let {
-                            val anchor=if(staged != null && staged.tool.kind==AgentTimelineKind.THEME)
-                                Modifier.agentVisualAnchor(stagedVisualHost,AgentVisualTarget.COMMAND_CARD,
-                                    staged.tool.observation)
-                            else Modifier
                             entry.quote?.let { quoted -> QuoteReplyChip(quoted,modifier=Modifier.fillMaxWidth()) }
                             val target=AgentConversationUiProjection.quoteTarget(row,AgentSessionMessageRole.USER)
-                            TurnUserBubble(it,acknowledged = row.acknowledged,modifier=anchor,
+                            TurnUserBubble(it,acknowledged = row.acknowledged,modifier=Modifier,
                                 onReplyLongPress=target?.let { source ->
                                     { selectDisplayedQuote(source,renderedQuoteToken,renderedQuoteSurface) }
                                 })
                         }
                         val live=row.liveTurn
                         if(live!=null) {
-                            val activeRun=liveOrdinary
+                            val activeRun = liveOrdinary
                             val terminal=entry.stage==AgentTimelineStage.COMPLETED ||
                                 entry.stage==AgentTimelineStage.RESULT_REPORTED
-                            DotChatAiBlock(live,
+                            DotChatAiBlock(if (live.actions.isEmpty() && live.toolsUsed.isEmpty()) live
+                                else live.copy(actions=emptyList(),toolsUsed=emptyList()),
                                 displayReply=row.displayReply,
-                                progress=if(terminal) "" else status,
+                                progress=if(terminal) null else status,
                                 animateNewParagraph=!terminal && row.displayReply!=null &&
                                     conversationScroll.following && pacedMotionAllowed(),
                                 onReplyLongPress=AgentConversationUiProjection.quoteTarget(row,AgentSessionMessageRole.ASSISTANT)
                                     ?.let { source -> { selectDisplayedQuote(source,renderedQuoteToken,renderedQuoteSurface) } },
-                                onActionClick={ act ->
-                                    if(entry.quote==null && terminal && activeRun!=null && liveOrdinary===activeRun &&
-                                        activeRun.observation.entryId==entry.id && mainToken===activeRun.token &&
-                                        mainSurface===activeRun.surface && chatTurns.lastOrNull()===live &&
-                                        boundary.current(consentState,renderedFence) && live.actions.any { it===act })
-                                        handleChatAction(act)
-                                },
+                                onActionClick={},
                                 onSpotClick={ spot ->
                                     if(entry.quote==null && terminal && activeRun!=null && liveOrdinary===activeRun &&
                                         mainToken===activeRun.token && mainSurface===activeRun.surface &&
@@ -3311,50 +3513,14 @@ private fun AiWorkspace(
                                 onReplyLongPress=AgentConversationUiProjection.quoteTarget(row,AgentSessionMessageRole.ASSISTANT)
                                     ?.let { source -> { selectDisplayedQuote(source,renderedQuoteToken,renderedQuoteSurface) } })
                         }
-                        if(!row.acknowledged && (entry.kind!=AgentTimelineKind.ORDINARY ||
-                            entry.stage!=AgentTimelineStage.COMPLETED))
-                            AgentActionTimelineSteps(entry)
-                        if(staged!=null) TextButton(onClick={
-                            if(sourceStage===staged) cancelStagedSource()
-                        }) { Text("停止当前操作") }
-                        val local=preparedLocalTool
-                        val localTurn=preparedLocalTurn
-                        if(local!=null && localTurn!=null && local.observation.entryId==entry.id &&
-                            local.token===mainToken && local.surface===mainSurface && entry.stage==AgentTimelineStage.PREPARED) {
-                            DotChatAiBlock(if(guide.pending!=null) localTurn.copy(actions=emptyList()) else localTurn,
-                                onActionClick={ action ->
-                                    if(preparedLocalTool===local && preparedLocalTurn===localTurn &&
-                                        mainSurface===local.surface && mainToken===local.token &&
-                                        boundary.current(consentState,renderedFence) && localTurn.actions.any { it===action })
-                                        handleChatAction(action)
-                                }, onSpotClick={})
-                        }
-                        val camera=cameraCard?.takeIf { it.tool.observation.entryId==entry.id &&
-                            it.tool.token===mainToken && it.tool.surface===mainSurface &&
-                            entry.stage==AgentTimelineStage.PREPARED }
-                        if(camera!=null) {
-                            val recipe=camera.proposal.recipe
-                            Surface(modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(20.dp),
-                                color=AppColor.surface) {
-                                Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
-                                    Text("摄影参数方案",fontWeight=FontWeight.SemiBold,color=AppColor.textPrimary)
-                                    Text("照片 · 后置 1× · 4:3 · AE/AWB 自动",color=AppColor.textSecondary)
-                                    Text("EV "+String.format(Locale.US,"%+.1f",recipe.desiredEvTenths/10f)+
-                                        " · "+recipe.localLookLabel+" "+recipe.strengthPercent+"%",
-                                        color=AppColor.textPrimary)
-                                    if(recipe.approximateBrandLook) Text("风格为本地近似参考，不是官方相机配置。",
-                                        color=AppColor.textSecondary,fontSize=FontSize.label)
-                                    Text("参数须进入真实相机核验；不会自动拍摄或联网。",color=AppColor.textSecondary,
-                                        fontSize=FontSize.label)
-                                    TextButton(onClick={ openCameraRecipe(camera) },
-                                        modifier=Modifier.agentVisualAnchor(stagedVisualHost,
-                                            AgentVisualTarget.COMMAND_CARD,camera.tool.observation),
-                                        enabled=actualResumed() && !busy && !actionBusy &&
-                                            noSelectedImage() && sourceStage==null) {
-                                        Text("打开相机并核验参数")
-                                    }
-                                }
-                            }
+                        if (live == null && entry.assistantText == null) {
+                            val hasFeedback = entry.kind == AgentTimelineKind.THEME &&
+                                entry.id == renderedRows.lastOrNull()?.entry?.id && currentVisibleFeedback() != null
+                            val answer = if (hasFeedback) null else activeOffer?.takeIf {
+                                it.tool.observation.entryId == entry.id
+                            }?.plan?.answer ?: entry.chatReceipt() ?: localAnswers[entry.id]
+                            if (!answer.isNullOrBlank())
+                                DotChatAiBlock(DotChatTurn("",answer),onActionClick={},onSpotClick={})
                         }
                     }
                 } else {
@@ -3376,10 +3542,8 @@ private fun AiWorkspace(
                     }
                 currentVisibleFeedback()?.let { feedback ->
                     item(key = AiConversationKeys.feedback(renderedConversationEpoch)) {
-                        DotChatAiBlock(feedback.turn,onActionClick={ action ->
-                            if (action.type == "app_shortcut" && action.target == "settings" &&
-                                action.extra == AppShortcut.ThemeMenu.name) openThemeFeedback(feedback)
-                        },onSpotClick={})
+                        DotChatAiBlock(feedback.turn.copy(actions=emptyList(),toolsUsed=emptyList()),
+                            onActionClick={},onSpotClick={})
                     }
                 }
                 if (ordinaryChatSurface())
@@ -3451,9 +3615,20 @@ private fun AiWorkspace(
                 backdrop = aiBackdrop,
                 guide = guide,
                 modifier = dockModifier,
-                mode = mode,
-                onModeChange = { if (mode != it && !busy && !workBusy &&
-                    boundary.current(consentState,renderedFence)) writeWorkbenchMode(it) },
+                mode = if (workOpen) AiMode.Task else mode,
+                workSelected = workOpen,
+                running = sourceStage != null,
+                onModeChange = { tab ->
+                    if (!busy && !workBusy && boundary.current(consentState,renderedFence)) {
+                        if (tab == AiMode.Chat && sourceStage != null) activeOffer?.let(::dismissOffer)
+                        else if (noSelectedImage() && mode == AiMode.Chat && quoteDraft == null) {
+                            // The tab is a projection of the current chat. Only a real photo
+                            // edit switches the workbench consent mode and invalidates its draft.
+                            workOpen = tab == AiMode.Task
+                            if (workOpen) focusManager.clearFocus()
+                        } else if (mode != tab) writeWorkbenchMode(tab)
+                    }
+                },
                 value = input,
                 onValueChange = { if (sameInputOwner(renderedFence)) writeWorkbenchPrompt(it) },
                 busy = busy || workBusy || waitingOrdinary.isNotEmpty(),
@@ -3464,15 +3639,19 @@ private fun AiWorkspace(
                 needLogin = needLogin,
                 pickedModel = displayModel,
                 selectedImagePresent = hasImage,
-                allowVoice = quoteDraft == null && sessionReady && noSelectedImage() && actualResumed(),
-                canStartVoice = { syncNotice() && actualResumed() && sameInputOwner(renderedFence) &&
+                allowVoice = sourceStage == null && quoteDraft == null && sessionReady && noSelectedImage() && actualResumed(),
+                canStartVoice = { sourceStage == null && syncNotice() && actualResumed() && sameInputOwner(renderedFence) &&
                     noSelectedImage() && !busy },
                 onVoiceValue = { value ->
                     if (syncNotice() && actualResumed() && sameInputOwner(renderedFence) &&
                         noSelectedImage()) writeWorkbenchPrompt(value)
                 },
-                onPickImage = { if (boundary.current(consentState,renderedFence))
-                    launchWorkbenchSelection(ConsentFreshSelectionRoute.PICKER) },
+                onPickImage = {
+                    if (sourceStage == null && boundary.current(consentState,renderedFence)) {
+                        if (workOpen && mode == AiMode.Chat) writeWorkbenchMode(AiMode.Task)
+                        launchWorkbenchSelection(ConsentFreshSelectionRoute.PICKER)
+                    }
+                },
                 onClearImage = {
                     if (syncNotice() && actualResumed() &&
                         boundary.current(consentState,renderedFence)) {
@@ -3490,7 +3669,57 @@ private fun AiWorkspace(
                     if (syncNotice() && actualResumed())
                         launchAgentHandoff(Intent(ctx, LoginActivity::class.java),celebrateAuth=true)
                 },
-                onOpenGuide = ::openManualShortcut
+                workContent = {
+                    val latest = renderedRows.lastOrNull()
+                    val live = latest?.liveTurn
+                    val activeRun = liveOrdinary
+                    val feedback = currentVisibleFeedback()?.takeIf { it.manualSettings }
+                    val actions = live?.actions.orEmpty().takeIf {
+                        latest != null && latest.entry.quote == null && activeRun != null &&
+                            latest.entry.id == activeRun.observation.entryId &&
+                            latest.entry.stage in setOf(AgentTimelineStage.COMPLETED,AgentTimelineStage.RESULT_REPORTED)
+                    }.orEmpty()
+                    val hint = activeOffer?.plan?.title ?: feedback?.turn?.actions?.firstOrNull()?.label
+                        ?: actions.firstOrNull()?.label
+                    when {
+                        !workOpen && hint != null && quoteDraft == null && noSelectedImage() &&
+                            (activeOffer != null || dismissedHint !== (feedback ?: activeRun)) ->
+                            AgentWorkHint(hint,onOpen = {
+                                if (actualResumed() && boundary.current(consentState,renderedFence)) {
+                                    focusManager.clearFocus()
+                                    workOpen = true
+                                }
+                            },onDismiss = {
+                                if (activeOffer != null) dismissOffer(activeOffer)
+                                else dismissedHint = feedback ?: activeRun
+                            })
+                        workOpen && activeOffer != null -> AgentWorkPanel(
+                            activeOffer.plan,sourceStage != null,
+                            Modifier.agentVisualAnchor(stagedVisualHost,AgentVisualTarget.COMMAND_CARD,
+                                activeOffer.tool.observation),
+                            onConfirm = { confirmOffer(activeOffer) },onCancel = { dismissOffer(activeOffer) })
+                        workOpen && feedback != null -> TextButton(onClick = {
+                            if (workOpen) openThemeFeedback(feedback)
+                        }) { Text("前往外观设置",color = AppColor.accent) }
+                        workOpen && actions.isNotEmpty() && live != null && activeRun != null ->
+                            Column(Modifier.fillMaxWidth().heightIn(max = 172.dp).verticalScroll(rememberScrollState())) {
+                                actions.forEach { action ->
+                                    ChatActionCard(action) {
+                                        if (workOpen && liveOrdinary === activeRun && mainToken === activeRun.token &&
+                                            mainSurface === activeRun.surface && chatTurns.lastOrNull() === live &&
+                                            boundary.current(consentState,renderedFence) && live.actions.any { it === action })
+                                            handleChatAction(action)
+                                    }
+                                }
+                            }
+                        workOpen && latest != null && latest.entry.kind != AgentTimelineKind.ORDINARY &&
+                            !latest.acknowledged && latest.entry.stage != AgentTimelineStage.PREPARED ->
+                            AgentActionTimelineSteps(latest.entry,Modifier.heightIn(max = 156.dp)
+                                .verticalScroll(rememberScrollState()).padding(bottom = 8.dp))
+                        workOpen -> Text("说出想调整的设置或拍摄风格，也可以添加照片修图。",
+                            Modifier.padding(bottom = 10.dp),color = AppColor.textSecondary,fontSize = 13.sp)
+                    }
+                }
             )
         GuideHost(guide,::closeManualGuide)
         AgentActionVisualOverlay(visualState,reducedMotion=!pacedMotionAllowed(),
@@ -4076,7 +4305,9 @@ private fun AiInputDock(
     onClearImage: () -> Unit,
     onSend: () -> Unit,
     onLogin: () -> Unit,
-    onOpenGuide: (AppShortcut) -> Unit,
+    workSelected: Boolean,
+    running: Boolean,
+    workContent: @Composable () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val ctx = LocalContext.current
@@ -4095,10 +4326,14 @@ private fun AiInputDock(
             .imePadding(),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-            if (allowVoice) GuideOffer(guide,onOpenGuide)
-            if (!needLogin) {
+            if (!voice.active) workContent()
+            if (!needLogin || workSelected) {
                 // 聊天 / 任务：药丸玻璃开关，滑块是另一颗小玻璃，弹簧滑过去
-                ModeSwitch(backdrop = backdrop, mode = mode, onChange = onModeChange)
+                Box {
+                    ModeSwitch(backdrop = backdrop, mode = mode, onChange = onModeChange)
+                    AgentNavigationRim(running,Modifier.align(Alignment.CenterEnd)
+                        .width(90.dp).height(44.dp))
+                }
                 Spacer(Modifier.height(Space.m))
             }
 
@@ -4208,6 +4443,7 @@ private fun AiInputDock(
 
                 val placeholderText = when {
                     mode == AiMode.Chat -> "问路线、日落天象、器材或软件设置…"
+                    workSelected -> "说出要操作的功能或拍摄风格…"
                     pickedModel == null -> "先点左侧 + 加照片，再说怎么改…"
                     else -> "描述你想怎么修改这张照片…"
                 }

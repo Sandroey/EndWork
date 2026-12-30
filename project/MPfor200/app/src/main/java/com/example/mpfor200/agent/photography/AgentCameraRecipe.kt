@@ -133,6 +133,11 @@ internal object AgentCameraRecipePlanner {
     private val ambiguousStrengthRange = Regex("""\d{1,3}\s*%?\s*(?:或者|还是|或|~|～|至|到|/|\bto\b)\s*\d{1,3}\s*%""")
     private val negativePreference = Regex("""(?:不要|别|不许|不想|不用|不需要|不设|不调|no\s+|avoid\s+)(?:\s*)(?:尼康|nikon|索尼黑卡|rx100|黑白|单色|胶片|复古|暖色|暖调|冷调|冷色|清透|通透|柔和|高对比|低对比|高反差|低反差|曝光补偿|ev\b|滤镜强度)""")
 
+    // A self-contained style preference offers a preview. It cannot navigate or
+    // authorize a shutter. Questions and references to an existing photo stay in chat.
+    private val stylePreference = Regex(
+        """(?:我)?(?:比较|特别|更|很)?(?:喜欢|偏爱|偏好|想试试|想要)(?:一点|这种|那种)?(?:复古胶片|胶片感?|复古胶卷|黑白|单色|清透|自然色|暖调|冷调|柔和)(?:的)?(?:风格|色调|滤镜|质感|效果|感)?[。！!~～]*"""
+    )
     fun inferLocal(raw: String, context: AgentCameraContext, hint: AgentCameraHint? = null): AgentCameraProposal {
         if (!context.ordinaryNoImage || raw.isBlank()) return AgentCameraProposal.NotApplicable
         val text = normalize(raw) ?: return AgentCameraProposal.NotApplicable
@@ -146,7 +151,8 @@ internal object AgentCameraRecipePlanner {
                 "compare camera", "camera specs", "what is", "photo quality", "这张图", "这张照片", "已有照片",
                 "修图", "p图", "edit this photo", "retouch")) return AgentCameraProposal.NotApplicable
 
-        val wantsCapture = has(text, "想拍", "拍照", "拍摄", "拍一张", "拍出", "拍人像", "打开相机", "帮我拍",
+        val wantsCapture = stylePreference.matches(text.filterNot(Char::isWhitespace)) ||
+            has(text, "想拍", "拍照", "拍摄", "拍一张", "拍出", "拍人像", "打开相机", "帮我拍",
             "给我拍", "相机预设", "调相机", "take a photo", "take photos", "shoot a photo", "photograph")
         // An explicit future capture plus paid editing is a mixed request, not authorization
         // for either action. Existing-image or standalone editing stays in its own route.
@@ -183,7 +189,7 @@ internal object AgentCameraRecipePlanner {
             if (has(text, "柔和", "柔软", "柔光", "soft tone")) add(RecipeTone.SOFT)
             if (has(text, "暖调", "暖色", "暖金", "暖阳", "warm tone")) add(RecipeTone.WARM)
             if (has(text, "冷调", "冷色", "青绿", "偏冷", "cool tone")) add(RecipeTone.COOL)
-            if (has(text, "复古胶片", "胶片感", "复古胶卷", "film look", "retro film")) add(RecipeTone.FILM)
+            if (has(text, "胶片", "复古胶卷", "film look", "retro film")) add(RecipeTone.FILM)
             if (has(text, "黑白", "单色", "black and white", "monochrome")) add(RecipeTone.MONOCHROME)
             if (has(text, "港风", "hong kong style")) add(RecipeTone.HONG_KONG)
         }
@@ -199,6 +205,9 @@ internal object AgentCameraRecipePlanner {
         val hasStrength = has(text, "强度", "filter strength")
         val styleContext = brands.isNotEmpty() || otherBrand || lighting.isNotEmpty() || subjects.isNotEmpty() ||
             tones.isNotEmpty() || contrasts.isNotEmpty() || hasEv || hasStrength
+        if (!wantsCapture && tones.isNotEmpty() && (negativePreference.containsMatchIn(text) ||
+                has(text,"不喜欢","不爱","不想","不希望","讨厌","为什么","怎么样","如何","怎么","吗","?","？")))
+            return AgentCameraProposal.NotApplicable
         val previous = context.previousUserCapture
         if (!wantsCapture && (previous == null || !styleContext)) {
             return if (brands.isNotEmpty() || otherBrand || hint?.capture == true)
@@ -282,6 +291,12 @@ internal object AgentCameraRecipePlanner {
             ?: return AgentCameraProposal.Clarify(RecipeClarification.LOOK_UNAVAILABLE)
         val suggestedStrength = when (look) {
             AgentRecipeLook.ORIGINAL -> 0
+            AgentRecipeLook.RETRO_FILM -> when {
+                p.lighting == RecipeLighting.NIGHT -> 40
+                p.subject == RecipeSubject.PORTRAIT -> 45
+                p.lighting == RecipeLighting.INDOOR -> 50
+                else -> 60
+            }
             AgentRecipeLook.CLASSIC_MONO -> 85
             AgentRecipeLook.HONG_KONG_LIGHTS -> 65
             AgentRecipeLook.CLEAN_DAYLIGHT -> when {
@@ -302,6 +317,7 @@ internal object AgentCameraRecipePlanner {
         val recommendedEv = when {
             p.tone == RecipeTone.ORIGINAL || p.subject == RecipeSubject.PORTRAIT -> 0
             p.lighting == RecipeLighting.DAYLIGHT || p.lighting == RecipeLighting.SUNSET -> -3
+            look == AgentRecipeLook.RETRO_FILM && p.lighting == RecipeLighting.UNKNOWN -> -3
             else -> 0
         }
         return AgentCameraProposal.Proposed(AgentCameraRecipe(p, look, actual.label,

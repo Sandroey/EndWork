@@ -353,7 +353,8 @@ fun <T> LiquidGlassSelectPopup(
     guidedOptionValue: T? = null,
     guidedOptionModifier: Modifier = Modifier,
     onGuidedMenuPositioned: ((LayoutCoordinates?) -> Unit)? = null,
-    onGuidedOptionPositioned: ((LayoutCoordinates?, Boolean) -> Unit)? = null
+    onGuidedOptionPositioned: ((LayoutCoordinates?, Boolean) -> Unit)? = null,
+    onMenuSettledChange: ((Boolean) -> Unit)? = null
 ) {
     val density = LocalDensity.current
     val view = LocalView.current
@@ -385,6 +386,10 @@ fun <T> LiquidGlassSelectPopup(
     val isActive = p > 0.004f && anchorBounds != null
     LaunchedEffect(isActive) {
         onMorphActiveChange(isActive)
+    }
+    val menuSettled = expanded && p >= 0.99f
+    LaunchedEffect(menuSettled) {
+        onMenuSettledChange?.invoke(menuSettled)
     }
 
     val snapPoint = 0.50f
@@ -711,7 +716,7 @@ fun <T> LiquidGlassSelectPopup(
                             }
                             .clip(RoundedCornerShape(13.dp))
                             .then(if (guided) Modifier
-                                .then(if (optionReady) guidedOptionModifier else Modifier)
+                                .then(guidedOptionModifier)
                                 .onGloballyPositioned { coords ->
                                     optionCoords = coords
                                     optionObserver.value?.invoke(coords.takeIf { it.isAttached },

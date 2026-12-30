@@ -63,7 +63,8 @@ internal class AgentActionVisualRun private constructor(
             observation: AgentToolObservation
         ): AgentActionVisualRun? {
             if (observation.entryId <= 0L || kind !in setOf(
-                    AgentTimelineKind.THEME, AgentTimelineKind.CAMERA_RECIPE)) return null
+                    AgentTimelineKind.THEME, AgentTimelineKind.CAMERA_RECIPE,
+                    AgentTimelineKind.APP_NAVIGATION, AgentTimelineKind.CAMERA_PRESET)) return null
             return AgentActionVisualRun(surfaceRef, conversation, observation, observation.entryId,
                 kind, setOf(AgentTimelineEvent.PREPARED), stagedOnly = true)
         }
@@ -172,6 +173,8 @@ internal enum class AgentVisualStep(
     internal val sourceAction: Boolean = false,
     internal val strictAnchor: Boolean = false
 ) {
+    OPEN_SETTING_OR_MAP(AgentVisualTarget.COMMAND_CARD, AgentTimelineEvent.PREPARED,AgentTimelineKind.APP_NAVIGATION,true,true),
+    OPEN_PRESET(AgentVisualTarget.COMMAND_CARD, AgentTimelineEvent.PREPARED,AgentTimelineKind.CAMERA_PRESET,true,true),
     THEME_CHANGE(AgentVisualTarget.COMMAND_CARD, AgentTimelineEvent.PREPARED,AgentTimelineKind.THEME,true),
     CAMERA_OPEN(AgentVisualTarget.COMMAND_CARD, AgentTimelineEvent.PREPARED,AgentTimelineKind.CAMERA_RECIPE,true),
     THEME_SETTINGS_SCROLL(AgentVisualTarget.THEME_CONTROL,AgentTimelineEvent.THEME_TARGET_MOUNTED,AgentTimelineKind.THEME),
@@ -270,6 +273,15 @@ internal class AgentStagedVisualGate(
         }
 
     fun current(ticket: AgentStagedVisualTicket): Boolean = synchronized(lock) { work?.ticket === ticket }
+
+    /** Read-only layout readiness checks so callers wait for mounted anchors before starting the gate clock. */
+    fun hasRoot(): Boolean = synchronized(lock) { rootRegistration != null && rootRect != null }
+
+    fun hasAnchor(target: AgentVisualTarget, instance: Any): Boolean = synchronized(lock) {
+        val root = rootRect ?: return@synchronized false
+        anchors.singleOrNull { it.target == target && it.instance === instance }
+            ?.rect?.intersect(root) != null
+    }
 
     private fun currentAnchor(w: Work): Anchor? {
         val target = w.ticket.target ?: return null
