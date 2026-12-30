@@ -102,6 +102,39 @@ class AgentConversationUiProjectionTest {
         }
         assertSame(other,sanitized.last())
     }
+    @Test fun explicitInformationalWaitingSpeechIsConservativeAndBounded() {
+        for (value in listOf("尼康相机怎么样？","什么是曝光补偿","为什么天空是蓝色的","尼康和索尼有什么区别？","为什么天空是蓝色的🙂",
+            "再详细说说","举个例子","还有呢？","what is exposure?","how does ISO work?"))
+            assertTrue(value,AgentConversationUiProjection.isClearlyInformationalQueueText(value))
+        for (value in listOf("帮我切到浅色模式","打开相机","发布照片","用即梦修图","怎么上传照片？",
+            "不要联网，为什么？","帮我给别人发","索尼黑卡","我喜欢拍照","很好","what is the private image?",
+            "why upload?","为什么天气好；通知别人","为什么天气好然后联系他","什么是"+"x".repeat(300),"什么是\u0000","什么是\uD800"))
+            assertFalse(value,AgentConversationUiProjection.isClearlyInformationalQueueText(value))
+    }
+    @Test fun queuedRowKeepsItsKeyAndCannotDisplayLiveOrEnterHistoryBeforePromotion() {
+        val f=Fixture(); val active=f.begin("first"); f.start(active)
+        val queued=requireNotNull(f.core.enqueueOrdinary(f.activity,f.notice,f.token,"second"))
+        val waiting=f.rows().last()
+        assertEquals(queued.entryId,waiting.entry.id)
+        assertTrue(AgentConversationUiProjection.isWaiting(f.snapshot(),queued.entryId))
+        assertNull(f.rows(AgentLiveOrdinaryRow(f.token,f.surface,queued.entryId,
+            DotChatTurn("second","invented"),"invented")).last().liveTurn)
+        assertTrue(MainAgentPresentation.ordinaryModelHistory(f.snapshot()).isEmpty())
+        f.complete(active,"first","actual answer")
+        val promoted=requireNotNull(f.core.promoteQueuedOrdinary(f.activity,f.notice,f.token,queued,"second"))
+        assertEquals(queued.entryId,promoted.entryId)
+        assertEquals(waiting.key(1),f.rows().last().key(1))
+        assertFalse(AgentConversationUiProjection.isWaiting(f.snapshot(),queued.entryId))
+        assertEquals(listOf("first","actual answer"),MainAgentPresentation.ordinaryModelHistory(f.snapshot()).map { it.text })
+    }
+    @Test fun readAcknowledgementIsOneUserRowWithoutAssistantOrModelHistory() {
+        val f=Fixture(); val active=f.begin("first"); f.start(active); f.complete(active,"first","actual answer")
+        assertTrue(f.core.acknowledgeOrdinary(f.activity,f.notice,f.token,"很好"))
+        val ack=f.rows().last()
+        assertTrue(ack.acknowledged);assertEquals("很好",ack.entry.userText)
+        assertNull(ack.entry.assistantText);assertNull(ack.liveTurn)
+        assertEquals(listOf("first","actual answer"),MainAgentPresentation.ordinaryModelHistory(f.snapshot()).map { it.text })
+    }
     @Test fun staleOrWrongUserOrWrongFinalCannotSubstituteActualReceipt() {
         val f=Fixture();val o=f.begin("real");f.start(o);f.complete(o,"real","actual")
         for(turn in listOf(DotChatTurn("wrong","actual"),DotChatTurn("real","wrong"))) {

@@ -56,6 +56,9 @@ internal object MainAgentPresentation {
 
     private fun label(event: AgentTimelineEvent): String = when (event) {
         AgentTimelineEvent.ACCEPTED -> "已接受本次请求"
+        AgentTimelineEvent.ORDINARY_QUEUED -> "排队等待，尚未发送"
+        AgentTimelineEvent.ORDINARY_QUEUE_NOT_SENT -> "本次排队内容未发送，不会自动重放"
+        AgentTimelineEvent.ORDINARY_ACKNOWLEDGED -> "已读"
         AgentTimelineEvent.ORDINARY_ATTEMPT_STARTED -> "已开始请求流程，不代表已发送"
         AgentTimelineEvent.ORDINARY_COMPLETED -> "已收到回复"
         AgentTimelineEvent.ORDINARY_VISIBLE_ONLY -> "本次说明或工具回复保留显示，不自动进入普通模型上下文"

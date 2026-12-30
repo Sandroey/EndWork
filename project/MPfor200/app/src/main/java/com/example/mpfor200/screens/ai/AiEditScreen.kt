@@ -73,6 +73,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AddPhotoAlternate
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Image
@@ -302,6 +303,14 @@ private class ActualMainOrdinary(
     val token: AgentConversationToken,
     val observation: AgentOrdinaryTurnObservation
 )
+/** Page-local waiting text: the session owns its visible row, not execution permission. */
+private class ActualQueuedOrdinary(
+    val surface: MainAgentRuntimeBridge.ForegroundSurface, val token: AgentConversationToken,
+    val observation: AgentQueuedOrdinaryObservation, val text: String,
+    val lease: AgentPageAdmissionLease, val notice: Any, val continuity: Any, val ordinal: Long
+) {
+    override fun toString() = "ActualQueuedOrdinary(redacted)"
+}
 private class LiveCameraCard(
     val proposal: MainCameraProposal, val context: MainIntentContext,
     val tool: ActualMainTool, val lease: AgentPageAdmissionLease
@@ -429,6 +438,7 @@ private fun AiWorkspace(
     var mainNotice by remember { mutableStateOf<ConsentUiAuthMark?>(null) }
     var visualRun by remember { mutableStateOf<AgentActionVisualRun?>(null) }
     var ordinaryObservation by remember { mutableStateOf<ActualMainOrdinary?>(null) }
+    var waitingOrdinary by remember { mutableStateOf<List<ActualQueuedOrdinary>>(emptyList()) }
     var liveOrdinary by remember { mutableStateOf<ActualMainOrdinary?>(null) }
     var preparedLocalTool by remember { mutableStateOf<ActualMainTool?>(null) }
     var preparedLocalTurn by remember { mutableStateOf<DotChatTurn?>(null) }
@@ -482,9 +492,15 @@ private fun AiWorkspace(
         chatTurns = emptyList()
         clearReplyPresentation()
     }
+    fun cancelWaitingOrdinary() {
+        val old = waitingOrdinary
+        waitingOrdinary = emptyList()
+        old.firstOrNull()?.let { it.surface.cancelWaitingOrdinary(it.token) }
+    }
     fun refreshMain() {
         val actual = observedWorkbenchAuth()
         if (mainNotice?.same(actual) != true) {
+            cancelWaitingOrdinary()
             mainNotice = actual
             mainSnapshot = null
             mainToken = null
@@ -494,6 +510,7 @@ private fun AiWorkspace(
         val surface = if (actualResumed()) AndroidMainAgentRuntime.foregroundSurface(ownerActivity) else null
         val token = surface?.conversationToken()
         if (surface == null || token == null) {
+            cancelWaitingOrdinary()
             // If the Activity did not pause but actually lost exclusive runtime
             // foreground (e.g. multi-resumed), revoke this route rather than
             // trying to continue an admitted cloud/recipe operation off-owner.
@@ -524,16 +541,21 @@ private fun AiWorkspace(
         val snapshot = surface.conversationSnapshot(token) ?: return
         if (!actual.same(observedWorkbenchAuth())) return
         if (mainToken !== token) {
+            cancelWaitingOrdinary()
             newScrollHistory(armFollow = true)
             dropLiveHistory()
             invalidateCards(true)
         } else if (mainSurface !== surface && mainSurface != null) {
+            cancelWaitingOrdinary()
             dropLiveHistory()
             invalidateCards(true)
         }
         mainSurface = surface
         mainToken = token
         mainSnapshot = snapshot
+        // Terminal failure/leave may have already settled waiting rows; no history replay.
+        waitingOrdinary = waitingOrdinary.filter { it.surface === surface && it.token === token &&
+            AgentConversationUiProjection.isWaiting(snapshot,it.observation.entryId) }
         sessionReady = true
     }
     fun currentMain(): Pair<MainAgentRuntimeBridge.ForegroundSurface,AgentConversationToken>? {
@@ -589,6 +611,7 @@ private fun AiWorkspace(
         cancelWorkbenchJob(old)
     }
     fun cancelLegacy() {
+        cancelWaitingOrdinary()
         ordinaryObservation?.let { it.surface.cancelOrdinaryObservation(it.token,it.observation) }
         ordinaryObservation = null
         visualRun = null
@@ -683,6 +706,7 @@ private fun AiWorkspace(
         return created
     }
     fun clearSelectedWorkbench() {
+        cancelWaitingOrdinary()
         invalidateCards(true)
         pauseUncertainty = false
         publishConsent(boundary.clearSelectionOrReset(consentState,boundary.fence(consentState)))
@@ -708,6 +732,7 @@ private fun AiWorkspace(
     }
     fun writeWorkbenchMode(value: AiMode) {
         if (!syncNotice() || !actualResumed()) return
+        cancelWaitingOrdinary()
         invalidateCards(true)
         publishConsent(boundary.modeWritten(consentState,boundary.fence(consentState),value.consentMode()))
         qController?.changeMode(value.consentMode())
@@ -878,6 +903,7 @@ private fun AiWorkspace(
 
     fun resetCurrentMode() {
         if (!syncNotice() || !actualResumed()) return
+        cancelWaitingOrdinary()
         if (mode == AiMode.Chat) {
             val (surface,token) = currentMain() ?: return
             if (surface.newConversation(token) == null) return
@@ -1543,13 +1569,15 @@ private fun AiWorkspace(
         }
     }
 
-    fun sendLegacyChat(raw: String, pageLease: AgentPageAdmissionLease, approvedPreset: CapturePreset? = null) {
+    fun sendLegacyChat(raw: String, pageLease: AgentPageAdmissionLease, approvedPreset: CapturePreset? = null,
+        queued: ActualQueuedOrdinary? = null) {
         val text = raw.trim()
         if (text.isEmpty() || busy || !sessionReady || !syncNotice() || !actualResumed() ||
             !noSelectedImage() || !pageLeaseCurrent(pageLease)) return
         guide.stop()
         val preset = approvedPreset
         val shortcut = if (preset == null) ordinaryNonThemeShortcutFor(text) else null
+        if (queued != null && (shortcut != null || preset != null)) return
         if (shortcut == null && preset == null && !UserManager.isLoggedIn) {
             needLogin = true
             toast(ctx,"登录后可以使用 AI 聊天")
@@ -1585,13 +1613,41 @@ private fun AiWorkspace(
 
         val (surface,token) = currentMain() ?: return
         val snapshot = surface.conversationSnapshot(token) ?: return
-        val accepted = surface.observeOrdinaryStarted(token,text) ?: return
+        val accepted = if (queued == null) surface.observeOrdinaryStarted(token,text)
+            else {
+                if (waitingOrdinary.firstOrNull() !== queued || queued.surface !== surface ||
+                    queued.token !== token || queued.lease !== pageLease || queued.text != text ||
+                    queued.continuity !== continuityBoundary ||
+                    observedPageNotice()?.reference !== queued.notice) return
+                surface.promoteQueuedOrdinary(token,queued.observation,text)
+            } ?: return
+        if (queued != null) {
+            // A synchronous session wake may already have removed the promoted head.
+            // Never drop a position: it could now be the next waiting message.
+            waitingOrdinary = waitingOrdinary.filterNot { it === queued }
+            if (!syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy ||
+                mode != AiMode.Chat || !UserManager.isLoggedIn || !noSelectedImage() ||
+                consentState.selection !== ConsentUiSelection.None || consentState.active != null ||
+                workChoice != null || workJob != null || expectedLaunch != null ||
+                mainSurface !== surface || mainToken !== token ||
+                AndroidMainAgentRuntime.foregroundSurface(ownerActivity) !== surface ||
+                surface.conversationToken() !== token || !pageLeaseCurrent(pageLease) ||
+                queued.continuity !== continuityBoundary || observedPageNotice()?.reference !== queued.notice) {
+                surface.cancelOrdinaryObservation(token,accepted)
+                waitingOrdinary = waitingOrdinary.filterNot {
+                    it.surface === queued.surface && it.token === queued.token &&
+                        it.lease === queued.lease && it.notice === queued.notice
+                }
+                refreshMain()
+                return
+            }
+        }
         val actual = ActualMainOrdinary(surface,token,accepted)
         val historyPayload = MainAgentPresentation.ordinaryModelHistory(snapshot).map {
             AiChatHistoryItem(if (it.role == AgentSessionMessageRole.USER) "user" else "assistant",it.text)
         }
         refreshMain()
-        input = ""
+        if (queued == null) input = "" // queued promotion does not own a newer draft
         val run = Any()
         val fence = boundary.fence(consentState)
         val frozenToken = UserManager.token
@@ -2061,7 +2117,7 @@ private fun AiWorkspace(
 
     /** No-image ordinary dispatch only with frozen input, route and actual live admission. */
     fun dispatchLegacyAfterAdmission(route: AgentRequestRoute, text: String) {
-        if (!syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy ||
+        if (!syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy || waitingOrdinary.isNotEmpty() ||
             !noSelectedImage()) return
         if (boundary.routeSend(consentState,route,currentImages()) !is ConsentUiSendDecision.LegacyNoImage) return
         val request = LegacyDispatchRequest(legacyDispatchSnapshot(),route,text)
@@ -2077,9 +2133,111 @@ private fun AiWorkspace(
         }
     }
 
+    /** Waiting admission is for a currently visible ordinary conversation, never Q. */
+    fun queueSurfaceReady(): Boolean = sessionReady && actualResumed() && !actionBusy &&
+        mode == AiMode.Chat && UserManager.isLoggedIn && noSelectedImage() &&
+        consentState.selection === ConsentUiSelection.None && consentState.active == null &&
+        consentState.launch == null && consentState.localLaunch == null &&
+        workChoice == null && workJob == null && expectedLaunch == null &&
+        mainSurface != null && mainToken != null && mainNotice?.same(observedWorkbenchAuth()) == true
+
+    fun queuedPlainRoute(text: String, surface: MainAgentRuntimeBridge.ForegroundSurface,
+        token: AgentConversationToken, ordinal: Long): AgentRequestRoute.Legacy? {
+        if (!queueSurfaceReady() || mainSurface !== surface || mainToken !== token ||
+            !AgentConversationUiProjection.isClearlyInformationalQueueText(text)) return null
+        val route = AgentRequestPreflight.route(text,false,true,
+            exactPreset = { capturePresetFor(text) },ordinaryShortcut = { appShortcutFor(text) != null })
+        if (route !is AgentRequestRoute.Legacy || !route.chat || appShortcutFor(text) != null) return null
+        val notice = observedPageNotice()?.takeIf { it.valid && !it.terminal } ?: return null
+        val previewPage = currentThemeScope() ?: return null
+        val theme = themePlanner.plan(text,ThemeIntentContext(previewPage,ThemeDomain.APP_ACTION,
+            false,themeForeground())).decision
+        if (theme !== ThemeDecision.NotApplicable) return null
+        val scope = MainAgentScope(token,pageOwner,notice.reference,continuityBoundary,
+            presentationFence,ordinal,Any())
+        val intent = MainAgentIntent.plan(text,MainIntentContext(scope,true,MainAgentSurface.ASSISTANT,
+            MainAgentSource.KNOWN_NONE,true,cameraInventory,previousCamera=previousCamera)).decision
+        return route.takeIf { intent === MainIntentDecision.OrdinaryQuestion }
+    }
+
+    fun enqueueFromComposer(raw: String) {
+        val text = raw.trim()
+        if (!syncNotice() || !queueSurfaceReady() ||
+            (legacyRun == null && waitingOrdinary.isEmpty())) return
+        if (waitingOrdinary.size >= 4) {
+            toast(ctx,"等待队列已满，已保留草稿")
+            return
+        }
+        if (requestOrdinal >= Long.MAX_VALUE-1) return
+        val (surface,token) = currentMain() ?: return
+        val lease = capturePageLease() ?: return
+        val notice = observedPageNotice()?.takeIf { it.valid && !it.terminal } ?: return
+        val ordinal = requestOrdinal + 1
+        if (queuedPlainRoute(text,surface,token,ordinal) == null || !pageLeaseCurrent(lease)) {
+            toast(ctx,"当前回答中；这条内容请稍后单独发送，草稿已保留")
+            return
+        }
+        val draftFence = presentationFence
+        val continuity = continuityBoundary
+        val accepted = surface.enqueueOrdinary(token,text) ?: run {
+            toast(ctx,"暂时无法加入等待队列，已保留草稿")
+            return
+        }
+        // Ledger mutation can wake the current observer before this call returns.
+        // Reconfirm the source before adopting its ticket or touching the composer.
+        if (!syncNotice() || !queueSurfaceReady() || mainSurface !== surface || mainToken !== token ||
+            AndroidMainAgentRuntime.foregroundSurface(ownerActivity) !== surface ||
+            surface.conversationToken() !== token || !pageLeaseCurrent(lease) ||
+            observedPageNotice()?.reference !== notice.reference || continuityBoundary !== continuity ||
+            requestOrdinal != ordinal-1) {
+            surface.cancelQueuedOrdinary(token,accepted)
+            refreshMain()
+            return
+        }
+        requestOrdinal = ordinal
+        waitingOrdinary = waitingOrdinary + ActualQueuedOrdinary(surface,token,accepted,text,
+            lease,notice.reference,continuity,ordinal)
+        previousCamera = null
+        if (input == raw && presentationFence === draftFence) input = ""
+        resetRequestedFor = null
+        conversationScroll = AiConversationScrollPolicy.explicitFollow(conversationScroll)
+        refreshMain()
+    }
+
+    fun drainOrdinary() {
+        val next = waitingOrdinary.firstOrNull() ?: return
+        // Finish the prior V1 visual response before advancing the accepted queue.
+        if (legacyRun != null || busy || replyPresentation != null) return
+        if (!syncNotice() || !queueSurfaceReady() || !pageLeaseCurrent(next.lease) ||
+            next.surface !== mainSurface || next.token !== mainToken ||
+            next.continuity !== continuityBoundary || observedPageNotice()?.reference !== next.notice) {
+            cancelWaitingOrdinary()
+            refreshMain()
+            return
+        }
+        val route = queuedPlainRoute(next.text,next.surface,next.token,next.ordinal)
+        val request = route?.let { LegacyDispatchRequest(legacyDispatchSnapshot(),it,next.text) }
+        val fence = boundary.fence(consentState)
+        if (route == null || request == null ||
+            decideLegacyDispatch(request,legacyDispatchSnapshot(),pageLeaseCurrent(next.lease),
+                readyAndIdle = sessionReady && !busy && !actionBusy) != LegacyDispatchDecision.DISPATCH ||
+            !boundary.canDispatchLegacy(consentState,fence,route,currentImages(),pageLeaseCurrent(next.lease))) {
+            cancelWaitingOrdinary()
+            toast(ctx,"等待消息没有发送；请核对后单独发送")
+            refreshMain()
+            return
+        }
+        sendLegacyChat(next.text,next.lease,queued=next)
+        if (waitingOrdinary.firstOrNull() === next) {
+            cancelWaitingOrdinary()
+            refreshMain()
+        }
+    }
+
     /** All typed, quick, and voice text passes private preflight before any cloud decision. */
     fun send(raw: String) {
-        if (raw.isBlank() || !syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy) return
+        if (raw.isBlank() || !syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy ||
+            waitingOrdinary.isNotEmpty()) return
         if(requestOrdinal>=Long.MAX_VALUE-1 || currentMain()==null) return
         requestOrdinal++
         invalidateCards(false)
@@ -2094,6 +2252,29 @@ private fun AiWorkspace(
             exactPreset = { capturePresetFor(raw.trim()) },
             ordinaryShortcut = { appShortcutFor(raw.trim()) != null })
         if (!pageLeaseCurrent(lease)) return
+        if (route is AgentRequestRoute.Legacy && route.chat && mode == AiMode.Chat &&
+            noSelectedImage() && consentState.selection === ConsentUiSelection.None) {
+            val main = currentMain()
+            val draftFence = presentationFence
+            val notice = observedPageNotice()?.reference
+            if (main != null && notice != null && pageLeaseCurrent(lease) &&
+                main.first.acknowledgeOrdinary(main.second,raw.trim())) {
+                // Successful local ACK is consumed, never fall through into an ordinary
+                // request. An obsolete wake must not clear another page's draft.
+                if (syncNotice() && actualResumed() && mainSurface === main.first &&
+                    mainToken === main.second &&
+                    AndroidMainAgentRuntime.foregroundSurface(ownerActivity) === main.first &&
+                    main.first.conversationToken() === main.second && pageLeaseCurrent(lease) &&
+                    observedPageNotice()?.reference === notice && noSelectedImage() &&
+                    mode == AiMode.Chat) {
+                    previousCamera = null
+                    if (input == raw && presentationFence === draftFence) input = ""
+                    resetRequestedFor = null
+                }
+                refreshMain()
+                return
+            }
+        }
         // Explicit privacy is a current-turn local answer, never a mode or stored task.
         // Recognized theme requests are consumed before any remote or selected-image route.
         if (route is AgentRequestRoute.Legacy) {
@@ -2132,6 +2313,11 @@ private fun AiWorkspace(
             }
             ConsentUiSendDecision.Blocked -> Unit
         }
+    }
+
+    LaunchedEffect(waitingOrdinary.firstOrNull()?.observation,legacyRun,busy,
+        replyPresentation == null,mainSurface,mainToken) {
+        drainOrdinary()
     }
 
     val aiBackdrop = rememberLayerBackdrop()
@@ -2365,7 +2551,7 @@ private fun AiWorkspace(
                     }
                     items(renderedRows,key={ it.key(renderedConversationEpoch) }) { row ->
                         val entry=row.entry
-                        entry.userText?.let { TurnUserBubble(it) }
+                        entry.userText?.let { TurnUserBubble(it, acknowledged = row.acknowledged) }
                         val live=row.liveTurn
                         if(live!=null) {
                             val activeRun=liveOrdinary
@@ -2401,8 +2587,8 @@ private fun AiWorkspace(
                             DotChatAiBlock(DotChatTurn(entry.userText.orEmpty(),text),
                                 onActionClick={},onSpotClick={})
                         }
-                        if(entry.kind!=AgentTimelineKind.ORDINARY ||
-                            entry.stage!=AgentTimelineStage.COMPLETED)
+                        if(!row.acknowledged && (entry.kind!=AgentTimelineKind.ORDINARY ||
+                            entry.stage!=AgentTimelineStage.COMPLETED))
                             AgentActionTimelineSteps(entry)
                         val local=preparedLocalTool
                         val localTurn=preparedLocalTurn
@@ -2540,7 +2726,8 @@ private fun AiWorkspace(
                     boundary.current(consentState,renderedFence)) writeWorkbenchMode(it) },
                 value = input,
                 onValueChange = { if (sameInputOwner(renderedFence)) writeWorkbenchPrompt(it) },
-                busy = busy || workBusy,
+                busy = busy || workBusy || waitingOrdinary.isNotEmpty(),
+                canQueueOrdinary = queueSurfaceReady() && (legacyRun != null || waitingOrdinary.isNotEmpty()),
                 needLogin = needLogin,
                 pickedModel = displayModel,
                 selectedImagePresent = hasImage,
@@ -2560,7 +2747,10 @@ private fun AiWorkspace(
                         input = ""
                                 }
                 },
-                onSend = { if (boundary.current(consentState,renderedFence)) send(input) },
+                onSend = { if (boundary.current(consentState,renderedFence)) {
+                    if (legacyRun != null || waitingOrdinary.isNotEmpty()) enqueueFromComposer(input)
+                    else send(input)
+                } },
                 onLogin = {
                     if (syncNotice() && actualResumed()) launchAgentHandoff(Intent(ctx, LoginActivity::class.java))
                 },
@@ -2917,9 +3107,10 @@ private fun CapabilityRow(title: String, desc: String) {
 // ============================================================
 
 @Composable
-private fun TurnUserBubble(text: String) {
+private fun TurnUserBubble(text: String, acknowledged: Boolean = false) {
     // 用户气泡使用同色相的浅染色。
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+    Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Box(
             Modifier
                 .widthIn(max = 300.dp)
@@ -2933,6 +3124,13 @@ private fun TurnUserBubble(text: String) {
                 fontSize = 15.sp,
                 lineHeight = 23.sp
             )
+        }
+        }
+        if (acknowledged) Row(
+            Modifier.padding(end=8.dp,top=3.dp),verticalAlignment=Alignment.CenterVertically
+        ) {
+            Icon(Icons.Rounded.Check,contentDescription=null,modifier=Modifier.size(12.dp),tint=AppColor.textMuted)
+            Text("已读",color=AppColor.textMuted,fontSize=FontSize.caption,modifier=Modifier.padding(start=3.dp))
         }
     }
 }
@@ -3085,6 +3283,7 @@ private fun AiInputDock(
     value: String,
     onValueChange: (String) -> Unit,
     busy: Boolean,
+    canQueueOrdinary: Boolean,
     needLogin: Boolean,
     pickedModel: String?,
     selectedImagePresent: Boolean,
@@ -3262,7 +3461,7 @@ private fun AiInputDock(
                 if (!busy && allowVoice) IconButton(onClick = { if (canStartVoice()) voice.request() }) {
                     Icon(Icons.Rounded.Mic,contentDescription = "语音输入",tint = AppColor.textPrimary)
                 }
-                val enabled = value.isNotBlank() && !busy
+                val enabled = value.isNotBlank() && (!busy || canQueueOrdinary)
                 val alpha by animateFloatAsState(if (enabled) 1f else 0.30f, label = "send_alpha")
                 val dockView = LocalView.current
                 // 纯图标发送：没有圆底，只留箭头本身
@@ -3276,7 +3475,7 @@ private fun AiInputDock(
                         },
                     contentAlignment = Alignment.Center
                 ) {
-                    if (busy) {
+                    if (busy && !(canQueueOrdinary && value.isNotBlank())) {
                         ThinkingOrb(Modifier.size(30.dp))
                     } else {
                         Icon(

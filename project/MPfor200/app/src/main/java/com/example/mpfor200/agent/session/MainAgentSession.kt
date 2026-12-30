@@ -29,6 +29,10 @@ internal class AgentConversationToken internal constructor() {
 internal class AgentOrdinaryTurnObservation internal constructor(val entryId: Long) {
     override fun toString() = "AgentOrdinaryTurnObservation(redacted)"
 }
+/** An accepted waiting row only, not an admitted request or permission to execute. */
+internal class AgentQueuedOrdinaryObservation internal constructor(val entryId: Long) {
+    override fun toString() = "AgentQueuedOrdinaryObservation(redacted)"
+}
 internal class AgentToolObservation internal constructor(val entryId: Long) {
     override fun toString() = "AgentToolObservation(redacted)"
 }
@@ -42,10 +46,10 @@ internal class AgentCameraOperationObservation internal constructor(val entryId:
 }
 
 internal enum class AgentSessionMessageRole { USER, ASSISTANT }
-internal enum class AgentSessionMessageOrigin { ORDINARY, VISIBLE_ONLY_REPLY, TOOL_COMMAND, COLD_GREETING, PUBLIC_BROWSE_SUGGESTION }
+internal enum class AgentSessionMessageOrigin { ORDINARY, VISIBLE_ONLY_REPLY, ACKNOWLEDGEMENT, TOOL_COMMAND, COLD_GREETING, PUBLIC_BROWSE_SUGGESTION }
 
 internal enum class AgentTimelineKind {
-    ORDINARY, COLD_GREETING, PUBLIC_BROWSE_SUGGESTION,
+    ORDINARY, ACKNOWLEDGEMENT, COLD_GREETING, PUBLIC_BROWSE_SUGGESTION,
     THEME, CAMERA_RECIPE, CAMERA_PRESET, CAMERA_CAPTURE, CAMERA_ORIGINAL_SAVE, APP_NAVIGATION, DISCOVERY,
     LOCAL_EDITOR, PRIVACY_NOTICE, SELECTED_TEXT, CLOUD_REFINE
 }
@@ -57,6 +61,9 @@ internal enum class AgentTimelineStage {
 /** Only typed receipt/status facts. No source URI, model action, account or arbitrary error payload. */
 internal enum class AgentTimelineEvent(val stage: AgentTimelineStage) {
     ACCEPTED(AgentTimelineStage.ACCEPTED),
+    ORDINARY_QUEUED(AgentTimelineStage.ACCEPTED),
+    ORDINARY_QUEUE_NOT_SENT(AgentTimelineStage.NOT_SENT),
+    ORDINARY_ACKNOWLEDGED(AgentTimelineStage.COMPLETED),
     ORDINARY_ATTEMPT_STARTED(AgentTimelineStage.ATTEMPT_STARTED),
     ORDINARY_COMPLETED(AgentTimelineStage.COMPLETED),
     ORDINARY_VISIBLE_ONLY(AgentTimelineStage.RESULT_REPORTED),
@@ -187,6 +194,8 @@ internal class MainAgentSession(
     private class ActivityState(var phase: Phase = Phase.CREATED, var visibleEpoch: Any = Any(), var homeVisible: Boolean = false)
     private class TurnPending(val ticket: AgentOrdinaryTurnObservation, val activity: AgentSessionActivity,
         val epoch: Any, val entry: Entry)
+    private class QueuedTurn(val ticket: AgentQueuedOrdinaryObservation, val activity: AgentSessionActivity,
+        val epoch: Any, val entry: Entry)
     private class ToolPending(val ticket: AgentToolObservation, val activity: AgentSessionActivity,
         val epoch: Any, val entry: Entry)
     private class CameraHandoff(val ticket: AgentCameraLaunchTicket, val source: AgentSessionActivity,
@@ -232,6 +241,7 @@ internal class MainAgentSession(
         var chars = 0
         var nextMessageId = 1L
         var turn: TurnPending? = null
+        val queue = ArrayDeque<QueuedTurn>()
         var tool: ToolPending? = null
         var cameraHandoff: CameraHandoff? = null
         var cameraTarget: CameraTarget? = null
@@ -404,7 +414,7 @@ internal class MainAgentSession(
         if (activity.role != AgentSessionActivityRole.ASSISTANT || !validText(userText,MAX_USER_CHARS))
             return@synchronized null
         val s = currentLocked(activity, notice, expected) ?: return@synchronized null
-        if (s.turn != null || s.nextMessageId > Long.MAX_VALUE - 2L || !releasePreparedToolLocked(s))
+        if (s.turn != null || s.queue.isNotEmpty() || s.nextMessageId > Long.MAX_VALUE - 2L || !releasePreparedToolLocked(s))
             return@synchronized null
         s.cameraHandoff = null
         val user = AgentSessionMessage(s.nextMessageId++,AgentSessionMessageRole.USER,
@@ -413,6 +423,82 @@ internal class MainAgentSession(
         AgentOrdinaryTurnObservation(entry.id).also {
             s.turn = TurnPending(it,activity,activities.getValue(activity).visibleEpoch,entry)
         }
+    }
+
+    /**
+     * Visible waiting text is accepted immediately, but no attempt or action authority
+     * is implied. The actual no-image UI must conservatively classify before calling;
+     * this session deliberately cannot queue selected workbench/paid/tool operations.
+     */
+    fun enqueueOrdinary(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, userText: String): AgentQueuedOrdinaryObservation? = synchronized(lock) {
+        if (activity.role != AgentSessionActivityRole.ASSISTANT || !validText(userText,MAX_USER_CHARS))
+            return@synchronized null
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized null
+        val epoch = activities.getValue(activity).visibleEpoch
+        val active = s.turn
+        if ((active == null && s.queue.isEmpty()) || s.tool != null ||
+            s.queue.size >= MAX_WAITING_ORDINARY || s.nextMessageId > Long.MAX_VALUE - 2L ||
+            active?.let { it.activity !== activity || it.epoch !== epoch } == true ||
+            s.queue.any { it.activity !== activity || it.epoch !== epoch }) return@synchronized null
+        if (!trimForProtectedLocked(s,1,userText.length,ordinaryProtectedEntries(s)))
+            return@synchronized null
+        val user = AgentSessionMessage(s.nextMessageId++,AgentSessionMessageRole.USER,
+            AgentSessionMessageOrigin.ORDINARY,userText)
+        val entry = appendEntryLocked(s,AgentTimelineKind.ORDINARY,listOf(user),AgentTimelineEvent.ORDINARY_QUEUED)
+        AgentQueuedOrdinaryObservation(entry.id).also { s.queue.addLast(QueuedTurn(it,activity,epoch,entry)) }
+    }
+
+    /** Only the exact oldest waiting row may become the sole active observation.
+     * Its original accepted message/entry ID and exact text are preserved. */
+    fun promoteQueuedOrdinary(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, exactQueued: AgentQueuedOrdinaryObservation,
+        userText: String): AgentOrdinaryTurnObservation? = synchronized(lock) {
+        if (activity.role != AgentSessionActivityRole.ASSISTANT) return@synchronized null
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized null
+        val q = s.queue.peekFirst() ?: return@synchronized null
+        if (s.turn != null || s.tool != null || q.ticket !== exactQueued || q.activity !== activity ||
+            q.epoch !== activities[activity]?.visibleEpoch || q.entry !in s.entries ||
+            q.entry.events != listOf(AgentTimelineEvent.ORDINARY_QUEUED) ||
+            q.entry.messages.singleOrNull()?.text != userText) return@synchronized null
+        s.queue.removeFirst()
+        // Queued is an actual transient display state, not an outbound model-history fact.
+        // Only a real promoted attempt/completion can later form the canonical plain pair.
+        q.entry.events[0] = AgentTimelineEvent.ACCEPTED
+        AgentOrdinaryTurnObservation(q.entry.id).also {
+            s.turn = TurnPending(it,activity,q.epoch,q.entry)
+        }
+    }
+
+    fun cancelQueuedOrdinary(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, exactQueued: AgentQueuedOrdinaryObservation): Boolean = synchronized(lock) {
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized false
+        val q = s.queue.firstOrNull { it.ticket === exactQueued && it.activity === activity &&
+            it.epoch === activities[activity]?.visibleEpoch } ?: return@synchronized false
+        if (!s.queue.remove(q)) return@synchronized false
+        markQueuedNotSentLocked(s,q)
+        true
+    }
+
+    fun cancelWaitingOrdinary(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken): Int = synchronized(lock) {
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized 0
+        if (activity.role != AgentSessionActivityRole.ASSISTANT) return@synchronized 0
+        cancelWaitingLocked(s)
+    }
+
+    private fun markQueuedNotSentLocked(s: Session,q: QueuedTurn) {
+        if (q.entry in s.entries && q.entry.events == listOf(AgentTimelineEvent.ORDINARY_QUEUED))
+            q.entry.events.add(AgentTimelineEvent.ORDINARY_QUEUE_NOT_SENT)
+    }
+
+    private fun cancelWaitingLocked(s: Session): Int {
+        var count = 0
+        while (s.queue.isNotEmpty()) {
+            markQueuedNotSentLocked(s,s.queue.removeFirst())
+            count++
+        }
+        return count
     }
 
     private fun currentTurnLocked(s: Session, activity: AgentSessionActivity,
@@ -458,9 +544,41 @@ internal class MainAgentSession(
             !appendAssistantLocked(s,entry,assistantText,if (visibleOnly)
                 AgentSessionMessageOrigin.VISIBLE_ONLY_REPLY else AgentSessionMessageOrigin.ORDINARY)) {
             entry.events.add(AgentTimelineEvent.ORDINARY_FAILED)
+            cancelWaitingLocked(s)
             return@synchronized false
         }
         entry.events.add(if (visibleOnly) AgentTimelineEvent.ORDINARY_VISIBLE_ONLY else AgentTimelineEvent.ORDINARY_COMPLETED)
+        if (visibleOnly) cancelWaitingLocked(s) // may require explanation or explicit action; never autoplay the queue
+        true
+    }
+
+    /** Exact standalone acknowledgment after a genuine plain answer; not consent.
+     * No fuzzy NLP, quoted/action text or pending question may manufacture a read mark. */
+    fun acknowledgeOrdinary(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, userText: String): Boolean = synchronized(lock) {
+        if (activity.role != AgentSessionActivityRole.ASSISTANT || !validText(userText,32))
+            return@synchronized false
+        val trimmed = userText.trim()
+        val word = if (trimmed.lastOrNull() in ACK_TRAILING_MARKS) trimmed.dropLast(1) else trimmed
+        if (word !in ACK_WORDS) return@synchronized false
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized false
+        if (s.turn != null || s.queue.isNotEmpty() || s.tool != null ||
+            s.cameraHandoff != null || s.cameraTarget != null || s.nextMessageId == Long.MAX_VALUE)
+            return@synchronized false
+        val previous = s.entries.peekLast() ?: return@synchronized false
+        if (previous.kind != AgentTimelineKind.ORDINARY || previous.events != listOf(
+                AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.ORDINARY_ATTEMPT_STARTED,
+                AgentTimelineEvent.ORDINARY_COMPLETED) || previous.messages.size != 2 ||
+            previous.messages[0].role != AgentSessionMessageRole.USER ||
+            previous.messages[1].role != AgentSessionMessageRole.ASSISTANT ||
+            previous.messages.any { it.origin != AgentSessionMessageOrigin.ORDINARY })
+            return@synchronized false
+        val answer = previous.messages[1].text.lowercase()
+        if ('?' in answer || '？' in answer || ACK_QUESTION_CUES.any { it in answer })
+            return@synchronized false
+        val user = AgentSessionMessage(s.nextMessageId++,AgentSessionMessageRole.USER,
+            AgentSessionMessageOrigin.ACKNOWLEDGEMENT,userText)
+        appendEntryLocked(s,AgentTimelineKind.ACKNOWLEDGEMENT,listOf(user),AgentTimelineEvent.ORDINARY_ACKNOWLEDGED)
         true
     }
 
@@ -471,6 +589,7 @@ internal class MainAgentSession(
         val pending = currentTurnLocked(s,activity,observation) ?: return@synchronized false
         s.turn = null
         pending.entry.events.add(AgentTimelineEvent.ORDINARY_FAILED)
+        cancelWaitingLocked(s)
         true
     }
 
@@ -487,6 +606,7 @@ internal class MainAgentSession(
         s.turn = null
         pending.entry.events.add(if (pending.entry.stage == AgentTimelineStage.ATTEMPT_STARTED)
             AgentTimelineEvent.INTERRUPTED_POSSIBLE_SEND else AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+        cancelWaitingLocked(s)
     }
 
     /** Actual accepted no-image local/action command. Protected or selected-source kinds
@@ -516,7 +636,7 @@ internal class MainAgentSession(
         expected: AgentConversationToken, kind: AgentTimelineKind, userLabel: String): AgentToolObservation? {
         if (activity.role != AgentSessionActivityRole.ASSISTANT) return null
         val s = currentLocked(activity,notice,expected) ?: return null
-        if (s.turn != null || s.nextMessageId == Long.MAX_VALUE || !releasePreparedToolLocked(s)) return null
+        if (s.turn != null || s.queue.isNotEmpty() || s.nextMessageId == Long.MAX_VALUE || !releasePreparedToolLocked(s)) return null
         s.cameraHandoff = null
         val user = AgentSessionMessage(s.nextMessageId++,AgentSessionMessageRole.USER,
             AgentSessionMessageOrigin.TOOL_COMMAND,userLabel)
@@ -1059,6 +1179,9 @@ internal class MainAgentSession(
         s.tool?.let {
             if (current !== it.activity || activities[it.activity]?.visibleEpoch !== it.epoch) interruptToolLocked(s,it)
         }
+        s.queue.peekFirst()?.let { q ->
+            if (current !== q.activity || activities[q.activity]?.visibleEpoch !== q.epoch) cancelWaitingLocked(s)
+        }
         val ambiguous = activities.values.count { it.phase == Phase.RESUMED } > 1
         s.cameraHandoff?.let { h ->
             if (ambiguous || current != null && !(current.role == AgentSessionActivityRole.CAMERA ||
@@ -1088,7 +1211,7 @@ internal class MainAgentSession(
     private fun appendLocalLocked(s: Session, origin: AgentSessionMessageOrigin, text: String): AgentSessionMessage? {
         // Do not insert a local greeting/suggestion between the accepted user message
         // and its ongoing operation. The actual mount may try again when it has no run.
-        if (s.turn != null || s.tool != null || !validText(text,MAX_ASSISTANT_CHARS) ||
+        if (s.turn != null || s.tool != null || s.queue.isNotEmpty() || !validText(text,MAX_ASSISTANT_CHARS) ||
             s.nextMessageId == Long.MAX_VALUE) return null
         val kind = when (origin) {
             AgentSessionMessageOrigin.COLD_GREETING -> AgentTimelineKind.COLD_GREETING
@@ -1104,6 +1227,28 @@ internal class MainAgentSession(
         val aged = s.entries.removeFirst()
         s.messages -= aged.messages.size
         s.chars -= aged.chars
+    }
+
+    /**
+     * Protect the exact active entry and every waiting entry from eviction.
+     * A user may cancel and enqueue repeatedly while an earlier reply is running;
+     * cancelled rows compete only with other completed history, never with the live rows.
+     */
+    private fun ordinaryProtectedEntries(s: Session): List<Entry> =
+        listOfNotNull(s.turn?.entry) + s.queue.map { it.entry }
+
+    private fun trimForProtectedLocked(s: Session, extraMessages: Int, extraChars: Int,
+        protected: List<Entry>): Boolean {
+        if (protected.any { it !in s.entries } ||
+            protected.sumOf { it.messages.size } + extraMessages > MAX_MESSAGES ||
+            protected.sumOf { it.chars } + extraChars > MAX_TEXT_CHARS) return false
+        while (s.messages + extraMessages > MAX_MESSAGES || s.chars + extraChars > MAX_TEXT_CHARS) {
+            val aged = s.entries.firstOrNull { it !in protected } ?: return false
+            if (!s.entries.remove(aged)) return false
+            s.messages -= aged.messages.size
+            s.chars -= aged.chars
+        }
+        return true
     }
 
     /** Keep an entire visible entry together. Only accepted new entries or completed
@@ -1122,10 +1267,10 @@ internal class MainAgentSession(
 
     private fun appendAssistantLocked(s: Session, entry: Entry, text: String,
         origin: AgentSessionMessageOrigin): Boolean {
-        if (s.entries.peekLast() !== entry || entry.messages.size != 1) return false
-        while (s.entries.size > 1 && (s.messages + 1 > MAX_MESSAGES || s.chars + text.length > MAX_TEXT_CHARS))
-            removeAgedEntryLocked(s)
-        if (s.messages + 1 > MAX_MESSAGES || s.chars + text.length > MAX_TEXT_CHARS) return false
+        if (entry !in s.entries || entry.messages.size != 1) return false
+        // The caller has already cleared the exact active slot; keep its entry plus
+        // every actual waiting row even though later submissions follow it.
+        if (!trimForProtectedLocked(s,1,text.length,listOf(entry) + s.queue.map { it.entry })) return false
         val message = AgentSessionMessage(s.nextMessageId++,AgentSessionMessageRole.ASSISTANT,
             origin,text)
         entry.messages.add(message)
@@ -1211,6 +1356,13 @@ internal class MainAgentSession(
         val LOCAL_TOOL_KINDS = NO_IMAGE_TOOL_KINDS + AgentTimelineKind.LOCAL_EDITOR
         const val MAX_TEXT_CHARS = 64 * 1024
         const val MAX_USER_CHARS = 8_000
+        const val MAX_WAITING_ORDINARY = 4
+        val ACK_WORDS = setOf("收到","很好","嗯","谢谢","谢谢你","明白了")
+        val ACK_TRAILING_MARKS = setOf<Char?>('。','！','!','.')
+        val ACK_QUESTION_CUES = setOf("吗","是否","要不要","确认","同意","授权","继续","请",
+            "需要你","你想","你愿意","要我","想让我","告诉我",
+            "would you","do you","can you","should i","may i","shall i","confirm","please",
+            "let me know","tell me","want me to")
         const val MAX_ASSISTANT_CHARS = 16_000
         const val MAX_PUBLIC_SAMPLES = 24
         const val MIN_MATCHES = 3

@@ -481,6 +481,70 @@ class MainAgentRuntimeBridgeTest {
         assertEquals("用户命令",entry.messages.single().text)
     }
 
+    @Test fun queueInvalidNonTailCompletionWakesVisibleFailureAndStopsAllWaiting() {
+        val h = Harness()
+        val ai = h.open(AgentSessionActivityRole.ASSISTANT)
+        val surface = h.current(ai)
+        val token = h.token(surface)
+        val a = requireNotNull(surface.observeOrdinaryStarted(token,"当前请求"))
+        assertTrue(surface.markOrdinaryAttemptStarted(token,a))
+        val q = requireNotNull(surface.enqueueOrdinary(token,"等待请求"))
+        val before = h.bridge.changes.value
+        assertFalse(surface.observeOrdinaryCompleted(token,a,"当前请求",""))
+        assertNotSame(before,h.bridge.changes.value)
+        val rows = surface.conversationSnapshot(token)!!.entries
+        assertEquals(AgentTimelineStage.FAILED,rows.first().stage)
+        assertEquals(AgentTimelineStage.NOT_SENT,rows.last().stage)
+        val after = h.bridge.changes.value
+        assertNull(surface.promoteQueuedOrdinary(token,q,"等待请求"))
+        assertFalse(surface.observeOrdinaryCompleted(token,a,"当前请求","迟到"))
+        assertSame(after,h.bridge.changes.value)
+    }
+
+    @Test fun queueBackKeepsVisibleUnsentRowsAndNeverReplaysOnNewSurface() {
+        val h = Harness()
+        val ai = h.open(AgentSessionActivityRole.ASSISTANT)
+        val surface = h.current(ai)
+        val token = h.token(surface)
+        val a = requireNotNull(surface.observeOrdinaryStarted(token,"当前"))
+        assertTrue(surface.markOrdinaryAttemptStarted(token,a))
+        val q = requireNotNull(surface.enqueueOrdinary(token,"等待"))
+        val camera = h.create(AgentSessionActivityRole.CAMERA)
+        h.go(ai,camera)
+        h.go(camera,ai)
+        val resumed = h.current(ai)
+        assertNotSame(surface,resumed)
+        assertSame(token,h.token(resumed))
+        assertNull(surface.promoteQueuedOrdinary(token,q,"等待"))
+        assertNull(resumed.promoteQueuedOrdinary(token,q,"等待"))
+        val rows = resumed.conversationSnapshot(token)!!.entries
+        assertEquals(listOf(AgentTimelineStage.UNKNOWN_POSSIBLE_SEND,AgentTimelineStage.NOT_SENT),rows.map { it.stage })
+    }
+
+    @Test fun queueExplicitCancelAndAckWakeOnlyForActuallyAcceptedChanges() {
+        val h = Harness()
+        val ai = h.open(AgentSessionActivityRole.ASSISTANT)
+        val surface = h.current(ai)
+        val token = h.token(surface)
+        val a = requireNotNull(surface.observeOrdinaryStarted(token,"当前"))
+        assertNotNull(surface.enqueueOrdinary(token,"等待"))
+        assertTrue(surface.markOrdinaryAttemptStarted(token,a))
+        val before = h.bridge.changes.value
+        assertEquals(1,surface.cancelWaitingOrdinary(token))
+        assertNotSame(before,h.bridge.changes.value)
+        val after = h.bridge.changes.value
+        assertEquals(0,surface.cancelWaitingOrdinary(token))
+        assertSame(after,h.bridge.changes.value)
+        assertTrue(surface.observeOrdinaryCompleted(token,a,"当前","真实应答"))
+        // The latest visible row is NOT_SENT, so a short text isn't inferred as ACK here.
+        assertFalse(surface.acknowledgeOrdinary(token,"很好"))
+        h.complete(surface,token,"第二个真实请求","摄影建议。")
+        val ackBefore = h.bridge.changes.value
+        assertTrue(surface.acknowledgeOrdinary(token,"收到"))
+        assertNotSame(ackBefore,h.bridge.changes.value)
+        assertEquals(AgentTimelineKind.ACKNOWLEDGEMENT,surface.conversationSnapshot(token)!!.entries.last().kind)
+    }
+
     @Test fun ordinaryVisibleOnlyInvalidTextWakesFailureAndCannotConfirmLatePlainReply() {
         val h = Harness()
         val ai = h.open(AgentSessionActivityRole.ASSISTANT)

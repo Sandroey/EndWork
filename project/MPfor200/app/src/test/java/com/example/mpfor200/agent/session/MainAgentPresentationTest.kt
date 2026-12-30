@@ -156,6 +156,48 @@ class MainAgentPresentationTest {
         assertEquals(2,s.history().size)
     }
 
+    @Test fun waitingAndPromotedRowsKeepStableIdentityAndOnlyActualCompletedPairsReachHistory() {
+        val s = Scenario()
+        val a = requireNotNull(s.main.observeOrdinaryStarted(s.ai,s.notice,s.token,"当前用户"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.ai,s.notice,s.token,a))
+        val q = requireNotNull(s.main.enqueueOrdinary(s.ai,s.notice,s.token,"等待用户"))
+        val before = s.visible().last()
+        assertEquals(q.entryId,before.id)
+        assertEquals("等待用户",before.userText)
+        assertNull(before.assistantText)
+        assertEquals("排队等待，尚未发送",before.steps.single().text)
+        assertTrue(s.history().isEmpty())
+        assertTrue(s.main.observeOrdinaryCompleted(s.ai,s.notice,s.token,a,"当前用户","第一回复"))
+        val promoted = requireNotNull(s.main.promoteQueuedOrdinary(s.ai,s.notice,s.token,q,"等待用户"))
+        assertEquals(before.userMessageId,s.visible().last().userMessageId)
+        assertEquals(before.id,promoted.entryId)
+        assertEquals(listOf("当前用户","第一回复"),s.history().map { it.text })
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.ai,s.notice,s.token,promoted))
+        assertTrue(s.main.observeOrdinaryCompleted(s.ai,s.notice,s.token,promoted,"等待用户","第二回复"))
+        assertEquals(listOf("当前用户","第一回复","等待用户","第二回复"),s.history().map { it.text })
+        assertEquals("排队等待，尚未发送",before.steps.single().text)
+    }
+
+    @Test fun queueUnsentAndAckHaveExplicitReadOnlyLabelsNoAssistantOrModelPair() {
+        val s = Scenario()
+        val a = requireNotNull(s.main.observeOrdinaryStarted(s.ai,s.notice,s.token,"当前"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.ai,s.notice,s.token,a))
+        assertNotNull(s.main.enqueueOrdinary(s.ai,s.notice,s.token,"等待"))
+        assertTrue(s.main.observeOrdinaryFailed(s.ai,s.notice,s.token,a))
+        val waiting = s.visible().last()
+        assertEquals(AgentTimelineStage.NOT_SENT,waiting.stage)
+        assertTrue(waiting.steps.last().text.contains("未发送"))
+        assertNull(waiting.assistantText)
+        s.ordinary("下一问题","真实答复。")
+        assertTrue(s.main.acknowledgeOrdinary(s.ai,s.notice,s.token,"收到"))
+        val ack = s.visible().last()
+        assertEquals(AgentTimelineKind.ACKNOWLEDGEMENT,ack.kind)
+        assertEquals("收到",ack.userText)
+        assertEquals("已读",ack.steps.single().text)
+        assertNull(ack.assistantText)
+        assertEquals(listOf("下一问题","真实答复。"),s.history().map { it.text })
+    }
+
     @Test fun visibleOnlyLocalExplanationRemainsVisibleButNeverOutboundHistory() {
         val s = Scenario()
         s.ordinary("普通问题","普通回复")

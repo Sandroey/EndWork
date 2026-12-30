@@ -723,6 +723,165 @@ class MainAgentSessionTest {
         assertEquals(listOf("普通问题","真实普通回复"),MainAgentPresentation.ordinaryModelHistory(snapshot).map { it.text })
     }
 
+    @Test fun ordinaryQueueKeepsStableUserRowsAndPromotesOnlyExactHeadAfterActualCompletion() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        assertNull(s.main.enqueueOrdinary(s.active,s.notice,s.token,"尚无活跃请求"))
+        val active = requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"第一个问题"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,active))
+        val waiting = (1..4).map { i -> requireNotNull(s.main.enqueueOrdinary(s.active,s.notice,s.token,"排队问题"+i)) }
+        assertNull(s.main.enqueueOrdinary(s.active,s.notice,s.token,"第五个排队问题"))
+        val before = s.snapshot()
+        assertEquals(listOf(active.entryId)+waiting.map { it.entryId },before.entries.map { it.id })
+        assertTrue(before.entries.drop(1).all { it.events == listOf(AgentTimelineEvent.ORDINARY_QUEUED) })
+        assertNull(s.main.promoteQueuedOrdinary(s.active,s.notice,s.token,waiting[0],"排队问题1"))
+        assertTrue(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,active,"第一个问题","第一个回答"))
+        assertEquals("第一个回答",s.snapshot().entries.first().messages.last().text)
+        assertNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"插队"))
+        assertNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,AgentTimelineKind.THEME,"切换主题"))
+        assertNull(s.main.promoteQueuedOrdinary(s.active,s.notice,s.token,waiting[1],"排队问题2"))
+        assertNull(s.main.promoteQueuedOrdinary(s.active,s.notice,s.token,waiting[0],"篡改的问题"))
+        val next = requireNotNull(s.main.promoteQueuedOrdinary(s.active,s.notice,s.token,waiting[0],"排队问题1"))
+        assertEquals(waiting[0].entryId,next.entryId)
+        assertNull(s.main.promoteQueuedOrdinary(s.active,s.notice,s.token,waiting[0],"排队问题1"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,next))
+        assertTrue(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,next,"排队问题1","第二个回答"))
+        assertEquals(waiting[0].entryId,s.snapshot().entries[1].messages.first().id)
+        assertEquals(listOf("第一个问题","第一个回答","排队问题1","第二个回答"),
+            MainAgentPresentation.ordinaryModelHistory(s.snapshot()).map { it.text })
+        assertNull(before.entries.first().messages.getOrNull(1)) // old snapshots never mutate
+        assertTrue(s.main.cancelQueuedOrdinary(s.active,s.notice,s.token,waiting[1]))
+        assertFalse(s.main.cancelQueuedOrdinary(s.active,s.notice,s.token,waiting[1]))
+        assertEquals(2,s.main.cancelWaitingOrdinary(s.active,s.notice,s.token))
+        assertEquals(0,s.main.cancelWaitingOrdinary(s.active,s.notice,s.token))
+        assertEquals(listOf(AgentTimelineStage.COMPLETED,AgentTimelineStage.COMPLETED,
+            AgentTimelineStage.NOT_SENT,AgentTimelineStage.NOT_SENT,AgentTimelineStage.NOT_SENT),
+            s.snapshot().entries.map { it.stage })
+    }
+
+    @Test fun repeatedCancelledWaitingRowsCannotEvictTheEarlierActiveOrCurrentFour() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        repeat(8) { assertTrue(s.observeTurn("旧问题"+it,"旧回答"+it)) }
+        val user = "甲".repeat(8000)
+        val active = requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,user))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,active))
+        repeat(20) {
+            val disposable = requireNotNull(s.main.enqueueOrdinary(s.active,s.notice,s.token,"乙".repeat(8000)))
+            assertTrue(s.main.cancelQueuedOrdinary(s.active,s.notice,s.token,disposable))
+        }
+        val waiting = (1..4).map {
+            requireNotNull(s.main.enqueueOrdinary(s.active,s.notice,s.token,"丙".repeat(8000)))
+        }
+        assertTrue(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,active,user,"答".repeat(16000)))
+        val rows = s.snapshot().entries
+        assertEquals(16000,rows.single { it.id == active.entryId }.messages.last().text.length)
+        assertTrue(waiting.all { q -> rows.any { it.id == q.entryId && it.events.single() == AgentTimelineEvent.ORDINARY_QUEUED } })
+        assertTrue(rows.sumOf { e -> e.messages.sumOf { it.text.length } } <= 64*1024)
+        assertTrue(rows.sumOf { it.messages.size } <= 48)
+    }
+
+    @Test fun failedInvalidRichOrCancelledActiveNeverDispatchesWaitingRows() {
+        repeat(4) { mode ->
+            val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+            val a = requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"当前问题"))
+            assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,a))
+            val q = requireNotNull(s.main.enqueueOrdinary(s.active,s.notice,s.token,"等待问题"))
+            when (mode) {
+                0 -> assertTrue(s.main.observeOrdinaryFailed(s.active,s.notice,s.token,a))
+                1 -> assertFalse(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,a,"当前问题",""))
+                2 -> assertTrue(s.main.observeOrdinaryVisibleOnly(s.active,s.notice,s.token,a,"当前问题","请明确城市"))
+                else -> assertTrue(s.main.cancelOrdinaryObservation(s.active,s.notice,s.token,a))
+            }
+            assertNull(s.main.promoteQueuedOrdinary(s.active,s.notice,s.token,q,"等待问题"))
+            val rows = s.snapshot().entries
+            assertEquals(listOf(AgentTimelineEvent.ORDINARY_QUEUED,AgentTimelineEvent.ORDINARY_QUEUE_NOT_SENT),
+                rows.last().events)
+            assertFalse(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,a,"当前问题","迟到"))
+            assertTrue(MainAgentPresentation.ordinaryModelHistory(s.snapshot()).isEmpty())
+        }
+    }
+
+    @Test fun losingForegroundEvenBetweenPlainCompletionAndPromotionStopsWaiting() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val a = requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"旧问题"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,a))
+        val q = requireNotNull(s.main.enqueueOrdinary(s.active,s.notice,s.token,"待发问题"))
+        assertTrue(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,a,"旧问题","真实回复"))
+        val old = s.active
+        s.go(AgentSessionActivityRole.CAMERA)
+        s.go(AgentSessionActivityRole.ASSISTANT)
+        assertNull(s.main.promoteQueuedOrdinary(s.active,s.notice,s.token,q,"待发问题"))
+        assertFalse(s.main.cancelQueuedOrdinary(old,s.notice,s.token,q))
+        assertEquals(AgentTimelineStage.NOT_SENT,s.snapshot().entries.last().stage)
+        assertEquals(listOf("旧问题","真实回复"),MainAgentPresentation.ordinaryModelHistory(s.snapshot()).map { it.text })
+        val next = requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"新的请求"))
+        val waiting = requireNotNull(s.main.enqueueOrdinary(s.active,s.notice,s.token,"新的待发"))
+        val oldToken = s.token
+        s.observeNewNotice()
+        assertNull(s.main.promoteQueuedOrdinary(s.active,s.notice,oldToken,waiting,"新的待发"))
+        assertNull(s.main.promoteQueuedOrdinary(s.active,s.notice,s.token,waiting,"新的待发"))
+        assertFalse(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,next))
+        assertTrue(s.snapshot().entries.isEmpty())
+    }
+
+    @Test fun queueForeignCancelAndExplicitStopNeverConsumeAnotherWaitingRow() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val a = requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"当前"))
+        val first = requireNotNull(s.main.enqueueOrdinary(s.active,s.notice,s.token,"第一个"))
+        val second = requireNotNull(s.main.enqueueOrdinary(s.active,s.notice,s.token,"第二个"))
+        assertFalse(s.main.cancelQueuedOrdinary(s.active,s.notice,s.token,AgentQueuedOrdinaryObservation(first.entryId)))
+        assertTrue(s.main.cancelQueuedOrdinary(s.active,s.notice,s.token,first))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,a))
+        assertTrue(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,a,"当前","真实答复"))
+        assertNull(s.main.promoteQueuedOrdinary(s.active,s.notice,s.token,first,"第一个"))
+        assertEquals(second.entryId,requireNotNull(s.main.promoteQueuedOrdinary(s.active,s.notice,s.token,second,"第二个")).entryId)
+    }
+
+    @Test fun acknowledgementIsExactVisibleUserReadMarkNotAnyModelTurnOrConsent() {
+        listOf("收到","很好！","嗯","谢谢。","谢谢你","明白了!").forEach { text ->
+            val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+            assertFalse(s.main.acknowledgeOrdinary(s.active,s.notice,s.token,text))
+            assertTrue(s.observeTurn("摄影建议","白天可以拍摄建筑。"))
+            assertTrue(s.main.acknowledgeOrdinary(s.active,s.notice,s.token,text))
+            val snapshot = s.snapshot()
+            val ack = snapshot.entries.last()
+            assertEquals(AgentTimelineKind.ACKNOWLEDGEMENT,ack.kind)
+            assertEquals(listOf(AgentTimelineEvent.ORDINARY_ACKNOWLEDGED),ack.events)
+            assertEquals(AgentSessionMessageOrigin.ACKNOWLEDGEMENT,ack.messages.single().origin)
+            assertEquals(text,ack.messages.single().text)
+            assertEquals(listOf("摄影建议","白天可以拍摄建筑。"),MainAgentPresentation.ordinaryModelHistory(snapshot).map { it.text })
+            assertFalse(s.main.acknowledgeOrdinary(s.active,s.notice,s.token,text))
+        }
+        listOf("好","好的","嗯？","收到吗","谢谢，帮我打开相机","‘收到’","不要，谢谢","收到!!").forEach { text ->
+            val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+            assertTrue(s.observeTurn("摄影建议","白天可以拍摄建筑。"))
+            assertFalse(s.main.acknowledgeOrdinary(s.active,s.notice,s.token,text))
+        }
+    }
+
+    @Test fun acknowledgementRejectsQuestionsPendingQueueToolsAndVisibleOnlyReply() {
+        listOf("需要我继续吗？","请确认本次方案。","要不要拍照","请发一张照片。",
+            "Tell me your city","Would you like this","Please upload an image.").forEach { reply ->
+            val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+            assertTrue(s.observeTurn("问题",reply))
+            assertFalse(s.main.acknowledgeOrdinary(s.active,s.notice,s.token,"嗯"))
+        }
+        val queued = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val a = requireNotNull(queued.main.observeOrdinaryStarted(queued.active,queued.notice,queued.token,"当前"))
+        assertTrue(queued.main.markOrdinaryAttemptStarted(queued.active,queued.notice,queued.token,a))
+        assertNotNull(queued.main.enqueueOrdinary(queued.active,queued.notice,queued.token,"等待"))
+        assertTrue(queued.main.observeOrdinaryCompleted(queued.active,queued.notice,queued.token,a,"当前","真实回复"))
+        assertFalse(queued.main.acknowledgeOrdinary(queued.active,queued.notice,queued.token,"收到"))
+        val tool = Scenario(AgentSessionActivityRole.ASSISTANT)
+        assertTrue(tool.observeTurn("普通","真实回复"))
+        assertNotNull(tool.main.observeNoImageToolAccepted(tool.active,tool.notice,tool.token,AgentTimelineKind.THEME,"深色模式"))
+        assertFalse(tool.main.acknowledgeOrdinary(tool.active,tool.notice,tool.token,"很好"))
+        val rich = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val r = requireNotNull(rich.main.observeOrdinaryStarted(rich.active,rich.notice,rich.token,"问题"))
+        assertTrue(rich.main.markOrdinaryAttemptStarted(rich.active,rich.notice,rich.token,r))
+        assertTrue(rich.main.observeOrdinaryVisibleOnly(rich.active,rich.notice,rich.token,r,"问题","本机说明"))
+        assertFalse(rich.main.acknowledgeOrdinary(rich.active,rich.notice,rich.token,"收到"))
+    }
+
     private fun cameraHandoff(s: Scenario): AgentCameraLaunchTicket {
         val tool = requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
             AgentTimelineKind.CAMERA_RECIPE,"索尼黑卡风格拍照"))

@@ -226,6 +226,28 @@ internal class MainAgentRuntimeBridge(
                 observeOrdinaryStarted(activity,notice,expected,userText)
             }
 
+        fun enqueueOrdinary(expected: AgentConversationToken, userText: String): AgentQueuedOrdinaryObservation? =
+            bridge.mutate(this,null,{ it != null }) { activity,notice ->
+                enqueueOrdinary(activity,notice,expected,userText)
+            }
+
+        fun promoteQueuedOrdinary(expected: AgentConversationToken, exactQueued: AgentQueuedOrdinaryObservation,
+            userText: String): AgentOrdinaryTurnObservation? =
+            bridge.mutate(this,null,{ it != null }) { activity,notice ->
+                promoteQueuedOrdinary(activity,notice,expected,exactQueued,userText)
+            }
+
+        fun cancelQueuedOrdinary(expected: AgentConversationToken, exactQueued: AgentQueuedOrdinaryObservation): Boolean =
+            bridge.mutate(this,false,{ it }) { activity,notice ->
+                cancelQueuedOrdinary(activity,notice,expected,exactQueued)
+            }
+
+        fun cancelWaitingOrdinary(expected: AgentConversationToken): Int =
+            bridge.mutate(this,0,{ it > 0 }) { activity,notice -> cancelWaitingOrdinary(activity,notice,expected) }
+
+        fun acknowledgeOrdinary(expected: AgentConversationToken, userText: String): Boolean =
+            bridge.mutate(this,false,{ it }) { activity,notice -> acknowledgeOrdinary(activity,notice,expected,userText) }
+
         fun markOrdinaryAttemptStarted(expected: AgentConversationToken, observation: AgentOrdinaryTurnObservation): Boolean =
             bridge.mutate(this,false,{ it }) { activity,notice ->
                 markOrdinaryAttemptStarted(activity,notice,expected,observation)
@@ -395,11 +417,13 @@ internal class MainAgentRuntimeBridge(
         observation: AgentOrdinaryTurnObservation, userText: String, assistantText: String,
         visibleOnly: Boolean): Boolean =
         access(surface,false) { _,notice ->
-            val before = session.conversationSnapshot(surface.handle,notice,expected)?.entries?.lastOrNull()
+            val before = session.conversationSnapshot(surface.handle,notice,expected)?.entries
+                ?.firstOrNull { it.id == observation.entryId }
             val result = if (visibleOnly)
                 session.observeOrdinaryVisibleOnly(surface.handle,notice,expected,observation,userText,assistantText)
             else session.observeOrdinaryCompleted(surface.handle,notice,expected,observation,userText,assistantText)
-            val after = session.conversationSnapshot(surface.handle,notice,expected)?.entries?.lastOrNull()
+            val after = session.conversationSnapshot(surface.handle,notice,expected)?.entries
+                ?.firstOrNull { it.id == observation.entryId }
             // Invalid actual terminal text settles as FAILED rather than accepting it or
             // losing the user's command. Wake for that change too, not stale/duplicate results.
             if (result || (before != null && after != null && after.id == before.id && after.stage != before.stage)) signal()

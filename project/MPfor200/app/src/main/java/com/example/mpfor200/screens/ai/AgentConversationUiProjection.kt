@@ -16,11 +16,45 @@ internal class AgentConversationUiRow(
     val displayReply: String?
 ) {
     fun key(epoch: Long) = "agent_row_" + epoch + "_" + entry.id
+    val acknowledged: Boolean get() = entry.kind == AgentTimelineKind.ACKNOWLEDGEMENT &&
+        entry.stage == AgentTimelineStage.COMPLETED && entry.userText != null &&
+        entry.assistantText == null && entry.steps.lastOrNull()?.event == AgentTimelineEvent.ORDINARY_ACKNOWLEDGED
 }
 
 /** Stable accepted rows are authoritative for display and completed ordinary pairs for
  * model history. Rich/stream presentation is permitted only on one exact current row. */
 internal object AgentConversationUiProjection {
+    /** Conservative positive speech forms; the actual caller must also recheck
+     * route, privacy, theme, and grounded intent. No arbitrary queued command. */
+    private val informationalHead = Regex(
+        "^(?:为什么|什么是|什么意思|怎样|如何|怎么回事|哪些|哪个|请解释|请介绍|what\\b|why\\b|how\\b|which\\b)",
+        RegexOption.IGNORE_CASE)
+    private val informationalTail = Regex(
+        "(?:是什么|是什么意思|为什么|怎么样|如何|怎么回事|有什么区别|有何区别|有什么特点|有什么优缺点|好不好|值得吗|多少钱|多少)[?？。！!]*$")
+    private val followup = setOf("再详细说说","详细说说","再解释一下","举个例子","还有呢","那为什么呢","具体一点","继续讲解")
+    private val blockedQueueCue = Regex(
+        "(?:帮我|替我|为我|给我|请你|打开|切换|切到|跳转|上传|下载|发布|分享|发给|发送|删除|保存|修改|修图|编辑|即梦|付费|付款|支付|购买|执行|调用|授权|导航|定位|联网|本机|隐私|禁止|不要|不准|(?:^|[，。；！？,;])别|然后|顺便|同时|另外|以及|并且|接着|(?:^|\\b)(?:upload|send|publish|post|share|delete|save|edit|buy|pay|open|switch|navigate|locate|execute|private|offline|cloud)(?:\\b|$))",
+        RegexOption.IGNORE_CASE)
+    fun isClearlyInformationalQueueText(raw: String): Boolean {
+        val text=raw.trim()
+        if (text.isEmpty() || text.length > 300 || '\u0000' in text ||
+            blockedQueueCue.containsMatchIn(text)) return false
+        var i = 0
+        while (i < text.length) {
+            val c = text[i++]
+            if (c.isHighSurrogate()) {
+                if (i == text.length || !text[i++].isLowSurrogate()) return false
+            } else if (c.isLowSurrogate()) return false
+        }
+        val body = text.trimEnd('。','！','!','?','？')
+        if (body.length < 3 || body.any { it in "，。；！？,;!?：:\r\n" }) return false
+        return body in followup || informationalHead.containsMatchIn(body) ||
+            informationalTail.containsMatchIn(body)
+    }
+    fun isWaiting(snapshot: AgentConversationSnapshot, entryId: Long): Boolean =
+        snapshot.entries.any { it.id == entryId && it.kind == AgentTimelineKind.ORDINARY &&
+            it.stage == AgentTimelineStage.ACCEPTED &&
+            it.events.lastOrNull() == AgentTimelineEvent.ORDINARY_QUEUED }
     /** A server card is only a manual navigation suggestion, never a local recipe.
      * Even a familiar prepare/preset key cannot be interpreted as camera parameters. */
     fun honestServerActions(actions: List<com.example.mpfor200.server.AiChatAction>) =
@@ -37,6 +71,7 @@ internal object AgentConversationUiProjection {
             val current = live?.takeIf { actualSurface != null && it.surface === actualSurface &&
                 it.token === token && it.entryId == entry.id && entry.kind == AgentTimelineKind.ORDINARY &&
                 entry.userText == it.raw.userText &&
+                entry.steps.lastOrNull()?.event != AgentTimelineEvent.ORDINARY_QUEUED &&
                 when (entry.stage) {
                     AgentTimelineStage.ACCEPTED, AgentTimelineStage.ATTEMPT_STARTED -> entry.assistantText == null
                     AgentTimelineStage.COMPLETED, AgentTimelineStage.RESULT_REPORTED ->
