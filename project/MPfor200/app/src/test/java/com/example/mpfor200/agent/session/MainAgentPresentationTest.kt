@@ -1,5 +1,6 @@
 package com.example.mpfor200.agent.session
 
+import com.example.mpfor200.agent.photography.AgentCameraLaunchTicket
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -153,6 +154,53 @@ class MainAgentPresentationTest {
         catch (_: UnsupportedOperationException) { }
         assertEquals(1,s.visible().size)
         assertEquals(2,s.history().size)
+    }
+
+    @Test fun visibleOnlyLocalExplanationRemainsVisibleButNeverOutboundHistory() {
+        val s = Scenario()
+        s.ordinary("普通问题","普通回复")
+        val turn = requireNotNull(s.main.observeOrdinaryStarted(s.ai,s.notice,s.token,"寻找附近地点"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.ai,s.notice,s.token,turn))
+        assertTrue(s.main.observeOrdinaryVisibleOnly(s.ai,s.notice,s.token,turn,"寻找附近地点","请明确城市，不读取定位"))
+        val row = s.visible().last()
+        assertEquals(AgentTimelineStage.RESULT_REPORTED,row.stage)
+        assertEquals("请明确城市，不读取定位",row.assistantText)
+        assertTrue(row.steps.last().text.contains("不自动进入普通模型上下文"))
+        assertEquals(listOf("普通问题","普通回复"),s.history().map { it.text })
+    }
+
+    @Test fun cameraActualMountedSettingsAndUnknownSaveHaveDistinctRedactedLabels() {
+        val s = Scenario()
+        s.ordinary("普通问题","普通答复")
+        val command = s.local(AgentTimelineKind.CAMERA_RECIPE,"索尼黑卡风格拍照",AgentTimelineEvent.PREPARED)
+        assertTrue(s.main.recordToolEvent(s.ai,s.notice,s.token,command,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        val ticket = AgentCameraLaunchTicket()
+        assertTrue(s.main.recordCameraHandoffRequested(s.ai,s.notice,s.token,command,ticket))
+        val before = s.visible().last()
+        assertTrue(before.steps.last().text.contains("尚未核实"))
+        val camera = requireNotNull(s.main.registerActivity(AgentSessionActivityRole.CAMERA))
+        assertTrue(s.main.activityStarted(camera))
+        assertTrue(s.main.activityPaused(s.ai))
+        assertTrue(s.main.activityResumed(camera))
+        val target = requireNotNull(s.main.claimCameraTarget(camera,s.notice,s.token,ticket,Any(),Any()))
+        assertTrue(s.main.observeCameraMounted(camera,s.notice,s.token,target))
+        assertTrue(s.main.recordCameraTargetEvent(camera,s.notice,s.token,target,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))
+        val operation = requireNotNull(s.main.acceptCameraCapture(camera,s.notice,s.token,target,Any()))
+        listOf(AgentTimelineEvent.CAMERA_CAPTURE_ATTEMPT_STARTED,AgentTimelineEvent.CAMERA_CAPTURE_PROCESSING,
+            AgentTimelineEvent.CAMERA_CAPTURE_PREPARED,AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED,
+            AgentTimelineEvent.CAMERA_SAVE_UNKNOWN).forEach {
+            assertTrue(s.main.recordCameraOperationEvent(camera,s.notice,s.token,target,operation,it))
+        }
+        assertTrue(s.main.activityPaused(camera))
+        assertTrue(s.main.activityResumed(s.ai))
+        val rows = s.visible()
+        assertEquals(before.id,rows[1].id)
+        assertTrue(rows[1].steps.last().text.contains("未自动拍摄"))
+        assertEquals(operation.entryId,rows[2].id)
+        assertTrue(rows[2].steps.last().text.contains("可能已经保存"))
+        assertFalse(rows[2].steps.last().text.contains("已核实"))
+        assertEquals(listOf("普通问题","普通答复"),s.history().map { it.text })
+        assertEquals(AgentTimelineStage.HANDOFF_REQUESTED,before.stage)
     }
 
     @Test fun conversationReplacedByActualNoticeCannotProvidePreviousModelOrVisibleHistory() {

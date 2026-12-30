@@ -20,6 +20,7 @@ internal class AgentCameraLaunchTicket internal constructor() {
 internal class AgentCameraRecipeSession internal constructor(
     val recipe: AgentCameraRecipe,
     val launchIdentity: Any,
+    internal val sourceHandoffIdentity: AgentCameraLaunchTicket, // observation correlation only
     internal val targetOwner: Any,
     internal val notice: AgentPageNotice,
     internal val conversation: Any
@@ -182,7 +183,7 @@ internal class AgentCameraLaunchRegistry(
             if (!fresh(p,time) || !freshActivity || !extrasValid ||
                 !sameNotice(p.notice,notice) || p.proposal.scope.conversation !== currentConversation ||
                 p.proposal.scope.page === targetOwner || !sourceStillDeparted(p,notice)) return@synchronized null
-            AgentCameraRecipeSession(p.proposal.recipe,Any(),targetOwner,p.notice,p.proposal.scope.conversation)
+            AgentCameraRecipeSession(p.proposal.recipe,Any(),p.ticket,targetOwner,p.notice,p.proposal.scope.conversation)
                 .also { active = it }
         }
     }

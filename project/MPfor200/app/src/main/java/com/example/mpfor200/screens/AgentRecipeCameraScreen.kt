@@ -42,6 +42,15 @@ import com.example.mpfor200.camera.fx.CameraFilterPreview
 import com.example.mpfor200.camera.recipe.*
 import com.example.mpfor200.agent.photography.AgentRecipeLook
 import com.example.mpfor200.agent.photography.RecipeSettingsStatus
+import com.example.mpfor200.agent.session.AgentTimelineEvent
+import com.example.mpfor200.ui.effects.AgentActionVisualOverlay
+import com.example.mpfor200.ui.effects.AgentActionVisualState
+import com.example.mpfor200.ui.effects.SuccessCelebrationBoundary
+import com.example.mpfor200.ui.effects.SuccessCelebrationFact
+import com.example.mpfor200.ui.effects.SuccessCelebrationKind
+import com.example.mpfor200.ui.effects.SuccessCelebrationOverlay
+import com.example.mpfor200.ui.effects.SuccessCelebrationPulse
+import com.example.mpfor200.ui.effects.SuccessCelebrationTicket
 import com.example.mpfor200.ui.theme.AppColor
 import com.kyant.backdrop.backdrops.rememberLayerBackdrop
 import kotlinx.coroutines.CancellationException
@@ -50,14 +59,18 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.util.Locale
 
+/** In-memory local display receipt for one actual accepted saved photo. */
+private class RecipeSaveCelebration(val ticket: SuccessCelebrationTicket,val save: RecipeSaveTicket)
+
 /**
- * Restricted real-camera content for a future verified C0 CameraActivity handoff.
- * No production caller or permission requester in this packet; never construct from
- * naked Intent parameters. Normal CameraScreen remains completely separate.
+ * Restricted real-camera content for the verified C0 CameraActivity handoff.
+ * Only the verified Activity host may construct it; no permission requester or
+ * naked Intent parameter is accepted. Normal CameraScreen remains separate.
  */
 @Composable
 internal fun AgentRecipeCameraScreen(
     authority: RecipeCameraAuthority,
+    timeline: RecipeCameraTimeline,
     onExit: () -> Unit,
     onExitToOrdinaryCamera: () -> Unit
 ) {
@@ -66,7 +79,7 @@ internal fun AgentRecipeCameraScreen(
     val scope = rememberCoroutineScope()
     val recipe = remember(authority) { authority.recipe }
     val controller = remember(authority, lifecycleOwner) { AgentRecipeSessionController(authority) }
-    val port = remember(controller) { AndroidRecipeCameraPort(ctx,lifecycleOwner,authority,controller) }
+    val port = remember(controller,timeline) { AndroidRecipeCameraPort(ctx,lifecycleOwner,authority,controller,timeline) }
     var state by remember(controller) { mutableStateOf(controller.view()) }
     var bindingTicket by remember(controller) { mutableStateOf<RecipeBindTicket?>(null) }
     var applyTicket by remember(controller) { mutableStateOf<RecipeApplyTicket?>(null) }
@@ -77,21 +90,53 @@ internal fun AgentRecipeCameraScreen(
     var showResult by remember(controller) { mutableStateOf(false) }
     var showOriginal by remember(controller) { mutableStateOf(false) }
     var resultBitmap by remember(controller) { mutableStateOf<Bitmap?>(null) }
+    var recordedSettings by remember(controller) { mutableStateOf<AgentTimelineEvent?>(null) }
+    var actionVisual by remember(controller) { mutableStateOf<AgentActionVisualState?>(null) }
+    var mountedCurrent by remember(controller) { mutableStateOf(false) }
+    val celebration = remember(controller) { SuccessCelebrationBoundary() }
+    val celebrationOwner = remember(controller) { Any() }
+    var pendingCelebration by remember(controller) { mutableStateOf<RecipeSaveCelebration?>(null) }
+    var celebrationPulse by remember(controller) { mutableStateOf<SuccessCelebrationPulse?>(null) }
     val glass = rememberLayerBackdrop()
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val aiMotion = remember(rtl) { CameraAiMotion(rtl) }
+
+    fun clearCelebration() {
+        pendingCelebration?.let { celebration.cancel(it.ticket,celebrationOwner) }
+        pendingCelebration = null
+        celebrationPulse = null
+    }
 
     fun refresh() {
         state = controller.view()
         if (state.phase == RecipeCameraPhase.CLOSED || state.phase == RecipeCameraPhase.UNSUPPORTED) {
             showResult = false
             resultBitmap = null
+            mountedCurrent = false
+            clearCelebration()
         }
         previewMethod = port.previewMethod()
+        // Only actual controller/device evidence can be presented to the same live
+        // conversation. Polling and recomposition never create duplicate stage rows.
+        val event = when {
+            state.phase == RecipeCameraPhase.UNSUPPORTED -> AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE
+            state.phase == RecipeCameraPhase.CLOSED -> null
+            state.readback == RecipeSettingsStatus.SETTINGS_VERIFIED -> AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED
+            state.phase == RecipeCameraPhase.PARTIAL -> AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL
+            else -> null
+        }
+        if (event != null && event != recordedSettings && timeline.recordSettings(event))
+            recordedSettings = event
+        actionVisual = if (mountedCurrent && authority.isCurrent() &&
+            state.phase !in setOf(RecipeCameraPhase.CLOSED,RecipeCameraPhase.UNSUPPORTED))
+            timeline.visualState() else null
     }
 
     fun leave(ordinary: Boolean) {
         port.close()
+        mountedCurrent = false
+        actionVisual = null
+        clearCelebration()
         resultBitmap = null
         showResult = false
         if (ordinary) onExitToOrdinaryCamera() else onExit()
@@ -105,7 +150,10 @@ internal fun AgentRecipeCameraScreen(
             throw cancel
         } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
         if (actual != null) controller.observeReadback(applying,actual)
-        else port.close()
+        else {
+            timeline.recordSettings(AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE)
+            port.close()
+        }
         refresh()
     }
 
@@ -124,6 +172,9 @@ internal fun AgentRecipeCameraScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            mountedCurrent = false
+            actionVisual = null
+            clearCelebration()
             port.close()
         }
     }
@@ -146,6 +197,14 @@ internal fun AgentRecipeCameraScreen(
     }
 
     LaunchedEffect(port) {
+        // This effect runs only after the actual recipe content is composed; it
+        // supplies a target mount receipt before any CameraX capability/acquisition.
+        if (!authority.isCurrent() || !timeline.mounted()) {
+            port.close()
+            refresh()
+            return@LaunchedEffect
+        }
+        mountedCurrent = true
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             controller.unavailableBeforeBind(RecipeCameraIssue.STORAGE_UNSUPPORTED)
             refresh()
@@ -184,6 +243,7 @@ internal fun AgentRecipeCameraScreen(
                 val observation = port.observation(applying)
                 if (observation != null) controller.observeReadback(applying,observation)
                 else {
+                    timeline.recordSettings(AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE)
                     port.close()
                     refresh()
                     break
@@ -209,41 +269,142 @@ internal fun AgentRecipeCameraScreen(
         }
     }
 
+    fun recordSave(ticket: RecipeSaveTicket,event: AgentTimelineEvent): Boolean =
+        if (ticket.kind == RecipeSaveKind.PRIMARY) timeline.recordCapture(ticket.capture,event)
+        else timeline.recordOriginalSave(ticket,event)
+
+    /** Consume a celebration only after the same visible mounted result has its verified
+     * receipt in the current composed view. No history, photo, URI or unknown outcome can mint it. */
+    LaunchedEffect(pendingCelebration) {
+        val pending = pendingCelebration ?: return@LaunchedEffect
+        val save = pending.save
+        val visibleReceipt = if (save.kind == RecipeSaveKind.PRIMARY)
+            state.currentPrimaryReceipt else state.currentOriginalReceipt
+        val actual = controller.view()
+        val currentReceipt = if (save.kind == RecipeSaveKind.PRIMARY)
+            actual.currentPrimaryReceipt else actual.currentOriginalReceipt
+        val foreground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+        if (mountedCurrent && foreground && authority.isCurrent() && captureTicket === save.capture &&
+            visibleReceipt?.matches(save.prepared) == true && currentReceipt?.matches(save.prepared) == true) {
+            val pulse = celebration.claimMounted(pending.ticket,celebrationOwner,authority.launchIdentity,
+                foreground = true,mounted = true)
+            if (pulse != null && authority.isCurrent() && captureTicket === save.capture)
+                celebrationPulse = pulse
+            else celebration.cancel(pending.ticket,celebrationOwner)
+        } else celebration.cancel(pending.ticket,celebrationOwner)
+        if (pendingCelebration === pending) pendingCelebration = null
+    }
+
     suspend fun finishLocalSave(ticket: RecipeSaveTicket) {
-        val result = try { port.save(ticket) }
-        catch (cancel: CancellationException) { throw cancel }
-        catch (_: Exception) { RecipeLocalSaveResult.Unknown(RecipeSaveFailure.UNKNOWN) }
-        catch (_: OutOfMemoryError) { RecipeLocalSaveResult.Unknown(RecipeSaveFailure.UNKNOWN) }
-        controller.finishSave(ticket,result)
+        // Claiming a writer and recording its actual boundary are separate from success;
+        // no write starts if the current target/operation can no longer be observed.
+        if (!controller.saveCurrent(ticket) ||
+            !recordSave(ticket,AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED) ||
+            !controller.saveCurrent(ticket)) {
+            if (controller.finishSave(ticket,RecipeLocalSaveResult.NotSaved(RecipeSaveFailure.NOT_CURRENT)))
+                recordSave(ticket,AgentTimelineEvent.CAMERA_SAVE_NOT_SAVED)
+            refresh()
+            return
+        }
         refresh()
+        if (!controller.saveCurrent(ticket)) {
+            if (controller.finishSave(ticket,RecipeLocalSaveResult.NotSaved(RecipeSaveFailure.NOT_CURRENT)))
+                recordSave(ticket,AgentTimelineEvent.CAMERA_SAVE_NOT_SAVED)
+            refresh()
+            return
+        }
+        // An optional display challenge is prepared before the actual writer for
+        // this exact local save. It never affects the writer or its authorization.
+        clearCelebration()
+        val displayTicket = if (mountedCurrent && authority.isCurrent())
+            celebration.prepare(celebrationOwner,authority.launchIdentity,setOf(SuccessCelebrationKind.ALBUM_SAVE))
+            else null
+        val source = displayTicket?.let { celebration.attachSource(it.nonce,ticket,
+            SuccessCelebrationKind.ALBUM_SAVE,authority.launchIdentity) }
+        var displayReady = false
+        try {
+            val result = try { port.save(ticket) }
+            catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) { RecipeLocalSaveResult.Unknown(RecipeSaveFailure.UNKNOWN) }
+            catch (_: OutOfMemoryError) { RecipeLocalSaveResult.Unknown(RecipeSaveFailure.UNKNOWN) }
+            if (controller.finishSave(ticket,result)) {
+                // The controller can downgrade a nominal Saved if its exact byte proof
+                // or ticket does not match; only the accepted matching receipt is success.
+                val accepted = controller.view()
+                val receipt = if (ticket.kind == RecipeSaveKind.PRIMARY)
+                    accepted.currentPrimaryReceipt else accepted.currentOriginalReceipt
+                val notSaved = if (ticket.kind == RecipeSaveKind.PRIMARY)
+                    accepted.phase == RecipeCameraPhase.SAVE_FAILED
+                    else accepted.originalSaveOutcome is RecipeLocalSaveResult.NotSaved
+                val event = when {
+                    receipt?.matches(ticket.prepared) == true -> AgentTimelineEvent.CAMERA_SAVE_VERIFIED
+                    notSaved -> AgentTimelineEvent.CAMERA_SAVE_NOT_SAVED
+                    else -> AgentTimelineEvent.CAMERA_SAVE_UNKNOWN
+                }
+                val recorded = recordSave(ticket,event)
+                refresh()
+                val foreground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                if (recorded && event == AgentTimelineEvent.CAMERA_SAVE_VERIFIED &&
+                    displayTicket != null && source != null && mountedCurrent && foreground &&
+                    authority.isCurrent() && captureTicket === ticket.capture &&
+                    celebration.publishVerified(source,ticket,SuccessCelebrationFact.ALBUM_OUTPUT_READBACK,
+                        authority.launchIdentity,foreground = true)) {
+                    pendingCelebration = RecipeSaveCelebration(displayTicket,ticket)
+                    displayReady = true
+                }
+            }
+        } finally {
+            if (!displayReady && displayTicket != null) celebration.cancel(displayTicket,celebrationOwner)
+        }
+        refresh()
+    }
+
+    fun failCurrentCapture(ticket: RecipeCaptureTicket,reason: RecipeCameraIssue) {
+        if (controller.failCapture(ticket,reason))
+            timeline.recordCapture(ticket,AgentTimelineEvent.CAMERA_CAPTURE_FAILED)
     }
 
     fun manualShutter() {
         val applying = applyTicket ?: return
         val observation = port.observation(applying) ?: return
         val ticket = controller.claimShutter(applying,observation) ?: run { refresh(); return }
+        if (!timeline.acceptCapture(ticket) || !controller.captureCurrent(ticket)) {
+            controller.failCapture(ticket,RecipeCameraIssue.NOT_CURRENT)
+            refresh()
+            return
+        }
         captureTicket = ticket
+        clearCelebration()
         showResult = false
         resultBitmap = null
         refresh()
         scope.launch {
             try {
                 val result = port.captureAndPrepare(ticket,::refresh)
-                if (result == null) controller.failCapture(ticket,RecipeCameraIssue.CAPTURE_FAILED)
+                if (result == null) failCurrentCapture(ticket,RecipeCameraIssue.CAPTURE_FAILED)
                 else if (controller.finishProcessing(ticket,result)) {
                     refresh()
-                    val save = controller.claimPrimarySave(ticket)
-                    if (save != null) {
-                        refresh()
-                        finishLocalSave(save)
+                    if (state.phase == RecipeCameraPhase.PROCESSED) {
+                        if (!timeline.recordCapture(ticket,AgentTimelineEvent.CAMERA_CAPTURE_PREPARED)) {
+                            port.close()
+                            refresh()
+                            return@launch
+                        }
+                        val save = controller.claimPrimarySave(ticket)
+                        if (save != null) {
+                            refresh()
+                            finishLocalSave(save)
+                        }
+                    } else if (state.phase == RecipeCameraPhase.RENDER_FAILED) {
+                        timeline.recordCapture(ticket,AgentTimelineEvent.CAMERA_RENDER_FAILED)
                     }
                 }
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (_: Exception) {
-                controller.failCapture(ticket,RecipeCameraIssue.CAPTURE_FAILED)
+                failCurrentCapture(ticket,RecipeCameraIssue.CAPTURE_FAILED)
             } catch (_: OutOfMemoryError) {
-                controller.failCapture(ticket,RecipeCameraIssue.MEMORY_LIMIT)
+                failCurrentCapture(ticket,RecipeCameraIssue.MEMORY_LIMIT)
             }
             refresh()
         }
@@ -252,10 +413,13 @@ internal fun AgentRecipeCameraScreen(
     fun saveOriginal() {
         val capture = captureTicket ?: return
         val ticket = controller.claimOriginalSave(capture) ?: return
-        refresh()
-        scope.launch {
-            finishLocalSave(ticket)
+        if (!timeline.acceptOriginalSave(ticket) || !controller.saveCurrent(ticket)) {
+            controller.finishSave(ticket,RecipeLocalSaveResult.NotSaved(RecipeSaveFailure.NOT_CURRENT))
+            refresh()
+            return
         }
+        refresh()
+        scope.launch { finishLocalSave(ticket) }
     }
 
     val savedUri = (state.currentPrimaryReceipt ?: state.currentOriginalReceipt)?.row?.uri
@@ -328,7 +492,8 @@ internal fun AgentRecipeCameraScreen(
                 CameraFilterPreview.Method.ORIGINAL -> "原色"
                 null -> "未核验"
             },color = AppColor.textSecondary,fontSize = 11.sp)
-            Text(recipeCameraStatus(state),color = if (configured && !busy) AppColor.accent else AppColor.textPrimary,
+            Text(actionVisual?.stepLabel ?: recipeCameraStatus(state),
+                color = if (configured && !busy) AppColor.accent else AppColor.textPrimary,
                 fontSize = 13.sp,modifier = Modifier.padding(vertical = 6.dp).testTag("recipeCameraStatus"))
             if (state.originalSaveOutcome != null) Text(when (state.originalSaveOutcome) {
                 is RecipeLocalSaveResult.Saved -> "原色照片已另存（已移除定位元数据）"
@@ -356,6 +521,12 @@ internal fun AgentRecipeCameraScreen(
                     }
                 },
                 onShutter = ::manualShutter,onFlip = {})
+        }
+        // Nonintercepting page-edge light for real active manual camera receipts;
+        // the optional celebration is a separate one-shot from verified album bytes.
+        if (mountedCurrent && authority.isCurrent()) {
+            AgentActionVisualOverlay(actionVisual,reducedMotion = false,modifier = Modifier.matchParentSize())
+            SuccessCelebrationOverlay(celebrationPulse,reducedMotion = false,modifier = Modifier.matchParentSize())
         }
     }
     if (showResult && usable && captureTicket?.let(controller::captureCurrent) == true) Dialog(onDismissRequest = { showResult = false; resultBitmap = null }) {

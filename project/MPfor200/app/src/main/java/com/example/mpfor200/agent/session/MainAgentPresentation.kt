@@ -30,12 +30,14 @@ internal object MainAgentPresentation {
     /** Immutable read-only history. The caller rechecks the actual surface/notice and drops old
      * snapshots on change; current live buttons/previews belong only to the actual page. */
     fun visibleEntries(snapshot: AgentConversationSnapshot): List<AgentVisibleTimelineEntry> =
-        Collections.unmodifiableList(snapshot.entries.map { entry ->
-            val user = entry.messages.singleOrNull { it.role == AgentSessionMessageRole.USER }
-            val assistant = entry.messages.singleOrNull { it.role == AgentSessionMessageRole.ASSISTANT }
-            AgentVisibleTimelineEntry(entry.id,entry.kind,entry.stage,user?.id,user?.text,
-                assistant?.id,assistant?.text,entry.events.map { AgentVisibleTimelineStep(it,label(it)) })
-        })
+        Collections.unmodifiableList(snapshot.entries.map(::visibleEntry))
+
+    internal fun visibleEntry(entry: AgentTimelineEntry): AgentVisibleTimelineEntry {
+        val user = entry.messages.singleOrNull { it.role == AgentSessionMessageRole.USER }
+        val assistant = entry.messages.singleOrNull { it.role == AgentSessionMessageRole.ASSISTANT }
+        return AgentVisibleTimelineEntry(entry.id,entry.kind,entry.stage,user?.id,user?.text,
+            assistant?.id,assistant?.text,entry.events.map { AgentVisibleTimelineStep(it,label(it)) })
+    }
 
     /** Only exact completed ordinary pairs from this current conversation. An accepted
      * command, failed/unknown turn, local tool receipt, protected workbench operation,
@@ -56,6 +58,7 @@ internal object MainAgentPresentation {
         AgentTimelineEvent.ACCEPTED -> "已接受本次请求"
         AgentTimelineEvent.ORDINARY_ATTEMPT_STARTED -> "已开始请求流程，不代表已发送"
         AgentTimelineEvent.ORDINARY_COMPLETED -> "已收到回复"
+        AgentTimelineEvent.ORDINARY_VISIBLE_ONLY -> "本次说明或工具回复保留显示，不自动进入普通模型上下文"
         AgentTimelineEvent.ORDINARY_FAILED -> "请求未完成，不会自动重试"
         AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT -> "已停止，未开始操作流程"
         AgentTimelineEvent.INTERRUPTED_POSSIBLE_SEND -> "请求已中断，可能已发送，不会自动重试"
@@ -63,6 +66,19 @@ internal object MainAgentPresentation {
         AgentTimelineEvent.PREPARED -> "方案已准备，尚未执行"
         AgentTimelineEvent.HANDOFF_REQUESTED -> "已请求打开目标页，尚未核实目标操作结果"
         AgentTimelineEvent.HANDOFF_FAILED -> "未能打开目标页，不会自动重试"
+        AgentTimelineEvent.CAMERA_TARGET_MOUNTED -> "已打开本次相机预设页，尚未核实设备参数"
+        AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL -> "设备参数尚未完整核验"
+        AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED -> "已核实本次相机参数，未自动拍摄"
+        AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE -> "未能核实或应用本次相机预设"
+        AgentTimelineEvent.CAMERA_CAPTURE_ATTEMPT_STARTED -> "本次手动拍摄流程已开始"
+        AgentTimelineEvent.CAMERA_CAPTURE_PROCESSING -> "本次拍摄进入本机处理"
+        AgentTimelineEvent.CAMERA_CAPTURE_PREPARED -> "本机照片已准备，尚未核实保存"
+        AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED -> "已开始本机保存，尚未取得保存回执"
+        AgentTimelineEvent.CAMERA_SAVE_VERIFIED -> "已核实本次照片保存至本机"
+        AgentTimelineEvent.CAMERA_SAVE_NOT_SAVED -> "本次照片未保存，不会自动重试"
+        AgentTimelineEvent.CAMERA_SAVE_UNKNOWN -> "本次照片可能已经保存，结果未确认，不会自动重试"
+        AgentTimelineEvent.CAMERA_CAPTURE_FAILED -> "本次手动拍摄未完成，不会自动重试"
+        AgentTimelineEvent.CAMERA_RENDER_FAILED -> "本机照片处理未完成，不会自动重试"
         AgentTimelineEvent.THEME_LIGHT_APPLIED -> "已核实切换到浅色模式"
         AgentTimelineEvent.THEME_DARK_APPLIED -> "已核实切换到深色模式"
         AgentTimelineEvent.THEME_SYSTEM_APPLIED -> "已核实切换到跟随系统"

@@ -1,5 +1,6 @@
 package com.example.mpfor200.agent.session
 
+import com.example.mpfor200.agent.photography.AgentCameraLaunchTicket
 import org.junit.Assert.*
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
@@ -704,6 +705,170 @@ class MainAgentSessionTest {
             fail("Entries must be immutable")
         } catch (_: UnsupportedOperationException) { }
         assertTrue(MainAgentPresentation.ordinaryModelHistory(snapshot).isEmpty())
+    }
+
+    @Test fun ordinaryVisibleOnlyUsesExactAcceptedAttemptAndCannotEnterModelHistory() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        assertTrue(s.observeTurn("普通问题","真实普通回复"))
+        val t = requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"附近在哪里拍照"))
+        assertFalse(s.main.observeOrdinaryVisibleOnly(s.active,s.notice,s.token,t,"附近在哪里拍照","请提供城市"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,t))
+        assertFalse(s.main.observeOrdinaryVisibleOnly(s.active,s.notice,s.token,t,"其他用户输入","请提供城市"))
+        assertTrue(s.main.observeOrdinaryVisibleOnly(s.active,s.notice,s.token,t,"附近在哪里拍照","请提供城市"))
+        assertFalse(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,t,"附近在哪里拍照","晚到的普通回复"))
+        val snapshot = s.snapshot()
+        assertEquals(AgentTimelineEvent.ORDINARY_VISIBLE_ONLY,snapshot.entries.last().events.last())
+        assertEquals(AgentSessionMessageOrigin.VISIBLE_ONLY_REPLY,snapshot.entries.last().messages.last().origin)
+        assertEquals(listOf("附近在哪里拍照","请提供城市"),snapshot.entries.last().messages.map { it.text })
+        assertEquals(listOf("普通问题","真实普通回复"),MainAgentPresentation.ordinaryModelHistory(snapshot).map { it.text })
+    }
+
+    private fun cameraHandoff(s: Scenario): AgentCameraLaunchTicket {
+        val tool = requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
+            AgentTimelineKind.CAMERA_RECIPE,"索尼黑卡风格拍照"))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,tool,AgentTimelineEvent.PREPARED))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,tool,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        val ticket = AgentCameraLaunchTicket()
+        assertTrue(s.main.recordCameraHandoffRequested(s.active,s.notice,s.token,tool,ticket))
+        assertFalse(s.main.recordCameraHandoffRequested(s.active,s.notice,s.token,tool,ticket))
+        return ticket
+    }
+
+    private fun claimCamera(s: Scenario): AgentCameraTargetObservation {
+        val ticket = cameraHandoff(s)
+        s.go(AgentSessionActivityRole.CAMERA)
+        assertNull(s.main.claimCameraTarget(s.active,s.notice,s.token,AgentCameraLaunchTicket(),Any(),Any()))
+        val result = requireNotNull(s.main.claimCameraTarget(s.active,s.notice,s.token,ticket,Any(),Any()))
+        assertNull(s.main.claimCameraTarget(s.active,s.notice,s.token,ticket,Any(),Any()))
+        return result
+    }
+
+    @Test fun cameraHandoffRequiresExactOneShotTicketAndActualMountReadback() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val target = claimCamera(s)
+        assertNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,target,Any()))
+        assertFalse(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))
+        assertTrue(s.main.observeCameraMounted(s.active,s.notice,s.token,target))
+        assertFalse(s.main.observeCameraMounted(s.active,s.notice,s.token,target))
+        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL))
+        assertNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,target,Any()))
+        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))
+        assertFalse(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))
+        s.go(AgentSessionActivityRole.ASSISTANT)
+        assertEquals(listOf(AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.PREPARED,
+            AgentTimelineEvent.LOCAL_ACTION_STARTED,AgentTimelineEvent.HANDOFF_REQUESTED,
+            AgentTimelineEvent.CAMERA_TARGET_MOUNTED,AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL,
+            AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED),s.snapshot().entries.single().events)
+        assertTrue(MainAgentPresentation.ordinaryModelHistory(s.snapshot()).isEmpty())
+    }
+
+    @Test fun cameraActualShutterAndSeparateOriginalNeverRestoreAnOldOperation() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val t = claimCamera(s)
+        assertTrue(s.main.observeCameraMounted(s.active,s.notice,s.token,t))
+        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,t,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))
+        val capture = Any()
+        val op = requireNotNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,t,capture))
+        assertNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,t,Any()))
+        assertFalse(s.main.recordCameraOperationEvent(s.active,s.notice,s.token,t,op,AgentTimelineEvent.CAMERA_SAVE_VERIFIED))
+        val actual = listOf(AgentTimelineEvent.CAMERA_CAPTURE_ATTEMPT_STARTED,AgentTimelineEvent.CAMERA_CAPTURE_PROCESSING,
+            AgentTimelineEvent.CAMERA_CAPTURE_PREPARED,AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED,
+            AgentTimelineEvent.CAMERA_SAVE_VERIFIED)
+        actual.forEach { assertTrue(s.main.recordCameraOperationEvent(s.active,s.notice,s.token,t,op,it)) }
+        assertNull(s.main.cameraOperationEntry(s.active,s.notice,s.token,t,op))
+        assertNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,t,capture))
+        assertFalse(s.main.recordCameraOperationEvent(s.active,s.notice,s.token,t,op,AgentTimelineEvent.CAMERA_SAVE_VERIFIED))
+        val original = Any()
+        val copy = requireNotNull(s.main.acceptCameraOriginalSave(s.active,s.notice,s.token,t,original))
+        assertFalse(s.main.recordCameraOperationEvent(s.active,s.notice,s.token,t,copy,AgentTimelineEvent.CAMERA_CAPTURE_ATTEMPT_STARTED))
+        assertTrue(s.main.recordCameraOperationEvent(s.active,s.notice,s.token,t,copy,AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED))
+        assertTrue(s.main.recordCameraOperationEvent(s.active,s.notice,s.token,t,copy,AgentTimelineEvent.CAMERA_SAVE_UNKNOWN))
+        assertNull(s.main.acceptCameraOriginalSave(s.active,s.notice,s.token,t,original))
+        s.go(AgentSessionActivityRole.ASSISTANT)
+        assertEquals(listOf(AgentTimelineKind.CAMERA_RECIPE,AgentTimelineKind.CAMERA_CAPTURE,
+            AgentTimelineKind.CAMERA_ORIGINAL_SAVE),s.snapshot().entries.map { it.kind })
+        assertEquals(listOf(AgentTimelineStage.VERIFIED,AgentTimelineStage.VERIFIED,AgentTimelineStage.UNKNOWN),
+            s.snapshot().entries.map { it.stage })
+    }
+
+    @Test fun cameraSaveInterruptedIsUnknownButPrephysicalFailureIsNeverAnAttempt() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val t = claimCamera(s)
+        assertTrue(s.main.observeCameraMounted(s.active,s.notice,s.token,t))
+        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,t,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))
+        val first = requireNotNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,t,Any()))
+        assertTrue(s.main.recordCameraOperationEvent(s.active,s.notice,s.token,t,first,AgentTimelineEvent.CAMERA_CAPTURE_FAILED))
+        val op = requireNotNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,t,Any()))
+        listOf(AgentTimelineEvent.CAMERA_CAPTURE_ATTEMPT_STARTED,AgentTimelineEvent.CAMERA_CAPTURE_PROCESSING,
+            AgentTimelineEvent.CAMERA_CAPTURE_PREPARED,AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED).forEach {
+            assertTrue(s.main.recordCameraOperationEvent(s.active,s.notice,s.token,t,op,it))
+        }
+        val camera = s.active
+        s.go(AgentSessionActivityRole.ASSISTANT)
+        assertFalse(s.main.recordCameraOperationEvent(camera,s.notice,s.token,t,op,AgentTimelineEvent.CAMERA_SAVE_VERIFIED))
+        assertEquals(listOf(AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.CAMERA_CAPTURE_FAILED),
+            s.snapshot().entries[1].events)
+        assertEquals(AgentTimelineEvent.CAMERA_SAVE_UNKNOWN,s.snapshot().entries.last().events.last())
+    }
+
+    @Test fun cameraPermissionTripAllowsOnlySameOwnerAndOneReturnBeforeMount() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val t = claimCamera(s)
+        val old = s.active
+        assertTrue(s.main.expectCameraPermissionPause(old,s.notice,s.token,t))
+        assertFalse(s.main.expectCameraPermissionPause(old,s.notice,s.token,t))
+        assertFalse(s.main.cameraTargetCurrent(old,s.notice,s.token,t))
+        assertFalse(s.main.observeCameraMounted(old,s.notice,s.token,t))
+        assertTrue(s.main.activityPaused(old))
+        assertTrue(s.main.activityStopped(old))
+        assertTrue(s.main.activityDestroyed(old)) // releases the stopped handle
+        s.now += 30_000 // nonce consumed already; permission may take longer
+        val next = requireNotNull(s.main.registerActivity(AgentSessionActivityRole.CAMERA,old.ownerKey))
+        assertTrue(s.main.activityStarted(next))
+        assertTrue(s.main.activityResumed(next))
+        assertFalse(s.main.cameraPermissionReturned(old,s.notice,s.token,t,true))
+        assertTrue(s.main.cameraPermissionReturned(next,s.notice,s.token,t,true))
+        assertFalse(s.main.cameraPermissionReturned(next,s.notice,s.token,t,true))
+        assertTrue(s.main.cameraTargetCurrent(next,s.notice,s.token,t))
+        assertTrue(s.main.observeCameraMounted(next,s.notice,s.token,t))
+        assertFalse(s.main.expectCameraPermissionPause(next,s.notice,s.token,t))
+    }
+
+    @Test fun cameraPermissionDenialAndUnrelatedOwnerNeverOpenRecipe() {
+        val denied = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val t = claimCamera(denied)
+        assertTrue(denied.main.expectCameraPermissionPause(denied.active,denied.notice,denied.token,t))
+        assertTrue(denied.main.cameraPermissionReturned(denied.active,denied.notice,denied.token,t,false))
+        assertFalse(denied.main.observeCameraMounted(denied.active,denied.notice,denied.token,t))
+        denied.go(AgentSessionActivityRole.ASSISTANT)
+        assertEquals(AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE,denied.snapshot().entries.single().events.last())
+
+        val foreign = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val old = claimCamera(foreign)
+        assertTrue(foreign.main.expectCameraPermissionPause(foreign.active,foreign.notice,foreign.token,old))
+        foreign.go(AgentSessionActivityRole.CAMERA)
+        assertFalse(foreign.main.cameraPermissionReturned(foreign.active,foreign.notice,foreign.token,old,true))
+        assertFalse(foreign.main.observeCameraMounted(foreign.active,foreign.notice,foreign.token,old))
+    }
+
+    @Test fun cameraHandoffExpiresAndUnrelatedRouteOrIdentityCannotClaim() {
+        val expired = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val ticket = cameraHandoff(expired)
+        expired.now += 15_001L
+        expired.go(AgentSessionActivityRole.CAMERA)
+        assertNull(expired.main.claimCameraTarget(expired.active,expired.notice,expired.token,ticket,Any(),Any()))
+        val other = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val ticket2 = cameraHandoff(other)
+        other.go(AgentSessionActivityRole.OTHER)
+        assertNull(other.main.claimCameraTarget(other.active,other.notice,other.token,ticket2,Any(),Any()))
+        other.go(AgentSessionActivityRole.CAMERA)
+        assertNull(other.main.claimCameraTarget(other.active,other.notice,other.token,ticket2,Any(),Any()))
+        val changed = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val t = claimCamera(changed)
+        changed.observeNewNotice()
+        assertFalse(changed.main.cameraTargetCurrent(changed.active,changed.notice,changed.token,t))
+        changed.go(AgentSessionActivityRole.ASSISTANT)
+        assertTrue(changed.snapshot().entries.isEmpty())
     }
 
     private fun race(block: () -> Unit) {

@@ -46,6 +46,8 @@ import com.example.mpfor200.agent.photography.RecipeFuture
 import com.example.mpfor200.agent.photography.RecipeReadback
 import com.example.mpfor200.agent.photography.RecipeRestrictionReadback
 import com.example.mpfor200.agent.photography.RecipeSettingsStatus
+import com.example.mpfor200.agent.session.AgentTimelineEvent
+import com.example.mpfor200.ui.effects.AgentActionVisualState
 import com.example.mpfor200.camera.fx.CameraFilterPreview
 import com.example.mpfor200.imaging.CameraLook
 import com.example.mpfor200.imaging.CameraTone
@@ -69,6 +71,19 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
+/** Typed, redacted receipt bridge into the exact current Main Agent camera target.
+ * All callbacks occur on Main, and carry only opaque controller tickets and event codes.
+ * The runtime's observations never themselves grant camera/storage authority. */
+internal interface RecipeCameraTimeline {
+    fun mounted(): Boolean
+    fun visualState(): AgentActionVisualState?
+    fun recordSettings(event: AgentTimelineEvent): Boolean
+    fun acceptCapture(ticket: RecipeCaptureTicket): Boolean
+    fun recordCapture(ticket: RecipeCaptureTicket,event: AgentTimelineEvent): Boolean
+    fun acceptOriginalSave(ticket: RecipeSaveTicket): Boolean
+    fun recordOriginalSave(ticket: RecipeSaveTicket,event: AgentTimelineEvent): Boolean
+}
+
 internal sealed interface AndroidRecipeBindResult {
     data class Bound(val caps: RecipeDeviceCaps) : AndroidRecipeBindResult
     data class Failed(val issue: RecipeCameraIssue) : AndroidRecipeBindResult
@@ -82,7 +97,8 @@ internal class AndroidRecipeCameraPort(
     context: Context,
     private val lifecycleOwner: LifecycleOwner,
     private val authority: RecipeCameraAuthority,
-    private val controller: AgentRecipeSessionController
+    private val controller: AgentRecipeSessionController,
+    private val timeline: RecipeCameraTimeline
 ) {
     private val app = context.applicationContext
     private val mainExecutor = ContextCompat.getMainExecutor(app)
@@ -435,6 +451,20 @@ internal class AndroidRecipeCameraPort(
             val captured = withTimeoutOrNull(10000L) {
                 suspendCancellableCoroutine { c ->
                     val callbackOnce = AtomicBoolean(false)
+                    // This is the actual physical submission boundary, not a UI animation
+                    // or a claimed result. The previously accepted user ticket remains the
+                    // sole camera authority, independently rechecked after the observation.
+                    if (!boundCurrent(b) || !controller.captureCurrent(ticket) ||
+                        !timeline.recordCapture(ticket,AgentTimelineEvent.CAMERA_CAPTURE_ATTEMPT_STARTED) ||
+                        !boundCurrent(b) || !controller.captureCurrent(ticket)) {
+                        c.resume(false)
+                        return@suspendCancellableCoroutine
+                    }
+                    onStateChanged()
+                    if (!boundCurrent(b) || !controller.captureCurrent(ticket)) {
+                        c.resume(false)
+                        return@suspendCancellableCoroutine
+                    }
                     b.capture.takePicture(options,mainExecutor,object : ImageCapture.OnImageSavedCallback {
                         override fun onImageSaved(results: ImageCapture.OutputFileResults) {
                             if (!callbackOnce.compareAndSet(false,true)) return
@@ -453,6 +483,10 @@ internal class AndroidRecipeCameraPort(
                 count?.takeIf { it in 4L..RECIPE_MAX_JPEG_BYTES && raw.length() == it }
             }
             if (exactBytes == null || !boundCurrent(b) || !controller.markProcessing(ticket)) return null
+            // Exact bounded raw capture accepted by the controller; no photo path,
+            // image, coordinates or raw prompt goes to the process-visible timeline.
+            if (!timeline.recordCapture(ticket,AgentTimelineEvent.CAMERA_CAPTURE_PROCESSING) ||
+                !boundCurrent(b) || !controller.captureCurrent(ticket)) return null
             onStateChanged()
             val result = withContext(Dispatchers.IO) { process(raw,ticket) }
             keepCurrentRaw = current() && controller.captureCurrent(ticket)

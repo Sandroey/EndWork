@@ -20,6 +20,31 @@ import android.provider.MediaStore
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.result.ActivityResultLauncher
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import com.example.mpfor200.agent.consent.AgentPageNotice
+import com.example.mpfor200.agent.photography.AgentCameraLaunchRegistry
+import com.example.mpfor200.agent.photography.AgentCameraRecipeSession
+import com.example.mpfor200.agent.session.AgentCameraOperationObservation
+import com.example.mpfor200.agent.session.AgentCameraTargetObservation
+import com.example.mpfor200.agent.session.AgentCameraWorkerProof
+import com.example.mpfor200.agent.session.AgentConversationToken
+import com.example.mpfor200.agent.session.AgentTimelineEvent
+import com.example.mpfor200.agent.session.AgentTimelineKind
+import com.example.mpfor200.ui.effects.AgentActionVisualBoundary
+import com.example.mpfor200.ui.effects.AgentActionVisualRun
+import com.example.mpfor200.ui.effects.AgentActionVisualState
+import com.example.mpfor200.agent.session.AndroidMainAgentRuntime
+import com.example.mpfor200.agent.session.MainAgentRuntimeBridge
+import com.example.mpfor200.camera.recipe.RecipeCameraAuthority
+import com.example.mpfor200.camera.recipe.RecipeCameraTimeline
+import com.example.mpfor200.camera.recipe.RecipeCaptureTicket
+import com.example.mpfor200.camera.recipe.RecipeSaveTicket
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.yield
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -239,10 +264,46 @@ private val EV_DEFAULT_INDEX: Int = EV_OPTIONS.indexOf("0.0").coerceAtLeast(0)
 class CameraActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
     companion object {
         const val EXTRA_PHOTO_TASK_ID = "photo_task_id"
+
+        private fun currentRecipeNotice(): AgentPageNotice {
+            val notice = UserManager.consentAuthNoticeNow()
+            return AgentPageNotice(notice,notice.sequence,notice.terminal)
+        }
     }
+
+    // The recipe entry is process-only and deliberately never saved or restored.
+    // Ordinary camera launches do not enter any of these permission/receipt paths.
+    private var recipeRoute = false
+    private val recipeOwner = Any()
+    private val recipeCanExecute = AtomicBoolean(false)
+    private var recipeNonce: String? = null
+    private var recipeExtrasValid = false
+    private var recipeFresh = false
+    private var recipeTerminal = false
+    private var recipeAdvancing = false
+    private var recipeUnavailable = false
+    private var recipeSaveUncertain = false
+    private var recipePermissionPending = false
+    private var recipePermissionPaused = false
+    private var recipePermissionResult: Boolean? = null
+    private var recipePermissionLauncher: ActivityResultLauncher<String>? = null
+    private var recipeSession: AgentCameraRecipeSession? = null
+    private var recipeConversation: AgentConversationToken? = null
+    private var recipeTarget: AgentCameraTargetObservation? = null
+    private var recipeProof: AgentCameraWorkerProof? = null
+    private var recipeMount by mutableStateOf<RecipeMount?>(null)
+    private var recipeStatus by mutableStateOf("正在确认本次相机方案")
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // This explicit route must be handled before any legacy task, settings,
+        // auth restore, ordinary permission, camera or location work. A malformed
+        // or stale recipe Intent can never degrade into an ordinary camera launch.
+        if (runCatching { intent.hasExtra(AgentCameraLaunchRegistry.EXTRA_NONCE) }.getOrDefault(true)) {
+            startRecipeRoute(savedInstanceState == null)
+            return
+        }
 
         // Retired task deep links are deliberately not ordinary camera launches. Never read,
         // migrate or delete old task files and never request CAMERA/location on this route.
@@ -280,6 +341,364 @@ class CameraActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
                 }
             }
         }
+    }
+
+    private data class RecipeMount(val authority: RecipeCameraAuthority,val timeline: RecipeCameraTimeline)
+
+    /** Only immutable session/owner and revocable memory proof cross into camera IO.
+     * No Activity reference, source admission, raw prompt or restored account. */
+    private class MountedRecipeAuthority(
+        private val session: AgentCameraRecipeSession,
+        private val proof: AgentCameraWorkerProof,
+        private val owner: Any,
+        private val canExecute: AtomicBoolean
+    ) : RecipeCameraAuthority {
+        override val recipe = session.recipe
+        override val launchIdentity = session.launchIdentity
+        override fun isCurrent(): Boolean = try {
+            canExecute.get() && proof.isCurrent() &&
+                AgentCameraLaunchRegistry.process.isCurrent(session,currentRecipeNotice(),proof.conversation,owner) &&
+                canExecute.get() && proof.isCurrent()
+        } catch (_: Exception) { false }
+    }
+
+    /** Main-only, exact target observations; an opaque receipt is not camera authority. */
+    private class MountedRecipeTimeline(
+        private val activity: CameraActivity,
+        private val token: AgentConversationToken,
+        private val target: AgentCameraTargetObservation,
+        private val authority: RecipeCameraAuthority
+    ) : RecipeCameraTimeline {
+        private var capture: RecipeCaptureTicket? = null
+        private var captureObservation: AgentCameraOperationObservation? = null
+        private var original: RecipeSaveTicket? = null
+        private var originalObservation: AgentCameraOperationObservation? = null
+        private var visualRun: AgentActionVisualRun? = null
+        private var visualOperation: AgentCameraOperationObservation? = null
+        private var visualSurface: MainAgentRuntimeBridge.ForegroundSurface? = null
+        private fun clearVisual() {
+            visualRun = null
+            visualOperation = null
+            visualSurface = null
+        }
+        private fun current(): MainAgentRuntimeBridge.ForegroundSurface? =
+            if (!authority.isCurrent()) null else AndroidMainAgentRuntime.foregroundSurface(activity)
+                ?.takeIf { it.conversationToken() === token }
+        override fun mounted(): Boolean = current()?.observeCameraMounted(token,target) == true
+        override fun recordSettings(event: AgentTimelineEvent): Boolean {
+            val surface = current() ?: return false
+            if (event == AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE) {
+                activity.recipeUnavailable = true
+                clearVisual()
+            }
+            return surface.recordCameraTargetEvent(token,target,event)
+        }
+        override fun acceptCapture(ticket: RecipeCaptureTicket): Boolean {
+            val observed = current()?.acceptCameraCapture(token,target,ticket) ?: return false
+            capture = ticket
+            captureObservation = observed
+            original = null
+            originalObservation = null
+            clearVisual()
+            return true
+        }
+        override fun recordCapture(ticket: RecipeCaptureTicket,event: AgentTimelineEvent): Boolean {
+            val observed = captureObservation ?: return false
+            if (capture !== ticket) return false
+            return recordOperation(observed,AgentTimelineKind.CAMERA_CAPTURE,event)
+        }
+        override fun acceptOriginalSave(ticket: RecipeSaveTicket): Boolean {
+            val observed = current()?.acceptCameraOriginalSave(token,target,ticket) ?: return false
+            original = ticket
+            originalObservation = observed
+            clearVisual()
+            return true
+        }
+        override fun recordOriginalSave(ticket: RecipeSaveTicket,event: AgentTimelineEvent): Boolean {
+            val observed = originalObservation ?: return false
+            if (original !== ticket) return false
+            return recordOperation(observed,AgentTimelineKind.CAMERA_ORIGINAL_SAVE,event)
+        }
+
+        private fun recordOperation(observed: AgentCameraOperationObservation,kind: AgentTimelineKind,
+                                    event: AgentTimelineEvent): Boolean {
+            val surface = current() ?: run { clearVisual(); return false }
+            if (!surface.recordCameraOperationEvent(token,target,observed,event)) {
+                clearVisual()
+                return false
+            }
+            when (event) {
+                AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED, AgentTimelineEvent.CAMERA_SAVE_UNKNOWN ->
+                    activity.recipeSaveUncertain = true
+                AgentTimelineEvent.CAMERA_SAVE_VERIFIED, AgentTimelineEvent.CAMERA_SAVE_NOT_SAVED ->
+                    activity.recipeSaveUncertain = false
+                else -> Unit
+            }
+            val active = when (kind) {
+                AgentTimelineKind.CAMERA_CAPTURE -> event in setOf(
+                    AgentTimelineEvent.CAMERA_CAPTURE_ATTEMPT_STARTED,
+                    AgentTimelineEvent.CAMERA_CAPTURE_PROCESSING,
+                    AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED)
+                AgentTimelineKind.CAMERA_ORIGINAL_SAVE -> event == AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED
+                else -> false
+            }
+            if (active && current() === surface) {
+                if (visualOperation !== observed || visualSurface !== surface || visualRun == null) {
+                    visualOperation = observed
+                    visualSurface = surface
+                    visualRun = AgentActionVisualRun.camera(surface,token,kind,observed)
+                }
+            } else clearVisual()
+            return true
+        }
+
+        override fun visualState(): AgentActionVisualState? {
+            val activeRun = visualRun ?: return null
+            val operation = visualOperation ?: return null
+            val surface = current() ?: run { clearVisual(); return null }
+            if (visualSurface !== surface) { clearVisual(); return null }
+            // Only the exact active camera operation is projectable here. CAMERA
+            // does not receive the complete Assistant conversation/history.
+            val entry = surface.cameraOperationEntry(token,target,operation)
+            return AgentActionVisualBoundary.current(activeRun,surface,token,authority.isCurrent(),entry)
+        }
+    }
+
+    private fun startRecipeRoute(fresh: Boolean) {
+        recipeRoute = true
+        recipeFresh = fresh
+        recipeNonce = runCatching { intent.getStringExtra(AgentCameraLaunchRegistry.EXTRA_NONCE) }.getOrNull()
+        recipeExtrasValid = runCatching {
+            recipeNonce != null && intent.extras?.keySet() == setOf(AgentCameraLaunchRegistry.EXTRA_NONCE)
+        }.getOrDefault(false)
+
+        // Override the normal camera back-capture transition for this sensitive
+        // route only. The previous real Assistant Activity remains directly beneath.
+        onBackPressedDispatcher.addCallback(this,object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() { finish() }
+        })
+        recipePermissionLauncher = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!recipeTerminal && recipePermissionPending && recipePermissionResult == null) {
+                recipePermissionResult = granted
+                // The result may arrive while STARTED. Actual RESUMED and the new
+                // exact runtime surface are independently required before continuing.
+                lifecycleScope.launch { yield(); advanceRecipeRoute() }
+            }
+        }
+        enableEdgeToEdge()
+        setContent {
+            NegativeSpaceTheme {
+                val mount = recipeMount
+                if (mount != null) {
+                    AgentRecipeCameraScreen(authority = mount.authority,timeline = mount.timeline,
+                        onExit = { finish() },onExitToOrdinaryCamera = ::openOrdinaryFromRecipe)
+                } else {
+                    Box(Modifier.fillMaxSize().background(AppColor.background).padding(24.dp),
+                        contentAlignment = Alignment.Center) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Text(recipeStatus,color = AppColor.textPrimary)
+                            TextButton(onClick = { finish() }) { Text("返回") }
+                        }
+                    }
+                }
+            }
+        }
+        val changes = AndroidMainAgentRuntime.changes
+        if (changes == null) {
+            closeRecipeRoute("本次方案已失效，请返回重新选择")
+            return
+        }
+        lifecycleScope.launch { changes.collect { advanceRecipeRoute() } }
+        lifecycleScope.launch {
+            delay(AgentCameraLaunchRegistry.TTL_MILLIS)
+            if (!recipeTerminal && recipeSession == null)
+                closeRecipeRoute("本次相机方案已过期，请返回重新选择")
+        }
+    }
+
+    private fun advanceRecipeRoute() {
+        if (!recipeRoute || recipeTerminal || recipeAdvancing || isFinishing || isDestroyed ||
+            !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        recipeAdvancing = true
+        try {
+            advanceRecipeCurrentSurface()
+        } catch (_: Exception) {
+            closeRecipeRoute("本次相机方案无法继续，请返回")
+        } finally {
+            recipeAdvancing = false
+        }
+    }
+
+    private fun advanceRecipeCurrentSurface() {
+        val existing = recipeMount
+        if (existing != null) {
+            if (!existing.authority.isCurrent() ||
+                ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED)
+                closeRecipeRoute("本次相机方案已失效。若正在保存，请查看相册；不会自动重试")
+            return
+        }
+        val surface = AndroidMainAgentRuntime.foregroundSurface(this) ?: return
+        val token = surface.conversationToken() ?: return
+        val registry = AgentCameraLaunchRegistry.process
+        if (recipeSession == null) {
+            val session = registry.consume(recipeNonce,currentRecipeNotice(),token,recipeOwner,
+                freshActivity = recipeFresh,extrasValid = recipeExtrasValid)
+            recipeNonce = null
+            if (session == null) {
+                closeRecipeRoute("本次相机方案无效或已使用，请返回重新选择")
+                return
+            }
+            recipeSession = session
+            recipeConversation = token
+            val target = surface.claimCameraTarget(token,session.sourceHandoffIdentity,session.launchIdentity,recipeOwner)
+            if (target == null) {
+                closeRecipeRoute("本次方案的会话已失效")
+                return
+            }
+            recipeTarget = target
+        }
+        val session = recipeSession ?: return
+        val target = recipeTarget ?: return
+        if (recipeConversation !== token || !registry.isCurrent(session,currentRecipeNotice(),token,recipeOwner)) {
+            closeRecipeRoute("本次相机方案已失效")
+            return
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            closeRecipeRoute("当前系统不支持本次安全相册保存")
+            return
+        }
+        val permissionGranted = ContextCompat.checkSelfPermission(this,Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        if (recipePermissionPending) {
+            val actual = recipePermissionResult ?: return
+            // The expected permission observation is not a grant. Check the real
+            // OS result and actual newly resumed surface before requesting a proof.
+            recipePermissionPending = false
+            if (!surface.cameraPermissionReturned(token,target,actual && permissionGranted) ||
+                !actual || !permissionGranted) {
+                closeRecipeRoute("未取得相机权限，请返回")
+                return
+            }
+        } else if (!permissionGranted) {
+            if (recipePermissionResult != null || !surface.expectCameraPermissionPause(token,target)) {
+                closeRecipeRoute("相机权限方案已失效")
+                return
+            }
+            recipePermissionPending = true
+            recipePermissionPaused = false
+            recipeStatus = "等待本次相机权限"
+            val launcher = recipePermissionLauncher ?: run {
+                closeRecipeRoute("无法请求本次相机权限")
+                return
+            }
+            // Never call the ordinary CAMERA + location permission launcher.
+            launcher.launch(Manifest.permission.CAMERA)
+            return
+        }
+        val proof = surface.captureCameraWorkerReadProof(token,target)
+        if (proof == null || !proof.isCurrent() || proof.conversation !== token ||
+            !registry.isCurrent(session,currentRecipeNotice(),token,recipeOwner)) {
+            proof?.revoke()
+            closeRecipeRoute("本次相机方案已失效")
+            return
+        }
+        recipeProof = proof
+        recipeCanExecute.set(true)
+        val authority = MountedRecipeAuthority(session,proof,recipeOwner,recipeCanExecute)
+        if (!authority.isCurrent()) {
+            closeRecipeRoute("本次相机方案已失效")
+            return
+        }
+        // Actual mount is reported by the child's composed Main effect; neither
+        // this assignment nor the source request claims parameters are applied.
+        recipeMount = RecipeMount(authority,MountedRecipeTimeline(this,token,target,authority))
+    }
+
+    private fun closeRecipeRoute(status: String) {
+        if (!recipeRoute || recipeTerminal) return
+        recipeTerminal = true
+        // Revoke worker operations synchronously before removing private UI.
+        recipeCanExecute.set(false)
+        recipeProof?.revoke()
+        recipeProof = null
+        val token = recipeConversation
+        val target = recipeTarget
+        val session = recipeSession
+        if (token != null && target != null) {
+            runCatching {
+                AndroidMainAgentRuntime.foregroundSurface(this)?.takeIf { it.conversationToken() === token }
+                    ?.closeCameraTarget(token,target)
+            }
+        }
+        if (session != null) AgentCameraLaunchRegistry.process.closeSession(session,recipeOwner)
+        recipeSession = null
+        recipeTarget = null
+        recipeConversation = null
+        recipeNonce = null
+        recipePermissionPending = false
+        recipeMount = null
+        recipeStatus = when {
+            recipeSaveUncertain -> "本次保存结果未确认，请查看相册；不会自动重试"
+            recipeUnavailable -> "本设备未能核实本次相机预设，快门不可用"
+            else -> status
+        }
+    }
+
+    private fun openOrdinaryFromRecipe() {
+        closeRecipeRoute("本次相机方案已结束")
+        // Only an explicit user choice reaches the existing ordinary camera, in
+        // a new ordinary Activity without any recipe/task/preset extras.
+        try {
+            startActivity(Intent(this,CameraActivity::class.java))
+            finishImmediately()
+        } catch (_: Exception) {
+            recipeStatus = "普通相机未能打开，请返回"
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (recipeRoute && !recipeTerminal) lifecycleScope.launch { yield(); advanceRecipeRoute() }
+    }
+
+    override fun onPause() {
+        if (recipeRoute && !recipeTerminal) {
+            recipeCanExecute.set(false)
+            if (recipePermissionPending && !recipePermissionPaused && recipeMount == null) {
+                // One exact nonexecuting initial permission trip only.
+                recipePermissionPaused = true
+            } else closeRecipeRoute("本次相机方案已失效。若正在保存，请查看相册；不会自动重试")
+        }
+        super.onPause()
+    }
+
+    override fun onStop() {
+        if (recipeRoute && !recipeTerminal &&
+            !(recipePermissionPending && recipePermissionPaused && recipeMount == null))
+            closeRecipeRoute("本次相机方案已失效")
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        if (recipeRoute) closeRecipeRoute("本次相机方案已结束")
+        super.onDestroy()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // This is not a fresh Activity. Never rebind a nonce or keep an ordinary
+        // camera acting on a newly delivered recipe Intent.
+        if (recipeRoute || runCatching { intent.hasExtra(AgentCameraLaunchRegistry.EXTRA_NONCE) }.getOrDefault(true)) {
+            recipeRoute = true
+            finish()
+        }
+    }
+
+    override fun finish() {
+        if (recipeRoute) {
+            closeRecipeRoute("本次相机方案已结束")
+            finishImmediately()
+        } else super.finish()
     }
 }
 @Composable

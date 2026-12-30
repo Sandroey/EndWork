@@ -111,6 +111,7 @@ class FeedAiActivity : ComponentActivity() {
                     }
                 ) {
                     AiEditScreen(
+                        ownerActivity = this@FeedAiActivity,
                         exitGate = consentExitGate,
                         initialUri = intent.getStringExtra(EXTRA_IMAGE_URI)
                             ?.let { runCatching { android.net.Uri.parse(it) }.getOrNull() },

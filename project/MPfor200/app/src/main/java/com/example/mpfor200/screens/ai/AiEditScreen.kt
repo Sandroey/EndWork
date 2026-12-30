@@ -1,6 +1,15 @@
 package com.example.mpfor200.screens.ai
 
 import android.animation.ValueAnimator
+import android.app.Activity
+import com.example.mpfor200.agent.session.*
+import com.example.mpfor200.agent.orchestration.*
+import com.example.mpfor200.agent.photography.AgentCameraLaunchRegistry
+import com.example.mpfor200.agent.photography.AgentCameraLaunchTicket
+import com.example.mpfor200.ui.effects.AgentActionVisualRun
+import com.example.mpfor200.ui.effects.AgentActionVisualBoundary
+import com.example.mpfor200.ui.effects.AgentActionVisualOverlay
+import com.example.mpfor200.ui.effects.AgentActionTimelineSteps
 import android.content.Context
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityManager
@@ -275,12 +284,28 @@ private val CONTINUE_SUGGESTIONS = listOf(
 
 @Composable
 internal fun AiEditScreen(
+    ownerActivity: Activity,
     initialUri: Uri? = null,
     exitGate: ConsentUiExitGate? = null,
     onBack: (origin: Offset?, startRadius: Float) -> Unit
-) = GazeHost { AiWorkspace(initialUri, exitGate, onBack) }
+) = GazeHost { AiWorkspace(ownerActivity, initialUri, exitGate, onBack) }
 
 /** Page-owned transient data only; never placed in the legacy session stores. */
+private class ActualMainTool(
+    val surface: MainAgentRuntimeBridge.ForegroundSurface,
+    val token: AgentConversationToken,
+    val kind: AgentTimelineKind,
+    val observation: AgentToolObservation
+)
+private class ActualMainOrdinary(
+    val surface: MainAgentRuntimeBridge.ForegroundSurface,
+    val token: AgentConversationToken,
+    val observation: AgentOrdinaryTurnObservation
+)
+private class LiveCameraCard(
+    val proposal: MainCameraProposal, val context: MainIntentContext,
+    val tool: ActualMainTool, val lease: AgentPageAdmissionLease
+)
 private class WorkbenchChoice(val fence: ConsentUiFence, val raw: String) {
     override fun toString() = "WorkbenchChoice(redacted)"
 }
@@ -311,6 +336,7 @@ private fun observedWorkbenchAuth(): ConsentUiAuthMark {
 
 @Composable
 private fun AiWorkspace(
+    ownerActivity: Activity,
     initialUri: Uri?,
     exitGate: ConsentUiExitGate?,
     onBack: (Offset?, Float) -> Unit
@@ -362,8 +388,6 @@ private fun AiWorkspace(
     /** 聊天模式（Dot 单窗连续对话 + 自动压缩上下文） */
     var chatTurns by rememberResetTrackedState(listOf<DotChatTurn>(), ::markSessionWrite)
     var streamingTurn by remember { mutableStateOf<DotChatTurn?>(null) }
-    var chatSummary by rememberResetTrackedState("", ::markSessionWrite)
-    var chatCompressedUpTo by rememberResetTrackedState(0, ::markSessionWrite)
 
     var input by rememberResetTrackedState("", ::markSessionWrite)
     var mode by rememberResetTrackedState(if (initialUri != null) AiMode.Task else AiMode.Chat, ::markSessionWrite)
@@ -399,9 +423,25 @@ private fun AiWorkspace(
     var legacyJob by remember { mutableStateOf<Job?>(null) }
     var legacyRun by remember { mutableStateOf<Any?>(null) }
     val publishedLegacyRun = remember { AtomicReference<Any?>(null) }
-    var ordinaryPersistAllowed by remember { mutableStateOf(false) }
-    val ordinaryPersistGate = remember { AtomicBoolean(false) }
-    var historyQuarantined by remember { mutableStateOf(false) }
+    var mainSurface by remember { mutableStateOf<MainAgentRuntimeBridge.ForegroundSurface?>(null) }
+    var mainToken by remember { mutableStateOf<AgentConversationToken?>(null) }
+    var mainSnapshot by remember { mutableStateOf<AgentConversationSnapshot?>(null) }
+    var mainNotice by remember { mutableStateOf<ConsentUiAuthMark?>(null) }
+    var visualRun by remember { mutableStateOf<AgentActionVisualRun?>(null) }
+    var ordinaryObservation by remember { mutableStateOf<ActualMainOrdinary?>(null) }
+    var liveOrdinary by remember { mutableStateOf<ActualMainOrdinary?>(null) }
+    var preparedLocalTool by remember { mutableStateOf<ActualMainTool?>(null) }
+    var preparedLocalTurn by remember { mutableStateOf<DotChatTurn?>(null) }
+    var qTool by remember { mutableStateOf<ActualMainTool?>(null) }
+    var qToolTicket by remember { mutableStateOf<ConsentUiOperationTicket?>(null) }
+    var qStarted by remember { mutableStateOf(false) }
+    var cameraCard by remember { mutableStateOf<LiveCameraCard?>(null) }
+    var previousCamera by remember { mutableStateOf<MainCameraContinuity?>(null) }
+    var continuityBoundary by remember { mutableStateOf(Any()) }
+    var presentationFence by remember { mutableStateOf(Any()) }
+    var requestOrdinal by remember { mutableLongStateOf(0L) }
+    var pendingCamera by remember { mutableStateOf<AgentCameraLaunchTicket?>(null) }
+    val cameraInventory = remember { AgentToolInventory(setOf(AgentToolId.CAMERA_RECIPE,AgentToolId.CAMERA_OPEN)) }
     var pauseUncertainty by remember { mutableStateOf(false) }
     var resetRequestedFor by remember { mutableStateOf<AiResetToken?>(null) }
 
@@ -421,6 +461,122 @@ private fun AiWorkspace(
         if (actualResumed()) admission.acquire(pageOwner,observedPageNotice()) else null
     fun pageLeaseCurrent(lease: AgentPageAdmissionLease?): Boolean =
         lease != null && !lease.isRevoked() && admission.verify(lease,pageOwner,observedPageNotice())
+    fun cancelPendingCamera() {
+        val old = pendingCamera
+        pendingCamera = null
+        if (old != null) AgentCameraLaunchRegistry.process.cancel(old)
+    }
+    fun invalidateCards(resetContinuity: Boolean, retainDeparture: Boolean = false) {
+        if (!retainDeparture) cancelPendingCamera()
+        cameraCard = null
+        preparedLocalTool = null
+        preparedLocalTurn = null
+        presentationFence = Any()
+        if (resetContinuity) { previousCamera = null; continuityBoundary = Any() }
+    }
+    fun dropLiveHistory() {
+        visualRun = null
+        liveOrdinary = null
+        preparedLocalTurn = null
+        preparedLocalTool = null
+        chatTurns = emptyList()
+        clearReplyPresentation()
+    }
+    fun refreshMain() {
+        val actual = observedWorkbenchAuth()
+        if (mainNotice?.same(actual) != true) {
+            mainNotice = actual
+            mainSnapshot = null
+            mainToken = null
+            mainSurface = null
+            dropLiveHistory()
+        }
+        val surface = if (actualResumed()) AndroidMainAgentRuntime.foregroundSurface(ownerActivity) else null
+        val token = surface?.conversationToken()
+        if (surface == null || token == null) {
+            // If the Activity did not pause but actually lost exclusive runtime
+            // foreground (e.g. multi-resumed), revoke this route rather than
+            // trying to continue an admitted cloud/recipe operation off-owner.
+            if (mainSurface!=null && actualResumed()) {
+                invalidateCards(true)
+                val old=legacyJob
+                publishedLegacyRun.set(null)
+                legacyRun=null; legacyJob=null; ordinaryObservation=null
+                streamingTurn=null; streamingSlot=null; busy=false; status=""
+                cancelWorkbenchJob(old)
+                admission.leaveRoute(pageOwner)
+                foreground.set(false)
+                if(consentState.active?.stage is ConsentUiOperationStage.Executing) pauseUncertainty=true
+                val next=boundary.pause(consentState,pageOwner,qController,null)
+                publishConsent(next)
+                qController?.setRemoteEligible(false); qController?.reset(); qEligible=false
+                cancelWorkbenchJob(workJob)
+                workJob=null; workJobOwner=null; workChoice=null; workPreview=null
+                qTool=null; qToolTicket=null; qStarted=false
+                input=""; pickedUri=null; uploadedUrl=""; currentUrl=""; turns=emptyList()
+                selectedLocalUri=null; sourceCandidate=null; freshResult=null
+                dropLiveHistory()
+            }
+            mainSurface = null
+            visualRun = null
+            return
+        }
+        val snapshot = surface.conversationSnapshot(token) ?: return
+        if (!actual.same(observedWorkbenchAuth())) return
+        if (mainToken !== token) {
+            newScrollHistory(armFollow = true)
+            dropLiveHistory()
+            invalidateCards(true)
+        } else if (mainSurface !== surface && mainSurface != null) {
+            dropLiveHistory()
+            invalidateCards(true)
+        }
+        mainSurface = surface
+        mainToken = token
+        mainSnapshot = snapshot
+        sessionReady = true
+    }
+    fun currentMain(): Pair<MainAgentRuntimeBridge.ForegroundSurface,AgentConversationToken>? {
+        if (!actualResumed() || consentState.auth?.same(observedWorkbenchAuth()) != true ||
+            capturePageLease() == null) return null
+        val surface = AndroidMainAgentRuntime.foregroundSurface(ownerActivity) ?: return null
+        val token = surface.conversationToken() ?: return null
+        if (mainSurface !== surface || mainToken !== token) refreshMain()
+        return if (mainSurface === surface && mainToken === token) surface to token else null
+    }
+    fun beginTool(kind: AgentTimelineKind, visibleUser: String? = null): ActualMainTool? {
+        val (surface,token) = currentMain() ?: return null
+        val obs = if (visibleUser != null) surface.observeNoImageToolAccepted(token,kind,visibleUser)
+            else surface.observeProtectedToolAccepted(token,kind)
+        if (obs == null) return null
+        refreshMain()
+        return ActualMainTool(surface,token,kind,obs)
+    }
+    fun recordTool(tool: ActualMainTool, event: AgentTimelineEvent): Boolean {
+        val ok = tool.surface.recordToolEvent(tool.token,tool.observation,event)
+        if (ok && event.stage == AgentTimelineStage.ATTEMPT_STARTED)
+            visualRun = AgentActionVisualRun.tool(tool.surface,tool.token,tool.kind,tool.observation)
+        else if (event.stage != AgentTimelineStage.ATTEMPT_STARTED &&
+            visualRun?.observationRef===tool.observation) visualRun = null
+        refreshMain()
+        return ok
+    }
+    fun finishQTool(ticket: ConsentUiOperationTicket, outcome: ConsentUiFinished?) {
+        val tool = qTool?.takeIf { qToolTicket === ticket } ?: return
+        if (outcome == null) return
+        val event = when (outcome.kind) {
+            ConsentUiFinishKind.NOT_SENT -> if (!outcome.mayHaveDispatched && !outcome.uploadAccepted)
+                AgentTimelineEvent.Q_NOT_SENT else AgentTimelineEvent.Q_UNKNOWN_POSSIBLE_SEND
+            ConsentUiFinishKind.EDITED -> AgentTimelineEvent.Q_IMAGE_RESULT_REPORTED
+            ConsentUiFinishKind.TEXT -> AgentTimelineEvent.Q_TEXT_RETURNED
+            ConsentUiFinishKind.SERVER_REJECTED -> AgentTimelineEvent.Q_FAILED
+            ConsentUiFinishKind.UNKNOWN -> if (outcome.uploadAccepted && tool.kind == AgentTimelineKind.CLOUD_REFINE)
+                AgentTimelineEvent.Q_UPLOAD_ACCEPTED_EDIT_UNKNOWN else AgentTimelineEvent.Q_UNKNOWN_POSSIBLE_SEND
+            ConsentUiFinishKind.IGNORED -> AgentTimelineEvent.Q_UNKNOWN_POSSIBLE_SEND
+        }
+        recordTool(tool,event)
+        if(qTool===tool && qToolTicket===ticket) { qTool=null; qToolTicket=null; qStarted=false }
+    }
     fun ConsentFreshSelectionRoute.admissionRoute() = when (this) {
         ConsentFreshSelectionRoute.PICKER -> AgentPagePickerRoute.PICKER
         ConsentFreshSelectionRoute.EDITOR -> AgentPagePickerRoute.EDITOR
@@ -433,6 +589,11 @@ private fun AiWorkspace(
         cancelWorkbenchJob(old)
     }
     fun cancelLegacy() {
+        ordinaryObservation?.let { it.surface.cancelOrdinaryObservation(it.token,it.observation) }
+        ordinaryObservation = null
+        visualRun = null
+        liveOrdinary = null
+        chatTurns = emptyList()
         val old = legacyJob
         legacyRun = null
         publishedLegacyRun.set(null)
@@ -446,6 +607,9 @@ private fun AiWorkspace(
         cancelWorkbenchJob(old)
     }
     fun clearConsentPresentation(clearSelection: Boolean = true) {
+        qTool?.let { old -> recordTool(old,if(qStarted) AgentTimelineEvent.Q_UNKNOWN_POSSIBLE_SEND
+            else AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT) }
+        qTool=null; qToolTicket=null; qStarted=false
         clearReplyPresentation()
         cancelWork()
         workChoice = null
@@ -476,10 +640,10 @@ private fun AiWorkspace(
         themeForegroundEpoch.invalidate()
         latestThemeFeedback = null
         publishConsent(next)
-        historyQuarantined = true
+        invalidateCards(true)
+        mainSnapshot = null; mainToken = null; mainSurface = null; mainNotice = null
+        qTool = null; qToolTicket = null; qStarted = false
         pauseUncertainty = false
-        ordinaryPersistGate.set(false)
-        ordinaryPersistAllowed = false
         val old = qController
         qController = null
         qEligible = false
@@ -494,8 +658,6 @@ private fun AiWorkspace(
         freshResult = null
         newScrollHistory(armFollow = false)
         chatTurns = emptyList()
-        chatSummary = ""
-        chatCompressedUpTo = 0
         input = ""
         needLogin = !UserManager.isLoggedIn
         // The event that noticed the transition never resumes an old user action.
@@ -521,6 +683,7 @@ private fun AiWorkspace(
         return created
     }
     fun clearSelectedWorkbench() {
+        invalidateCards(true)
         pauseUncertainty = false
         publishConsent(boundary.clearSelectionOrReset(consentState,boundary.fence(consentState)))
         revokeQ()
@@ -534,6 +697,7 @@ private fun AiWorkspace(
     }
     fun writeWorkbenchPrompt(raw: String) {
         if (!syncNotice() || !actualResumed()) return
+        invalidateCards(false)
         // Typing the next ordinary no-photo draft does not invalidate an already-running ordinary reply.
         if (legacyRun != null && selectedLocalUri == null && consentState.selection === ConsentUiSelection.None) { input = raw; resetRequestedFor = null; return }
         publishConsent(boundary.promptWritten(consentState,boundary.fence(consentState)))
@@ -544,6 +708,7 @@ private fun AiWorkspace(
     }
     fun writeWorkbenchMode(value: AiMode) {
         if (!syncNotice() || !actualResumed()) return
+        invalidateCards(true)
         publishConsent(boundary.modeWritten(consentState,boundary.fence(consentState),value.consentMode()))
         qController?.changeMode(value.consentMode())
         clearConsentPresentation(clearSelection = false)
@@ -597,12 +762,12 @@ private fun AiWorkspace(
         val risk = privateWorkbenchFrame()
         themeForegroundEpoch.invalidate()
         latestThemeFeedback = null
+        invalidateCards(true)
+        visualRun = null
         admission.close(pageOwner)
         foreground.set(false)
         publishConsent(boundary.exit(consentState,pageOwner))
         pauseUncertainty = false
-        ordinaryPersistGate.set(false)
-        ordinaryPersistAllowed = false
         val old = qController
         qController = null
         qEligible = false
@@ -620,7 +785,7 @@ private fun AiWorkspace(
         }
     }
     SideEffect { if (privateWorkbenchFrame()) exitGate?.notePrivateFrame(pageOwner) }
-    LaunchedEffect(pageOwner) { UserManager.consentAuthNotices.collect { syncNotice() } }
+    LaunchedEffect(pageOwner) { UserManager.consentAuthNotices.collect { syncNotice(); refreshMain() } }
 
     fun currentResetToken() = AiResetToken(mode, sessionGeneration)
 
@@ -631,7 +796,7 @@ private fun AiWorkspace(
     }
     fun canResetMode(): Boolean = sessionReady && actualResumed() && !busy && !workBusy && !actionBusy &&
         (hasImage || consentState.active != null || workChoice != null ||
-            if (mode == AiMode.Chat) chatTurns.isNotEmpty() || chatSummary.isNotBlank()
+            if (mode == AiMode.Chat) mainSnapshot?.entries?.isNotEmpty() == true
             else turns.isNotEmpty())
     val canReset = canResetMode()
     // Only an actually current local callback supplies this model. No legacy/server URL is rendered.
@@ -698,73 +863,26 @@ private fun AiWorkspace(
 
 
     // 入口初始化：恢复聊天单窗上下文与任务模式会话；外部带图进来直接进入任务模式
-    // Restore old disk history only while its actual page/notice remains current. Old image
-    // strings are historical presence, never fresh permissions and never auto-loaded remotely.
-    LaunchedEffect(initialUri) {
-        if (!sessionReady && !historyQuarantined && syncNotice()) {
-            val expected = boundary.fence(consentState)
-            val mark = consentState.auth
-            val savedChat = withContext(Dispatchers.IO) {
-                if (mark?.same(observedWorkbenchAuth()) == true && boundary.current(publishedConsent.get(),expected))
-                    DotChatSessionStore.load(ctx) else null
-            }
-            if (syncNotice() && !historyQuarantined && boundary.current(consentState,expected) && savedChat != null) {
-                chatSummary = savedChat.summary
-                chatCompressedUpTo = savedChat.compressedUpTo
-                newScrollHistory(armFollow = conversationScroll.following)
-                chatTurns = savedChat.turns
-            }
-            if (syncNotice() && !historyQuarantined && boundary.current(consentState,expected)) {
-                if (initialUri != null) {
-                    // Intent-provided source is not a current trusted picker callback.
-                    mode = AiMode.Task
-                    publishConsent(boundary.modeWritten(consentState,boundary.fence(consentState),mode.consentMode()))
-                    pickedUri = initialUri
-                    turns = emptyList()
-                } else {
-                    val saved = withContext(Dispatchers.IO) {
-                        if (mark?.same(observedWorkbenchAuth()) == true && boundary.current(publishedConsent.get(),expected))
-                            AiSessionStore.load(ctx) else null
-                    }
-                    if (syncNotice() && !historyQuarantined && boundary.current(consentState,expected) && saved != null) {
-                        pickedUri = saved.pickedUri.takeIf { it.isNotBlank() }?.let(Uri::parse)
-                        uploadedUrl = saved.uploadedUrl
-                        currentUrl = saved.currentUrl
-                        turns = saved.turns
-                    }
-                }
-                if (pickedUri != null || uploadedUrl.isNotBlank() || currentUrl.isNotBlank() || turns.isNotEmpty()) {
-                    publishConsent(boundary.setHistoricalSelection(consentState,boundary.fence(consentState),ConsentUiHistoricalMarker()))
-                }
-            }
+    // Actual process session is the only history source. Legacy ownerless bytes
+    // are neither automatically imported/written nor erased by this page.
+    LaunchedEffect(ownerActivity,initialUri) {
+        if (syncNotice() && initialUri != null) {
+            mode = AiMode.Task
+            publishConsent(boundary.modeWritten(consentState,boundary.fence(consentState),mode.consentMode()))
+            pickedUri = initialUri
+            publishConsent(boundary.setHistoricalSelection(consentState,boundary.fence(consentState),ConsentUiHistoricalMarker()))
         }
-
-        sessionReady = true
-    }
-
-    // New workbench photo/card/results are memory-only. Do not auto-save or clear the old
-    // ownerless image history when an authority change cleared this page's presentation.
-    // Ordinary no-photo chat writes only after a current explicit ordinary conversation action.
-    LaunchedEffect(sessionReady, ordinaryPersistAllowed, chatSummary, chatCompressedUpTo, chatTurns) {
-        if (!sessionReady || !ordinaryPersistAllowed || !noSelectedImage() || !syncNotice()) return@LaunchedEffect
-        val mark = consentState.auth ?: return@LaunchedEffect
-        val persistLease = capturePageLease() ?: return@LaunchedEffect
-        val summary = chatSummary
-        val compressed = chatCompressedUpTo
-        val snapshot = chatTurns
-        if (summary.isBlank() && snapshot.isEmpty()) return@LaunchedEffect
-        withContext(Dispatchers.IO) {
-            val current = publishedConsent.get()
-            if (boundary.canWriteOrdinaryHistory(current,pageOwner,mark,ordinaryPersistGate.get()) &&
-                mark.same(observedWorkbenchAuth()) && pageLeaseCurrent(persistLease))
-                DotChatSessionStore.save(ctx,summary,compressed,snapshot)
-        }
-        // A disk write already underway is not revocable; never apply its old result to the new page.
-        syncNotice()
+        refreshMain()
+        AndroidMainAgentRuntime.changes?.collect { syncNotice(); refreshMain() }
     }
 
     fun resetCurrentMode() {
         if (!syncNotice() || !actualResumed()) return
+        if (mode == AiMode.Chat) {
+            val (surface,token) = currentMain() ?: return
+            if (surface.newConversation(token) == null) return
+            refreshMain()
+        }
         clearSelectedWorkbench()
         guide.stop()
         freshResult = null
@@ -773,16 +891,12 @@ private fun AiWorkspace(
         if (mode == AiMode.Chat) {
             newScrollHistory(armFollow = true)
             chatTurns = emptyList()
-            chatSummary = ""
-            chatCompressedUpTo = 0
-            if (!historyQuarantined) DotChatSessionStore.clear(ctx)
             toast(ctx, "已开启新的摄影对话")
         } else {
             pickedUri = null
             uploadedUrl = ""
             currentUrl = ""
             turns = emptyList()
-            if (!historyQuarantined) AiSessionStore.clear(ctx)
             toast(ctx, "已重置当前修图任务")
         }
     }
@@ -940,31 +1054,29 @@ private fun AiWorkspace(
     }
 
     fun launchWorkbenchSelection(route: ConsentFreshSelectionRoute, editorUri: Uri? = null,
-        localOnly: Boolean = false, openLegacyEditor: Boolean = false) {
+        localOnly: Boolean = false, openLegacyEditor: Boolean = false): Boolean {
         if (!syncNotice() || !actualResumed() || !sessionReady ||
             busy || actionBusy || workJob != null || expectedLaunch != null ||
             (route == ConsentFreshSelectionRoute.EDITOR && (editorUri == null || selectedLocalUri != editorUri)) ||
-            (openLegacyEditor && (!localOnly || route != ConsentFreshSelectionRoute.PICKER || !noSelectedImage()))) return
+            (openLegacyEditor && (!localOnly || route != ConsentFreshSelectionRoute.PICKER || !noSelectedImage()))) return false
         val originNotice = consentState.auth
-        val originLease = capturePageLease() ?: return
-        ordinaryPersistAllowed = false
-        ordinaryPersistGate.set(false)
+        val originLease = capturePageLease() ?: return false
         guide.stop()
         clearSelectedWorkbench()
         input = ""
         val controller = if (!localOnly && consentState.auth?.available == true) ensureQ() else null
-        if (!syncNotice() || originNotice?.same(consentState.auth) != true || !pageLeaseCurrent(originLease)) return
+        if (!syncNotice() || originNotice?.same(consentState.auth) != true || !pageLeaseCurrent(originLease)) return false
         val useLocal = localOnly || consentState.auth?.available != true || controller == null
         val expected = boundary.fence(consentState)
         // beginFreshSelection performs only bounded memory operations; keep launch ownership
         // together on main, and never leave a pending ticket without its exact result nonce.
         if (useLocal) {
-            val pageTicket = admission.beginPicker(pageOwner,observedPageNotice(),originLease,route.admissionRoute()) ?: return
+            val pageTicket = admission.beginPicker(pageOwner,observedPageNotice(),originLease,route.admissionRoute()) ?: return false
             val next = boundary.beginLocalSelection(consentState,expected,route,pageTicket.nonce)
             val ticket = next.localLaunch
             if (ticket == null) {
                 admission.cancelPicker(pageOwner,observedPageNotice(),pageTicket)
-                return
+                return false
             }
             publishConsent(next)
             expectedPagePicker = pageTicket
@@ -980,17 +1092,17 @@ private fun AiWorkspace(
                 if (handle != null) q.cancelFreshSelection(handle,route)
                 qEligible = false
                 workMessage = "选图状态无法确认，请重新选择。"
-                return
+                return false
             }
             qEligible = false
             val next = boundary.beginSelection(consentState,expected,handle,route,pageTicket.nonce)
             val ticket = next.launch
-            if (ticket == null) { q.cancelFreshSelection(handle,route); return }
+            if (ticket == null) { q.cancelFreshSelection(handle,route); return false }
             publishConsent(next)
             expectedPagePicker = pageTicket
             expectedLaunch = ticket
         }
-        val nonce = expectedPagePicker?.nonce ?: return
+        val nonce = expectedPagePicker?.nonce ?: return false
         try {
             if (route == ConsentFreshSelectionRoute.PICKER)
                 picker.launch(PhotoPickerActivity.intent(ctx,maxCount = 1)
@@ -998,9 +1110,11 @@ private fun AiWorkspace(
             else editorLauncher.launch(Intent(ctx,PhotoEditorActivity::class.java)
                 .putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI,requireNotNull(editorUri).toString())
                 .putExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST,nonce))
+            return true
         } catch (_: Exception) {
             cancelPendingSelection(expectedLaunch)
             workMessage = "无法打开选择页面。"
+            return false
         }
     }
 
@@ -1009,6 +1123,8 @@ private fun AiWorkspace(
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> {
+                    invalidateCards(true)
+                    dropLiveHistory()
                     syncNotice()
                     if (guide.visit != null) {
                         foreground.set(false)
@@ -1028,6 +1144,10 @@ private fun AiWorkspace(
                     }
                 }
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    // Only this deliberate pending camera departure retains its ticket.
+                    invalidateCards(true,retainDeparture = pendingCamera != null)
+                    visualRun = null
+                    mainSurface = null
                     // Revoke actual wire admission synchronously before presentation or cancellation.
                     val launchTicket = expectedPagePicker
                     admission.pause(pageOwner,launchTicket)
@@ -1066,7 +1186,8 @@ private fun AiWorkspace(
 
     // Explicit user handoffs leave the Agent route before presenting another destination.
     // They grant neither network permission nor a continuation of an old consent.
-    fun departAgentSurface() {
+    fun departAgentSurface(retainCameraDeparture: Boolean = false) {
+        invalidateCards(true,retainDeparture = retainCameraDeparture)
         val private = privateWorkbenchFrame()
         val possiblySent = consentState.active?.stage is ConsentUiOperationStage.Executing
         admission.leaveRoute(pageOwner)
@@ -1086,8 +1207,6 @@ private fun AiWorkspace(
         }
         if (possiblySent) pauseUncertainty = true
         cancelLegacy()
-        ordinaryPersistGate.set(false)
-        ordinaryPersistAllowed = false
     }
 
     fun resumeAgentSurfaceAfterManualBack() {
@@ -1096,13 +1215,21 @@ private fun AiWorkspace(
         val resumed = admission.resume(pageOwner,observedPageNotice())
         foreground.set(resumed)
         if (resumed) publishConsent(boundary.resume(consentState,pageOwner,qController))
+        refreshMain()
     }
 
-    fun launchAgentHandoff(intent: Intent) {
+    fun launchAgentHandoff(intent: Intent, suppliedTool: ActualMainTool? = null) {
         val lease = capturePageLease() ?: return
         if (!syncNotice() || !pageLeaseCurrent(lease)) return
+        val tool = suppliedTool ?: if(noSelectedImage())
+            beginTool(AgentTimelineKind.APP_NAVIGATION,"打开应用页面") ?: return else null
+        if(tool!=null && !recordTool(tool,AgentTimelineEvent.LOCAL_ACTION_STARTED)) return
         departAgentSurface()
-        try { ctx.startActivity(intent) } catch (_: Exception) {
+        try {
+            ownerActivity.startActivity(intent)
+            if(tool!=null) recordTool(tool,AgentTimelineEvent.HANDOFF_REQUESTED)
+        } catch (_:Exception) {
+            if(tool!=null) recordTool(tool,AgentTimelineEvent.HANDOFF_FAILED)
             resumeAgentSurfaceAfterManualBack()
             toast(ctx,"暂时无法打开目标页面。")
         }
@@ -1111,8 +1238,19 @@ private fun AiWorkspace(
     fun openManualShortcut(command: AppShortcut) {
         if (!syncNotice() || !actualResumed() || !noSelectedImage() || busy || actionBusy ||
             workJob != null || consentState.active != null || capturePageLease() == null) return
+        val supplied = preparedLocalTool?.takeIf {
+            preparedLocalTurn?.actions?.any { a -> a.extra==command.name } == true
+        }
+        val tool = supplied ?: beginTool(AgentTimelineKind.APP_NAVIGATION,"打开"+command.title) ?: return
+        if(!recordTool(tool,AgentTimelineEvent.LOCAL_ACTION_STARTED)) return
         departAgentSurface()
-        guide.open(command)
+        try {
+            guide.open(command)
+            recordTool(tool,if(guide.visit!=null) AgentTimelineEvent.HANDOFF_REQUESTED else AgentTimelineEvent.HANDOFF_FAILED)
+        } catch (_:Exception) {
+            recordTool(tool,AgentTimelineEvent.HANDOFF_FAILED)
+            resumeAgentSurfaceAfterManualBack()
+        }
     }
     fun closeManualGuide() {
         if (guide.visit == null) return
@@ -1124,13 +1262,17 @@ private fun AiWorkspace(
         if (!syncNotice() || !actualResumed() || !noSelectedImage() || busy || actionBusy ||
             workJob != null || capturePageLease() == null) return
         AppHaptics.tap(view)
-        manualShortcut(action)?.let { openManualShortcut(it); return }
+        // Only an exact local DotIntent preset created on this current page may
+        // choose the existing ordinary mode entry; server prepare cards never can.
         if (action.type == "prepare" && action.target == "camera") {
-            val preset = CapturePreset.entries.firstOrNull { it.key == action.extra }
-            if (preset == null) toast(ctx,"当前版本暂不支持该拍摄预设")
-            else launchAgentHandoff(Intent(ctx,CameraActivity::class.java).putExtra("capturePreset",preset.key))
+            val local=preparedLocalTool?.takeIf { it.kind==AgentTimelineKind.CAMERA_PRESET &&
+                preparedLocalTurn?.actions?.any { a -> a===action }==true }
+            val preset=if(local!=null) CapturePreset.entries.firstOrNull { it.key==action.extra } else null
+            if(preset!=null) launchAgentHandoff(Intent(ctx,CameraActivity::class.java).putExtra("capturePreset",preset.key),local)
+            else launchAgentHandoff(Intent(ctx,CameraActivity::class.java))
             return
         }
+        manualShortcut(action)?.let { openManualShortcut(it); return }
         when (action.target) {
             "map", "local_map" -> openManualShortcut(AppShortcut.Map)
             "settings" -> launchAgentHandoff(Intent(ctx,SettingsActivity::class.java))
@@ -1149,9 +1291,12 @@ private fun AiWorkspace(
 
     fun openSelectedInLocalEditor() {
         val uri = selectedLocalUri ?: return
-        // For an editor output only the actual matching fresh editor result could later feed Q.
-        launchWorkbenchSelection(ConsentFreshSelectionRoute.EDITOR,uri,
-            localOnly = consentState.selection is ConsentUiSelection.LocalPreviewOnly)
+        // Only the actual matching editor result could later feed Q; no URI in history.
+        val tool=beginTool(AgentTimelineKind.LOCAL_EDITOR) ?: return
+        if(!recordTool(tool,AgentTimelineEvent.LOCAL_ACTION_STARTED)) return
+        val started=launchWorkbenchSelection(ConsentFreshSelectionRoute.EDITOR,uri,
+            localOnly=consentState.selection is ConsentUiSelection.LocalPreviewOnly)
+        recordTool(tool,if(started) AgentTimelineEvent.HANDOFF_REQUESTED else AgentTimelineEvent.HANDOFF_FAILED)
     }
 
     fun publishSelectedLocal() {
@@ -1299,6 +1444,9 @@ private fun AiWorkspace(
         val displayed = workPreview?.takeIf { it.card === card }?.displayIdentity
         if (!boundary.canApprove(consentState,ticket,raw,card,displayed)) return
         val controller = qController ?: return
+        val tool=beginTool(if(ticket.request==ConsentPageRequest.TEXT_ONLY)
+            AgentTimelineKind.SELECTED_TEXT else AgentTimelineKind.CLOUD_REFINE) ?: return
+        qTool=tool; qToolTicket=ticket; qStarted=false
         startWork { owner ->
             val handle = withContext(Dispatchers.IO) { controller.approve(card) }
             if (!workCurrent(owner,ticket,raw)) {
@@ -1306,6 +1454,7 @@ private fun AiWorkspace(
                 return@startWork
             }
             if (handle == null) {
+                finishQTool(ticket,ConsentUiFinished(ConsentUiFinishKind.NOT_SENT,false,false))
                 publishConsent(boundary.promptWritten(consentState,boundary.fence(consentState)))
                 workPreview = null
                 workMessage = "确认已失效，未发送。"
@@ -1315,8 +1464,16 @@ private fun AiWorkspace(
             val executing = boundary.markExecutionStarted(approved,ticket,raw,handle)
             if ((executing.active?.stage as? ConsentUiOperationStage.Executing)?.handle !== handle) {
                 controller.cancelExecution(handle)
+                finishQTool(ticket,ConsentUiFinished(ConsentUiFinishKind.NOT_SENT,false,false))
                 return@startWork
             }
+            if (qTool!==tool || qToolTicket!==ticket || !recordTool(tool,AgentTimelineEvent.Q_EXECUTION_STARTED)) {
+                val outcome=controller.cancelExecution(handle)
+                publishConsent(boundary.applyCancellation(approved,ticket,raw,handle,outcome))
+                qTool=null; qToolTicket=null; qStarted=false
+                return@startWork
+            }
+            qStarted=true
             publishConsent(executing)
             workPreview = null
             val result = withContext(Dispatchers.IO) { controller.execute(handle) }
@@ -1324,6 +1481,7 @@ private fun AiWorkspace(
             val finished = boundary.applyOutcome(consentState,ticket,raw,handle,result)
             if (finished === consentState) return@startWork
             publishConsent(finished)
+            finishQTool(ticket,finished.finished)
             if (result is ConsentPageOutcome.Edited) {
                 // Accepted Q source is a server-side proof only. No legacy URL/Coil/GET.
                 selectedLocalUri = null
@@ -1364,6 +1522,11 @@ private fun AiWorkspace(
             publishConsent(boundary.promptWritten(consentState,boundary.fence(consentState)))
             workMessage = "已取消本次准备，未授权联网。"
         }
+        finishQTool(expectedTicket,consentState.finished)
+        qTool?.takeIf { qToolTicket===expectedTicket }?.let {
+            recordTool(it,if(qStarted) AgentTimelineEvent.Q_UNKNOWN_POSSIBLE_SEND else AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+            qTool=null; qToolTicket=null; qStarted=false
+        }
         cancelWork()
         workPreview = null
         workChoice = null
@@ -1382,11 +1545,10 @@ private fun AiWorkspace(
 
     fun sendLegacyChat(raw: String, pageLease: AgentPageAdmissionLease, approvedPreset: CapturePreset? = null) {
         val text = raw.trim()
-        if (text.isEmpty() || busy || !sessionReady ||
-            !syncNotice() || !actualResumed() || !noSelectedImage() || !pageLeaseCurrent(pageLease)) return
+        if (text.isEmpty() || busy || !sessionReady || !syncNotice() || !actualResumed() ||
+            !noSelectedImage() || !pageLeaseCurrent(pageLease)) return
         guide.stop()
         val preset = approvedPreset
-        // Actual theme decisions are consumed only by the dedicated local tool below.
         val shortcut = if (preset == null) ordinaryNonThemeShortcutFor(text) else null
         if (shortcut == null && preset == null && !UserManager.isLoggedIn) {
             needLogin = true
@@ -1396,172 +1558,181 @@ private fun AiWorkspace(
         if (shortcut != null || preset != null) {
             if (mode != AiMode.Chat) writeWorkbenchMode(AiMode.Chat)
             if (!syncNotice() || !actualResumed() || !noSelectedImage() || !pageLeaseCurrent(pageLease)) return
+            val tool = beginTool(if (preset != null) AgentTimelineKind.CAMERA_PRESET else AgentTimelineKind.APP_NAVIGATION,text)
+                ?: return
+            val action = preset?.let {
+                it.action().copy(label="打开普通相机："+it.title,
+                    subtitle="仅请求现有模式入口；拍摄参数尚未核验")
+            } ?: requireNotNull(shortcut).let {
+                AiChatAction(type="app_shortcut",target=if(it==AppShortcut.Map) "map" else "settings",
+                    label=it.title,subtitle="前往"+it.path,extra=it.name)
+            }
+            val answer = if(preset!=null) "已准备现有普通相机模式入口。进入后由设备确认实际参数；本次尚未应用或核验参数。"
+                else requireNotNull(shortcut).let {
+                when (it) {
+                    AppShortcut.Map -> "你可以从首页进入本地地图，查看实际机位。"
+                    AppShortcut.Settings -> "在我的页面中可以打开设置。"
+                    else -> "可以从"+it.path+"找到"+it.title+"。"
+                }
+            }
+            if (!recordTool(tool,AgentTimelineEvent.PREPARED)) return
+            input = ""
+            preparedLocalTool = tool
+            preparedLocalTurn = DotChatTurn(text,answer,actions=listOf(action))
+            if (shortcut != null) guide.offer(shortcut)
+            return
         }
+
+        val (surface,token) = currentMain() ?: return
+        val snapshot = surface.conversationSnapshot(token) ?: return
+        val accepted = surface.observeOrdinaryStarted(token,text) ?: return
+        val actual = ActualMainOrdinary(surface,token,accepted)
+        val historyPayload = MainAgentPresentation.ordinaryModelHistory(snapshot).map {
+            AiChatHistoryItem(if (it.role == AgentSessionMessageRole.USER) "user" else "assistant",it.text)
+        }
+        refreshMain()
         input = ""
         val run = Any()
         val fence = boundary.fence(consentState)
         val frozenToken = UserManager.token
         legacyRun = run
         publishedLegacyRun.set(run)
-        if (!historyQuarantined) {
-            ordinaryPersistGate.set(true)
-            ordinaryPersistAllowed = true
-        }
+        ordinaryObservation = actual
+        liveOrdinary = actual
         busy = true
-        // The ordinary list is append-only or replaces the last turn with copy().
-        // Keep the pending row's slot until its final success/error occupies the same slot.
-        streamingSlot = chatTurns.size
+        chatTurns = emptyList()
+        streamingSlot = 0
         clearReplyPresentation()
         val presentationTicket = consentState.auth?.let { mark ->
-            ChatPresentationTicket(pageOwner,mark.reference,mark.sequence,conversationScroll.historyEpoch,chatTurns.size,run)
+            ChatPresentationTicket(pageOwner,mark.reference,mark.sequence,conversationScroll.historyEpoch,0,run)
         }
         if (presentationTicket != null) replyPresentation = ChatPresentationState.start(presentationTicket)
-        fun completePresentation(turn: DotChatTurn, pacePlainText: Boolean) {
-            chatTurns = chatTurns + turn // raw result and actual completion are never animated data.
+
+        fun current(): Boolean = legacyRun === run && syncNotice() && actualResumed() &&
+            boundary.current(consentState,fence) && noSelectedImage() && pageLeaseCurrent(pageLease) &&
+            surface.conversationToken() === token
+        fun workerCurrent(): Boolean = publishedLegacyRun.get() === run && foreground.get() &&
+            pageLeaseCurrent(pageLease) && publishedConsent.get().let { state ->
+                state.auth?.same(observedWorkbenchAuth()) == true && boundary.current(state,fence) &&
+                    state.selection === ConsentUiSelection.None && state.launch == null && state.localLaunch == null
+            }
+        fun finishOrdinaryFailure() {
+            if (current()) {
+                surface.observeOrdinaryFailed(token,accepted)
+                ordinaryObservation = null
+                liveOrdinary = null
+                clearReplyPresentation()
+                refreshMain()
+            }
+        }
+        fun completePresentation(turn: DotChatTurn, plainActualOrdinary: Boolean) {
+            if (!current()) return
+            // Safe visible-only local explanations and rich tool/action responses
+            // are real display outcomes, not completed plain model-history pairs.
+            val settled=if(plainActualOrdinary)
+                surface.observeOrdinaryCompleted(token,accepted,text,turn.reply)
+            else surface.observeOrdinaryVisibleOnly(token,accepted,text,turn.reply)
+            if (!settled) {
+                ordinaryObservation = null
+                liveOrdinary = null
+                clearReplyPresentation()
+                refreshMain()
+                return
+            }
+            ordinaryObservation = null
+            refreshMain()
+            chatTurns = listOf(turn) // page-local raw final, not timeline/model history
             val presentation = replyPresentation
             if (presentationTicket == null || presentation == null || presentation.ticket !== presentationTicket) {
                 clearReplyPresentation()
                 return
             }
             val finished = ChatPresentationState.finish(presentation,presentationTicket,turn.reply,
-                SystemClock.elapsedRealtime(),pacePlainText && pacedMotionAllowed())
+                SystemClock.elapsedRealtime(),plainActualOrdinary && pacedMotionAllowed())
             if (finished.hasBacklog) {
                 presentedFinalTurn = turn
                 replyPresentation = finished
             } else clearReplyPresentation()
         }
-        fun current(): Boolean = legacyRun === run && syncNotice() && actualResumed() &&
-            boundary.current(consentState,fence) && noSelectedImage() && pageLeaseCurrent(pageLease)
-        fun workerCurrent(): Boolean = publishedLegacyRun.get() === run && foreground.get() &&
-            pageLeaseCurrent(pageLease) &&
-            publishedConsent.get().let { state ->
-                state.auth?.same(observedWorkbenchAuth()) == true && boundary.current(state,fence) &&
-                    state.selection === ConsentUiSelection.None &&
-                    state.launch == null && state.localLaunch == null
-            }
-        if (shortcut != null || preset != null) {
-            val action = preset?.action() ?: requireNotNull(shortcut).let {
-                AiChatAction(type = "app_shortcut",target = if (it == AppShortcut.Map) "map" else "settings",
-                    label = it.title,subtitle = "前往" + it.path,extra = it.name)
-            }
-            val answer = preset?.advice ?: requireNotNull(shortcut).let {
-                when (it) {
-                    AppShortcut.Map -> "你可以从首页进入本地地图，查看实际机位。"
-                    AppShortcut.Settings -> "在我的页面中可以打开设置。"
-                    else -> "可以在" + it.path + "找到" + it.title + "。"
-                }
-            }
-            val pending = DotChatTurn(text,"",toolsUsed = listOf("意图识别",if (preset == null) "应用导航" else "匹配相机预设"))
-            streamingTurn = pending
-            status = "正在准备入口…"
-            val generation = guide.generation
-            val job = detachedScope.launch(start = CoroutineStart.LAZY) {
-                try {
-                    if (current()) {
-                        // The manual action card is genuinely ready. Do not hold it behind fake typing.
-                        completePresentation(pending.copy(reply = answer,actions = listOf(action)),false)
-                        if (shortcut != null && guide.generation == generation) guide.offer(shortcut)
-                    }
-                } finally {
-                    if (legacyRun === run) {
-                        legacyRun = null; publishedLegacyRun.set(null); legacyJob = null
-                        if (replyPresentation?.terminal != true) clearReplyPresentation()
-                        streamingTurn = null; streamingSlot = null; busy = false; status = ""
-                    }
-                }
-            }
-            legacyJob = job
-            job.start()
-            return
-        }
         status = "正在思考…"
-        streamingTurn = DotChatTurn(userText = text,reply = "")
-        val recentWindow = chatTurns.drop(chatCompressedUpTo.coerceIn(0,chatTurns.size))
-        val historyPayload = buildList {
-            recentWindow.forEach { t ->
-                if (t.userText.isNotBlank()) add(AiChatHistoryItem("user",t.userText))
-                if (t.reply.isNotBlank() && !t.failed) add(AiChatHistoryItem("assistant",t.reply))
-            }
-        }
-        val request = AiChatRequest(message = text,history = historyPayload,context_summary = chatSummary,
-            local_date = SimpleDateFormat("yyyy-MM-dd",Locale.US).format(Date()))
-        val job = detachedScope.launch(start = CoroutineStart.LAZY) {
+        streamingTurn = DotChatTurn(userText=text,reply="")
+        val request = AiChatRequest(message=text,history=historyPayload,context_summary="",
+            local_date=SimpleDateFormat("yyyy-MM-dd",Locale.US).format(Date()))
+        val job = detachedScope.launch(start=CoroutineStart.LAZY) {
             try {
-                suspend fun ask(body: AiChatRequest) = withContext(Dispatchers.IO) {
+                if (!current() || !surface.markOrdinaryAttemptStarted(token,accepted)) {
+                    surface.cancelOrdinaryObservation(token,accepted)
+                    refreshMain()
+                    return@launch
+                }
+                visualRun=AgentActionVisualRun.ordinary(surface,token,accepted)
+                refreshMain()
+                val resp = withContext(Dispatchers.IO) {
                     if (!workerCurrent()) throw CancellationException("Ordinary workspace changed")
-                    streamDotReply("Bearer " + frozenToken,body) { kind,value ->
+                    streamDotReply("Bearer "+frozenToken,request) { kind,value ->
                         scope.launch {
                             if (!current()) return@launch
                             val showing = streamingTurn ?: return@launch
                             when (kind) {
                                 "text" -> {
-                                    streamingTurn = showing.copy(reply = value)
-                                    val presentation = replyPresentation
-                                    if (presentationTicket != null && presentation != null && presentation.ticket === presentationTicket)
-                                        replyPresentation = ChatPresentationState.offer(presentation,presentationTicket,value,
+                                    streamingTurn=showing.copy(reply=value)
+                                    val presentation=replyPresentation
+                                    if(presentationTicket!=null && presentation!=null && presentation.ticket===presentationTicket)
+                                        replyPresentation=ChatPresentationState.offer(presentation,presentationTicket,value,
                                             SystemClock.elapsedRealtime(),pacedMotionAllowed())
                                 }
                                 "status" -> {
-                                    status = value
-                                    val presentation = replyPresentation
-                                    if (presentationTicket != null && presentation != null && presentation.ticket === presentationTicket &&
+                                    status=value
+                                    val presentation=replyPresentation
+                                    if(presentationTicket!=null && presentation!=null && presentation.ticket===presentationTicket &&
                                         ChatPresentationState.mustShowImmediately(value))
-                                        replyPresentation = ChatPresentationState.flush(presentation,presentationTicket)
+                                        replyPresentation=ChatPresentationState.flush(presentation,presentationTicket)
                                 }
                                 "tool" -> {
-                                    streamingTurn = showing.copy(toolsUsed = (showing.toolsUsed + value).distinct())
-                                    val presentation = replyPresentation
-                                    if (presentationTicket != null && presentation != null && presentation.ticket === presentationTicket)
-                                        replyPresentation = ChatPresentationState.flush(presentation,presentationTicket)
-                                    status = "正在准备工具…"
+                                    // Server-reported labels are attribution, never local action events.
+                                    streamingTurn=showing.copy(toolsUsed=(showing.toolsUsed+value).distinct())
+                                    val presentation=replyPresentation
+                                    if(presentationTicket!=null && presentation!=null && presentation.ticket===presentationTicket)
+                                        replyPresentation=ChatPresentationState.flush(presentation,presentationTicket)
+                                    status="服务端返回工具提示"
                                 }
                             }
                         }
                     }
                 }
-                val resp = ask(request)
                 if (!current()) return@launch
-                // A server hint is not location permission. Do not read GPS or auto-send a
-                // second request. The user can state a city in a new explicit ordinary turn.
-                val reply = if (resp.need_client_tool == "get_user_location")
+                val reply=if(resp.need_client_tool=="get_user_location")
                     "需要位置才能继续推荐。你可以直接告诉我城市或地点；本次没有自动定位。"
-                else resp.reply
-                if (resp.context_summary.isNotBlank()) {
-                    chatSummary = resp.context_summary
-                    if (resp.compressed) chatCompressedUpTo = (chatTurns.size - 2).coerceAtLeast(0)
-                }
-                val finalTurn = DotChatTurn(userText = text,
-                    reply = reply.ifBlank { "我刚才没有说清楚，可以再问我一次。" },
-                    provider = resp.provider,refusedOffTopic = resp.refused_off_topic,failed = false,
-                    actions = resp.actions,nearbySpots = resp.nearby_spots,astronomy = resp.astronomy,
-                    toolsUsed = (streamingTurn?.toolsUsed.orEmpty() + resp.tools_used).distinct())
-                val plainReply = resp.need_client_tool.isBlank() && !finalTurn.refusedOffTopic &&
-                    resp.reply.isNotBlank() && finalTurn.actions.isEmpty() && finalTurn.nearbySpots.isEmpty() &&
-                    finalTurn.astronomy == null && finalTurn.toolsUsed.isEmpty()
+                    else resp.reply
+                // No synthetic filler is a completed model reply.
+                if (reply.isBlank()) { finishOrdinaryFailure(); return@launch }
+                val actualActions=AgentConversationUiProjection.honestServerActions(resp.actions)
+                val finalTurn=DotChatTurn(userText=text,reply=reply,provider=resp.provider,
+                    refusedOffTopic=resp.refused_off_topic,failed=false,actions=actualActions,
+                    nearbySpots=resp.nearby_spots,astronomy=resp.astronomy,
+                    toolsUsed=(streamingTurn?.toolsUsed.orEmpty()+resp.tools_used).distinct())
+                val plainReply=resp.need_client_tool.isBlank() && resp.reply.isNotBlank() &&
+                    reply==resp.reply && !finalTurn.refusedOffTopic && finalTurn.actions.isEmpty() && finalTurn.nearbySpots.isEmpty() &&
+                    finalTurn.astronomy==null && finalTurn.toolsUsed.isEmpty()
                 completePresentation(finalTurn,plainReply)
             } catch (cancel: CancellationException) {
+                surface.cancelOrdinaryObservation(token,accepted)
+                refreshMain()
                 throw cancel
-            } catch (error: HttpException) {
-                val detail = ApiClient.parseAgentError(error.response()?.errorBody()?.string())
-                if (current()) {
-                    clearReplyPresentation()
-                    chatTurns = chatTurns + DotChatTurn(text,
-                        detail?.message?.ifBlank { null } ?: "请求失败，请稍后重新尝试（HTTP "+error.code()+"）。",failed = true)
-                }
             } catch (_: Exception) {
-                if (current()) {
-                    clearReplyPresentation()
-                    chatTurns = chatTurns + DotChatTurn(text,"请求未完成，请稍后再试。",failed = true)
-                }
+                finishOrdinaryFailure()
             } finally {
-                if (legacyRun === run) {
-                    legacyRun = null; publishedLegacyRun.set(null); legacyJob = null
-                    if (replyPresentation?.terminal != true) clearReplyPresentation()
-                    streamingTurn = null; streamingSlot = null; busy = false; status = ""
+                if(legacyRun===run) {
+                    ordinaryObservation=null
+                    visualRun=null
+                    legacyRun=null; publishedLegacyRun.set(null); legacyJob=null
+                    if(replyPresentation?.terminal!=true) clearReplyPresentation()
+                    streamingTurn=null; streamingSlot=null; busy=false; status=""
+                    refreshMain()
                 }
             }
         }
-        legacyJob = job
+        legacyJob=job
         job.start()
     }
 
@@ -1681,6 +1852,29 @@ private fun AiWorkspace(
         val context = ThemeIntentContext(page,ThemeDomain.APP_ACTION,!noThemeSelection(launch.images),
             themeForeground(),capability)
         val decision = themePlanner.plan(request.text,context).decision
+        val tool=if(noThemeSelection(launch.images)) beginTool(AgentTimelineKind.THEME,request.text) ?: return else null
+        val trackedPort=object:LocalThemeSettingsPort {
+            override fun read()=actualThemePort.read()
+            override fun set(mode:ThemeMode) {
+                if(tool==null || !recordTool(tool,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+                    throw IllegalStateException("Actual theme observation changed")
+                actualThemePort.set(mode)
+            }
+        }
+        fun themeResultEvent(result:ThemeExecutionResult): AgentTimelineEvent = when(result) {
+            is ThemeExecutionResult.Applied -> when(result.receipt.actual) {
+                ThemeMode.LIGHT -> AgentTimelineEvent.THEME_LIGHT_APPLIED
+                ThemeMode.DARK -> AgentTimelineEvent.THEME_DARK_APPLIED
+                ThemeMode.SYSTEM -> AgentTimelineEvent.THEME_SYSTEM_APPLIED
+            }
+            is ThemeExecutionResult.AlreadySet -> when(result.mode) {
+                ThemeMode.LIGHT -> AgentTimelineEvent.THEME_LIGHT_ALREADY_SET
+                ThemeMode.DARK -> AgentTimelineEvent.THEME_DARK_ALREADY_SET
+                ThemeMode.SYSTEM -> AgentTimelineEvent.THEME_SYSTEM_ALREADY_SET
+            }
+            is ThemeExecutionResult.NotApplied -> AgentTimelineEvent.LOCAL_NOT_APPLIED
+            ThemeExecutionResult.Unknown -> AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN
+        }
         guide.stop()
         var offerSettings = false
         var directManual = false
@@ -1692,11 +1886,16 @@ private fun AiWorkspace(
         }
         val reply = when (decision) {
             is ThemeDecision.DirectApply -> {
-                val result = themeExecutor.execute(decision.action,context,::currentFence,actualThemePort)
+                val result = themeExecutor.execute(decision.action,context,::currentFence,trackedPort)
+                tool?.let { if(!recordTool(it,themeResultEvent(result))) recordTool(it,AgentTimelineEvent.LOCAL_NOT_APPLIED) }
                 offerSettings = result is ThemeExecutionResult.Unknown || result is ThemeExecutionResult.NotApplied
                 describe(result)
             }
-            is ThemeDecision.AlreadySet -> describe(themeExecutor.confirmAlreadySet(decision.mode,context,::currentFence,actualThemePort))
+            is ThemeDecision.AlreadySet -> {
+                val result=themeExecutor.confirmAlreadySet(decision.mode,context,::currentFence,actualThemePort)
+                tool?.let { recordTool(it,themeResultEvent(result)) }
+                describe(result)
+            }
             is ThemeDecision.ManualHandoff -> {
                 directManual = decision.route.suggestedMode == null && explicitlyOpenThemeSettings(request.text)
                 offerSettings = !directManual
@@ -1708,6 +1907,8 @@ private fun AiWorkspace(
             }
             else -> localThemeReply(decision)
         }
+        if(decision !is ThemeDecision.DirectApply && decision !is ThemeDecision.AlreadySet && !directManual)
+            tool?.let { recordTool(it,AgentTimelineEvent.LOCAL_EXPLANATION) }
         if (!samePageForFeedback()) return
         val mayOpen = currentFence()?.admits(page) == true
         // A local theme change is not evidence that a previous cloud action was unsent.
@@ -1729,11 +1930,12 @@ private fun AiWorkspace(
                 toolsUsed=listOf("本机主题")),actions.isNotEmpty())
         if (directManual && mayOpen && noThemeSelection(currentImages()) && themeFeedbackCurrent(feedback,true)) {
             try {
-                launchAgentHandoff(Intent(ctx,SettingsActivity::class.java))
+                launchAgentHandoff(Intent(ctx,SettingsActivity::class.java),tool)
                 latestThemeFeedback = null
                 return
             } catch (_: Exception) { /* Keep the exact local handoff card available. */ }
         }
+        if(directManual) tool?.let { recordTool(it,AgentTimelineEvent.LOCAL_NOT_APPLIED) }
         latestThemeFeedback = feedback
     }
 
@@ -1763,6 +1965,100 @@ private fun AiWorkspace(
         launchAgentHandoff(Intent(ctx,SettingsActivity::class.java))
     }
 
+    /** Capture planning uses current actual ordinary page only; no model-proposed
+     * authority, old card metadata or other conversation evidence is re-executed. */
+    fun tryCameraIntent(raw: String, lease: AgentPageAdmissionLease): Boolean {
+        if (!actualResumed() || !noSelectedImage() || mode!=AiMode.Chat || !pageLeaseCurrent(lease)) return false
+        val (surface,token)=currentMain() ?: return true
+        val notice=observedPageNotice()?.takeIf { it.valid && !it.terminal } ?: return true
+        val mainScope=MainAgentScope(token,pageOwner,notice.reference,continuityBoundary,
+            presentationFence,requestOrdinal,Any())
+        val current=MainIntentContext(mainScope,true,MainAgentSurface.ASSISTANT,MainAgentSource.KNOWN_NONE,
+            true,cameraInventory,previousCamera=previousCamera)
+        when(val answer=MainAgentIntent.plan(raw,current).decision) {
+            is MainIntentDecision.CameraSuggested -> {
+                val tool=beginTool(AgentTimelineKind.CAMERA_RECIPE,raw) ?: return true
+                if(!answer.proposal.canOfferHandoff(current) || tool.surface!==surface ||
+                    tool.token!==token || !pageLeaseCurrent(lease) || !recordTool(tool,AgentTimelineEvent.PREPARED))
+                    return true
+                input=""
+                previousCamera=answer.continuation
+                cameraCard=LiveCameraCard(answer.proposal,current,tool,lease)
+                return true
+            }
+            is MainIntentDecision.Clarify -> {
+                previousCamera=null
+                beginTool(AgentTimelineKind.CAMERA_RECIPE,raw)?.let {
+                    recordTool(it,AgentTimelineEvent.LOCAL_EXPLANATION)
+                }
+                workMessage="如果想使用摄影风格，请明确拍摄需求、风格或参数；本次未打开相机。"
+                return true
+            }
+            MainIntentDecision.CameraWorkerUnavailable -> {
+                previousCamera=null
+                workMessage="当前摄影执行入口尚未就绪，本次未打开相机。"
+                return true
+            }
+            is MainIntentDecision.Blocked, MainIntentDecision.PrivacyNotice,
+            MainIntentDecision.ExistingSelectedOrWorkbench -> {
+                previousCamera=null
+                workMessage="当前请求无法安全核验，本次未打开相机。"
+                return true
+            }
+            else -> { previousCamera=null; return false }
+        }
+    }
+
+    fun cameraCurrent(card: LiveCameraCard): Boolean {
+        if(cameraCard!==card || !syncNotice() || !actualResumed() || !noSelectedImage() ||
+            mode!=AiMode.Chat || !pageLeaseCurrent(card.lease) || workJob!=null || busy || actionBusy ||
+            presentationFence!==card.context.scope.presentationFence ||
+            continuityBoundary!==card.context.scope.continuityBoundary ||
+            observedPageNotice()?.reference!==card.context.scope.notice) return false
+        val (surface,token)=currentMain() ?: return false
+        return surface===card.tool.surface && token===card.tool.token &&
+            card.proposal.canOfferHandoff(card.context)
+    }
+
+    fun openCameraRecipe(card: LiveCameraCard) {
+        if(!cameraCurrent(card)) return
+        val registry=AgentCameraLaunchRegistry.process
+        val ticket=registry.prepareClick(card.proposal,cameraCard?.proposal,card.context,admission,
+            card.lease,observedPageNotice()) ?: return
+        if(!recordTool(card.tool,AgentTimelineEvent.LOCAL_ACTION_STARTED) || !cameraCurrent(card) ||
+            !registry.authorizeDeparture(ticket,cameraCard?.proposal,card.context,observedPageNotice())) {
+            registry.cancel(ticket)
+            recordTool(card.tool,AgentTimelineEvent.LOCAL_NOT_APPLIED)
+            invalidateCards(true)
+            return
+        }
+        // Exact deliberate U0 leave has already happened. Clear Q/old visual state
+        // on this same main stack before emitting the one opaque Activity extra.
+        pendingCamera=ticket
+        departAgentSurface(retainCameraDeparture=true)
+        val nonce=registry.dispatchAfterDeparture(ticket,observedPageNotice(),card.tool.surface.conversationToken())
+        if(nonce==null) {
+            cancelPendingCamera()
+            recordTool(card.tool,AgentTimelineEvent.HANDOFF_FAILED)
+            resumeAgentSurfaceAfterManualBack()
+            return
+        }
+        try {
+            ownerActivity.startActivity(Intent(ownerActivity,CameraActivity::class.java)
+                .putExtra(AgentCameraLaunchRegistry.EXTRA_NONCE,nonce))
+            // The request to open is not target mount or applied parameters.
+            if(!card.tool.surface.recordCameraHandoffRequested(card.tool.token,card.tool.observation,ticket))
+                cancelPendingCamera()
+            visualRun=null
+            refreshMain()
+        } catch (_:Exception) {
+            cancelPendingCamera()
+            recordTool(card.tool,AgentTimelineEvent.HANDOFF_FAILED)
+            resumeAgentSurfaceAfterManualBack()
+            toast(ctx,"暂时无法打开摄影相机。")
+        }
+    }
+
     /** No-image ordinary dispatch only with frozen input, route and actual live admission. */
     fun dispatchLegacyAfterAdmission(route: AgentRequestRoute, text: String) {
         if (!syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy ||
@@ -1775,8 +2071,8 @@ private fun AiWorkspace(
                 readyAndIdle = sessionReady && !busy && !actionBusy) != LegacyDispatchDecision.DISPATCH ||
             !boundary.canDispatchLegacy(consentState,fence,request.route,currentImages(),pageLeaseCurrent(lease))) return
         when (val approved = request.route) {
-            is AgentRequestRoute.LegacyPreset -> sendLegacyChat(request.text,lease,approved.preset)
-            is AgentRequestRoute.Legacy -> if (approved.chat) sendLegacyChat(request.text,lease)
+            is AgentRequestRoute.LegacyPreset -> { previousCamera=null; sendLegacyChat(request.text,lease,approved.preset) }
+            is AgentRequestRoute.Legacy -> if (approved.chat && !tryCameraIntent(request.text,lease)) sendLegacyChat(request.text,lease)
             else -> Unit
         }
     }
@@ -1784,6 +2080,10 @@ private fun AiWorkspace(
     /** All typed, quick, and voice text passes private preflight before any cloud decision. */
     fun send(raw: String) {
         if (raw.isBlank() || !syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy) return
+        if(requestOrdinal>=Long.MAX_VALUE-1 || currentMain()==null) return
+        requestOrdinal++
+        invalidateCards(false)
+        dropLiveHistory()
         // This is an explicit input action, not a busy/stream/layout-triggered follow reset.
         if (mode == AiMode.Chat && noSelectedImage())
             conversationScroll = AiConversationScrollPolicy.explicitFollow(conversationScroll)
@@ -1803,12 +2103,15 @@ private fun AiWorkspace(
             val preview = themePlanner.plan(text,ThemeIntentContext(previewPage,ThemeDomain.APP_ACTION,
                 selected,themeForeground())).decision
             if (handleThemeLocally(text,preview,selected)) {
+                previousCamera=null
                 dispatchThemeAfterAdmission(route,text,images)
                 return
             }
         }
         when (val routed = boundary.routeSend(consentState,route,images)) {
             ConsentUiSendDecision.PrivateNotice -> {
+                previousCamera=null
+                beginTool(AgentTimelineKind.PRIVACY_NOTICE)?.let { recordTool(it,AgentTimelineEvent.PRIVACY_NOT_SENT) }
                 val priorUnknown = consentState.finished?.let { it.kind == ConsentUiFinishKind.UNKNOWN && it.mayHaveDispatched } == true ||
                     consentState.active?.stage is ConsentUiOperationStage.Executing
                 writeWorkbenchPrompt("")
@@ -1820,6 +2123,7 @@ private fun AiWorkspace(
             ConsentUiSendDecision.ReselectForCloud -> workMessage =
                 "本机预览不会联网。云端操作请重新可信选图，或移除图片后普通聊天。"
             ConsentUiSendDecision.WorkChoice, ConsentUiSendDecision.ConfirmTextOnly -> {
+                previousCamera=null
                 // The selected prompt is frozen exactly as written, not trimmed/rebuilt from history.
                 writeWorkbenchPrompt(raw)
                 val fence = boundary.fence(consentState)
@@ -1873,11 +2177,23 @@ private fun AiWorkspace(
         }
     }
 
+    fun currentRows(): List<AgentConversationUiRow> {
+        val notice=mainNotice ?: return emptyList()
+        if(!notice.same(observedWorkbenchAuth())) return emptyList()
+        val live=liveOrdinary
+        val raw=chatTurns.lastOrNull() ?: currentVisibleStream()
+        val payload=if(live!=null && raw!=null && actualResumed() && mainSurface===live.surface)
+            AgentLiveOrdinaryRow(live.token,live.surface,live.observation.entryId,raw,
+                presentedReply(raw,0,chatTurns.lastOrNull()===raw)) else null
+        return AgentConversationUiProjection.rows(mainSnapshot,mainToken,
+            mainSurface.takeIf { actualResumed() },payload)
+    }
     fun currentTailIndex(): Int? {
         if (!ordinaryChatSurface()) return null
-        return AiConversationScrollPolicy.tailIndex(chatTurns.size, chatSummary.isNotBlank(),
-            chatTurns.isEmpty() && !busy, pauseUncertainty, workMessage.isNotBlank(),
-            currentVisibleStream() != null, currentVisibleFeedback() != null)
+        val count=currentRows().size
+        return AiConversationScrollPolicy.tailIndex(count,false,
+            count==0 && !busy,pauseUncertainty,workMessage.isNotBlank(),
+            false,currentVisibleFeedback()!=null)
     }
     fun scrollFence(): AiConversationScrollFence? {
         val mark = consentState.auth ?: return null
@@ -1887,8 +2203,11 @@ private fun AiWorkspace(
             boundary.fence(consentState).revision, mark.sequence)
     }
     fun hasChatContent(): Boolean =
-        chatTurns.isNotEmpty() || currentVisibleStream() != null || currentVisibleFeedback() != null || workMessage.isNotBlank() || pauseUncertainty
+        currentRows().isNotEmpty() || currentVisibleFeedback()!=null || workMessage.isNotBlank() || pauseUncertainty
 
+    val renderedRows=currentRows()
+    val visualState=AgentActionVisualBoundary.current(visualRun,mainSurface,mainToken,actualResumed(),
+        renderedRows.firstOrNull { it.entry.id==visualRun?.entryId }?.entry)
     val renderedTailIndex = currentTailIndex()
     // Capture the namespace for this item provider, never a mutable key closure over the next epoch.
     val renderedConversationEpoch = conversationScroll.historyEpoch
@@ -1897,8 +2216,8 @@ private fun AiWorkspace(
         val visible = streamingSlot?.let { presentedReply(actual,it,false) }
         if (visible == null) actual else actual.copy(reply = visible)
     }
-    LaunchedEffect(conversationScroll, renderedTailIndex, layoutCount, chatTurns, displayedStreamForScroll,
-        chatSummary, latestThemeFeedback, replyPresentation?.visible, dockHeight, topHeight, sessionReady, mode,
+    LaunchedEffect(conversationScroll, renderedTailIndex, layoutCount, mainSnapshot, displayedStreamForScroll,
+        cameraCard, preparedLocalTurn, latestThemeFeedback, replyPresentation?.visible, dockHeight, topHeight, sessionReady, mode,
         consentState, sessionGeneration, dragging, unownedScrolling, tailAtEnd) {
         val ticket = AiConversationScrollPolicy.schedule(conversationScroll, scrollFence(),
             currentTailIndex(), hasChatContent(), dragging, listState.isScrollInProgress,
@@ -1970,7 +2289,6 @@ private fun AiWorkspace(
                                     boundary.current(consentState,renderedFence)) {
                                     clearSelectedWorkbench()
                                     input = ""
-                                    if (!historyQuarantined) AiSessionStore.clear(ctx) // explicit user clear, not authority quarantine
                                 }
                             }
                         )
@@ -2039,41 +2357,89 @@ private fun AiWorkspace(
                     }
                     consentState.finished?.let { result -> item { WorkbenchFinishedPanel(result) } }
                 } else if (mode == AiMode.Chat) {
-                    if (chatSummary.isNotBlank()) {
-                        item(key = AiConversationKeys.summary(renderedConversationEpoch)) {
-                            DotMemoryBanner(summary = chatSummary)
+                    if (renderedRows.isEmpty() && !busy) {
+                        item(key=AiConversationKeys.empty(renderedConversationEpoch)) {
+                            DotChatEmptyHero(username=UserManager.username,locationLabel="",
+                                onQuickPrompt={ prompt -> if(boundary.current(consentState,renderedFence)) send(prompt) })
                         }
                     }
-                    if (chatTurns.isEmpty() && !busy) {
-                        item(key = AiConversationKeys.empty(renderedConversationEpoch)) {
-                            DotChatEmptyHero(username = UserManager.username,locationLabel = "",
-                                onQuickPrompt = { prompt -> if (boundary.current(consentState,renderedFence)) send(prompt) })
+                    items(renderedRows,key={ it.key(renderedConversationEpoch) }) { row ->
+                        val entry=row.entry
+                        entry.userText?.let { TurnUserBubble(it) }
+                        val live=row.liveTurn
+                        if(live!=null) {
+                            val activeRun=liveOrdinary
+                            val terminal=entry.stage==AgentTimelineStage.COMPLETED ||
+                                entry.stage==AgentTimelineStage.RESULT_REPORTED
+                            DotChatAiBlock(live,
+                                displayReply=row.displayReply,
+                                progress=if(terminal) "" else status,
+                                animateNewParagraph=!terminal && row.displayReply!=null &&
+                                    conversationScroll.following && pacedMotionAllowed(),
+                                onActionClick={ act ->
+                                    if(terminal && activeRun!=null && liveOrdinary===activeRun &&
+                                        activeRun.observation.entryId==entry.id && mainToken===activeRun.token &&
+                                        mainSurface===activeRun.surface && chatTurns.lastOrNull()===live &&
+                                        boundary.current(consentState,renderedFence) && live.actions.any { it===act })
+                                        handleChatAction(act)
+                                },
+                                onSpotClick={ spot ->
+                                    if(terminal && activeRun!=null && liveOrdinary===activeRun &&
+                                        mainToken===activeRun.token && mainSurface===activeRun.surface &&
+                                        activeRun.observation.entryId==entry.id && chatTurns.lastOrNull()===live &&
+                                        syncNotice() && actualResumed() && noSelectedImage() &&
+                                        boundary.current(consentState,renderedFence) && live.nearbySpots.any { it===spot }) {
+                                        AppHaptics.tap(view)
+                                        guide.stop()
+                                        val id=spot.post_id
+                                        val destination=if(id!=null && id>0) FeedPostDetailActivity.intent(ctx,id)
+                                            else Intent(ctx,FeedSearchActivity::class.java).putExtra("query",spot.name)
+                                        launchAgentHandoff(destination)
+                                    }
+                                })
+                        } else entry.assistantText?.let { text ->
+                            DotChatAiBlock(DotChatTurn(entry.userText.orEmpty(),text),
+                                onActionClick={},onSpotClick={})
                         }
-                    }
-                    itemsIndexed(chatTurns, key = { slot, _ ->
-                        AiConversationKeys.turn(renderedConversationEpoch, slot)
-                    }) { slot, cTurn ->
-                        TurnUserBubble(cTurn.userText)
-                        DotChatAiBlock(
-                            turn = if (guide.pending != null && cTurn === chatTurns.lastOrNull())
-                                cTurn.copy(actions = emptyList()) else cTurn,
-                            displayReply = presentedReply(cTurn,slot,true),
-                            onActionClick = { act ->
-                                if (boundary.current(consentState,renderedFence) && chatTurns.any { it === cTurn })
-                                    handleChatAction(act)
-                            },
-                            onSpotClick = { spot ->
-                                if (syncNotice() && actualResumed() && noSelectedImage() &&
-                                    boundary.current(consentState,renderedFence) && chatTurns.any { it === cTurn }) {
-                                    AppHaptics.tap(view)
-                                    guide.stop()
-                                    val id = spot.post_id
-                                    val destination = if (id != null && id > 0) FeedPostDetailActivity.intent(ctx,id)
-                                        else Intent(ctx,FeedSearchActivity::class.java).putExtra("query",spot.name)
-                                    launchAgentHandoff(destination)
+                        if(entry.kind!=AgentTimelineKind.ORDINARY ||
+                            entry.stage!=AgentTimelineStage.COMPLETED)
+                            AgentActionTimelineSteps(entry)
+                        val local=preparedLocalTool
+                        val localTurn=preparedLocalTurn
+                        if(local!=null && localTurn!=null && local.observation.entryId==entry.id &&
+                            local.token===mainToken && local.surface===mainSurface && entry.stage==AgentTimelineStage.PREPARED) {
+                            DotChatAiBlock(if(guide.pending!=null) localTurn.copy(actions=emptyList()) else localTurn,
+                                onActionClick={ action ->
+                                    if(preparedLocalTool===local && preparedLocalTurn===localTurn &&
+                                        mainSurface===local.surface && mainToken===local.token &&
+                                        boundary.current(consentState,renderedFence) && localTurn.actions.any { it===action })
+                                        handleChatAction(action)
+                                }, onSpotClick={})
+                        }
+                        val camera=cameraCard?.takeIf { it.tool.observation.entryId==entry.id &&
+                            it.tool.token===mainToken && it.tool.surface===mainSurface &&
+                            entry.stage==AgentTimelineStage.PREPARED }
+                        if(camera!=null) {
+                            val recipe=camera.proposal.recipe
+                            Surface(modifier=Modifier.fillMaxWidth(),shape=RoundedCornerShape(20.dp),
+                                color=AppColor.surface) {
+                                Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                                    Text("摄影参数方案",fontWeight=FontWeight.SemiBold,color=AppColor.textPrimary)
+                                    Text("照片 · 后置 1× · 4:3 · AE/AWB 自动",color=AppColor.textSecondary)
+                                    Text("EV "+String.format(Locale.US,"%+.1f",recipe.desiredEvTenths/10f)+
+                                        " · "+recipe.localLookLabel+" "+recipe.strengthPercent+"%",
+                                        color=AppColor.textPrimary)
+                                    if(recipe.approximateBrandLook) Text("风格为本地近似参考，不是官方相机配置。",
+                                        color=AppColor.textSecondary,fontSize=FontSize.label)
+                                    Text("参数须进入真实相机核验；不会自动拍摄或联网。",color=AppColor.textSecondary,
+                                        fontSize=FontSize.label)
+                                    TextButton(onClick={ openCameraRecipe(camera) },
+                                        enabled=actualResumed() && !busy && !actionBusy && noSelectedImage()) {
+                                        Text("打开相机并核验参数")
+                                    }
                                 }
                             }
-                        )
+                        }
                     }
                 } else {
                     item {
@@ -2092,16 +2458,6 @@ private fun AiWorkspace(
                     item(key = "ai_work_message_" + renderedConversationEpoch) {
                         Text(workMessage,color = AppColor.textSecondary,fontSize = FontSize.label)
                     }
-                currentVisibleStream()?.let { turn ->
-                    val slot = requireNotNull(streamingSlot)
-                    item(key = AiConversationKeys.turn(renderedConversationEpoch, slot)) {
-                        TurnUserBubble(turn.userText)
-                        val visible = presentedReply(turn,slot,false)
-                        DotChatAiBlock(turn,onActionClick = {},onSpotClick = {},progress = status,
-                            displayReply = visible,
-                            animateNewParagraph = visible != null && conversationScroll.following && pacedMotionAllowed())
-                    }
-                }
                 currentVisibleFeedback()?.let { feedback ->
                     item(key = AiConversationKeys.feedback(renderedConversationEpoch)) {
                         DotChatAiBlock(feedback.turn,onActionClick={ action ->
@@ -2202,8 +2558,7 @@ private fun AiWorkspace(
                         boundary.current(consentState,renderedFence)) {
                         clearSelectedWorkbench()
                         input = ""
-                        if (!historyQuarantined) AiSessionStore.clear(ctx)
-                    }
+                                }
                 },
                 onSend = { if (boundary.current(consentState,renderedFence)) send(input) },
                 onLogin = {
@@ -2212,6 +2567,8 @@ private fun AiWorkspace(
                 onOpenGuide = ::openManualShortcut
             )
         if (guide.visit != null) GuideHost(guide,::closeManualGuide)
+        AgentActionVisualOverlay(visualState,reducedMotion=!pacedMotionAllowed(),
+            modifier=Modifier.matchParentSize())
 
     }
 }

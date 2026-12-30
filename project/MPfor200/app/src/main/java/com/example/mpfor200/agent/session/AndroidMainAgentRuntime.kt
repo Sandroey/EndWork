@@ -5,6 +5,7 @@ import android.app.Application
 import android.os.Bundle
 import android.os.Looper
 import com.example.mpfor200.MainActivity
+import com.example.mpfor200.screens.CameraActivity
 import com.example.mpfor200.screens.FeedAiActivity
 import com.example.mpfor200.screens.FeedPostDetailActivity
 import com.example.mpfor200.screens.FeedSearchActivity
@@ -68,6 +69,7 @@ internal object AndroidMainAgentRuntime {
     private fun roleOf(activity: Activity): AgentSessionActivityRole = when (activity) {
         is MainActivity -> AgentSessionActivityRole.HOME
         is FeedAiActivity -> AgentSessionActivityRole.ASSISTANT
+        is CameraActivity -> AgentSessionActivityRole.CAMERA
         is FeedSearchActivity -> AgentSessionActivityRole.PUBLIC_LIST
         is FeedPostDetailActivity -> AgentSessionActivityRole.PUBLIC_DETAIL
         else -> AgentSessionActivityRole.OTHER

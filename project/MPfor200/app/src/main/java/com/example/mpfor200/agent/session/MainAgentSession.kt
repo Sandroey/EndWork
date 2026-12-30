@@ -1,5 +1,6 @@
 package com.example.mpfor200.agent.session
 
+import com.example.mpfor200.agent.photography.AgentCameraLaunchTicket
 import java.util.ArrayDeque
 import java.util.Collections
 import java.util.IdentityHashMap
@@ -12,10 +13,11 @@ internal class AgentSessionNotice(val reference: Any, val sequence: Long, val te
     override fun toString() = "AgentSessionNotice(redacted)"
 }
 
-internal enum class AgentSessionActivityRole { HOME, ASSISTANT, PUBLIC_LIST, PUBLIC_DETAIL, OTHER }
+internal enum class AgentSessionActivityRole { HOME, ASSISTANT, PUBLIC_LIST, PUBLIC_DETAIL, CAMERA, OTHER }
 
 /** Opaque lifecycle identity, not an Activity reference; never put into an Intent or saved state. */
-internal class AgentSessionActivity internal constructor(internal val role: AgentSessionActivityRole) {
+internal class AgentSessionActivity internal constructor(internal val role: AgentSessionActivityRole,
+    internal val ownerKey: Any = Any()) {
     override fun toString() = "AgentSessionActivity(redacted)"
 }
 
@@ -31,12 +33,20 @@ internal class AgentToolObservation internal constructor(val entryId: Long) {
     override fun toString() = "AgentToolObservation(redacted)"
 }
 
+/** Process-only receipt bindings. These are never camera permissions or capabilities. */
+internal class AgentCameraTargetObservation internal constructor() {
+    override fun toString() = "AgentCameraTargetObservation(redacted)"
+}
+internal class AgentCameraOperationObservation internal constructor(val entryId: Long) {
+    override fun toString() = "AgentCameraOperationObservation(redacted)"
+}
+
 internal enum class AgentSessionMessageRole { USER, ASSISTANT }
-internal enum class AgentSessionMessageOrigin { ORDINARY, TOOL_COMMAND, COLD_GREETING, PUBLIC_BROWSE_SUGGESTION }
+internal enum class AgentSessionMessageOrigin { ORDINARY, VISIBLE_ONLY_REPLY, TOOL_COMMAND, COLD_GREETING, PUBLIC_BROWSE_SUGGESTION }
 
 internal enum class AgentTimelineKind {
     ORDINARY, COLD_GREETING, PUBLIC_BROWSE_SUGGESTION,
-    THEME, CAMERA_RECIPE, CAMERA_PRESET, APP_NAVIGATION, DISCOVERY,
+    THEME, CAMERA_RECIPE, CAMERA_PRESET, CAMERA_CAPTURE, CAMERA_ORIGINAL_SAVE, APP_NAVIGATION, DISCOVERY,
     LOCAL_EDITOR, PRIVACY_NOTICE, SELECTED_TEXT, CLOUD_REFINE
 }
 internal enum class AgentTimelineStage {
@@ -49,6 +59,7 @@ internal enum class AgentTimelineEvent(val stage: AgentTimelineStage) {
     ACCEPTED(AgentTimelineStage.ACCEPTED),
     ORDINARY_ATTEMPT_STARTED(AgentTimelineStage.ATTEMPT_STARTED),
     ORDINARY_COMPLETED(AgentTimelineStage.COMPLETED),
+    ORDINARY_VISIBLE_ONLY(AgentTimelineStage.RESULT_REPORTED),
     ORDINARY_FAILED(AgentTimelineStage.FAILED),
     CANCELLED_BEFORE_ATTEMPT(AgentTimelineStage.CANCELLED),
     INTERRUPTED_POSSIBLE_SEND(AgentTimelineStage.UNKNOWN_POSSIBLE_SEND),
@@ -56,6 +67,19 @@ internal enum class AgentTimelineEvent(val stage: AgentTimelineStage) {
     PREPARED(AgentTimelineStage.PREPARED),
     HANDOFF_REQUESTED(AgentTimelineStage.HANDOFF_REQUESTED),
     HANDOFF_FAILED(AgentTimelineStage.FAILED),
+    CAMERA_TARGET_MOUNTED(AgentTimelineStage.HANDOFF_REQUESTED),
+    CAMERA_SETTINGS_PARTIAL(AgentTimelineStage.PREPARED),
+    CAMERA_SETTINGS_VERIFIED(AgentTimelineStage.VERIFIED),
+    CAMERA_SETTINGS_UNAVAILABLE(AgentTimelineStage.NOT_APPLIED),
+    CAMERA_CAPTURE_ATTEMPT_STARTED(AgentTimelineStage.ATTEMPT_STARTED),
+    CAMERA_CAPTURE_PROCESSING(AgentTimelineStage.ATTEMPT_STARTED),
+    CAMERA_CAPTURE_PREPARED(AgentTimelineStage.PREPARED),
+    CAMERA_SAVE_ATTEMPT_STARTED(AgentTimelineStage.ATTEMPT_STARTED),
+    CAMERA_SAVE_VERIFIED(AgentTimelineStage.VERIFIED),
+    CAMERA_SAVE_NOT_SAVED(AgentTimelineStage.NOT_APPLIED),
+    CAMERA_SAVE_UNKNOWN(AgentTimelineStage.UNKNOWN),
+    CAMERA_CAPTURE_FAILED(AgentTimelineStage.FAILED),
+    CAMERA_RENDER_FAILED(AgentTimelineStage.FAILED),
     THEME_LIGHT_APPLIED(AgentTimelineStage.VERIFIED),
     THEME_DARK_APPLIED(AgentTimelineStage.VERIFIED),
     THEME_SYSTEM_APPLIED(AgentTimelineStage.VERIFIED),
@@ -165,6 +189,21 @@ internal class MainAgentSession(
         val epoch: Any, val entry: Entry)
     private class ToolPending(val ticket: AgentToolObservation, val activity: AgentSessionActivity,
         val epoch: Any, val entry: Entry)
+    private class CameraHandoff(val ticket: AgentCameraLaunchTicket, val source: AgentSessionActivity,
+        val sourceEpoch: Any, val entry: Entry, val issuedAt: Long)
+    private class CameraOperation(val observation: AgentCameraOperationObservation,
+        val identity: Any, val entry: Entry)
+    private class CameraTarget(val observation: AgentCameraTargetObservation, val handoff: CameraHandoff,
+        val ownerKey: Any, val targetOwner: Any, val launchIdentity: Any,
+        var activity: AgentSessionActivity, var epoch: Any) {
+        var permissionExpected = false
+        var permissionUsed = false
+        var mounted = false
+        var settingsVerified = false
+        var settingsUnavailable = false
+        val acceptedOperations = IdentityHashMap<Any, Boolean>()
+        var operation: CameraOperation? = null
+    }
     private class Entry(val id: Long, val kind: AgentTimelineKind, first: List<AgentSessionMessage>,
         initialEvent: AgentTimelineEvent) {
         val messages = ArrayList(first)
@@ -194,6 +233,8 @@ internal class MainAgentSession(
         var nextMessageId = 1L
         var turn: TurnPending? = null
         var tool: ToolPending? = null
+        var cameraHandoff: CameraHandoff? = null
+        var cameraTarget: CameraTarget? = null
         var browse: BrowsePending? = null
         val samples = ArrayDeque<Sample>()
         var evidenceRevision = 0L
@@ -248,9 +289,9 @@ internal class MainAgentSession(
     }
 
     /** The real app lifecycle registers opaque handles, not Android Context/Activity objects. */
-    fun registerActivity(role: AgentSessionActivityRole): AgentSessionActivity? = synchronized(lock) {
+    fun registerActivity(role: AgentSessionActivityRole, ownerKey: Any = Any()): AgentSessionActivity? = synchronized(lock) {
         if (activities.size >= MAX_ACTIVITIES) return@synchronized null
-        AgentSessionActivity(role).also { activities[it] = ActivityState() }
+        AgentSessionActivity(role,ownerKey).also { activities[it] = ActivityState() }
     }
 
     fun activityStarted(activity: AgentSessionActivity): Boolean = synchronized(lock) {
@@ -305,6 +346,14 @@ internal class MainAgentSession(
         true
     }
 
+    /** The real Activity was destroyed, not merely stopped. Expected permission
+     * never transfers into another instance, even with the same opaque C0 ticket. */
+    fun cameraOwnerDestroyed(ownerKey: Any) = synchronized(lock) {
+        val s = session ?: return@synchronized
+        if (s.cameraHandoff?.source?.ownerKey === ownerKey) s.cameraHandoff = null
+        s.cameraTarget?.takeIf { it.ownerKey === ownerKey }?.let { interruptCameraTargetLocked(s,it) }
+    }
+
     /** Actual root-tab/overlay visibility; a resumed MainActivity with Camera/other content is not Home. */
     fun setHomeSurfaceVisible(activity: AgentSessionActivity, visible: Boolean): Boolean = synchronized(lock) {
         val state = activities[activity] ?: return@synchronized false
@@ -357,6 +406,7 @@ internal class MainAgentSession(
         val s = currentLocked(activity, notice, expected) ?: return@synchronized null
         if (s.turn != null || s.nextMessageId > Long.MAX_VALUE - 2L || !releasePreparedToolLocked(s))
             return@synchronized null
+        s.cameraHandoff = null
         val user = AgentSessionMessage(s.nextMessageId++,AgentSessionMessageRole.USER,
             AgentSessionMessageOrigin.ORDINARY,userText)
         val entry = appendEntryLocked(s,AgentTimelineKind.ORDINARY,listOf(user),AgentTimelineEvent.ACCEPTED)
@@ -385,7 +435,19 @@ internal class MainAgentSession(
      * cannot be substituted by a late caller, and invalid/partial replies are not stored. */
     fun observeOrdinaryCompleted(activity: AgentSessionActivity, notice: AgentSessionNotice?,
         expected: AgentConversationToken, observation: AgentOrdinaryTurnObservation,
-        userText: String, assistantText: String): Boolean = synchronized(lock) {
+        userText: String, assistantText: String): Boolean =
+        completeOrdinary(activity,notice,expected,observation,userText,assistantText,visibleOnly = false)
+
+    /** A real safe visible explanation/rich result, but NOT a plain model-history reply.
+     * The caller projects only the bounded display text, never a tool payload or private source. */
+    fun observeOrdinaryVisibleOnly(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, observation: AgentOrdinaryTurnObservation,
+        userText: String, assistantText: String): Boolean =
+        completeOrdinary(activity,notice,expected,observation,userText,assistantText,visibleOnly = true)
+
+    private fun completeOrdinary(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, observation: AgentOrdinaryTurnObservation,
+        userText: String, assistantText: String, visibleOnly: Boolean): Boolean = synchronized(lock) {
         val s = currentLocked(activity,notice,expected) ?: return@synchronized false
         val pending = currentTurnLocked(s,activity,observation) ?: return@synchronized false
         val entry = pending.entry
@@ -393,11 +455,12 @@ internal class MainAgentSession(
             return@synchronized false
         s.turn = null
         if (!validText(assistantText,MAX_ASSISTANT_CHARS) || s.nextMessageId == Long.MAX_VALUE ||
-            !appendAssistantLocked(s,entry,assistantText)) {
+            !appendAssistantLocked(s,entry,assistantText,if (visibleOnly)
+                AgentSessionMessageOrigin.VISIBLE_ONLY_REPLY else AgentSessionMessageOrigin.ORDINARY)) {
             entry.events.add(AgentTimelineEvent.ORDINARY_FAILED)
             return@synchronized false
         }
-        entry.events.add(AgentTimelineEvent.ORDINARY_COMPLETED)
+        entry.events.add(if (visibleOnly) AgentTimelineEvent.ORDINARY_VISIBLE_ONLY else AgentTimelineEvent.ORDINARY_COMPLETED)
         true
     }
 
@@ -454,6 +517,7 @@ internal class MainAgentSession(
         if (activity.role != AgentSessionActivityRole.ASSISTANT) return null
         val s = currentLocked(activity,notice,expected) ?: return null
         if (s.turn != null || s.nextMessageId == Long.MAX_VALUE || !releasePreparedToolLocked(s)) return null
+        s.cameraHandoff = null
         val user = AgentSessionMessage(s.nextMessageId++,AgentSessionMessageRole.USER,
             AgentSessionMessageOrigin.TOOL_COMMAND,userLabel)
         val entry = appendEntryLocked(s,kind,listOf(user),AgentTimelineEvent.ACCEPTED)
@@ -488,6 +552,246 @@ internal class MainAgentSession(
                 s.tool = null
             true
         }
+
+    /** Only an actual successful source startActivity returns here. A separate C0
+     * consumed target must match this exact process-only ticket; no nonce is retained. */
+    fun recordCameraHandoffRequested(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, observation: AgentToolObservation,
+        exactTicket: AgentCameraLaunchTicket): Boolean {
+        val rawNow = readClock()
+        return synchronized(lock) {
+            val s = currentLocked(activity,notice,expected) ?: return@synchronized false
+            val p = s.tool ?: return@synchronized false
+            if (activity.role != AgentSessionActivityRole.ASSISTANT || p.ticket !== observation ||
+                p.activity !== activity || p.epoch !== activities[activity]?.visibleEpoch ||
+                p.entry.kind != AgentTimelineKind.CAMERA_RECIPE ||
+                p.entry.stage != AgentTimelineStage.ATTEMPT_STARTED ||
+                p.entry.events.size >= MAX_EVENTS_PER_ENTRY ||
+                s.cameraHandoff != null || s.cameraTarget != null) return@synchronized false
+            val now = clockLocked(rawNow) ?: return@synchronized false
+            p.entry.events.add(AgentTimelineEvent.HANDOFF_REQUESTED)
+            s.tool = null
+            s.cameraHandoff = CameraHandoff(exactTicket,activity,p.epoch,p.entry,now)
+            true
+        }
+    }
+
+    /** C0 is independently consumed by the actual sole-resumed CameraActivity.
+     * This associates a display receipt only; not permission or mount success. */
+    fun claimCameraTarget(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, sourceHandoffIdentity: AgentCameraLaunchTicket,
+        launchIdentity: Any, targetOwner: Any): AgentCameraTargetObservation? {
+        val rawNow = readClock()
+        return synchronized(lock) {
+            val s = currentLocked(activity,notice,expected) ?: return@synchronized null
+            val h = s.cameraHandoff ?: return@synchronized null
+            if (activity.role != AgentSessionActivityRole.CAMERA || h.ticket !== sourceHandoffIdentity ||
+                activity.ownerKey === h.source.ownerKey || s.cameraTarget != null)
+                return@synchronized null
+            // A matching consumed transfer is single use, even if its receipt is stale.
+            s.cameraHandoff = null
+            val now = clockLocked(rawNow) ?: return@synchronized null
+            if (now < h.issuedAt || now - h.issuedAt > CAMERA_HANDOFF_TTL_MS || h.entry !in s.entries)
+                return@synchronized null
+            AgentCameraTargetObservation().also { observation ->
+                s.cameraTarget = CameraTarget(observation,h,activity.ownerKey,targetOwner,launchIdentity,
+                    activity,activities.getValue(activity).visibleEpoch)
+            }
+        }
+    }
+
+    private fun cameraTargetLocked(s: Session, activity: AgentSessionActivity,
+        target: AgentCameraTargetObservation, allowPermissionReturn: Boolean = false): CameraTarget? {
+        val t = s.cameraTarget ?: return null
+        if (activity.role != AgentSessionActivityRole.CAMERA || t.observation !== target ||
+            t.ownerKey !== activity.ownerKey) return null
+        if (allowPermissionReturn && t.permissionExpected && !t.mounted) return t
+        return t.takeIf { !it.permissionExpected && it.activity === activity &&
+            it.epoch === activities[activity]?.visibleEpoch }
+    }
+
+    /** Before the ONE actual initial CAMERA permission request, no worker execution. */
+    fun expectCameraPermissionPause(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, target: AgentCameraTargetObservation): Boolean = synchronized(lock) {
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized false
+        val t = cameraTargetLocked(s,activity,target) ?: return@synchronized false
+        if (t.mounted || t.permissionUsed) return@synchronized false
+        t.permissionUsed = true
+        t.permissionExpected = true
+        true
+    }
+
+    /** Only the same actual Activity owner may return from its expected initial trip.
+     * A new lifecycle epoch still requires a newly minted runtime proof. */
+    fun cameraPermissionReturned(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, target: AgentCameraTargetObservation, granted: Boolean): Boolean =
+        synchronized(lock) {
+            val s = currentLocked(activity,notice,expected) ?: return@synchronized false
+            val t = cameraTargetLocked(s,activity,target,true) ?: return@synchronized false
+            if (!t.permissionExpected || t.mounted) return@synchronized false
+            t.permissionExpected = false
+            t.activity = activity
+            t.epoch = activities.getValue(activity).visibleEpoch
+            if (!granted) {
+                addCameraRecipeEventLocked(s,t,AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE)
+                s.cameraTarget = null
+            }
+            true
+        }
+
+    fun cameraTargetCurrent(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, target: AgentCameraTargetObservation): Boolean = synchronized(lock) {
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized false
+        cameraTargetLocked(s,activity,target)?.settingsUnavailable == false
+    }
+
+    private fun addCameraRecipeEventLocked(s: Session, t: CameraTarget, event: AgentTimelineEvent): Boolean {
+        val entry = t.handoff.entry
+        if (entry !in s.entries || entry.events.lastOrNull() == event) return false
+        if (entry.events.size >= MAX_CAMERA_EVENTS) {
+            // Bound fluctuating readbacks: replace only the latest settings fact.
+            if (entry.events.last() !in CAMERA_SETTINGS_EVENTS || event !in CAMERA_SETTINGS_EVENTS)
+                return false
+            entry.events[entry.events.lastIndex] = event
+        } else entry.events.add(event)
+        return true
+    }
+
+    /** A claimed destination/permission is NOT proof the target screen really mounted. */
+    fun observeCameraMounted(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, target: AgentCameraTargetObservation): Boolean = synchronized(lock) {
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized false
+        val t = cameraTargetLocked(s,activity,target) ?: return@synchronized false
+        if (t.mounted || !addCameraRecipeEventLocked(s,t,AgentTimelineEvent.CAMERA_TARGET_MOUNTED))
+            return@synchronized false
+        t.mounted = true
+        true
+    }
+
+    /** Device readback evidence is supplied only by the trusted actual camera host.
+     * Repeated polling is not repeated progress; bounded history is display only. */
+    fun recordCameraTargetEvent(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, target: AgentCameraTargetObservation, event: AgentTimelineEvent): Boolean =
+        synchronized(lock) {
+            val s = currentLocked(activity,notice,expected) ?: return@synchronized false
+            val t = cameraTargetLocked(s,activity,target) ?: return@synchronized false
+            if (!t.mounted || t.settingsUnavailable || event !in setOf(
+                    AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED,
+                    AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE)) return@synchronized false
+            val verified = event == AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED
+            val unavailable = event == AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE
+            val changed = verified != t.settingsVerified || unavailable != t.settingsUnavailable
+            t.settingsVerified = verified
+            t.settingsUnavailable = unavailable
+            addCameraRecipeEventLocked(s,t,event) || changed
+        }
+
+    fun acceptCameraCapture(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, target: AgentCameraTargetObservation,
+        captureIdentity: Any): AgentCameraOperationObservation? = synchronized(lock) {
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized null
+        val t = cameraTargetLocked(s,activity,target) ?: return@synchronized null
+        if (!t.settingsVerified || t.settingsUnavailable) return@synchronized null
+        beginCameraOperationLocked(s,t,captureIdentity,AgentTimelineKind.CAMERA_CAPTURE,"手动拍摄本次照片")
+    }
+
+    fun acceptCameraOriginalSave(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, target: AgentCameraTargetObservation,
+        saveIdentity: Any): AgentCameraOperationObservation? = synchronized(lock) {
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized null
+        val t = cameraTargetLocked(s,activity,target) ?: return@synchronized null
+        if (t.acceptedOperations.isEmpty() || t.settingsUnavailable) return@synchronized null
+        beginCameraOperationLocked(s,t,saveIdentity,AgentTimelineKind.CAMERA_ORIGINAL_SAVE,
+            "手动另存本次原色照片（不保留照片或路径）")
+    }
+
+    private fun beginCameraOperationLocked(s: Session, t: CameraTarget, identity: Any,
+        kind: AgentTimelineKind, label: String): AgentCameraOperationObservation? {
+        if (!t.mounted || t.operation != null || t.acceptedOperations.size >= MAX_CAMERA_OPERATIONS ||
+            t.acceptedOperations.containsKey(identity) || s.turn != null || s.tool != null ||
+            s.nextMessageId == Long.MAX_VALUE) return null
+        t.acceptedOperations[identity] = true
+        val user = AgentSessionMessage(s.nextMessageId++,AgentSessionMessageRole.USER,
+            AgentSessionMessageOrigin.TOOL_COMMAND,label)
+        val entry = appendEntryLocked(s,kind,listOf(user),AgentTimelineEvent.ACCEPTED)
+        return AgentCameraOperationObservation(entry.id).also {
+            t.operation = CameraOperation(it,identity,entry)
+        }
+    }
+
+    /** Camera may read only this active redacted operation, never the Assistant history. */
+    fun cameraOperationEntry(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, target: AgentCameraTargetObservation,
+        operation: AgentCameraOperationObservation): AgentTimelineEntry? = synchronized(lock) {
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized null
+        val t = cameraTargetLocked(s,activity,target) ?: return@synchronized null
+        val op = t.operation ?: return@synchronized null
+        op.entry.takeIf { op.observation === operation && it in s.entries }?.snapshot()
+    }
+
+    fun recordCameraOperationEvent(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, target: AgentCameraTargetObservation,
+        operation: AgentCameraOperationObservation, event: AgentTimelineEvent): Boolean = synchronized(lock) {
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized false
+        val t = cameraTargetLocked(s,activity,target) ?: return@synchronized false
+        val op = t.operation ?: return@synchronized false
+        if (op.observation !== operation || op.entry !in s.entries ||
+            op.entry.events.size >= MAX_CAMERA_EVENTS) return@synchronized false
+        val previous = op.entry.events.last()
+        val capture = op.entry.kind == AgentTimelineKind.CAMERA_CAPTURE
+        val original = op.entry.kind == AgentTimelineKind.CAMERA_ORIGINAL_SAVE
+        val beforeSave = (capture && previous == AgentTimelineEvent.CAMERA_CAPTURE_PREPARED) ||
+            (original && previous == AgentTimelineEvent.ACCEPTED)
+        val valid = when (event) {
+            AgentTimelineEvent.CAMERA_CAPTURE_ATTEMPT_STARTED -> capture && previous == AgentTimelineEvent.ACCEPTED
+            AgentTimelineEvent.CAMERA_CAPTURE_PROCESSING -> capture && previous == AgentTimelineEvent.CAMERA_CAPTURE_ATTEMPT_STARTED
+            AgentTimelineEvent.CAMERA_CAPTURE_PREPARED -> capture && previous == AgentTimelineEvent.CAMERA_CAPTURE_PROCESSING
+            AgentTimelineEvent.CAMERA_CAPTURE_FAILED -> capture && previous in setOf(
+                AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.CAMERA_CAPTURE_ATTEMPT_STARTED,
+                AgentTimelineEvent.CAMERA_CAPTURE_PROCESSING)
+            AgentTimelineEvent.CAMERA_RENDER_FAILED -> capture && previous == AgentTimelineEvent.CAMERA_CAPTURE_PROCESSING
+            AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED -> beforeSave
+            AgentTimelineEvent.CAMERA_SAVE_NOT_SAVED -> beforeSave || previous == AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED
+            AgentTimelineEvent.CAMERA_SAVE_VERIFIED, AgentTimelineEvent.CAMERA_SAVE_UNKNOWN ->
+                previous == AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED
+            else -> false
+        }
+        if (!valid) return@synchronized false
+        op.entry.events.add(event)
+        if (event in CAMERA_OPERATION_TERMINALS) t.operation = null
+        true
+    }
+
+    fun closeCameraTarget(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, target: AgentCameraTargetObservation): Boolean = synchronized(lock) {
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized false
+        val t = cameraTargetLocked(s,activity,target,true) ?: return@synchronized false
+        interruptCameraTargetLocked(s,t)
+        true
+    }
+
+    private fun interruptCameraTargetLocked(s: Session, t: CameraTarget) {
+        if (s.cameraTarget !== t) return
+        s.cameraTarget = null
+        val op = t.operation
+        if (op != null && op.entry in s.entries && op.entry.events.size < MAX_CAMERA_EVENTS) {
+            val outcome = when (op.entry.events.last()) {
+                AgentTimelineEvent.ACCEPTED -> AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT
+                AgentTimelineEvent.CAMERA_CAPTURE_PREPARED -> AgentTimelineEvent.CAMERA_SAVE_NOT_SAVED
+                AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED -> AgentTimelineEvent.CAMERA_SAVE_UNKNOWN
+                else -> AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN
+            }
+            op.entry.events.add(outcome)
+        }
+        t.operation = null
+        // A verified historical setting remains a verified observation, not a live
+        // capability. A target lost before readback can never create a success.
+        if (!t.settingsVerified && !t.settingsUnavailable && t.handoff.entry in s.entries &&
+            t.handoff.entry.events.size < MAX_CAMERA_EVENTS) {
+            t.handoff.entry.events.add(if (t.mounted) AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN
+                else AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE)
+        }
+    }
 
     private fun validToolEvent(entry: Entry, event: AgentTimelineEvent): Boolean {
         val kind = entry.kind
@@ -755,6 +1059,21 @@ internal class MainAgentSession(
         s.tool?.let {
             if (current !== it.activity || activities[it.activity]?.visibleEpoch !== it.epoch) interruptToolLocked(s,it)
         }
+        val ambiguous = activities.values.count { it.phase == Phase.RESUMED } > 1
+        s.cameraHandoff?.let { h ->
+            if (ambiguous || current != null && !(current.role == AgentSessionActivityRole.CAMERA ||
+                    current === h.source && activities[current]?.visibleEpoch === h.sourceEpoch))
+                s.cameraHandoff = null
+        }
+        s.cameraTarget?.let { t ->
+            val exact = current === t.activity && activities[t.activity]?.visibleEpoch === t.epoch
+            // The initial nonexecuting permission trip may stop and restart the same
+            // actual Activity. Its stable owner key is not the old foreground handle.
+            val expectedTrip = t.permissionExpected && !t.mounted && !ambiguous &&
+                (current == null || current.role == AgentSessionActivityRole.CAMERA &&
+                    current.ownerKey === t.ownerKey)
+            if (ambiguous || !exact && !expectedTrip) interruptCameraTargetLocked(s,t)
+        }
         s.browse?.let { b ->
             b.detail?.let { detail ->
                 if (current !== detail || activities[detail]?.visibleEpoch !== b.detailEpoch) s.browse = null
@@ -801,13 +1120,14 @@ internal class MainAgentSession(
         return entry
     }
 
-    private fun appendAssistantLocked(s: Session, entry: Entry, text: String): Boolean {
+    private fun appendAssistantLocked(s: Session, entry: Entry, text: String,
+        origin: AgentSessionMessageOrigin): Boolean {
         if (s.entries.peekLast() !== entry || entry.messages.size != 1) return false
         while (s.entries.size > 1 && (s.messages + 1 > MAX_MESSAGES || s.chars + text.length > MAX_TEXT_CHARS))
             removeAgedEntryLocked(s)
         if (s.messages + 1 > MAX_MESSAGES || s.chars + text.length > MAX_TEXT_CHARS) return false
         val message = AgentSessionMessage(s.nextMessageId++,AgentSessionMessageRole.ASSISTANT,
-            AgentSessionMessageOrigin.ORDINARY,text)
+            origin,text)
         entry.messages.add(message)
         s.messages++
         s.chars += text.length
@@ -878,6 +1198,14 @@ internal class MainAgentSession(
         const val MAX_ACTIVITIES = 16
         const val MAX_MESSAGES = 48
         const val MAX_EVENTS_PER_ENTRY = 6
+        const val MAX_CAMERA_EVENTS = 8
+        const val MAX_CAMERA_OPERATIONS = 128
+        const val CAMERA_HANDOFF_TTL_MS = 15_000L
+        val CAMERA_SETTINGS_EVENTS = setOf(AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL,
+            AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED,AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE)
+        val CAMERA_OPERATION_TERMINALS = setOf(AgentTimelineEvent.CAMERA_CAPTURE_FAILED,
+            AgentTimelineEvent.CAMERA_RENDER_FAILED,AgentTimelineEvent.CAMERA_SAVE_VERIFIED,
+            AgentTimelineEvent.CAMERA_SAVE_NOT_SAVED,AgentTimelineEvent.CAMERA_SAVE_UNKNOWN)
         val NO_IMAGE_TOOL_KINDS = setOf(AgentTimelineKind.THEME,AgentTimelineKind.CAMERA_RECIPE,
             AgentTimelineKind.CAMERA_PRESET,AgentTimelineKind.APP_NAVIGATION,AgentTimelineKind.DISCOVERY)
         val LOCAL_TOOL_KINDS = NO_IMAGE_TOOL_KINDS + AgentTimelineKind.LOCAL_EDITOR

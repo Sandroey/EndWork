@@ -1,9 +1,37 @@
 package com.example.mpfor200.agent.session
 
+import com.example.mpfor200.agent.photography.AgentCameraLaunchTicket
 import java.lang.ref.WeakReference
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+
+/**
+ * A read-only foreground witness for the exact consumed camera target. Worker threads
+ * never enter MainAgentRuntimeBridge or touch a View/Activity. This is not a camera
+ * admission: the actual host must independently check C0, OS permission and binding.
+ */
+internal class AgentCameraWorkerProof internal constructor(
+    val conversation: AgentConversationToken,
+    internal val target: AgentCameraTargetObservation,
+    private val notice: AgentSessionNotice,
+    private val owner: WeakReference<Any>,
+    private val latestNotice: () -> AgentSessionNotice?
+) {
+    private val live = AtomicBoolean(true)
+    fun revoke() { live.set(false) }
+    fun isCurrent(): Boolean {
+        if (!live.get() || owner.get() == null) { revoke(); return false }
+        val actual = try { latestNotice() } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
+        if (actual == null || !notice.same(actual) || !actual.valid || actual.terminal || owner.get() == null) {
+            revoke()
+            return false
+        }
+        return live.get()
+    }
+    override fun toString() = "AgentCameraWorkerProof(redacted)"
+}
 
 /**
  * Process bridge for the actual Android lifecycle and redacted identity notice.
@@ -23,6 +51,7 @@ internal class MainAgentRuntimeBridge(
 
     private class Entry(owner: Any, val role: AgentSessionActivityRole) {
         val owner = WeakReference(owner)
+        val ownerKey = Any()
         var phase = Phase.CREATED
         var activity: AgentSessionActivity? = null
         var surface: ForegroundSurface? = null
@@ -60,7 +89,7 @@ internal class MainAgentRuntimeBridge(
         val entry = find(owner) ?: return@lifecycle false
         if (entry.phase == Phase.STARTED || entry.phase == Phase.RESUMED || entry.phase == Phase.PAUSED)
             return@lifecycle true
-        val handle = session.registerActivity(entry.role)
+        val handle = session.registerActivity(entry.role,entry.ownerKey)
         if (handle == null) {
             loseTracking()
             return@lifecycle false
@@ -80,6 +109,9 @@ internal class MainAgentRuntimeBridge(
         if (entry.phase == Phase.RESUMED) return@lifecycle true
         if (entry.phase != Phase.STARTED && entry.phase != Phase.PAUSED) return@lifecycle false
         val handle = entry.activity ?: return@lifecycle false
+        // Before accepting a second genuinely resumed Activity, revoke any old
+        // camera worker witness without waiting for the subsequent lifecycle reconciliation.
+        entries.forEach { if (it !== entry) it.surface?.revokeCameraProof() }
         if (!session.activityResumed(handle)) {
             loseTracking()
             return@lifecycle false
@@ -95,6 +127,7 @@ internal class MainAgentRuntimeBridge(
         if (entry.phase == Phase.PAUSED) return@lifecycle true
         if (entry.phase != Phase.RESUMED) return@lifecycle false
         val handle = entry.activity ?: return@lifecycle false
+        entry.surface?.revokeCameraProof()
         if (!session.activityPaused(handle)) {
             loseTracking()
             return@lifecycle false
@@ -113,6 +146,7 @@ internal class MainAgentRuntimeBridge(
         if (entry.phase == Phase.STOPPED) return@lifecycle true
         if (entry.phase == Phase.CREATED) return@lifecycle false
         val handle = entry.activity ?: return@lifecycle false
+        entry.surface?.revokeCameraProof()
         if (!session.activityStopped(handle)) {
             loseTracking()
             return@lifecycle false
@@ -128,6 +162,8 @@ internal class MainAgentRuntimeBridge(
 
     fun activityDestroyed(owner: Any): Boolean = lifecycle(false) {
         val entry = find(owner) ?: return@lifecycle false
+        entry.surface?.revokeCameraProof()
+        session.cameraOwnerDestroyed(entry.ownerKey)
         entries.remove(entry)
         entry.surface = null
         entry.activity?.let { session.activityDestroyed(it) }
@@ -164,6 +200,13 @@ internal class MainAgentRuntimeBridge(
         private val bridge: MainAgentRuntimeBridge,
         internal val handle: AgentSessionActivity
     ) {
+        // Accessed only by the owner-thread bridge; the proof itself is worker-safe.
+        internal var cameraWorkerProof: AgentCameraWorkerProof? = null
+        internal fun revokeCameraProof(clear: Boolean = false) {
+            cameraWorkerProof?.revoke()
+            if (clear) cameraWorkerProof = null
+        }
+
         fun conversationToken(): AgentConversationToken? =
             bridge.read(this, null) { activity, notice -> conversationToken(activity, notice) }
 
@@ -190,7 +233,11 @@ internal class MainAgentRuntimeBridge(
 
         fun observeOrdinaryCompleted(expected: AgentConversationToken, observation: AgentOrdinaryTurnObservation,
             userText: String, assistantText: String): Boolean =
-            bridge.completeOrdinary(this,expected,observation,userText,assistantText)
+            bridge.completeOrdinary(this,expected,observation,userText,assistantText,visibleOnly = false)
+
+        fun observeOrdinaryVisibleOnly(expected: AgentConversationToken, observation: AgentOrdinaryTurnObservation,
+            userText: String, assistantText: String): Boolean =
+            bridge.completeOrdinary(this,expected,observation,userText,assistantText,visibleOnly = true)
 
         fun observeOrdinaryFailed(expected: AgentConversationToken, observation: AgentOrdinaryTurnObservation): Boolean =
             bridge.mutate(this,false,{ it }) { activity,notice ->
@@ -215,6 +262,76 @@ internal class MainAgentRuntimeBridge(
             event: AgentTimelineEvent): Boolean =
             bridge.mutate(this,false,{ it }) { activity,notice ->
                 recordToolEvent(activity,notice,expected,observation,event)
+            }
+
+        fun recordCameraHandoffRequested(expected: AgentConversationToken, observation: AgentToolObservation,
+            exactTicket: AgentCameraLaunchTicket): Boolean =
+            bridge.mutate(this,false,{ it }) { activity,notice ->
+                recordCameraHandoffRequested(activity,notice,expected,observation,exactTicket)
+            }
+
+        fun claimCameraTarget(expected: AgentConversationToken, sourceHandoffIdentity: AgentCameraLaunchTicket,
+            launchIdentity: Any, targetOwner: Any): AgentCameraTargetObservation? =
+            bridge.mutate(this,null,{ it != null }) { activity,notice ->
+                claimCameraTarget(activity,notice,expected,sourceHandoffIdentity,launchIdentity,targetOwner)
+            }
+
+        fun expectCameraPermissionPause(expected: AgentConversationToken, target: AgentCameraTargetObservation): Boolean =
+            bridge.mutate(this,false,{ it }) { activity,notice ->
+                expectCameraPermissionPause(activity,notice,expected,target).also {
+                    if (it) this@ForegroundSurface.revokeCameraProof(clear = true)
+                }
+            }
+
+        fun cameraPermissionReturned(expected: AgentConversationToken, target: AgentCameraTargetObservation,
+            granted: Boolean): Boolean = bridge.mutate(this,false,{ it }) { activity,notice ->
+                cameraPermissionReturned(activity,notice,expected,target,granted)
+            }
+
+        fun captureCameraWorkerReadProof(expected: AgentConversationToken,
+            target: AgentCameraTargetObservation): AgentCameraWorkerProof? =
+            bridge.cameraWorkerProof(this,expected,target)
+
+        fun observeCameraMounted(expected: AgentConversationToken, target: AgentCameraTargetObservation): Boolean =
+            bridge.mutate(this,false,{ it }) { activity,notice -> observeCameraMounted(activity,notice,expected,target) }
+
+        fun recordCameraTargetEvent(expected: AgentConversationToken, target: AgentCameraTargetObservation,
+            event: AgentTimelineEvent): Boolean = bridge.mutate(this,false,{ it }) { activity,notice ->
+                recordCameraTargetEvent(activity,notice,expected,target,event).also {
+                    if (it && event == AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE)
+                        this@ForegroundSurface.revokeCameraProof()
+                }
+            }
+
+        fun acceptCameraCapture(expected: AgentConversationToken, target: AgentCameraTargetObservation,
+            captureIdentity: Any): AgentCameraOperationObservation? =
+            bridge.mutate(this,null,{ it != null }) { activity,notice ->
+                acceptCameraCapture(activity,notice,expected,target,captureIdentity)
+            }
+
+        fun acceptCameraOriginalSave(expected: AgentConversationToken, target: AgentCameraTargetObservation,
+            saveIdentity: Any): AgentCameraOperationObservation? =
+            bridge.mutate(this,null,{ it != null }) { activity,notice ->
+                acceptCameraOriginalSave(activity,notice,expected,target,saveIdentity)
+            }
+
+        fun cameraOperationEntry(expected: AgentConversationToken, target: AgentCameraTargetObservation,
+            operation: AgentCameraOperationObservation): AgentVisibleTimelineEntry? =
+            bridge.read(this,null) { activity,notice ->
+                cameraOperationEntry(activity,notice,expected,target,operation)?.let(MainAgentPresentation::visibleEntry)
+            }
+
+        fun recordCameraOperationEvent(expected: AgentConversationToken, target: AgentCameraTargetObservation,
+            operation: AgentCameraOperationObservation, event: AgentTimelineEvent): Boolean =
+            bridge.mutate(this,false,{ it }) { activity,notice ->
+                recordCameraOperationEvent(activity,notice,expected,target,operation,event)
+            }
+
+        fun closeCameraTarget(expected: AgentConversationToken, target: AgentCameraTargetObservation): Boolean =
+            bridge.mutate(this,false,{ it }) { activity,notice ->
+                closeCameraTarget(activity,notice,expected,target).also {
+                    if (it) this@ForegroundSurface.revokeCameraProof()
+                }
             }
 
         fun setProactiveEnabled(expected: AgentConversationToken, enabled: Boolean): Boolean =
@@ -250,6 +367,19 @@ internal class MainAgentRuntimeBridge(
         override fun toString() = "MainAgentForegroundSurface(redacted)"
     }
 
+    private fun cameraWorkerProof(surface: ForegroundSurface, expected: AgentConversationToken,
+        target: AgentCameraTargetObservation): AgentCameraWorkerProof? = access(surface,null) { entry,notice ->
+        if (entry.role != AgentSessionActivityRole.CAMERA ||
+            !session.cameraTargetCurrent(surface.handle,notice,expected,target)) return@access null
+        val previous = surface.cameraWorkerProof
+        if (previous != null) return@access previous.takeIf {
+            it.target === target && it.conversation === expected && it.isCurrent()
+        }
+        AgentCameraWorkerProof(expected,target,notice,entry.owner,latestNotice).also {
+            surface.cameraWorkerProof = it
+        }.takeIf { it.isCurrent() }
+    }
+
     private fun setHomeVisible(surface: ForegroundSurface, visible: Boolean): Boolean =
         access(surface, false) { entry, _ ->
             if (entry.role != AgentSessionActivityRole.HOME) return@access false
@@ -262,10 +392,13 @@ internal class MainAgentRuntimeBridge(
         }
 
     private fun completeOrdinary(surface: ForegroundSurface, expected: AgentConversationToken,
-        observation: AgentOrdinaryTurnObservation, userText: String, assistantText: String): Boolean =
+        observation: AgentOrdinaryTurnObservation, userText: String, assistantText: String,
+        visibleOnly: Boolean): Boolean =
         access(surface,false) { _,notice ->
             val before = session.conversationSnapshot(surface.handle,notice,expected)?.entries?.lastOrNull()
-            val result = session.observeOrdinaryCompleted(surface.handle,notice,expected,observation,userText,assistantText)
+            val result = if (visibleOnly)
+                session.observeOrdinaryVisibleOnly(surface.handle,notice,expected,observation,userText,assistantText)
+            else session.observeOrdinaryCompleted(surface.handle,notice,expected,observation,userText,assistantText)
             val after = session.conversationSnapshot(surface.handle,notice,expected)?.entries?.lastOrNull()
             // Invalid actual terminal text settles as FAILED rather than accepting it or
             // losing the user's command. Wake for that change too, not stale/duplicate results.
@@ -320,6 +453,7 @@ internal class MainAgentRuntimeBridge(
         val actual = try { latestNotice() } catch (_: Exception) { null }
         val same = (lastRead == null && actual == null) || lastRead?.same(actual) == true
         val previouslyAccepted = acceptedNotice != null
+        if (!same) entries.forEach { it.surface?.revokeCameraProof() }
         val accepted = session.observeNotice(actual)
         if (!same || accepted != previouslyAccepted) {
             entries.forEach(::revokeSurface)
@@ -336,6 +470,7 @@ internal class MainAgentRuntimeBridge(
         if (trackingLost) null else entries.singleOrNull { it.phase == Phase.RESUMED }?.takeIf { it.owner.get() != null }
 
     private fun revokeSurface(entry: Entry) {
+        entry.surface?.revokeCameraProof()
         entry.surface = null
         if (entry.homeVisible) {
             entry.activity?.let { session.setHomeSurfaceVisible(it, false) }
@@ -355,6 +490,8 @@ internal class MainAgentRuntimeBridge(
         while (iterator.hasNext()) {
             val entry = iterator.next()
             if (entry.owner.get() == null) {
+                entry.surface?.revokeCameraProof()
+                session.cameraOwnerDestroyed(entry.ownerKey)
                 entry.surface = null
                 entry.activity?.let { session.activityDestroyed(it) }
                 entry.activity = null
@@ -371,6 +508,7 @@ internal class MainAgentRuntimeBridge(
     private fun loseTracking() {
         trackingLost = true
         entries.forEach { entry ->
+            entry.surface?.revokeCameraProof()
             entry.surface = null
             entry.activity?.let { session.activityDestroyed(it) }
             entry.activity = null
