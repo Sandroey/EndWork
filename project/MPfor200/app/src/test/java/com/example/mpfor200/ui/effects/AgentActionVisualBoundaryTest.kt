@@ -1,6 +1,7 @@
 package com.example.mpfor200.ui.effects
 
 import com.example.mpfor200.agent.session.AgentCameraOperationObservation
+import com.example.mpfor200.agent.session.AgentCameraTargetObservation
 import com.example.mpfor200.agent.session.AgentConversationSnapshot
 import com.example.mpfor200.agent.session.AgentConversationToken
 import com.example.mpfor200.agent.session.AgentOrdinaryTurnObservation
