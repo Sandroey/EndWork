@@ -80,6 +80,9 @@ import androidx.compose.material.icons.rounded.LocalFireDepartment
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.BookmarkBorder
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
@@ -193,6 +196,7 @@ import com.example.mpfor200.ui.components.EmptyState
 import com.example.mpfor200.ui.components.LineMapMark
 import com.example.mpfor200.ui.components.formatCount
 import com.example.mpfor200.ui.components.PostActionIcon
+import com.example.mpfor200.ui.components.editorialVisibleViewCount
 import com.example.mpfor200.ui.components.PostCard
 import com.example.mpfor200.tools.FollowManager
 import com.example.mpfor200.tools.FavoriteManager
@@ -1102,13 +1106,14 @@ private fun PostGridSection(
                             post = post,
                             interactions = interactions,
                             onClick = { onPostClick(post) },
-                            onOpenMap = onOpenMap
+                            onOpenMap = onOpenMap,
+                            editorial = true
                         )
                         if (index != posts.lastIndex) {
                             HorizontalDivider(
                                 thickness = 0.6.dp,
                                 color = AppColor.divider,
-                                modifier = Modifier.padding(vertical = Space.m)
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
                             )
                         }
                     }
@@ -1282,10 +1287,10 @@ private fun PopularFeed(
         itemsIndexed(posts, key = { _, post -> post.id }) { index, post ->
             Column {
                 FeedPostCard(post = post, interactions = interactions,
-                    onClick = { onPostClick(post) }, onOpenMap = onOpenMap)
+                    onClick = { onPostClick(post) }, onOpenMap = onOpenMap, editorial = true)
                 if (index != posts.lastIndex) HorizontalDivider(
                     thickness = 0.6.dp, color = AppColor.divider,
-                    modifier = Modifier.padding(vertical = Space.m)
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
                 )
             }
         }
@@ -1310,7 +1315,8 @@ private fun FeedPostCard(
     interactions: FeedInteractionState,
     onClick: () -> Unit,
     onOpenMap: (PostItem) -> Unit = {},
-    flat: Boolean = true
+    flat: Boolean = true,
+    editorial: Boolean = false
 ) {
     val displayed = interactions.display(post)
     var followed by remember(post.id, post.followed) {
@@ -1333,6 +1339,7 @@ private fun FeedPostCard(
         onClick = onClick,
         onOpenMap = onOpenMap,
         flat = flat,
+        editorial = editorial,
         avatarBadge = {
             // 头像右下角的关注徽标：已关注 / 自己发的不显示
             if (!followed && post.user_id != UserManager.userId) {
@@ -1365,26 +1372,37 @@ private fun FeedPostCard(
             }
         },
         actions = {
-            PostActionIcon(
-                icon = if (displayed.liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                tint = if (displayed.liked) AppColor.danger else AppColor.textSecondary,
-                count = displayed.like_count,
-                description = if (displayed.liked) "取消点赞" else "点赞",
-                enabled = !interactions.isPending(post.id, FeedInteraction.LIKE),
-                haptic = false,
-                onClick = {
-                    AppHaptics.like(view, liked = !displayed.liked)
-                    interactions.toggle(post.id, FeedInteraction.LIKE)
-                }
-            )
-            // 评论没有单独的浮层，进详情页看列表并发言
-            PostActionIcon(
-                icon = Icons.Rounded.ChatBubbleOutline,
-                tint = AppColor.textSecondary,
-                count = displayed.comment_count,
-                description = "评论",
-                onClick = onClick
-            )
+            val like: @Composable () -> Unit = {
+                PostActionIcon(
+                    icon = if (editorial) {
+                        if (displayed.liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder
+                    } else {
+                        if (displayed.liked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder
+                    },
+                    tint = if (displayed.liked) AppColor.danger else AppColor.textSecondary,
+                    count = displayed.like_count,
+                    description = if (displayed.liked) "取消点赞" else "点赞",
+                    enabled = !interactions.isPending(post.id, FeedInteraction.LIKE),
+                    haptic = false,
+                    editorial = editorial,
+                    onClick = {
+                        AppHaptics.like(view, liked = !displayed.liked)
+                        interactions.toggle(post.id, FeedInteraction.LIKE)
+                    }
+                )
+            }
+            val comment: @Composable () -> Unit = {
+                PostActionIcon(
+                    icon = Icons.Rounded.ChatBubbleOutline,
+                    tint = AppColor.textSecondary,
+                    count = displayed.comment_count,
+                    description = "评论",
+                    editorial = editorial,
+                    onClick = onClick
+                )
+            }
+            // Home editorial order; search and all other cards keep their old ordering.
+            if (editorial) { comment(); like() } else { like(); comment() }
             PostActionIcon(
                 icon = if (displayed.favorited) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
                 tint = if (displayed.favorited) AppColor.accent else AppColor.textSecondary,
@@ -1392,11 +1410,22 @@ private fun FeedPostCard(
                 description = if (displayed.favorited) "取消收藏" else "收藏",
                 enabled = !interactions.isPending(post.id, FeedInteraction.FAVORITE),
                 haptic = false,
+                editorial = editorial,
                 onClick = {
                     AppHaptics.tap(view)
                     interactions.toggle(post.id, FeedInteraction.FAVORITE)
                 }
             )
+            if (editorial) editorialVisibleViewCount(post.view_count)?.let { count ->
+                // Read-only server number. Scrolling/displaying a card never increments it.
+                PostActionIcon(
+                    icon = Icons.Rounded.Visibility,
+                    tint = AppColor.textSecondary,
+                    count = count,
+                    description = "浏览次数",
+                    editorial = true
+                )
+            }
         }
     )
 }

@@ -8,6 +8,9 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -21,11 +24,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.PageSize
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Place
+import androidx.compose.material.icons.rounded.MoreHoriz
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -33,6 +42,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -89,8 +99,13 @@ fun PostCard(
     onOpenMap: (PostItem) -> Unit = {},
     avatarBadge: (@Composable BoxScope.() -> Unit)? = null,
     mediaOverlay: (@Composable BoxScope.() -> Unit)? = null,
+    editorial: Boolean = false,
     actions: @Composable RowScope.() -> Unit
 ) {
+    if (editorial) {
+        EditorialPostCard(post,onClick,modifier,onOpenMap,avatarBadge,mediaOverlay,actions)
+        return
+    }
     val context = LocalContext.current
     val view = LocalView.current
     // 信息流样式下所有元素共用一个左边界（16dp），头像也略放大一点
@@ -341,6 +356,182 @@ fun PostCard(
  * 计数在 0 / 1 / 10 间变化，或图标在空心/实心间切换时，
  * 右侧图标与卡片高度都不会跟着左右/上下抖动。
  */
+
+/** Home-only editorial composition. Other uses of the shared PostCard retain their prior layout. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun EditorialPostCard(
+    post: PostItem,
+    onClick: () -> Unit,
+    modifier: Modifier,
+    onOpenMap: (PostItem) -> Unit,
+    avatarBadge: (@Composable BoxScope.() -> Unit)?,
+    mediaOverlay: (@Composable BoxScope.() -> Unit)?,
+    actions: @Composable RowScope.() -> Unit
+) {
+    val context = LocalContext.current
+    val view = LocalView.current
+    val colors = AppColor
+    val images = remember(post.id,post.images,post.image_url,post.thumbnail_url) {
+        editorialImageUrls(post.images,post.image_url,post.thumbnail_url)
+    }
+    val time = rememberRelativeTime(post.created_at)
+    var more by remember(post.id) { mutableStateOf(false) }
+    val caption = post.description.ifBlank { post.ai_caption }
+
+    Row(
+        modifier = modifier.fillMaxWidth()
+            .clickable {
+                AppHaptics.lightTap(view)
+                onClick()
+            }
+            .padding(start = 16.dp,end = 14.dp,top = 10.dp,bottom = 3.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Box(Modifier.size(40.dp)) {
+            AsyncImage(
+                model = ApiClient.resolveImageUrl(post.avatar_url),
+                contentDescription = post.username,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().clip(CircleShape).background(colors.surfaceRaised)
+            )
+            avatarBadge?.invoke(this)
+        }
+        Spacer(Modifier.width(9.dp))
+        Column(Modifier.weight(1f)) {
+            // Top-right menu has a real 48dp target; author and caption remain a compact column.
+            Box(Modifier.fillMaxWidth()) {
+                Column(Modifier.fillMaxWidth().padding(end = 44.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = post.username.ifBlank { "留白用户" },
+                            color = colors.textPrimary,
+                            fontSize = 15.5.sp,
+                            lineHeight = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f,fill = false)
+                        )
+                        if (time.isNotBlank()) {
+                            Spacer(Modifier.width(5.dp))
+                            Text("· $time",color = colors.textMuted,fontSize = 12.sp,
+                                maxLines = 1,overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                    if (caption.isNotBlank()) {
+                        Spacer(Modifier.height(3.dp))
+                        Text(caption,color = colors.textPrimary,fontSize = FontSize.bodyLarge,
+                            lineHeight = 21.sp,maxLines = 4,overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                Box(Modifier.align(Alignment.TopEnd)) {
+                    IconButton(onClick = {
+                        AppHaptics.lightTap(view)
+                        more = true
+                    },modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Rounded.MoreHoriz,contentDescription = "作品更多",
+                            tint = colors.textSecondary,modifier = Modifier.size(24.dp))
+                    }
+                    DropdownMenu(expanded = more,onDismissRequest = { more = false }) {
+                        DropdownMenuItem(
+                            text = { Text("查看作品详情") },
+                            onClick = { more = false; onClick() },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.ChevronRight,contentDescription = null,
+                                    modifier = Modifier.size(24.dp))
+                            }
+                        )
+                        // Retain the existing map entry only where the real post supplies a location.
+                        if (post.location_name.isNotBlank()) DropdownMenuItem(
+                            text = { Text("查看拍摄地点") },
+                            onClick = { more = false; onOpenMap(post) },
+                            leadingIcon = {
+                                Icon(Icons.Rounded.Place,contentDescription = null,
+                                    modifier = Modifier.size(24.dp))
+                            }
+                        )
+                    }
+                }
+            }
+
+            if (images.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val geometry = editorialMediaGeometry(maxWidth.value,images.size,
+                        post.pixel_width,post.pixel_height,EditorialPostSurface.HOME)
+                    if (geometry != null) {
+                        val pagerState = rememberPagerState(pageCount = { images.size })
+                        var lastHaptic by remember(post.id) { mutableIntStateOf(0) }
+                        LaunchedEffect(pagerState.currentPage) {
+                            if (pagerState.currentPage != lastHaptic) {
+                                lastHaptic = pagerState.currentPage
+                                AppHaptics.microTick(view,intensity = 0.28f)
+                            }
+                        }
+                        Box(Modifier.fillMaxWidth().height(geometry.itemHeightDp.dp)) {
+                            HorizontalPager(
+                                state = pagerState,
+                                pageSize = if (images.size > 1) PageSize.Fixed(geometry.itemWidthDp.dp) else PageSize.Fill,
+                                pageSpacing = geometry.gapDp.dp,
+                                modifier = Modifier.fillMaxSize()
+                            ) { page ->
+                                val url = images.getOrNull(page) ?: return@HorizontalPager
+                                Box(
+                                    Modifier.fillMaxSize().clip(RoundedCornerShape(10.dp)).clickable {
+                                        AppHaptics.lightTap(view)
+                                        context.startActivity(
+                                            FeedPhotoViewerActivity.intent(
+                                                context,
+                                                images.map { ApiClient.viewerImageUrl(it) },
+                                                page,
+                                                originalUrls = images.map { ApiClient.resolveImageUrl(it) },
+                                                provenance = PhotoProvenance.fromPost(post,page).toJson(),
+                                                post = post
+                                            )
+                                        )
+                                    }
+                                ) {
+                                    MosaicImage(
+                                        model = ApiClient.thumbnailOf(url),
+                                        contentDescription = "作品照片 ${page + 1}",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    // Same existing thumbnail/active-page policy: no prefetch of new originals.
+                                    if (page == pagerState.currentPage) {
+                                        val full = rememberAsyncImagePainter(ApiClient.resolveImageUrl(url))
+                                        val ready = full.state is AsyncImagePainter.State.Success
+                                        val alpha by animateFloatAsState(if (ready) 1f else 0f,tween(180),
+                                            label = "editorialFullImageFade")
+                                        Image(full,contentDescription = null,contentScale = ContentScale.Crop,
+                                            modifier = Modifier.fillMaxSize().alpha(alpha))
+                                    }
+                                }
+                            }
+                            if (images.size > 1) Text(
+                                "${pagerState.currentPage.coerceIn(0,images.lastIndex) + 1}/${images.size}",
+                                color = Color.White,fontSize = 11.sp,
+                                modifier = Modifier.align(Alignment.TopEnd).padding(7.dp)
+                                    .clip(RoundedCornerShape(8.dp)).background(Color.Black.copy(alpha = 0.54f))
+                                    .padding(horizontal = 6.dp,vertical = 2.dp)
+                            )
+                            mediaOverlay?.invoke(this)
+                        }
+                    }
+                }
+            }
+            // Four real slots. At compact widths/large fonts wrap rather than shrink targets.
+            FlowRow(
+                modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalArrangement = Arrangement.spacedBy(0.dp),
+                maxItemsInEachRow = 4
+            ) { actions() }
+        }
+    }
+}
+
 @Composable
 fun PostActionIcon(
     icon: ImageVector,
@@ -349,13 +540,15 @@ fun PostActionIcon(
     description: String,
     enabled: Boolean = true,
     haptic: Boolean = true,
+    editorial: Boolean = false,
     onClick: (() -> Unit)? = null
 ) {
     val view = LocalView.current
+    val iconSize = if (editorial) 24.dp else 19.dp
     Row(
         modifier = Modifier
-            .widthIn(min = if (count != null) 52.dp else 40.dp)
-            .height(26.dp)
+            .widthIn(min = if (editorial) 48.dp else if (count != null) 52.dp else 40.dp)
+            .height(if (editorial) 48.dp else 26.dp)
             .clip(RoundedCornerShape(10.dp))
             .then(
                 if (onClick != null) Modifier.clickable(enabled = enabled) {
@@ -368,14 +561,14 @@ fun PostActionIcon(
         verticalAlignment = Alignment.CenterVertically
     ) {
         Box(
-            modifier = Modifier.size(19.dp),
+            modifier = Modifier.size(iconSize),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = icon,
-                contentDescription = description,
+                contentDescription = if (editorial && count != null && count > 0) "$description $count" else description,
                 tint = tint,
-                modifier = Modifier.size(19.dp)
+                modifier = Modifier.size(iconSize)
             )
         }
         if (count != null) {

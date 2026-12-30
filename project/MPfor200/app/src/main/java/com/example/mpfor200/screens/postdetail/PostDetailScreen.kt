@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.BookmarkBorder
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
@@ -59,6 +60,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -109,6 +111,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.mpfor200.ui.effects.MosaicImage
+import com.example.mpfor200.ui.components.EditorialPostSurface
+import com.example.mpfor200.ui.components.editorialMediaGeometry
+import com.example.mpfor200.ui.components.editorialPublishedAt
+import com.example.mpfor200.ui.components.editorialVisibleViewCount
 import coil.compose.AsyncImage
 import com.example.mpfor200.screens.FeedPhotoViewerActivity
 import com.example.mpfor200.server.ApiClient
@@ -607,6 +613,7 @@ private fun ThreadPostDetailBody(
                     }
 
                     // 四项单色交互栏：点赞 / 评论 / 收藏 / 分享
+                    item(key = "post_meta") { ThreadPostMeta(post) }
                     item(key = "actions") {
                         ThreadActionBar(
                             liked = post.liked,
@@ -684,17 +691,11 @@ private fun ThreadPostDetailBody(
                     backdrop = detailBackdrop,
                     topBarHeight = topBarHeight,
                     glassHeight = topGlassHeight,
-                    viewCount = post.view_count,
-                    bookmarked = post.favorited,
                     moreMorphActive = moreMorphActive,
                     canvasColor = canvasColor,
                     onBack = {
                         AppHaptics.lightTap(view)
                         actions.onBack()
-                    },
-                    onBookmark = {
-                        AppHaptics.tap(view)
-                        actions.onBookmark()
                     },
                     onToggleMore = {
                         AppHaptics.lightTap(view)
@@ -860,108 +861,35 @@ private fun ThreadTopBar(
     backdrop: LayerBackdrop,
     topBarHeight: Dp,
     glassHeight: Dp,
-    viewCount: Int,
-    bookmarked: Boolean,
     moreMorphActive: Boolean,
     canvasColor: Color,
     onBack: () -> Unit,
-    onBookmark: () -> Unit,
     onToggleMore: () -> Unit,
     onMorePositioned: (LayoutCoordinates) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Box(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(glassHeight)
-    ) {
-        ProgressiveTopGlass(
-            backdrop = backdrop,
-            glassHeight = glassHeight,
-            baseColor = canvasColor,
-            modifier = Modifier.matchParentSize()
-        )
-
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .height(topBarHeight)
-                .statusBarsPadding()
-        ) {
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(54.dp)
-                    .padding(horizontal = 6.dp)
-            ) {
-            // 左：返回箭头
-            IconButton(
-                onClick = onBack,
-                modifier = Modifier.align(Alignment.CenterStart)
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                    contentDescription = "返回",
-                    tint = AppColor.textPrimary,
-                    modifier = Modifier.size(30.dp)
-                )
-            }
-
-            // 中：标题 + 浏览量
-            Column(
-                modifier = Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text(
-                    text = "帖子",
-                    color = AppColor.textPrimary,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1
-                )
-                LiquidRollingNumber(
-                    count = viewCount,
-                    formatter = { formatExactCount(it) },
-                    suffix = "次浏览",
-                    color = AppColor.textMuted,
-                    fontSize = 11.5.sp
-                )
-            }
-
-            // 右：收藏 + 圆圈更多菜单
-            Row(
-                modifier = Modifier.align(Alignment.CenterEnd),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(onClick = onBookmark) {
-                    Icon(
-                        imageVector = if (bookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-                        contentDescription = if (bookmarked) "取消收藏" else "收藏",
-                        tint = if (bookmarked) AppColor.accent else AppColor.textPrimary,
-                        modifier = Modifier.size(22.dp)
-                    )
+    Box(modifier.fillMaxWidth().height(glassHeight)) {
+        ProgressiveTopGlass(backdrop = backdrop,glassHeight = glassHeight,baseColor = canvasColor,
+            modifier = Modifier.matchParentSize())
+        Column(Modifier.fillMaxWidth().height(topBarHeight).statusBarsPadding()) {
+            Box(Modifier.fillMaxWidth().height(54.dp).padding(horizontal = 6.dp)) {
+                IconButton(onClick = onBack,modifier = Modifier.align(Alignment.CenterStart)) {
+                    Icon(Icons.AutoMirrored.Rounded.KeyboardArrowLeft,contentDescription = "返回",
+                        tint = AppColor.textPrimary,modifier = Modifier.size(30.dp))
                 }
-
-                IconButton(onClick = onToggleMore) {
+                Text("作品详情",color = AppColor.textPrimary,fontSize = 16.sp,fontWeight = FontWeight.Bold,
+                    maxLines = 1,modifier = Modifier.align(Alignment.Center))
+                // Preserve the existing real liquid glass more-menu anchor and transition.
+                IconButton(onClick = onToggleMore,modifier = Modifier.align(Alignment.CenterEnd)) {
                     Box(
-                        modifier = Modifier
-                            .size(36.dp)
-                            .onGloballyPositioned(onMorePositioned)
+                        modifier = Modifier.size(36.dp).onGloballyPositioned(onMorePositioned)
                             .graphicsLayer { alpha = if (moreMorphActive) 0f else 1f },
                         contentAlignment = Alignment.Center
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(23.dp)
-                                .border(1.5.dp, AppColor.textPrimary, CircleShape),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.MoreHoriz,
-                                contentDescription = "更多",
-                                tint = AppColor.textPrimary,
-                                modifier = Modifier.size(16.dp)
-                            )
+                        Box(Modifier.size(26.dp).border(1.5.dp,AppColor.textPrimary,CircleShape),
+                            contentAlignment = Alignment.Center) {
+                            Icon(Icons.Rounded.MoreHoriz,contentDescription = "更多",
+                                tint = AppColor.textPrimary,modifier = Modifier.size(22.dp))
                         }
                     }
                 }
@@ -969,11 +897,6 @@ private fun ThreadTopBar(
         }
     }
 }
-}
-
-// ============================================================
-// 作者行 + 正文 + 横向并排图片流 + 四项单色操作栏
-// ============================================================
 
 @Composable
 private fun ThreadAuthorRow(
@@ -985,91 +908,39 @@ private fun ThreadAuthorRow(
     onOpenMap: () -> Unit
 ) {
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 8.dp),
+        modifier = Modifier.fillMaxWidth().padding(start = 16.dp,end = 16.dp,top = 10.dp,bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        UserAvatar(
-            name = post.username,
-            avatarUrl = post.avatar_url,
-            size = 38.dp,
-            onClick = onOpenAuthor
-        )
+        UserAvatar(name = post.username,avatarUrl = post.avatar_url,size = 42.dp,onClick = onOpenAuthor)
         Spacer(Modifier.width(10.dp))
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .clickableNoIndication(onOpenAuthor)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = post.username.ifBlank { "匿名用户" },
-                    color = AppColor.textPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false)
-                )
-                val timeText = compactRelativeTime(post.created_at)
-                if (timeText.isNotBlank()) {
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = timeText,
-                        color = AppColor.textMuted,
-                        fontSize = 13.sp,
-                        maxLines = 1
-                    )
-                }
-            }
+        Column(Modifier.weight(1f).clickableNoIndication(onOpenAuthor)) {
+            Text(post.username.ifBlank { "留白用户" },color = AppColor.textPrimary,fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,maxLines = 1,overflow = TextOverflow.Ellipsis)
+            val time = compactRelativeTime(post.created_at)
+            if (time.isNotBlank()) Text(time,color = AppColor.textMuted,fontSize = 12.sp,maxLines = 1)
             if (post.location_name.isNotBlank()) {
-                Spacer(Modifier.height(1.dp))
-                Row(
-                    modifier = Modifier.clickableNoIndication(onOpenMap),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Place,
-                        contentDescription = null,
-                        tint = AppColor.textMuted,
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Spacer(Modifier.width(2.dp))
-                    Text(
-                        text = post.location_name,
-                        color = AppColor.textMuted,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                Row(Modifier.clickableNoIndication(onOpenMap),verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Place,contentDescription = null,tint = AppColor.textMuted,
+                        modifier = Modifier.size(14.dp))
+                    Spacer(Modifier.width(3.dp))
+                    Text(post.location_name,color = AppColor.textMuted,fontSize = 12.sp,
+                        maxLines = 1,overflow = TextOverflow.Ellipsis)
                 }
             }
         }
         Spacer(Modifier.width(8.dp))
         if (isOwnPost) {
-            LiquidGlassButton(
-                text = "编辑",
-                variant = LiquidButtonVariant.Clear,
-                onClick = onEdit,
-                height = 32.dp,
-                fontSize = 12.5.sp,
-                cornerRadius = 12.dp,
-                contentPadding = PaddingValues(horizontal = 14.dp),
-                modifier = Modifier.widthIn(min = 66.dp)
-            )
+            LiquidGlassButton(text = "编辑",variant = LiquidButtonVariant.Clear,onClick = onEdit,
+                height = 34.dp,fontSize = 13.sp,cornerRadius = 17.dp,
+                contentPadding = PaddingValues(horizontal = 15.dp),
+                modifier = Modifier.widthIn(min = 76.dp).minimumInteractiveComponentSize())
         } else {
             val followed = post.followed
-            LiquidGlassButton(
-                text = if (followed) "已关注" else "关注",
+            LiquidGlassButton(text = if (followed) "已关注" else "关注",
                 variant = if (followed) LiquidButtonVariant.Clear else LiquidButtonVariant.Accent,
-                onClick = onFollow,
-                height = 32.dp,
-                fontSize = 12.5.sp,
-                cornerRadius = 12.dp,
-                contentPadding = PaddingValues(horizontal = 14.dp),
-                modifier = Modifier.widthIn(min = 66.dp)
-            )
+                onClick = onFollow,height = 34.dp,fontSize = 13.sp,cornerRadius = 17.dp,
+                contentPadding = PaddingValues(horizontal = 15.dp),
+                modifier = Modifier.widthIn(min = 76.dp).minimumInteractiveComponentSize())
         }
     }
 }
@@ -1166,11 +1037,15 @@ private fun ThreadMediaStrip(
     Box(Modifier.fillMaxWidth()) {
         if (pages.size > 1) {
             // 多图横向并排露边展示（参考图1/2/3：首图占 ~58% 宽，第二张直接并排露出）
-            val itemWidth = ((screenWidth - 32.dp) * 0.60f).coerceIn(195.dp, 260.dp)
-            val itemHeight = (itemWidth * 1.28f).coerceIn(250.dp, 320.dp)
+            val geometry = editorialMediaGeometry((screenWidth - 32.dp).value.coerceAtLeast(1f),
+                pages.size,post.pixel_width,post.pixel_height,EditorialPostSurface.DETAIL)
+            val itemWidth = (geometry?.itemWidthDp ?: 180f).dp
+            val itemHeight = (geometry?.itemHeightDp ?: 250f).dp
+            val albumState = rememberLazyListState()
             LazyRow(
-                contentPadding = PaddingValues(horizontal = 14.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                state = albumState,
+                contentPadding = PaddingValues(horizontal = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy((geometry?.gapDp ?: 6f).dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 itemsIndexed(pages, key = { idx, p -> "${p.url}_$idx" }) { index, page ->
@@ -1178,8 +1053,8 @@ private fun ThreadMediaStrip(
                         modifier = Modifier
                             .width(itemWidth)
                             .height(itemHeight)
-                            .clip(RoundedCornerShape(12.dp))
-                            .border(0.6.dp, dividerColor, RoundedCornerShape(12.dp))
+                            .clip(RoundedCornerShape(10.dp))
+                            .border(0.6.dp, dividerColor, RoundedCornerShape(10.dp))
                             .background(AppColor.surface)
                             .pointerInput(page.url, liked) {
                                 detectTapGestures(
@@ -1209,19 +1084,27 @@ private fun ThreadMediaStrip(
                     }
                 }
             }
+            Text(
+                "${albumState.firstVisibleItemIndex.coerceIn(0,pages.lastIndex) + 1}/${pages.size}",
+                color = Color.White,fontSize = 11.sp,
+                modifier = Modifier.align(Alignment.TopEnd).padding(end = 23.dp,top = 7.dp)
+                    .clip(RoundedCornerShape(8.dp)).background(Color.Black.copy(alpha = 0.54f))
+                    .padding(horizontal = 6.dp,vertical = 2.dp)
+            )
         } else {
             // 单图：干净圆角卡片，按比例自适应高度，保证第一屏就能看到操作栏与首条评论
             val page = pages.first()
-            val cardWidth = (screenWidth - 28.dp).coerceAtLeast(240.dp)
-            val aspect = heroAspectRatio(post)
-            val cardHeight = (cardWidth / aspect).coerceIn(220.dp, 370.dp)
+            val cardWidth = (screenWidth - 32.dp).coerceAtLeast(1.dp)
+            val geometry = editorialMediaGeometry(cardWidth.value,1,post.pixel_width,post.pixel_height,
+                EditorialPostSurface.DETAIL)
+            val cardHeight = (geometry?.itemHeightDp ?: 270f).dp
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp)
+                    .padding(horizontal = 16.dp)
                     .height(cardHeight)
-                    .clip(RoundedCornerShape(12.dp))
-                    .border(0.6.dp, dividerColor, RoundedCornerShape(12.dp))
+                    .clip(RoundedCornerShape(10.dp))
+                    .border(0.6.dp, dividerColor, RoundedCornerShape(10.dp))
                     .background(AppColor.surface)
                     .pointerInput(page.url, liked) {
                         detectTapGestures(
@@ -1262,6 +1145,26 @@ private fun ThreadMediaStrip(
 }
 
 @Composable
+private fun ThreadPostMeta(post: PostItem) {
+    val published = remember(post.created_at) { editorialPublishedAt(post.created_at) }
+    val views = editorialVisibleViewCount(post.view_count)
+    if (published == null && views == null) return
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp,vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        if (published != null) Text(published,color = AppColor.textMuted,fontSize = 12.5.sp,
+            maxLines = 1,overflow = TextOverflow.Ellipsis,modifier = Modifier.weight(1f))
+        else Spacer(Modifier.weight(1f))
+        if (views != null) {
+            Spacer(Modifier.width(6.dp))
+            LiquidRollingNumber(count = views,formatter = { formatExactCount(it) },
+                suffix = " 次浏览",color = AppColor.textMuted,fontSize = 12.5.sp)
+        }
+    }
+}
+
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
 private fun ThreadActionBar(
     liked: Boolean,
     likeCount: Int,
@@ -1273,61 +1176,30 @@ private fun ThreadActionBar(
     onBookmark: () -> Unit,
     onShare: () -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp,vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        maxItemsInEachRow = 4
     ) {
-        ThreadActionItem(
-            icon = if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
-            tint = if (liked) AppColor.danger else AppColor.textPrimary,
-            textColor = if (liked) AppColor.danger else AppColor.textPrimary,
-            count = likeCount,
-            contentDescription = if (liked) "取消点赞" else "点赞",
-            slotMinWidth = 56.dp,
-            slotHeight = 28.dp,
-            onClick = onLike
-        )
-        ThreadActionItem(
-            icon = Icons.Outlined.ChatBubbleOutline,
-            tint = AppColor.textPrimary,
-            textColor = AppColor.textPrimary,
-            count = commentCount,
-            contentDescription = "回复",
-            slotMinWidth = 56.dp,
-            slotHeight = 28.dp,
-            onClick = onComment
-        )
-        ThreadActionItem(
-            icon = if (bookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
-            tint = if (bookmarked) AppColor.accent else AppColor.textPrimary,
-            textColor = if (bookmarked) AppColor.accent else AppColor.textPrimary,
-            count = favoriteCount,
-            contentDescription = if (bookmarked) "取消收藏" else "收藏",
-            slotMinWidth = 56.dp,
-            slotHeight = 28.dp,
-            onClick = onBookmark
-        )
-        ThreadActionItem(
-            icon = Icons.AutoMirrored.Outlined.Send,
-            tint = AppColor.textPrimary,
-            textColor = AppColor.textPrimary,
-            count = null,
-            contentDescription = "分享",
-            slotMinWidth = 44.dp,
-            slotHeight = 28.dp,
-            onClick = onShare
-        )
+        ThreadActionItem(icon = Icons.Rounded.ChatBubbleOutline,
+            tint = AppColor.textSecondary,textColor = AppColor.textSecondary,count = commentCount,
+            contentDescription = "回复",iconSize = 24.dp,slotMinWidth = 56.dp,slotHeight = 48.dp,onClick = onComment)
+        ThreadActionItem(icon = if (liked) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+            tint = if (liked) AppColor.danger else AppColor.textSecondary,
+            textColor = if (liked) AppColor.danger else AppColor.textSecondary,count = likeCount,
+            contentDescription = if (liked) "取消点赞" else "点赞",iconSize = 24.dp,
+            slotMinWidth = 56.dp,slotHeight = 48.dp,onClick = onLike)
+        ThreadActionItem(icon = if (bookmarked) Icons.Rounded.Bookmark else Icons.Rounded.BookmarkBorder,
+            tint = if (bookmarked) AppColor.accent else AppColor.textSecondary,
+            textColor = if (bookmarked) AppColor.accent else AppColor.textSecondary,count = favoriteCount,
+            contentDescription = if (bookmarked) "取消收藏" else "收藏",iconSize = 24.dp,
+            slotMinWidth = 56.dp,slotHeight = 48.dp,onClick = onBookmark)
+        ThreadActionItem(icon = Icons.AutoMirrored.Rounded.Send,
+            tint = AppColor.textSecondary,textColor = AppColor.textSecondary,count = null,
+            contentDescription = "分享",iconSize = 24.dp,slotMinWidth = 48.dp,slotHeight = 48.dp,onClick = onShare)
     }
 }
 
-/**
- * 固定槽宽 + 固定高度 + 等宽数字（tnum）：
- * 无论计数在 0 / 1 / 10 / 99 之间切换，或图标在空心/实心间切换，
- * 本项宽高与右侧所有兄弟图标位置都保持绝对静止，不产生任何横纵向抖动。
- */
 @Composable
 private fun ThreadActionItem(
     icon: ImageVector,
@@ -1384,54 +1256,24 @@ private fun ThreadCommentsBar(
     onToggleOrder: () -> Unit,
     onOpenActivity: () -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(onClick = onToggleOrder)
-                .padding(vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = if (ascending) "最早" else "最近",
-                color = AppColor.textPrimary,
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.SemiBold
-            )
-            Spacer(Modifier.width(2.dp))
-            Icon(
-                imageVector = Icons.Rounded.KeyboardArrowDown,
-                contentDescription = "切换排序",
-                tint = AppColor.textSecondary,
-                modifier = Modifier.size(18.dp)
-            )
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp,vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically) {
+        Text("评论",color = AppColor.textPrimary,fontSize = 15.sp,fontWeight = FontWeight.SemiBold)
+        Spacer(Modifier.width(10.dp))
+        Row(Modifier.minimumInteractiveComponentSize().clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onToggleOrder).padding(horizontal = 4.dp,vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text(if (ascending) "最早" else "最新",color = AppColor.textSecondary,fontSize = 13.sp)
+            Icon(Icons.Rounded.KeyboardArrowDown,contentDescription = "切换排序",
+                tint = AppColor.textSecondary,modifier = Modifier.size(20.dp))
         }
-
         Spacer(Modifier.weight(1f))
-
-        Row(
-            modifier = Modifier
-                .clip(RoundedCornerShape(8.dp))
-                .clickable(onClick = onOpenActivity)
-                .padding(vertical = 2.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                text = "查看动态",
-                color = AppColor.textMuted,
-                fontSize = 13.5.sp
-            )
-            Icon(
-                imageVector = Icons.Rounded.ChevronRight,
-                contentDescription = null,
-                tint = AppColor.textMuted,
-                modifier = Modifier.size(18.dp)
-            )
+        Row(Modifier.minimumInteractiveComponentSize().clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onOpenActivity).padding(horizontal = 4.dp,vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("查看动态",color = AppColor.textMuted,fontSize = 13.sp,maxLines = 1)
+            Icon(Icons.Rounded.ChevronRight,contentDescription = null,tint = AppColor.textMuted,
+                modifier = Modifier.size(22.dp))
         }
     }
 }
@@ -1480,7 +1322,7 @@ private fun ThreadCommentItem(
                 onClick = {},
                 onLongClick = onLongPress
             )
-            .padding(horizontal = 16.dp, vertical = 13.dp),
+            .padding(horizontal = 16.dp, vertical = 8.dp),
         verticalAlignment = Alignment.Top
     ) {
         UserAvatar(
@@ -1531,7 +1373,7 @@ private fun ThreadCommentItem(
                 fontSize = 15.sp,
                 lineHeight = 21.sp
             )
-            Spacer(Modifier.height(9.dp))
+            Spacer(Modifier.height(3.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -1542,31 +1384,31 @@ private fun ThreadCommentItem(
                     textColor = if (liked) AppColor.danger else AppColor.textSecondary,
                     count = if (liked) 1 else 0,
                     contentDescription = if (liked) "取消点赞" else "点赞回复",
-                    iconSize = 17.5.dp,
-                    slotMinWidth = 46.dp,
-                    slotHeight = 24.dp,
+                    iconSize = 24.dp,
+                    slotMinWidth = 48.dp,
+                    slotHeight = 48.dp,
                     onClick = onToggleLike
                 )
                 ThreadActionItem(
-                    icon = Icons.Outlined.ChatBubbleOutline,
+                    icon = Icons.Rounded.ChatBubbleOutline,
                     tint = AppColor.textSecondary,
                     textColor = AppColor.textSecondary,
                     count = null,
                     contentDescription = "回复此评论",
-                    iconSize = 17.dp,
-                    slotMinWidth = 42.dp,
-                    slotHeight = 24.dp,
+                    iconSize = 24.dp,
+                    slotMinWidth = 48.dp,
+                    slotHeight = 48.dp,
                     onClick = onReply
                 )
                 ThreadActionItem(
-                    icon = Icons.AutoMirrored.Outlined.Send,
+                    icon = Icons.AutoMirrored.Rounded.Send,
                     tint = AppColor.textSecondary,
                     textColor = AppColor.textSecondary,
                     count = null,
                     contentDescription = "分享评论",
-                    iconSize = 16.5.dp,
-                    slotMinWidth = 38.dp,
-                    slotHeight = 24.dp,
+                    iconSize = 24.dp,
+                    slotMinWidth = 48.dp,
+                    slotHeight = 48.dp,
                     onClick = onShare
                 )
             }
