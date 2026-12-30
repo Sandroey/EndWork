@@ -227,4 +227,286 @@ class AgentActionVisualBoundaryTest {
             AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED)))
     }
 
+    private class StagedFixture {
+        val owner = Any()
+        val surface = Any()
+        val token = AgentConversationToken()
+        val observation = AgentToolObservation(17)
+        val root = Any()
+        var now = 100L
+        val gate = AgentStagedVisualGate(owner) { now }
+        val rootRect = AgentVisualRect(10f,20f,410f,820f)
+        fun begin(target: AgentVisualTarget? = AgentVisualTarget.COMMAND_CARD) =
+            requireNotNull(gate.begin(owner,observation,target,AgentVisualStep.THEME_CHANGE))
+        fun mount() {
+            assertTrue(gate.attachRoot(root))
+            assertTrue(gate.positionRoot(root,rootRect))
+        }
+        fun state(event: AgentTimelineEvent = AgentTimelineEvent.PREPARED,
+            observation: AgentToolObservation = this.observation): AgentActionVisualState {
+            val run = requireNotNull(
+                if (event == AgentTimelineEvent.PREPARED)
+                    AgentActionVisualRun.preparation(surface,token,AgentTimelineKind.THEME,observation)
+                else AgentActionVisualRun.tool(surface,token,AgentTimelineKind.THEME,observation))
+            return AgentActionVisualState(run,event,"Actual typed step")
+        }
+        fun draw(): AgentStagedVisualFrame = requireNotNull(gate.frame(root,state()))
+        fun ack() {
+            val frame = draw()
+            assertTrue(gate.schedule(frame))
+            assertTrue(gate.acknowledge(frame,true))
+        }
+    }
+
+    @Test fun exactCurrentSourcePreparationIsDistinctFromOrdinaryPreparedHistory() {
+        val observation = AgentToolObservation(17)
+        val prepared = requireNotNull(AgentActionVisualRun.preparation(owner,token,AgentTimelineKind.THEME,observation))
+        assertNotNull(current(prepared,entry(AgentTimelineKind.THEME,AgentTimelineEvent.PREPARED)))
+        assertNull(current(prepared,entry(AgentTimelineKind.THEME,AgentTimelineEvent.ACCEPTED)))
+        assertNull(current(prepared,entry(AgentTimelineKind.THEME,AgentTimelineEvent.THEME_LIGHT_APPLIED)))
+        assertNull(current(tool(AgentTimelineKind.THEME),entry(AgentTimelineKind.THEME,AgentTimelineEvent.PREPARED)))
+        assertNull(current(prepared,entry(AgentTimelineKind.THEME,AgentTimelineEvent.PREPARED),foreground = false))
+        assertNull(AgentActionVisualRun.preparation(owner,token,AgentTimelineKind.DISCOVERY,observation))
+    }
+
+    @Test fun cameraSetupAdmitsOnlyActualActiveTypedSettingStages() {
+        val observation = com.example.mpfor200.agent.session.AgentCameraTargetObservation(17)
+        val run = requireNotNull(AgentActionVisualRun.cameraSetup(owner,token,observation))
+        assertSame(observation,run.observationRef)
+        val valid = setOf(AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED,
+            AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED,AgentTimelineEvent.CAMERA_CONTROL_RESET_STARTED,
+            AgentTimelineEvent.CAMERA_ZOOM_APPLY_STARTED,AgentTimelineEvent.CAMERA_EV_APPLY_STARTED,
+            AgentTimelineEvent.CAMERA_READBACK_WAITING)
+        AgentTimelineEvent.entries.forEach { e ->
+            assertEquals(e.name,e in valid,current(run,entry(AgentTimelineKind.CAMERA_RECIPE,e)) != null)
+        }
+        assertNull(current(run,entry(AgentTimelineKind.CAMERA_RECIPE,AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED),
+            surface = Any()))
+        assertNull(current(run,entry(AgentTimelineKind.CAMERA_CAPTURE,AgentTimelineEvent.CAMERA_CAPTURE_ATTEMPT_STARTED)))
+    }
+
+    @Test fun stagedGateRequiresExactOwnerTypedObservationAndSemanticTarget() {
+        val f = StagedFixture()
+        assertNull(f.gate.begin(Any(),f.observation,AgentVisualTarget.COMMAND_CARD,AgentVisualStep.THEME_CHANGE))
+        assertNull(f.gate.begin(f.owner,Any(),AgentVisualTarget.COMMAND_CARD,AgentVisualStep.THEME_CHANGE))
+        assertNull(f.gate.begin(f.owner,f.observation,AgentVisualTarget.CAMERA_LOOK,AgentVisualStep.THEME_CHANGE))
+        assertNull(f.gate.begin(f.owner,f.observation,AgentVisualTarget.CAMERA_PREVIEW,AgentVisualStep.CAMERA_BIND))
+        val ticket = f.begin()
+        assertNull(f.gate.begin(f.owner,f.observation,AgentVisualTarget.COMMAND_CARD,AgentVisualStep.THEME_CHANGE))
+        assertTrue(f.gate.cancel(ticket))
+    }
+
+    @Test fun measuredLayoutAndTimerAloneCannotAuthorizeVisibleInvocation() {
+        val f = StagedFixture()
+        val ticket = f.begin()
+        f.mount()
+        f.now += 300L
+        assertFalse(f.gate.ready(ticket,0L))
+        assertFalse(f.gate.invoked(ticket))
+        val frame = f.draw()
+        assertTrue(f.gate.schedule(frame))
+        assertFalse(f.gate.ready(ticket,0L))
+        assertFalse(f.gate.invoked(ticket))
+        assertFalse(f.gate.complete(ticket,AgentVisualStepOutcome.VERIFIED))
+    }
+
+    @Test fun realDrawWithoutAnchorUsesOnlyPerimeterAndReducedMotionCanInvokeOnce() {
+        val f = StagedFixture()
+        val ticket = f.begin()
+        f.mount()
+        val frame = f.draw()
+        assertNull(frame.focus)
+        assertTrue(f.gate.schedule(frame))
+        assertTrue(f.gate.acknowledge(frame,true))
+        assertTrue(f.gate.ready(ticket,0L))
+        assertTrue(f.gate.invoked(ticket))
+        assertTrue(f.gate.isInvokedCurrent(ticket))
+        assertFalse(f.gate.invoked(ticket))
+        assertTrue(f.gate.complete(ticket,AgentVisualStepOutcome.VERIFIED))
+        assertFalse(f.gate.isInvokedCurrent(ticket))
+        assertFalse(f.gate.complete(ticket,AgentVisualStepOutcome.VERIFIED))
+    }
+
+    @Test fun exactVisibleAnchorUsesRootClippedRectNotAnyOtherInstance() {
+        val f = StagedFixture()
+        f.begin()
+        f.mount()
+        val wrong = AgentToolObservation(17)
+        val wrongReg = Any()
+        f.gate.attachAnchor(AgentVisualTarget.COMMAND_CARD,wrong,wrongReg)
+        f.gate.positionAnchor(AgentVisualTarget.COMMAND_CARD,wrong,wrongReg,AgentVisualRect(90f,90f,100f,100f))
+        assertNull(f.draw().focus)
+        val actualReg = Any()
+        f.gate.attachAnchor(AgentVisualTarget.COMMAND_CARD,f.observation,actualReg)
+        f.gate.positionAnchor(AgentVisualTarget.COMMAND_CARD,f.observation,actualReg,
+            AgentVisualRect(0f,10f,80f,100f))
+        assertEquals(AgentVisualRect(10f,20f,80f,100f),f.draw().focus)
+        f.gate.positionAnchor(AgentVisualTarget.COMMAND_CARD,f.observation,actualReg,
+            AgentVisualRect(500f,900f,550f,1000f))
+        assertNull(f.draw().focus)
+    }
+
+    @Test fun wrongStepObservationOrRootCannotEvenMintDrawFrame() {
+        val f = StagedFixture()
+        f.begin()
+        f.mount()
+        assertNull(f.gate.frame(Any(),f.state()))
+        assertNull(f.gate.frame(f.root,f.state(observation = AgentToolObservation(17))))
+        assertNull(f.gate.frame(f.root,f.state(AgentTimelineEvent.LOCAL_ACTION_STARTED)))
+        assertNull(f.gate.frame(f.root,f.state(AgentTimelineEvent.THEME_LIGHT_APPLIED)))
+    }
+
+    @Test fun postsOnlyOneAckAndBackgroundRejectsWithoutConsumingNewDraw() {
+        val f = StagedFixture()
+        val ticket = f.begin()
+        f.mount()
+        val first = f.draw()
+        val second = f.draw()
+        assertTrue(f.gate.schedule(first))
+        assertFalse(f.gate.schedule(second))
+        assertFalse(f.gate.acknowledge(second,true))
+        assertFalse(f.gate.acknowledge(first,false))
+        assertFalse(f.gate.ready(ticket,0L))
+        assertTrue(f.gate.schedule(second))
+        assertTrue(f.gate.acknowledge(second,true))
+        assertTrue(f.gate.ready(ticket,0L))
+    }
+
+    @Test fun actualMotionDwellIsMeasuredFromAcknowledgedDrawAndNeverAfterResult() {
+        val f = StagedFixture()
+        val ticket = f.begin()
+        f.mount()
+        f.now += 50
+        f.ack()
+        f.now += 279
+        assertFalse(f.gate.ready(ticket,280L))
+        f.now += 1
+        assertTrue(f.gate.ready(ticket,280L))
+        assertTrue(f.gate.invoked(ticket))
+        assertTrue(f.gate.complete(ticket,AgentVisualStepOutcome.VERIFIED))
+        assertFalse(f.gate.current(ticket))
+    }
+
+    @Test fun movingAnchorInvalidatesUninvokedAckAndOldRegistrationCannotPoisonReplacement() {
+        val f = StagedFixture()
+        val ticket = f.begin()
+        f.mount()
+        val reg1 = Any()
+        f.gate.attachAnchor(AgentVisualTarget.COMMAND_CARD,f.observation,reg1)
+        f.gate.positionAnchor(AgentVisualTarget.COMMAND_CARD,f.observation,reg1,AgentVisualRect(30f,30f,100f,100f))
+        val old = f.draw()
+        assertTrue(f.gate.schedule(old))
+        val reg2 = Any()
+        f.gate.attachAnchor(AgentVisualTarget.COMMAND_CARD,f.observation,reg2)
+        f.gate.positionAnchor(AgentVisualTarget.COMMAND_CARD,f.observation,reg2,AgentVisualRect(40f,40f,110f,110f))
+        assertFalse(f.gate.detachAnchor(AgentVisualTarget.COMMAND_CARD,f.observation,reg1))
+        assertFalse(f.gate.acknowledge(old,true))
+        f.ack()
+        assertTrue(f.gate.ready(ticket,0))
+        f.gate.positionAnchor(AgentVisualTarget.COMMAND_CARD,f.observation,reg2,AgentVisualRect(40f,45f,110f,115f))
+        assertFalse(f.gate.invoked(ticket))
+        f.ack()
+        assertTrue(f.gate.ready(ticket,0))
+    }
+
+    @Test fun rootReplacementAfterInvocationCannotAuthorizeContinuation() {
+        val f = StagedFixture()
+        val ticket = f.begin()
+        f.mount()
+        f.ack()
+        assertTrue(f.gate.ready(ticket,0L))
+        assertTrue(f.gate.invoked(ticket))
+        val newerRoot = Any()
+        f.gate.attachRoot(newerRoot)
+        f.gate.positionRoot(newerRoot,f.rootRect)
+        assertFalse(f.gate.detachRoot(f.root))
+        assertFalse(f.gate.isInvokedCurrent(ticket))
+    }
+
+    @Test fun timeoutOrClockRollbackCannotConsumePreparedAction() {
+        val f = StagedFixture()
+        val ticket = f.begin()
+        f.mount()
+        val frame = f.draw()
+        f.now += 651L
+        assertFalse(f.gate.schedule(frame))
+        assertFalse(f.gate.ready(ticket,0L))
+        assertFalse(f.gate.invoked(ticket))
+        assertTrue(f.gate.cancel(ticket))
+        val next = f.begin()
+        f.now -= 1L
+        assertFalse(f.gate.schedule(f.draw()))
+        assertFalse(f.gate.ready(next,0L))
+    }
+
+    @Test fun staleCancellationAndDrawCannotTouchFreshExplicitWork() {
+        val f = StagedFixture()
+        val first = f.begin()
+        f.mount()
+        val old = f.draw()
+        f.gate.schedule(old)
+        assertFalse(f.gate.clear(Any()))
+        assertTrue(f.gate.clear(f.owner))
+        val second = f.begin()
+        assertFalse(f.gate.cancel(first))
+        assertFalse(f.gate.acknowledge(old,true))
+        assertFalse(f.gate.invoked(first))
+        f.ack()
+        assertTrue(f.gate.ready(second,0L))
+        assertTrue(f.gate.invoked(second))
+        assertTrue(f.gate.complete(second,AgentVisualStepOutcome.HANDOFF_REQUESTED))
+    }
+
+    @Test fun cameraReadbackRequiresItsOwnActualEventAndTargetObservation() {
+        val f = StagedFixture()
+        val camera = com.example.mpfor200.agent.session.AgentCameraTargetObservation(27)
+        val run = requireNotNull(AgentActionVisualRun.cameraSetup(f.surface,f.token,camera))
+        val ticket = requireNotNull(f.gate.begin(f.owner,camera,AgentVisualTarget.CAMERA_PREVIEW,AgentVisualStep.CAMERA_READBACK))
+        f.mount()
+        val wrong = AgentActionVisualState(run,AgentTimelineEvent.CAMERA_EV_APPLY_STARTED,"actual other step")
+        assertNull(f.gate.frame(f.root,wrong))
+        val right = AgentActionVisualState(run,AgentTimelineEvent.CAMERA_READBACK_WAITING,"actual waiting")
+        val frame = requireNotNull(f.gate.frame(f.root,right))
+        assertTrue(f.gate.schedule(frame))
+        assertTrue(f.gate.acknowledge(frame,true))
+        assertTrue(f.gate.ready(ticket,0L))
+        assertTrue(f.gate.invoked(ticket))
+        assertTrue(f.gate.isInvokedCurrent(ticket))
+        assertTrue(f.gate.complete(ticket,AgentVisualStepOutcome.PARTIAL))
+        assertFalse(f.gate.isInvokedCurrent(ticket))
+    }
+
+    @Test fun invokedRootDetachAndSameRegistrationReattachNeverReviveProof() {
+        val f = StagedFixture()
+        val ticket = f.begin()
+        f.mount()
+        f.ack()
+        assertTrue(f.gate.ready(ticket,0L))
+        assertTrue(f.gate.invoked(ticket))
+        assertTrue(f.gate.isInvokedCurrent(ticket))
+        assertTrue(f.gate.detachRoot(f.root))
+        assertFalse(f.gate.isInvokedCurrent(ticket))
+        assertTrue(f.gate.attachRoot(f.root))
+        assertTrue(f.gate.positionRoot(f.root,f.rootRect))
+        assertFalse(f.gate.isInvokedCurrent(ticket))
+        assertNull(f.gate.frame(f.root,f.state()))
+    }
+
+    @Test fun validRootResizeRetainsInvocationButInvalidThenRestoredRootCannotReviveProof() {
+        val f = StagedFixture()
+        val ticket = f.begin()
+        f.mount()
+        f.ack()
+        assertTrue(f.gate.ready(ticket,0L))
+        assertTrue(f.gate.invoked(ticket))
+        assertTrue(f.gate.positionRoot(f.root,AgentVisualRect(10f,20f,400f,800f)))
+        assertTrue(f.gate.isInvokedCurrent(ticket))
+        assertFalse(f.gate.positionRoot(Any(),null))
+        assertTrue(f.gate.isInvokedCurrent(ticket))
+        assertTrue(f.gate.positionRoot(f.root,null))
+        assertFalse(f.gate.isInvokedCurrent(ticket))
+        assertTrue(f.gate.positionRoot(f.root,f.rootRect))
+        assertFalse(f.gate.isInvokedCurrent(ticket))
+        assertNull(f.gate.frame(f.root,f.state()))
+    }
 }

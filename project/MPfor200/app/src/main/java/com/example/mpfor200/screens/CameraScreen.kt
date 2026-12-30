@@ -41,6 +41,9 @@ import com.example.mpfor200.agent.session.MainAgentRuntimeBridge
 import com.example.mpfor200.camera.recipe.RecipeCameraAuthority
 import com.example.mpfor200.camera.recipe.RecipeCameraTimeline
 import com.example.mpfor200.camera.recipe.RecipeCaptureTicket
+import com.example.mpfor200.camera.recipe.RecipeBindTicket
+import com.example.mpfor200.camera.recipe.RecipeApplyTicket
+import com.example.mpfor200.camera.recipe.RecipeSetupStep
 import com.example.mpfor200.camera.recipe.RecipeSaveTicket
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.flow.collect
@@ -376,22 +379,86 @@ class CameraActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
         private var visualRun: AgentActionVisualRun? = null
         private var visualOperation: AgentCameraOperationObservation? = null
         private var visualSurface: MainAgentRuntimeBridge.ForegroundSurface? = null
+        private var visualSetup = false
+        private var setupBinding: RecipeBindTicket? = null
+        private var setupApply: RecipeApplyTicket? = null
+        private var setupEvent: AgentTimelineEvent? = null
         private fun clearVisual() {
             visualRun = null
             visualOperation = null
             visualSurface = null
+            visualSetup = false
         }
         private fun current(): MainAgentRuntimeBridge.ForegroundSurface? =
             if (!authority.isCurrent()) null else AndroidMainAgentRuntime.foregroundSurface(activity)
                 ?.takeIf { it.conversationToken() === token }
         override fun mounted(): Boolean = current()?.observeCameraMounted(token,target) == true
-        override fun recordSettings(event: AgentTimelineEvent): Boolean {
-            val surface = current() ?: return false
-            if (event == AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE) {
-                activity.recipeUnavailable = true
+        override fun setupVisualIdentity(): Any = target
+
+        override fun recordSetupStage(binding: RecipeBindTicket,apply: RecipeApplyTicket?,
+                                      event: AgentTimelineEvent): Boolean {
+            val surface = current() ?: run { clearVisual(); return false }
+            if (!surface.recordCameraSetupStage(token,target,binding,apply,event)) {
                 clearVisual()
+                return false
             }
-            return surface.recordCameraTargetEvent(token,target,event)
+            setupBinding = binding
+            setupApply = apply
+            setupEvent = event
+            clearVisual()
+            // Only actual accepted active setup phases can create a target recipe run.
+            // Capability observation and awaiting a user EV confirmation are not action.
+            if (RecipeSetupStep.entries.any { it.event == event } && current() === surface) {
+                visualSurface = surface
+                visualSetup = true
+                visualRun = AgentActionVisualRun.cameraSetup(surface,token,target)
+            }
+            return true
+        }
+
+        override fun setupStageCurrent(binding: RecipeBindTicket,apply: RecipeApplyTicket?,
+                                       event: AgentTimelineEvent): Boolean {
+            if (setupBinding !== binding || setupApply !== apply || setupEvent != event) return false
+            val surface = current() ?: return false
+            // Real single redacted entry, not the full conversation, UI guesses or history.
+            return surface.cameraRecipeEntry(token,target)?.steps?.lastOrNull()?.event == event &&
+                authority.isCurrent()
+        }
+
+        override fun clearSetupVisual(binding: RecipeBindTicket,apply: RecipeApplyTicket?,event: AgentTimelineEvent) {
+            if (visualSetup && setupBinding === binding && setupApply === apply && setupEvent == event)
+                clearVisual()
+        }
+
+        override fun recordSettings(event: AgentTimelineEvent,binding: RecipeBindTicket?,
+                                    apply: RecipeApplyTicket?): Boolean {
+            val surface = current() ?: return false
+            if (event != AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE) {
+                // Successful/partial readback still requires the caller's exact
+                // runtime-accepted bind and apply references unchanged.
+                val recorded = surface.recordCameraTargetEvent(token,target,event,binding,apply)
+                if (recorded) clearVisual()
+                return recorded
+            }
+            // A local controller may create a fresh ticket but fail before its
+            // first staged observation is accepted (e.g. no measured root/frame).
+            // Close this exact current target using ONLY its actual accepted refs.
+            // Do not borrow an older accepted reference if the caller mismatches it.
+            if ((setupBinding != null && setupBinding !== binding) ||
+                (setupApply != null && setupApply !== apply)) {
+                clearVisual()
+                activity.closeRecipeRoute("本次相机方案已失效")
+                return false
+            }
+            activity.recipeUnavailable = true
+            val recorded = surface.recordCameraTargetEvent(token,target,event,setupBinding,setupApply)
+            clearVisual()
+            // This caller has a real local failed setup for this exact current target,
+            // not an inferred success. Ensure terminal close even if the ledger refuses.
+            if (!recorded && current() === surface) {
+                activity.closeRecipeRoute("本设备未能核实本次相机预设")
+            }
+            return recorded
         }
         override fun acceptCapture(ticket: RecipeCaptureTicket): Boolean {
             val observed = current()?.acceptCameraCapture(token,target,ticket) ?: return false
@@ -454,12 +521,12 @@ class CameraActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
 
         override fun visualState(): AgentActionVisualState? {
             val activeRun = visualRun ?: return null
-            val operation = visualOperation ?: return null
             val surface = current() ?: run { clearVisual(); return null }
             if (visualSurface !== surface) { clearVisual(); return null }
-            // Only the exact active camera operation is projectable here. CAMERA
-            // does not receive the complete Assistant conversation/history.
-            val entry = surface.cameraOperationEntry(token,target,operation)
+            // Only the current exact setup target or manual camera operation is
+            // projectable. CAMERA never receives the complete Assistant history.
+            val entry = if (visualSetup) surface.cameraRecipeEntry(token,target)
+                else surface.cameraOperationEntry(token,target,visualOperation ?: return null)
             return AgentActionVisualBoundary.current(activeRun,surface,token,authority.isCurrent(),entry)
         }
     }

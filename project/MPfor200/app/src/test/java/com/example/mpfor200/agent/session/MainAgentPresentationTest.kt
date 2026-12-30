@@ -226,7 +226,19 @@ class MainAgentPresentationTest {
         assertTrue(s.main.activityResumed(camera))
         val target = requireNotNull(s.main.claimCameraTarget(camera,s.notice,s.token,ticket,Any(),Any()))
         assertTrue(s.main.observeCameraMounted(camera,s.notice,s.token,target))
-        assertTrue(s.main.recordCameraTargetEvent(camera,s.notice,s.token,target,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))
+        val binding = Any()
+        val apply = Any()
+        val initial = listOf(AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED,
+            AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED,
+            AgentTimelineEvent.CAMERA_CAPABILITIES_OBSERVED)
+        initial.forEach { assertTrue(s.main.recordCameraSetupStage(camera,s.notice,s.token,target,binding,null,it)) }
+        listOf(AgentTimelineEvent.CAMERA_CONTROL_RESET_STARTED,
+            AgentTimelineEvent.CAMERA_ZOOM_APPLY_STARTED,AgentTimelineEvent.CAMERA_EV_APPLY_STARTED,
+            AgentTimelineEvent.CAMERA_READBACK_WAITING).forEach {
+            assertTrue(s.main.recordCameraSetupStage(camera,s.notice,s.token,target,binding,apply,it))
+        }
+        assertTrue(s.main.recordCameraTargetEvent(camera,s.notice,s.token,target,
+            AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED,binding,apply))
         val operation = requireNotNull(s.main.acceptCameraCapture(camera,s.notice,s.token,target,Any()))
         listOf(AgentTimelineEvent.CAMERA_CAPTURE_ATTEMPT_STARTED,AgentTimelineEvent.CAMERA_CAPTURE_PROCESSING,
             AgentTimelineEvent.CAMERA_CAPTURE_PREPARED,AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED,
@@ -243,6 +255,53 @@ class MainAgentPresentationTest {
         assertFalse(rows[2].steps.last().text.contains("已核实"))
         assertEquals(listOf("普通问题","普通答复"),s.history().map { it.text })
         assertEquals(AgentTimelineStage.HANDOFF_REQUESTED,before.stage)
+    }
+
+    @Test fun preparationAndCameraSetupLabelsDoNotClaimEffectsOrLeakUserCommand() {
+        val s = Scenario()
+        val command = s.local(AgentTimelineKind.CAMERA_RECIPE,"仅当前用户的真实摄影命令",AgentTimelineEvent.PREPARED)
+        assertTrue(s.main.beginLocalActionPreparation(s.ai,s.notice,s.token,command))
+        val preparing = MainAgentPresentation.visibleEntry(
+            requireNotNull(s.main.activeLocalToolEntry(s.ai,s.notice,s.token,command)))
+        assertEquals(AgentTimelineStage.PREPARED,preparing.stage)
+        assertTrue(preparing.steps.last().text.contains("尚未执行"))
+        assertNull(preparing.userMessageId)
+        assertNull(preparing.userText)
+        assertTrue(s.main.recordToolEvent(s.ai,s.notice,s.token,command,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        val ticket = AgentCameraLaunchTicket()
+        assertTrue(s.main.recordCameraHandoffRequested(s.ai,s.notice,s.token,command,ticket))
+        val camera = requireNotNull(s.main.registerActivity(AgentSessionActivityRole.CAMERA))
+        assertTrue(s.main.activityStarted(camera))
+        assertTrue(s.main.activityPaused(s.ai))
+        assertTrue(s.main.activityResumed(camera))
+        val target = requireNotNull(s.main.claimCameraTarget(camera,s.notice,s.token,ticket,Any(),Any()))
+        assertTrue(s.main.observeCameraMounted(camera,s.notice,s.token,target))
+        val binding = Any()
+        assertTrue(s.main.recordCameraSetupStage(camera,s.notice,s.token,target,binding,null,
+            AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED))
+        val bindingView = MainAgentPresentation.visibleEntry(
+            requireNotNull(s.main.cameraRecipeEntry(camera,s.notice,s.token,target)))
+        assertEquals(command.entryId,bindingView.id)
+        assertNull(bindingView.userText)
+        assertNull(bindingView.assistantText)
+        assertEquals(AgentTimelineStage.ATTEMPT_STARTED,bindingView.stage)
+        assertTrue(bindingView.steps.last().text.contains("正在"))
+        assertFalse(bindingView.steps.last().text.contains("已核实"))
+        assertTrue(s.main.recordCameraSetupStage(camera,s.notice,s.token,target,binding,null,
+            AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED))
+        assertTrue(s.main.recordCameraSetupStage(camera,s.notice,s.token,target,binding,null,
+            AgentTimelineEvent.CAMERA_CAPABILITIES_OBSERVED))
+        assertTrue(s.main.recordCameraSetupStage(camera,s.notice,s.token,target,binding,null,
+            AgentTimelineEvent.CAMERA_ADJUSTMENT_REQUIRED))
+        assertNull(s.main.cameraRecipeEntry(camera,s.notice,s.token,target))
+        assertTrue(s.main.activityPaused(camera))
+        assertTrue(s.main.activityResumed(s.ai))
+        val last = s.visible().last()
+        assertEquals("仅当前用户的真实摄影命令",last.userText)
+        assertTrue(last.steps.any { it.event == AgentTimelineEvent.CAMERA_ADJUSTMENT_REQUIRED &&
+            it.text.contains("需你确认") })
+        assertEquals(AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN,last.steps.last().event)
+        assertTrue(s.history().isEmpty())
     }
 
     @Test fun conversationReplacedByActualNoticeCannotProvidePreviousModelOrVisibleHistory() {

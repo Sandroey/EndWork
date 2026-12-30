@@ -562,6 +562,35 @@ class MainAgentRuntimeBridgeTest {
         assertSame(surface,h.current(ai))
     }
 
+    @Test fun preparationWakesExactlyOnceAndCannotBeReadFromAFormerForeground() {
+        val h = Harness()
+        val ai = h.open(AgentSessionActivityRole.ASSISTANT)
+        val surface = h.current(ai)
+        val token = h.token(surface)
+        val tool = requireNotNull(surface.observeNoImageToolAccepted(token,AgentTimelineKind.THEME,"浅色模式"))
+        assertNull(surface.activeLocalToolEntry(token,tool))
+        val before = h.bridge.changes.value
+        assertTrue(surface.beginLocalActionPreparation(token,tool))
+        val changed = h.bridge.changes.value
+        assertNotSame(before,changed)
+        assertFalse(surface.beginLocalActionPreparation(token,tool))
+        assertSame(changed,h.bridge.changes.value)
+        val view = requireNotNull(surface.activeLocalToolEntry(token,tool))
+        assertNull(view.userText)
+        assertNull(view.userMessageId)
+        assertEquals(AgentTimelineEvent.PREPARED,view.steps.last().event)
+        assertSame(changed,h.bridge.changes.value)
+        val other = h.create(AgentSessionActivityRole.OTHER)
+        h.go(ai,other)
+        assertNull(surface.activeLocalToolEntry(token,tool))
+        assertFalse(surface.recordToolEvent(token,tool,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        h.go(other,ai)
+        val fresh = h.current(ai)
+        assertNull(fresh.activeLocalToolEntry(token,tool))
+        assertEquals(AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT,
+            fresh.conversationSnapshot(token)!!.entries.single().events.last())
+    }
+
     private class CameraScenario(val h: Harness = Harness()) {
         val ai = h.open(AgentSessionActivityRole.ASSISTANT)
         val source = h.current(ai)
@@ -572,6 +601,7 @@ class MainAgentRuntimeBridgeTest {
         init {
             val tool = requireNotNull(source.observeNoImageToolAccepted(token,AgentTimelineKind.CAMERA_RECIPE,"相机预设"))
             assertTrue(source.recordToolEvent(token,tool,AgentTimelineEvent.PREPARED))
+            assertTrue(source.beginLocalActionPreparation(token,tool))
             assertTrue(source.recordToolEvent(token,tool,AgentTimelineEvent.LOCAL_ACTION_STARTED))
             assertTrue(source.recordCameraHandoffRequested(token,tool,ticket))
             h.go(ai,owner)
@@ -579,6 +609,52 @@ class MainAgentRuntimeBridgeTest {
         }
         fun current() = h.current(owner)
         fun proof() = requireNotNull(current().captureCameraWorkerReadProof(token,target))
+        val binding = Any()
+        val apply = Any()
+        fun setup() {
+            val surface = current()
+            listOf(AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED,
+                AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED,
+                AgentTimelineEvent.CAMERA_CAPABILITIES_OBSERVED).forEach {
+                assertTrue(surface.recordCameraSetupStage(token,target,binding,null,it))
+            }
+            listOf(AgentTimelineEvent.CAMERA_CONTROL_RESET_STARTED,
+                AgentTimelineEvent.CAMERA_ZOOM_APPLY_STARTED,
+                AgentTimelineEvent.CAMERA_EV_APPLY_STARTED,
+                AgentTimelineEvent.CAMERA_READBACK_WAITING).forEach {
+                assertTrue(surface.recordCameraSetupStage(token,target,binding,apply,it))
+            }
+        }
+    }
+
+    @Test fun stagedCameraProjectionIsCurrentStepOnlyAndRejectsLateOrForeignProof() {
+        val c = CameraScenario()
+        val surface = c.current()
+        val proof = c.proof()
+        assertTrue(surface.observeCameraMounted(c.token,c.target))
+        assertNull(surface.cameraRecipeEntry(c.token,c.target))
+        val before = c.h.bridge.changes.value
+        assertTrue(surface.recordCameraSetupStage(c.token,c.target,c.binding,null,
+            AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED))
+        val changed = c.h.bridge.changes.value
+        assertNotSame(before,changed)
+        val active = requireNotNull(surface.cameraRecipeEntry(c.token,c.target))
+        assertEquals(c.target.entryId,active.id)
+        assertNull(active.userText)
+        assertNull(active.userMessageId)
+        assertNull(active.assistantText)
+        assertNull(surface.conversationSnapshot(c.token))
+        assertNull(surface.cameraRecipeEntry(c.token,AgentCameraTargetObservation(c.target.entryId)))
+        assertFalse(surface.recordCameraSetupStage(c.token,c.target,Any(),null,
+            AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED))
+        assertSame(changed,c.h.bridge.changes.value)
+        val other = c.h.open(AgentSessionActivityRole.OTHER)
+        assertFalse(proof.isCurrent())
+        assertNull(surface.cameraRecipeEntry(c.token,c.target))
+        assertFalse(surface.recordCameraSetupStage(c.token,c.target,c.binding,null,
+            AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED))
+        c.h.pause(other); c.h.stop(other); c.h.destroy(other)
+        assertNull(c.current().cameraRecipeEntry(c.token,c.target))
     }
 
     @Test fun cameraWorkerProofIsMemoryOnlyOffMainAndActualNoticeChangeRevokesWithoutFlow() {
@@ -612,7 +688,8 @@ class MainAgentRuntimeBridgeTest {
         val surface = c.current()
         val proof = c.proof()
         assertTrue(surface.observeCameraMounted(c.token,c.target))
-        assertTrue(surface.recordCameraTargetEvent(c.token,c.target,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))
+        c.setup()
+        assertTrue(surface.recordCameraTargetEvent(c.token,c.target,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED,c.binding,c.apply))
         val other = c.h.open(AgentSessionActivityRole.OTHER)
         assertFalse(proof.isCurrent())
         assertNull(c.h.bridge.foregroundSurface(c.owner))
@@ -667,7 +744,8 @@ class MainAgentRuntimeBridgeTest {
         val camera = c.current()
         val proof = c.proof()
         assertTrue(camera.observeCameraMounted(c.token,c.target))
-        assertTrue(camera.recordCameraTargetEvent(c.token,c.target,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))
+        c.setup()
+        assertTrue(camera.recordCameraTargetEvent(c.token,c.target,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED,c.binding,c.apply))
         val op = requireNotNull(camera.acceptCameraCapture(c.token,c.target,Any()))
         assertNull(camera.conversationSnapshot(c.token)) // never disclose whole history to Camera
         assertEquals(op.entryId,camera.cameraOperationEntry(c.token,c.target,op)!!.id)

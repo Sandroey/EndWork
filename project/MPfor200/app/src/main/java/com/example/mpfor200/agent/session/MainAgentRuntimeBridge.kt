@@ -280,6 +280,17 @@ internal class MainAgentRuntimeBridge(
                 observeProtectedToolAccepted(activity,notice,expected,kind)
             }
 
+        fun beginLocalActionPreparation(expected: AgentConversationToken, observation: AgentToolObservation): Boolean =
+            bridge.mutate(this,false,{ it }) { activity,notice ->
+                beginLocalActionPreparation(activity,notice,expected,observation)
+            }
+
+        fun activeLocalToolEntry(expected: AgentConversationToken,
+            observation: AgentToolObservation): AgentVisibleTimelineEntry? =
+            bridge.read(this,null) { activity,notice ->
+                activeLocalToolEntry(activity,notice,expected,observation)?.let(MainAgentPresentation::visibleEntry)
+            }
+
         fun recordToolEvent(expected: AgentConversationToken, observation: AgentToolObservation,
             event: AgentTimelineEvent): Boolean =
             bridge.mutate(this,false,{ it }) { activity,notice ->
@@ -317,9 +328,22 @@ internal class MainAgentRuntimeBridge(
         fun observeCameraMounted(expected: AgentConversationToken, target: AgentCameraTargetObservation): Boolean =
             bridge.mutate(this,false,{ it }) { activity,notice -> observeCameraMounted(activity,notice,expected,target) }
 
+        fun recordCameraSetupStage(expected: AgentConversationToken,target: AgentCameraTargetObservation,
+            bindingIdentity: Any,applyIdentity: Any?,event: AgentTimelineEvent): Boolean =
+            bridge.mutate(this,false,{ it }) { activity,notice ->
+                recordCameraSetupStage(activity,notice,expected,target,bindingIdentity,applyIdentity,event)
+            }
+
+        fun cameraRecipeEntry(expected: AgentConversationToken,
+            target: AgentCameraTargetObservation): AgentVisibleTimelineEntry? =
+            bridge.read(this,null) { activity,notice ->
+                cameraRecipeEntry(activity,notice,expected,target)?.let(MainAgentPresentation::visibleEntry)
+            }
+
         fun recordCameraTargetEvent(expected: AgentConversationToken, target: AgentCameraTargetObservation,
-            event: AgentTimelineEvent): Boolean = bridge.mutate(this,false,{ it }) { activity,notice ->
-                recordCameraTargetEvent(activity,notice,expected,target,event).also {
+            event: AgentTimelineEvent,bindingIdentity: Any? = null,applyIdentity: Any? = null): Boolean =
+            bridge.mutate(this,false,{ it }) { activity,notice ->
+                recordCameraTargetEvent(activity,notice,expected,target,event,bindingIdentity,applyIdentity).also {
                     if (it && event == AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE)
                         this@ForegroundSurface.revokeCameraProof()
                 }

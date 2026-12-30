@@ -70,6 +70,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
+import kotlin.math.abs
 
 /** Typed, redacted receipt bridge into the exact current Main Agent camera target.
  * All callbacks occur on Main, and carry only opaque controller tickets and event codes.
@@ -77,11 +78,36 @@ import kotlin.math.roundToInt
 internal interface RecipeCameraTimeline {
     fun mounted(): Boolean
     fun visualState(): AgentActionVisualState?
-    fun recordSettings(event: AgentTimelineEvent): Boolean
+    fun setupVisualIdentity(): Any
+    fun recordSetupStage(binding: RecipeBindTicket,apply: RecipeApplyTicket?,event: AgentTimelineEvent): Boolean
+    fun setupStageCurrent(binding: RecipeBindTicket,apply: RecipeApplyTicket?,event: AgentTimelineEvent): Boolean
+    fun clearSetupVisual(binding: RecipeBindTicket,apply: RecipeApplyTicket?,event: AgentTimelineEvent)
+    fun recordSettings(event: AgentTimelineEvent,binding: RecipeBindTicket?,apply: RecipeApplyTicket?): Boolean
     fun acceptCapture(ticket: RecipeCaptureTicket): Boolean
     fun recordCapture(ticket: RecipeCaptureTicket,event: AgentTimelineEvent): Boolean
     fun acceptOriginalSave(ticket: RecipeSaveTicket): Boolean
     fun recordOriginalSave(ticket: RecipeSaveTicket,event: AgentTimelineEvent): Boolean
+}
+
+/** Real ordered setup boundaries. The UI may describe/request presentation of one
+ * actual supported effect, but only this port can execute it. */
+internal enum class RecipeSetupStep(val event: AgentTimelineEvent) {
+    BIND(AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED),
+    LOOK(AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED),
+    CONTROL_RESET(AgentTimelineEvent.CAMERA_CONTROL_RESET_STARTED),
+    ZOOM(AgentTimelineEvent.CAMERA_ZOOM_APPLY_STARTED),
+    EV(AgentTimelineEvent.CAMERA_EV_APPLY_STARTED),
+    READBACK(AgentTimelineEvent.CAMERA_READBACK_WAITING)
+}
+internal enum class RecipeSetupOutcome { VERIFIED, ALREADY_SET, PARTIAL, NOT_APPLIED, UNKNOWN }
+internal class RecipeSetupHandle internal constructor()
+internal interface RecipeSetupPresentation {
+    suspend fun begin(binding: RecipeBindTicket,apply: RecipeApplyTicket?,step: RecipeSetupStep,
+                      stillCurrent: () -> Boolean): RecipeSetupHandle?
+    fun invoked(handle: RecipeSetupHandle): Boolean
+    fun current(handle: RecipeSetupHandle): Boolean
+    fun complete(handle: RecipeSetupHandle,outcome: RecipeSetupOutcome)
+    fun cancel(handle: RecipeSetupHandle)
 }
 
 internal sealed interface AndroidRecipeBindResult {
@@ -155,8 +181,24 @@ internal class AndroidRecipeCameraPort(
             }
         }
 
-    suspend fun bind(view: PreviewView, ticket: RecipeBindTicket): AndroidRecipeBindResult = try {
-        bindChecked(view,ticket)
+    /** The renderer's finite real-frame acknowledgment is necessary, never sufficient:
+     * re-check the actual hardware/session scope before and after it marks invocation. */
+    private suspend fun stageForEffect(presentation: RecipeSetupPresentation,binding: RecipeBindTicket,
+                                       apply: RecipeApplyTicket?,step: RecipeSetupStep,
+                                       stillCurrent: () -> Boolean): RecipeSetupHandle? {
+        if (!stillCurrent()) return null
+        val handle = presentation.begin(binding,apply,step,stillCurrent) ?: return null
+        if (!stillCurrent() || !presentation.invoked(handle) ||
+            !presentation.current(handle) || !stillCurrent()) {
+            presentation.cancel(handle)
+            return null
+        }
+        return handle
+    }
+
+    suspend fun bind(view: PreviewView, ticket: RecipeBindTicket,
+                     presentation: RecipeSetupPresentation): AndroidRecipeBindResult = try {
+        bindChecked(view,ticket,presentation)
     } catch (cancel: CancellationException) {
         bound?.let(::releaseBinding)
         throw cancel
@@ -170,7 +212,8 @@ internal class AndroidRecipeCameraPort(
 
     // The outer boundary includes the provider acquisition and use-case builders,
     // even before there are any bound use cases to release.
-    private suspend fun bindChecked(view: PreviewView, ticket: RecipeBindTicket): AndroidRecipeBindResult {
+    private suspend fun bindChecked(view: PreviewView,ticket: RecipeBindTicket,
+                                    presentation: RecipeSetupPresentation): AndroidRecipeBindResult {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q)
             return AndroidRecipeBindResult.Failed(RecipeCameraIssue.STORAGE_UNSUPPORTED)
         if (!foreground() || !controller.bindingCurrent(ticket))
@@ -179,9 +222,16 @@ internal class AndroidRecipeCameraPort(
             return AndroidRecipeBindResult.Failed(RecipeCameraIssue.PREVIEW_UNAVAILABLE)
         val rotation = view.display?.rotation
             ?: return AndroidRecipeBindResult.Failed(RecipeCameraIssue.PREVIEW_UNAVAILABLE)
+        val bindStage = stageForEffect(presentation,ticket,null,RecipeSetupStep.BIND) {
+            foreground() && controller.bindingCurrent(ticket) &&
+                view.isAttachedToWindow && view.width > 0 && view.height > 0 &&
+                view.display?.rotation == rotation
+        } ?: return AndroidRecipeBindResult.Failed(RecipeCameraIssue.PREVIEW_UNAVAILABLE)
+        var openStage: RecipeSetupHandle? = bindStage
+        try {
         val provider = await(ProcessCameraProvider.getInstance(app),false)?.value
             ?: return AndroidRecipeBindResult.Failed(RecipeCameraIssue.CAMERA_UNAVAILABLE)
-        if (!foreground() || !controller.bindingCurrent(ticket))
+        if (!foreground() || !controller.bindingCurrent(ticket) || !presentation.current(bindStage))
             return AndroidRecipeBindResult.Failed(RecipeCameraIssue.NOT_CURRENT)
         val identity = Any()
         val frames = AtomicReference<Frame?>(null)
@@ -210,7 +260,8 @@ internal class AndroidRecipeCameraPort(
         try {
             if (!provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA))
                 return AndroidRecipeBindResult.Failed(RecipeCameraIssue.CAMERA_UNAVAILABLE)
-            if (!foreground() || !controller.bindingCurrent(ticket))
+            if (!foreground() || !controller.bindingCurrent(ticket) || !presentation.current(bindStage) ||
+                !view.isAttachedToWindow || view.width <= 0 || view.height <= 0 || view.display?.rotation != rotation)
                 return AndroidRecipeBindResult.Failed(RecipeCameraIssue.NOT_CURRENT)
             val camera = provider.bindToLifecycle(lifecycleOwner,CameraSelector.DEFAULT_BACK_CAMERA,group)
             val b = Bound(identity,provider,camera,preview,capture,view,rotation,frames)
@@ -228,12 +279,20 @@ internal class AndroidRecipeCameraPort(
                 !enoughMemory(cameraSize.width,cameraSize.height))
                 return bindFailed(b,RecipeCameraIssue.MEMORY_LIMIT)
             if (!actualAspectFourThree(b)) return bindFailed(b,RecipeCameraIssue.INVALID_GEOMETRY)
+            if (!presentation.current(bindStage)) return bindFailed(b,RecipeCameraIssue.NOT_CURRENT)
+            // Actual use-case binding and 4:3 crop, not yet a complete recipe.
+            presentation.complete(bindStage,RecipeSetupOutcome.VERIFIED)
+            openStage = null
             val actualLook = localLook() ?: return bindFailed(b,RecipeCameraIssue.PREVIEW_UNAVAILABLE)
+            val lookStage = stageForEffect(presentation,ticket,null,RecipeSetupStep.LOOK) {
+                boundCurrent(b) && controller.bindingCurrent(ticket)
+            } ?: return bindFailed(b,RecipeCameraIssue.PREVIEW_UNAVAILABLE)
+            openStage = lookStage
             val requested = if (frozenRecipe.look == AgentRecipeLook.ORIGINAL) null else
                 withContext(Dispatchers.Default) {
                     CameraTone.buildPreview(actualLook,frozenRecipe.strengthPercent / 100f,CameraTonePalette.Neutral)
                 }
-            if (!boundCurrent(b)) {
+            if (!boundCurrent(b) || !presentation.current(lookStage)) {
                 requested?.lutBitmap?.recycle()
                 return bindFailed(b,RecipeCameraIssue.NOT_CURRENT)
             }
@@ -249,7 +308,11 @@ internal class AndroidRecipeCameraPort(
                 false
             } == true
             if (!ready) return bindFailed(b,RecipeCameraIssue.PREVIEW_UNAVAILABLE)
+            if (!presentation.current(lookStage)) return bindFailed(b,RecipeCameraIssue.NOT_CURRENT)
             val caps = actualCaps(b) ?: return bindFailed(b,RecipeCameraIssue.CAPABILITY_UNAVAILABLE)
+            // Only actual configured/streaming look preview. No still pixels exist yet.
+            presentation.complete(lookStage,RecipeSetupOutcome.VERIFIED)
+            openStage = null
             return AndroidRecipeBindResult.Bound(caps)
         } catch (cancel: CancellationException) {
             bound?.let(::releaseBinding)
@@ -263,6 +326,9 @@ internal class AndroidRecipeCameraPort(
             bound?.let(::releaseBinding)
             runCatching { provider.unbind(preview,capture) }
             return AndroidRecipeBindResult.Failed(RecipeCameraIssue.MEMORY_LIMIT)
+        }
+        } finally {
+            openStage?.let(presentation::cancel)
         }
     }
 
@@ -333,35 +399,100 @@ internal class AndroidRecipeCameraPort(
         )
     }
 
-    suspend fun apply(ticket: RecipeApplyTicket): RecipeReadback? {
+    suspend fun apply(ticket: RecipeApplyTicket,presentation: RecipeSetupPresentation): RecipeReadback? {
         val b = bound ?: return null
         if (!boundCurrent(b) || !controller.applyCurrent(ticket) ||
             ticket.expectation.boundCameraIdentity !== b.identity || b.applyTicket != null) return null
         b.applyTicket = ticket
         val controls = b.camera.cameraControl
-        b.torchOff = if (b.camera.cameraInfo.hasFlashUnit()) await(controls.enableTorch(false),true) != null else true
-        if (!boundCurrent(b) || !controller.applyCurrent(ticket)) return null
-        b.clearFuture = if (await(Camera2CameraControl.from(controls).clearCaptureRequestOptions(),true) != null)
-            RecipeFuture.SUCCESS else RecipeFuture.FAILURE
-        if (!boundCurrent(b) || !controller.applyCurrent(ticket)) return null
-        b.zoomFuture = if (await(controls.setZoomRatio(frozenRecipe.zoom),true) != null)
-            RecipeFuture.SUCCESS else RecipeFuture.FAILURE
-        if (!boundCurrent(b) || !controller.applyCurrent(ticket)) return null
+        fun sameBinding() = boundCurrent(b) && controller.applyCurrent(ticket) && b.applyTicket === ticket
+
+        // Real automatic-control reset. A device without flash never receives a fake
+        // torch action; the existing clearCaptureRequestOptions is the actual reset.
+        val reset = stageForEffect(presentation,ticket.binding,ticket,RecipeSetupStep.CONTROL_RESET,::sameBinding)
+            ?: return null
+        try {
+            if (!sameBinding() || !presentation.current(reset)) return null
+            b.torchOff = if (b.camera.cameraInfo.hasFlashUnit()) await(controls.enableTorch(false),true) != null else true
+            if (!sameBinding() || !presentation.current(reset)) return null
+            b.clearFuture = if (await(Camera2CameraControl.from(controls).clearCaptureRequestOptions(),true) != null)
+                RecipeFuture.SUCCESS else RecipeFuture.FAILURE
+            if (!sameBinding() || !presentation.current(reset)) return null
+            // Future success cannot by itself prove AE/AWB or lock bits; wait for a fresh frame.
+            presentation.complete(reset,if (b.torchOff && b.clearFuture == RecipeFuture.SUCCESS)
+                RecipeSetupOutcome.PARTIAL else RecipeSetupOutcome.UNKNOWN)
+        } finally { presentation.cancel(reset) }
+        if (!sameBinding()) return null
+
+        fun zoomMatches() = b.camera.cameraInfo.zoomState.value?.zoomRatio?.let {
+            it.isFinite() && abs(it - frozenRecipe.zoom) <= 0.001f
+        } == true
+        val zoom = stageForEffect(presentation,ticket.binding,ticket,RecipeSetupStep.ZOOM,::sameBinding)
+            ?: return null
+        try {
+            val already = zoomMatches()
+            if (!sameBinding() || !presentation.current(zoom)) return null
+            b.zoomFuture = if (await(controls.setZoomRatio(frozenRecipe.zoom),true) != null)
+                RecipeFuture.SUCCESS else RecipeFuture.FAILURE
+            if (!sameBinding() || !presentation.current(zoom)) return null
+            val verified = b.zoomFuture == RecipeFuture.SUCCESS && zoomMatches()
+            presentation.complete(zoom,when {
+                verified && already -> RecipeSetupOutcome.ALREADY_SET
+                verified -> RecipeSetupOutcome.VERIFIED
+                b.zoomFuture == RecipeFuture.SUCCESS -> RecipeSetupOutcome.PARTIAL
+                else -> RecipeSetupOutcome.UNKNOWN
+            })
+        } finally { presentation.cancel(zoom) }
+        if (!sameBinding()) return null
+
         val index = ticket.expectation.resolved.deviceEvIndex
-        b.evFuture = if (await(controls.setExposureCompensationIndex(index),true)?.value == index)
-            RecipeFuture.SUCCESS else RecipeFuture.FAILURE
-        b.appliedFrame = b.frames.get()?.number ?: -1L
-        return withTimeoutOrNull(3500L) {
-            while (boundCurrent(b) && controller.applyCurrent(ticket)) {
-                val observed = observation(ticket) ?: return@withTimeoutOrNull null
-                if (AgentCameraReadback.assess(ticket.expectation,observed) == RecipeSettingsStatus.SETTINGS_VERIFIED)
-                    return@withTimeoutOrNull observed
-                if (listOf(b.clearFuture,b.zoomFuture,b.evFuture).contains(RecipeFuture.FAILURE))
-                    return@withTimeoutOrNull observed
-                delay(40)
-            }
-            null
-        } ?: observation(ticket)
+        fun evMatches(): Boolean {
+            val actual = b.camera.cameraInfo.exposureState
+            val step = actual.exposureCompensationStep
+            val expected = ticket.expectation.resolved
+            return actual.exposureCompensationIndex == index && step.numerator > 0 && step.denominator > 0 &&
+                step.numerator.toLong() * expected.evStepDenominator ==
+                expected.evStepNumerator.toLong() * step.denominator
+        }
+        val exposure = stageForEffect(presentation,ticket.binding,ticket,RecipeSetupStep.EV,::sameBinding)
+            ?: return null
+        try {
+            val already = evMatches()
+            if (!sameBinding() || !presentation.current(exposure)) return null
+            b.evFuture = if (await(controls.setExposureCompensationIndex(index),true)?.value == index)
+                RecipeFuture.SUCCESS else RecipeFuture.FAILURE
+            if (!sameBinding() || !presentation.current(exposure)) return null
+            val verified = b.evFuture == RecipeFuture.SUCCESS && evMatches()
+            presentation.complete(exposure,when {
+                verified && already -> RecipeSetupOutcome.ALREADY_SET
+                verified -> RecipeSetupOutcome.VERIFIED
+                b.evFuture == RecipeFuture.SUCCESS -> RecipeSetupOutcome.PARTIAL
+                else -> RecipeSetupOutcome.UNKNOWN
+            })
+        } finally { presentation.cancel(exposure) }
+        if (!sameBinding()) return null
+
+        val readback = stageForEffect(presentation,ticket.binding,ticket,RecipeSetupStep.READBACK,::sameBinding)
+            ?: return null
+        try {
+            b.appliedFrame = b.frames.get()?.number ?: -1L
+            val observed = withTimeoutOrNull(3500L) {
+                while (sameBinding() && presentation.current(readback)) {
+                    val actual = observation(ticket) ?: return@withTimeoutOrNull null
+                    if (AgentCameraReadback.assess(ticket.expectation,actual) == RecipeSettingsStatus.SETTINGS_VERIFIED)
+                        return@withTimeoutOrNull actual
+                    if (listOf(b.clearFuture,b.zoomFuture,b.evFuture).contains(RecipeFuture.FAILURE))
+                        return@withTimeoutOrNull actual
+                    delay(40)
+                }
+                null
+            } ?: observation(ticket)
+            if (!sameBinding() || !presentation.current(readback)) return null
+            // The exact controller must still accept this actual observation before
+            // the Screen can publish final verified/partial receipt or enable shutter.
+            if (observed != null) presentation.complete(readback,RecipeSetupOutcome.PARTIAL)
+            return observed
+        } finally { presentation.cancel(readback) }
     }
 
     fun observation(ticket: RecipeApplyTicket): RecipeReadback? = try {

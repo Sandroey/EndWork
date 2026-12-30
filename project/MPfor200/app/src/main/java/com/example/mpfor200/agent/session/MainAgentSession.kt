@@ -38,7 +38,7 @@ internal class AgentToolObservation internal constructor(val entryId: Long) {
 }
 
 /** Process-only receipt bindings. These are never camera permissions or capabilities. */
-internal class AgentCameraTargetObservation internal constructor() {
+internal class AgentCameraTargetObservation internal constructor(val entryId: Long) {
     override fun toString() = "AgentCameraTargetObservation(redacted)"
 }
 internal class AgentCameraOperationObservation internal constructor(val entryId: Long) {
@@ -75,6 +75,14 @@ internal enum class AgentTimelineEvent(val stage: AgentTimelineStage) {
     HANDOFF_REQUESTED(AgentTimelineStage.HANDOFF_REQUESTED),
     HANDOFF_FAILED(AgentTimelineStage.FAILED),
     CAMERA_TARGET_MOUNTED(AgentTimelineStage.HANDOFF_REQUESTED),
+    CAMERA_BIND_ATTEMPT_STARTED(AgentTimelineStage.ATTEMPT_STARTED),
+    CAMERA_LOOK_CONFIGURE_STARTED(AgentTimelineStage.ATTEMPT_STARTED),
+    CAMERA_CAPABILITIES_OBSERVED(AgentTimelineStage.PREPARED),
+    CAMERA_ADJUSTMENT_REQUIRED(AgentTimelineStage.PREPARED),
+    CAMERA_CONTROL_RESET_STARTED(AgentTimelineStage.ATTEMPT_STARTED),
+    CAMERA_ZOOM_APPLY_STARTED(AgentTimelineStage.ATTEMPT_STARTED),
+    CAMERA_EV_APPLY_STARTED(AgentTimelineStage.ATTEMPT_STARTED),
+    CAMERA_READBACK_WAITING(AgentTimelineStage.ATTEMPT_STARTED),
     CAMERA_SETTINGS_PARTIAL(AgentTimelineStage.PREPARED),
     CAMERA_SETTINGS_VERIFIED(AgentTimelineStage.VERIFIED),
     CAMERA_SETTINGS_UNAVAILABLE(AgentTimelineStage.NOT_APPLIED),
@@ -197,7 +205,10 @@ internal class MainAgentSession(
     private class QueuedTurn(val ticket: AgentQueuedOrdinaryObservation, val activity: AgentSessionActivity,
         val epoch: Any, val entry: Entry)
     private class ToolPending(val ticket: AgentToolObservation, val activity: AgentSessionActivity,
-        val epoch: Any, val entry: Entry)
+        val epoch: Any, val entry: Entry) {
+        // A display-only claim for an explicit current local action. Never a grant.
+        var preparationClaimed = false
+    }
     private class CameraHandoff(val ticket: AgentCameraLaunchTicket, val source: AgentSessionActivity,
         val sourceEpoch: Any, val entry: Entry, val issuedAt: Long)
     private class CameraOperation(val observation: AgentCameraOperationObservation,
@@ -210,6 +221,9 @@ internal class MainAgentSession(
         var mounted = false
         var settingsVerified = false
         var settingsUnavailable = false
+        // Opaque actual controller ticket identities, retained only for this live target.
+        var setupBinding: Any? = null
+        var setupApply: Any? = null
         val acceptedOperations = IdentityHashMap<Any, Boolean>()
         var operation: CameraOperation? = null
     }
@@ -651,8 +665,51 @@ internal class MainAgentSession(
     private fun releasePreparedToolLocked(s: Session): Boolean {
         val pending = s.tool ?: return true
         if (pending.entry.stage != AgentTimelineStage.PREPARED) return false
+        // Superseding a real preparation cancels it; a mere proposal stays history.
+        if (pending.preparationClaimed && pending.entry.events.size < MAX_EVENTS_PER_ENTRY)
+            pending.entry.events.add(AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
         s.tool = null
         return true
+    }
+
+    /** The actual foreground caller selected this exact local action for preparation.
+     * No tool handler, network request or UI action has been invoked by this claim. */
+    fun beginLocalActionPreparation(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, observation: AgentToolObservation): Boolean = synchronized(lock) {
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized false
+        val p = s.tool ?: return@synchronized false
+        if (activity.role != AgentSessionActivityRole.ASSISTANT || p.ticket !== observation ||
+            p.activity !== activity || p.epoch !== activities[activity]?.visibleEpoch ||
+            p.entry.kind !in LOCAL_TOOL_KINDS || p.preparationClaimed ||
+            p.entry !in s.entries) return@synchronized false
+        when (p.entry.events.last()) {
+            AgentTimelineEvent.ACCEPTED -> {
+                if (p.entry.events.size >= MAX_EVENTS_PER_ENTRY) return@synchronized false
+                p.entry.events.add(AgentTimelineEvent.PREPARED)
+            }
+            AgentTimelineEvent.PREPARED -> Unit
+            else -> return@synchronized false
+        }
+        p.preparationClaimed = true
+        true
+    }
+
+    /** Only the exact live tool may expose its active steps to the renderer, never
+     * a historical proposal or any user instruction, even a no-image command. */
+    fun activeLocalToolEntry(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, observation: AgentToolObservation): AgentTimelineEntry? = synchronized(lock) {
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized null
+        val p = s.tool ?: return@synchronized null
+        if (activity.role != AgentSessionActivityRole.ASSISTANT || p.ticket !== observation ||
+            p.activity !== activity || p.epoch !== activities[activity]?.visibleEpoch ||
+            p.entry.kind !in LOCAL_TOOL_KINDS || p.entry !in s.entries) return@synchronized null
+        val active = when (p.entry.events.last()) {
+            AgentTimelineEvent.PREPARED -> p.preparationClaimed
+            AgentTimelineEvent.LOCAL_ACTION_STARTED -> true
+            else -> false
+        }
+        if (!active) return@synchronized null
+        AgentTimelineEntry(p.entry.id,p.entry.kind,emptyList(),p.entry.events)
     }
 
     /** A real observed status or receipt, not a tool executor. Only the exact active
@@ -713,7 +770,7 @@ internal class MainAgentSession(
             val now = clockLocked(rawNow) ?: return@synchronized null
             if (now < h.issuedAt || now - h.issuedAt > CAMERA_HANDOFF_TTL_MS || h.entry !in s.entries)
                 return@synchronized null
-            AgentCameraTargetObservation().also { observation ->
+            AgentCameraTargetObservation(h.entry.id).also { observation ->
                 s.cameraTarget = CameraTarget(observation,h,activity.ownerKey,targetOwner,launchIdentity,
                     activity,activities.getValue(activity).visibleEpoch)
             }
@@ -768,9 +825,11 @@ internal class MainAgentSession(
     private fun addCameraRecipeEventLocked(s: Session, t: CameraTarget, event: AgentTimelineEvent): Boolean {
         val entry = t.handoff.entry
         if (entry !in s.entries || entry.events.lastOrNull() == event) return false
-        if (entry.events.size >= MAX_CAMERA_EVENTS) {
-            // Bound fluctuating readbacks: replace only the latest settings fact.
-            if (entry.events.last() !in CAMERA_SETTINGS_EVENTS || event !in CAMERA_SETTINGS_EVENTS)
+        if (entry.events.size >= MAX_CAMERA_RECIPE_EVENTS) {
+            // Preserve setup evidence. Only later fluctuating result facts may replace
+            // the latest result, including the honest terminal interruption.
+            if (entry.events.last() !in CAMERA_SETTINGS_EVENTS ||
+                event !in CAMERA_SETTINGS_EVENTS && event != AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN)
                 return false
             entry.events[entry.events.lastIndex] = event
         } else entry.events.add(event)
@@ -788,22 +847,84 @@ internal class MainAgentSession(
         true
     }
 
+    /** Actual setup stages are supplied only by the current mounted camera host.
+     * The bind/apply ticket identities are observations, not permission to invoke
+     * CameraX. A step announces the real workflow before its effect, never success. */
+    fun recordCameraSetupStage(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken, target: AgentCameraTargetObservation,
+        bindingIdentity: Any, applyIdentity: Any?, event: AgentTimelineEvent): Boolean = synchronized(lock) {
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized false
+        val t = cameraTargetLocked(s,activity,target) ?: return@synchronized false
+        if (!t.mounted || t.settingsUnavailable || t.settingsVerified || t.operation != null)
+            return@synchronized false
+        val previous = t.handoff.entry.events.lastOrNull()
+        val sameBinding = t.setupBinding === bindingIdentity
+        val sameApply = applyIdentity != null && t.setupApply === applyIdentity && sameBinding
+        val valid = when (event) {
+            AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED ->
+                previous == AgentTimelineEvent.CAMERA_TARGET_MOUNTED && t.setupBinding == null &&
+                    t.setupApply == null && applyIdentity == null
+            AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED ->
+                previous == AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED &&
+                    sameBinding && t.setupApply == null && applyIdentity == null
+            AgentTimelineEvent.CAMERA_CAPABILITIES_OBSERVED ->
+                previous == AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED &&
+                    sameBinding && t.setupApply == null && applyIdentity == null
+            AgentTimelineEvent.CAMERA_ADJUSTMENT_REQUIRED ->
+                previous == AgentTimelineEvent.CAMERA_CAPABILITIES_OBSERVED &&
+                    sameBinding && t.setupApply == null && applyIdentity == null
+            AgentTimelineEvent.CAMERA_CONTROL_RESET_STARTED ->
+                previous in setOf(AgentTimelineEvent.CAMERA_CAPABILITIES_OBSERVED,
+                    AgentTimelineEvent.CAMERA_ADJUSTMENT_REQUIRED) && sameBinding &&
+                    t.setupApply == null && applyIdentity != null && applyIdentity !== bindingIdentity
+            AgentTimelineEvent.CAMERA_ZOOM_APPLY_STARTED ->
+                previous == AgentTimelineEvent.CAMERA_CONTROL_RESET_STARTED && sameApply
+            AgentTimelineEvent.CAMERA_EV_APPLY_STARTED ->
+                previous == AgentTimelineEvent.CAMERA_ZOOM_APPLY_STARTED && sameApply
+            AgentTimelineEvent.CAMERA_READBACK_WAITING ->
+                previous == AgentTimelineEvent.CAMERA_EV_APPLY_STARTED && sameApply
+            else -> false
+        }
+        if (!valid || !addCameraRecipeEventLocked(s,t,event)) return@synchronized false
+        if (event == AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED) t.setupBinding = bindingIdentity
+        if (event == AgentTimelineEvent.CAMERA_CONTROL_RESET_STARTED) t.setupApply = applyIdentity
+        true
+    }
+
+    /** The camera renderer receives one current setup entry containing typed steps
+     * only. The original user command and all other conversation rows stay private. */
+    fun cameraRecipeEntry(activity: AgentSessionActivity, notice: AgentSessionNotice?,
+        expected: AgentConversationToken,target: AgentCameraTargetObservation): AgentTimelineEntry? = synchronized(lock) {
+        val s = currentLocked(activity,notice,expected) ?: return@synchronized null
+        val t = cameraTargetLocked(s,activity,target) ?: return@synchronized null
+        val entry = t.handoff.entry
+        if (!t.mounted || t.settingsUnavailable || entry !in s.entries ||
+            entry.events.lastOrNull() !in CAMERA_ACTIVE_SETUP_EVENTS) return@synchronized null
+        AgentTimelineEntry(entry.id,entry.kind,emptyList(),entry.events)
+    }
+
     /** Device readback evidence is supplied only by the trusted actual camera host.
-     * Repeated polling is not repeated progress; bounded history is display only. */
+     * A matching bind/apply and actual readback stage are required for a verified/
+     * partial outcome. Repeated polling is not repeated setup progress. */
     fun recordCameraTargetEvent(activity: AgentSessionActivity, notice: AgentSessionNotice?,
-        expected: AgentConversationToken, target: AgentCameraTargetObservation, event: AgentTimelineEvent): Boolean =
+        expected: AgentConversationToken, target: AgentCameraTargetObservation, event: AgentTimelineEvent,
+        bindingIdentity: Any? = null, applyIdentity: Any? = null): Boolean =
         synchronized(lock) {
             val s = currentLocked(activity,notice,expected) ?: return@synchronized false
             val t = cameraTargetLocked(s,activity,target) ?: return@synchronized false
-            if (!t.mounted || t.settingsUnavailable || event !in setOf(
-                    AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED,
-                    AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE)) return@synchronized false
-            val verified = event == AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED
+            if (!t.mounted || t.settingsUnavailable || event !in CAMERA_SETTINGS_EVENTS ||
+                bindingIdentity !== t.setupBinding || applyIdentity !== t.setupApply)
+                return@synchronized false
             val unavailable = event == AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE
-            val changed = verified != t.settingsVerified || unavailable != t.settingsUnavailable
-            t.settingsVerified = verified
+            if (!unavailable && (bindingIdentity == null || applyIdentity == null ||
+                    t.handoff.entry.events.lastOrNull() !in setOf(
+                        AgentTimelineEvent.CAMERA_READBACK_WAITING,AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL,
+                        AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))) return@synchronized false
+            // Never change the live verified state without its actual ledger event.
+            if (!addCameraRecipeEventLocked(s,t,event)) return@synchronized false
+            t.settingsVerified = event == AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED
             t.settingsUnavailable = unavailable
-            addCameraRecipeEventLocked(s,t,event) || changed
+            true
         }
 
     fun acceptCameraCapture(activity: AgentSessionActivity, notice: AgentSessionNotice?,
@@ -830,6 +951,10 @@ internal class MainAgentSession(
         if (!t.mounted || t.operation != null || t.acceptedOperations.size >= MAX_CAMERA_OPERATIONS ||
             t.acceptedOperations.containsKey(identity) || s.turn != null || s.tool != null ||
             s.nextMessageId == Long.MAX_VALUE) return null
+        // Keep the one live recipe receipt even across many genuine manual captures.
+        // A later actual partial readback must not retain stale verified authority
+        // just because the oldest displayed entry was evicted.
+        if (!trimForProtectedLocked(s,1,label.length,listOf(t.handoff.entry))) return null
         t.acceptedOperations[identity] = true
         val user = AgentSessionMessage(s.nextMessageId++,AgentSessionMessageRole.USER,
             AgentSessionMessageOrigin.TOOL_COMMAND,label)
@@ -906,11 +1031,9 @@ internal class MainAgentSession(
         t.operation = null
         // A verified historical setting remains a verified observation, not a live
         // capability. A target lost before readback can never create a success.
-        if (!t.settingsVerified && !t.settingsUnavailable && t.handoff.entry in s.entries &&
-            t.handoff.entry.events.size < MAX_CAMERA_EVENTS) {
-            t.handoff.entry.events.add(if (t.mounted) AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN
+        if (!t.settingsVerified && !t.settingsUnavailable && t.handoff.entry in s.entries)
+            addCameraRecipeEventLocked(s,t,if (t.setupBinding != null) AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN
                 else AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE)
-        }
     }
 
     private fun validToolEvent(entry: Entry, event: AgentTimelineEvent): Boolean {
@@ -949,7 +1072,8 @@ internal class MainAgentSession(
         s.tool = null
         val entry = pending.entry
         val event = when (entry.stage) {
-            AgentTimelineStage.PREPARED -> null // actual proposal remains history, never a live card
+            AgentTimelineStage.PREPARED -> if (pending.preparationClaimed)
+                AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT else null // mere proposal remains history
             AgentTimelineStage.ATTEMPT_STARTED ->
                 if (entry.kind == AgentTimelineKind.SELECTED_TEXT || entry.kind == AgentTimelineKind.CLOUD_REFINE)
                     AgentTimelineEvent.Q_UNKNOWN_POSSIBLE_SEND else AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN
@@ -1344,6 +1468,11 @@ internal class MainAgentSession(
         const val MAX_MESSAGES = 48
         const val MAX_EVENTS_PER_ENTRY = 6
         const val MAX_CAMERA_EVENTS = 8
+        const val MAX_CAMERA_RECIPE_EVENTS = 18
+        val CAMERA_ACTIVE_SETUP_EVENTS = setOf(AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED,
+            AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED,AgentTimelineEvent.CAMERA_CONTROL_RESET_STARTED,
+            AgentTimelineEvent.CAMERA_ZOOM_APPLY_STARTED,AgentTimelineEvent.CAMERA_EV_APPLY_STARTED,
+            AgentTimelineEvent.CAMERA_READBACK_WAITING)
         const val MAX_CAMERA_OPERATIONS = 128
         const val CAMERA_HANDOFF_TTL_MS = 15_000L
         val CAMERA_SETTINGS_EVENTS = setOf(AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL,

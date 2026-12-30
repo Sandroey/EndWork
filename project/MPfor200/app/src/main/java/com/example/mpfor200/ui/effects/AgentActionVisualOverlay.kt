@@ -3,6 +3,9 @@ package com.example.mpfor200.ui.effects
 import android.animation.ValueAnimator
 import android.content.Context
 import android.view.accessibility.AccessibilityManager
+import android.os.Looper
+import android.os.SystemClock
+import android.view.View
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,6 +31,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
@@ -52,6 +60,8 @@ import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
 import com.example.mpfor200.ui.theme.StatusBadgeTone
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
 internal fun visualEffectsForeground(): Boolean {
@@ -76,6 +86,132 @@ internal fun visualMotionAllowed(context: Context, reducedMotion: Boolean): Bool
             context.getSystemService(AccessibilityManager::class.java)?.isTouchExplorationEnabled != true
     }.getOrDefault(false)
 
+
+/** Main-thread, per actual page. A lifecycle/window check is independent of the caller's real lease. */
+internal class AgentStagedVisualHost internal constructor(
+    private val owner: Any,
+    private val view: View,
+    private val lifecycle: Lifecycle
+) {
+    private val gate = AgentStagedVisualGate(owner, SystemClock::elapsedRealtime)
+    var activeTicket by mutableStateOf<AgentStagedVisualTicket?>(null)
+        private set
+    var geometrySignal by mutableStateOf(Any())
+        private set
+
+    private fun foreground(): Boolean = Looper.myLooper() === Looper.getMainLooper() &&
+        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+        view.isAttachedToWindow && view.isShown && view.windowVisibility == View.VISIBLE
+
+    fun begin(owner: Any, runRef: Any, target: AgentVisualTarget?, step: AgentVisualStep): AgentStagedVisualTicket? {
+        if (!foreground()) return null
+        return gate.begin(owner,runRef,target,step)?.also { activeTicket = it }
+    }
+
+    /**
+     * A real draw acknowledgment, not a delay, proves this visual was actually drawn.
+     * Allow a short readable preparation only before invocation; a stale or invisible
+     * current root times out without starting an operation. Callers still check their
+     * own real action/identity/permission tickets before the actual effect.
+     */
+    suspend fun awaitVisible(ticket: AgentStagedVisualTicket, reducedMotion: Boolean,
+        stillCurrent: () -> Boolean): Boolean {
+        val result = withTimeoutOrNull(650L) {
+            while (foreground() && activeTicket === ticket && gate.current(ticket) && stillCurrent()) {
+                val dwell = if (visualMotionAllowed(view.context,reducedMotion)) 280L else 0L
+                if (gate.ready(ticket,dwell)) return@withTimeoutOrNull foreground() && stillCurrent()
+                delay(12L)
+            }
+            false
+        } == true
+        if (!result) cancel(ticket)
+        return result
+    }
+
+    fun invoked(ticket: AgentStagedVisualTicket): Boolean =
+        foreground() && activeTicket === ticket && gate.invoked(ticket)
+
+    fun isInvokedCurrent(ticket: AgentStagedVisualTicket): Boolean =
+        foreground() && activeTicket === ticket && gate.isInvokedCurrent(ticket)
+
+    fun complete(ticket: AgentStagedVisualTicket, outcome: AgentVisualStepOutcome): Boolean =
+        gate.complete(ticket,outcome).also { accepted ->
+            if (accepted && activeTicket === ticket) activeTicket = null
+        }
+
+    fun cancel(ticket: AgentStagedVisualTicket): Boolean =
+        gate.cancel(ticket).also { accepted ->
+            if (accepted && activeTicket === ticket) activeTicket = null
+        }
+
+    fun clear(owner: Any): Boolean = gate.clear(owner).also { accepted ->
+        if (accepted && this.owner === owner) activeTicket = null
+    }
+
+    internal fun matches(state: AgentActionVisualState): Boolean = gate.matches(state)
+    internal fun attachRoot(id: Any) { if (gate.attachRoot(id)) geometrySignal = Any() }
+    internal fun positionRoot(id: Any, rect: AgentVisualRect?) {
+        if (gate.positionRoot(id,rect)) geometrySignal = Any()
+    }
+    internal fun detachRoot(id: Any) { if (gate.detachRoot(id)) geometrySignal = Any() }
+
+    internal fun attachAnchor(target: AgentVisualTarget, instance: Any, id: Any) {
+        if (gate.attachAnchor(target,instance,id)) geometrySignal = Any()
+    }
+    internal fun positionAnchor(target: AgentVisualTarget, instance: Any, id: Any, rect: AgentVisualRect?) {
+        if (gate.positionAnchor(target,instance,id,rect)) geometrySignal = Any()
+    }
+    internal fun detachAnchor(target: AgentVisualTarget, instance: Any, id: Any) {
+        if (gate.detachAnchor(target,instance,id)) geometrySignal = Any()
+    }
+
+    internal fun drawFrame(id: Any, state: AgentActionVisualState): AgentStagedVisualFrame? =
+        if (foreground()) gate.frame(id,state) else null
+
+    /** Called at the end of an actual draw pass. Post on the UI queue; no work is dispatched here. */
+    internal fun finishedDraw(frame: AgentStagedVisualFrame) {
+        if (!foreground() || !gate.schedule(frame)) return
+        if (!view.post { gate.acknowledge(frame,foreground()) }) gate.acknowledge(frame,false)
+    }
+}
+
+@Composable
+internal fun rememberAgentStagedVisualHost(owner: Any): AgentStagedVisualHost {
+    val view = LocalView.current
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val host = remember(owner,view,lifecycle) { AgentStagedVisualHost(owner,view,lifecycle) }
+    DisposableEffect(host,lifecycle,owner) {
+        val observer = LifecycleEventObserver { _, _ ->
+            if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) host.clear(owner)
+        }
+        lifecycle.addObserver(observer)
+        onDispose {
+            lifecycle.removeObserver(observer)
+            host.clear(owner)
+        }
+    }
+    return host
+}
+
+private fun LayoutCoordinates.visibleVisualRect(): AgentVisualRect? {
+    if (!isAttached || size.width <= 0 || size.height <= 0) return null
+    val bounds = runCatching { boundsInWindow() }.getOrNull() ?: return null
+    return AgentVisualRect(bounds.left,bounds.top,bounds.right,bounds.bottom).takeIf { it.valid }
+}
+
+/** Register an actual visible product node. No touch interceptor or action coordinates. */
+internal fun Modifier.agentVisualAnchor(host: AgentStagedVisualHost, target: AgentVisualTarget,
+    instance: Any): Modifier = composed {
+    val registration = remember(host,target,instance) { Any() }
+    DisposableEffect(host,target,instance,registration) {
+        host.attachAnchor(target,instance,registration)
+        onDispose { host.detachAnchor(target,instance,registration) }
+    }
+    Modifier.onGloballyPositioned { coords ->
+        host.positionAnchor(target,instance,registration,coords.visibleVisualRect())
+    }
+}
+
 /**
  * Non-intercepting, decorative sibling of the current page content. Only a current
  * admitted timeline run can create [state]. The traveling light communicates activity,
@@ -85,11 +221,19 @@ internal fun visualMotionAllowed(context: Context, reducedMotion: Boolean): Bool
 internal fun AgentActionVisualOverlay(
     state: AgentActionVisualState?,
     reducedMotion: Boolean,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    stagedHost: AgentStagedVisualHost? = null
 ) {
-    if (state == null) return
     val resumed = visualEffectsForeground()
-    if (!resumed) return
+    if (state == null || !resumed) return
+    // Prepared/source and setup programs must carry the actual current staged ticket.
+    val stagedTicket = stagedHost?.activeTicket
+    if (state.run.stagedOnly && (stagedTicket == null || stagedHost?.matches(state) != true)) return
+    val rootRegistration = remember(stagedHost) { Any() }
+    DisposableEffect(stagedHost,rootRegistration) {
+        stagedHost?.attachRoot(rootRegistration)
+        onDispose { stagedHost?.detachRoot(rootRegistration) }
+    }
     val context = LocalContext.current
     val accent = AppColor.accent
     val motion = visualMotionAllowed(context, reducedMotion)
@@ -114,7 +258,9 @@ internal fun AgentActionVisualOverlay(
         }
     }
 
-    Spacer(modifier.drawWithCache {
+    Spacer(modifier.onGloballyPositioned { coords ->
+        stagedHost?.positionRoot(rootRegistration,coords.visibleVisualRect())
+    }.drawWithCache {
         val inset = 7.dp.toPx()
         val width = (size.width - 2f * inset).coerceAtLeast(0f)
         val height = (size.height - 2f * inset).coerceAtLeast(0f)
@@ -136,6 +282,11 @@ internal fun AgentActionVisualOverlay(
             if (width <= 0f || height <= 0f || !length.isFinite() || length <= 0f)
                 return@onDrawBehind
 
+            // A measured root alone is insufficient. Only this actual drawn typed state
+            // and matching host/ticket can schedule a post-draw acknowledgment.
+            stagedHost?.geometrySignal
+            val frame = stagedHost?.drawFrame(rootRegistration,state)
+            if (state.run.stagedOnly && frame == null) return@onDrawBehind
             drawRoundRect(
                 color = accent.copy(alpha = if (moving.value) 0.15f else 0.50f),
                 topLeft = Offset(inset, inset),
@@ -143,7 +294,7 @@ internal fun AgentActionVisualOverlay(
                 cornerRadius = CornerRadius(corner, corner),
                 style = Stroke(width = line)
             )
-            if (!moving.value) return@onDrawBehind
+            if (moving.value) {
 
             // Geometry is cached; each frame updates only the highlighted arc.
             trace.reset()
@@ -154,6 +305,28 @@ internal fun AgentActionVisualOverlay(
             drawPath(trace, accent.copy(alpha = 0.09f), style = Stroke(glow, cap = StrokeCap.Round))
             drawPath(trace, accent.copy(alpha = 0.22f), style = Stroke(soft, cap = StrokeCap.Round))
             drawPath(trace, accent.copy(alpha = 0.86f), style = Stroke(line * 1.8f, cap = StrokeCap.Round))
+            }
+            if (frame != null) {
+                // Window rect is clipped to this actual measured root; transform only for drawing.
+                frame.focus?.let { focus ->
+                    val root = frame.root
+                    val sx = size.width / (root.right - root.left)
+                    val sy = size.height / (root.bottom - root.top)
+                    val margin = 3.dp.toPx()
+                    val left = ((focus.left-root.left)*sx-margin).coerceAtLeast(inset)
+                    val top = ((focus.top-root.top)*sy-margin).coerceAtLeast(inset)
+                    val right = ((focus.right-root.left)*sx+margin).coerceAtMost(size.width-inset)
+                    val bottom = ((focus.bottom-root.top)*sy+margin).coerceAtMost(size.height-inset)
+                    if (right > left && bottom > top) {
+                        val radius = minOf(14.dp.toPx(),(right-left)/2f,(bottom-top)/2f)
+                        drawRoundRect(accent.copy(alpha = 0.13f),Offset(left,top),Size(right-left,bottom-top),
+                            CornerRadius(radius,radius),style = Stroke(5.dp.toPx()))
+                        drawRoundRect(accent.copy(alpha = 0.80f),Offset(left,top),Size(right-left,bottom-top),
+                            CornerRadius(radius,radius),style = Stroke(1.4.dp.toPx()))
+                    }
+                }
+                stagedHost?.finishedDraw(frame)
+            }
         }
     })
 }

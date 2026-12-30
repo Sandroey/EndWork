@@ -45,6 +45,12 @@ import com.example.mpfor200.agent.photography.RecipeSettingsStatus
 import com.example.mpfor200.agent.session.AgentTimelineEvent
 import com.example.mpfor200.ui.effects.AgentActionVisualOverlay
 import com.example.mpfor200.ui.effects.AgentActionVisualState
+import com.example.mpfor200.ui.effects.AgentStagedVisualTicket
+import com.example.mpfor200.ui.effects.AgentVisualStep
+import com.example.mpfor200.ui.effects.AgentVisualStepOutcome
+import com.example.mpfor200.ui.effects.AgentVisualTarget
+import com.example.mpfor200.ui.effects.agentVisualAnchor
+import com.example.mpfor200.ui.effects.rememberAgentStagedVisualHost
 import com.example.mpfor200.ui.effects.SuccessCelebrationBoundary
 import com.example.mpfor200.ui.effects.SuccessCelebrationFact
 import com.example.mpfor200.ui.effects.SuccessCelebrationKind
@@ -61,6 +67,37 @@ import java.util.Locale
 
 /** In-memory local display receipt for one actual accepted saved photo. */
 private class RecipeSaveCelebration(val ticket: SuccessCelebrationTicket,val save: RecipeSaveTicket)
+
+private class CurrentRecipeSetup(
+    val handle: RecipeSetupHandle,val visual: AgentStagedVisualTicket,
+    val binding: RecipeBindTicket,val apply: RecipeApplyTicket?,val step: RecipeSetupStep,
+    val current: () -> Boolean
+) {
+    var invoked = false
+}
+
+private fun RecipeSetupStep.visualStep() = when (this) {
+    RecipeSetupStep.BIND -> AgentVisualStep.CAMERA_BIND
+    RecipeSetupStep.LOOK -> AgentVisualStep.CAMERA_PREVIEW_LOOK
+    RecipeSetupStep.CONTROL_RESET -> AgentVisualStep.CAMERA_AUTO_RESET
+    RecipeSetupStep.ZOOM -> AgentVisualStep.CAMERA_ZOOM
+    RecipeSetupStep.EV -> AgentVisualStep.CAMERA_EXPOSURE
+    RecipeSetupStep.READBACK -> AgentVisualStep.CAMERA_READBACK
+}
+private fun RecipeSetupStep.visualTarget() = when (this) {
+    RecipeSetupStep.BIND,RecipeSetupStep.READBACK -> AgentVisualTarget.CAMERA_PREVIEW
+    RecipeSetupStep.LOOK -> AgentVisualTarget.CAMERA_LOOK
+    RecipeSetupStep.CONTROL_RESET -> AgentVisualTarget.CAMERA_AUTO
+    RecipeSetupStep.ZOOM -> AgentVisualTarget.CAMERA_ZOOM
+    RecipeSetupStep.EV -> AgentVisualTarget.CAMERA_EXPOSURE
+}
+private fun RecipeSetupOutcome.visualOutcome() = when (this) {
+    RecipeSetupOutcome.VERIFIED -> AgentVisualStepOutcome.VERIFIED
+    RecipeSetupOutcome.ALREADY_SET -> AgentVisualStepOutcome.ALREADY_SET
+    RecipeSetupOutcome.PARTIAL -> AgentVisualStepOutcome.PARTIAL
+    RecipeSetupOutcome.NOT_APPLIED -> AgentVisualStepOutcome.NOT_APPLIED
+    RecipeSetupOutcome.UNKNOWN -> AgentVisualStepOutcome.UNKNOWN
+}
 
 /**
  * Restricted real-camera content for the verified C0 CameraActivity handoff.
@@ -93,6 +130,9 @@ internal fun AgentRecipeCameraScreen(
     var recordedSettings by remember(controller) { mutableStateOf<AgentTimelineEvent?>(null) }
     var actionVisual by remember(controller) { mutableStateOf<AgentActionVisualState?>(null) }
     var mountedCurrent by remember(controller) { mutableStateOf(false) }
+    val stagedHost = rememberAgentStagedVisualHost(controller)
+    val setupIdentity = remember(controller,timeline) { timeline.setupVisualIdentity() }
+    var setupOutcomes by remember(controller) { mutableStateOf<Map<RecipeSetupStep,RecipeSetupOutcome>>(emptyMap()) }
     val celebration = remember(controller) { SuccessCelebrationBoundary() }
     val celebrationOwner = remember(controller) { Any() }
     var pendingCelebration by remember(controller) { mutableStateOf<RecipeSaveCelebration?>(null) }
@@ -113,7 +153,19 @@ internal fun AgentRecipeCameraScreen(
             showResult = false
             resultBitmap = null
             mountedCurrent = false
+            stagedHost.clear(controller)
+            setupOutcomes = emptyMap()
             clearCelebration()
+        }
+        // A genuine pre-shutter check can downgrade the controller readback before
+        // its phase changes. Disable shutter via configured and immediately remove
+        // stale verified-looking labels; only the accepted polling/readback phase
+        // below is permitted to create a PARTIAL timeline event.
+        if (state.readback != null && state.readback != RecipeSettingsStatus.SETTINGS_VERIFIED) {
+            setupOutcomes = setupOutcomes.mapValues { (_,outcome) ->
+                if (outcome in setOf(RecipeSetupOutcome.VERIFIED,RecipeSetupOutcome.ALREADY_SET))
+                    RecipeSetupOutcome.PARTIAL else outcome
+            }
         }
         previewMethod = port.previewMethod()
         // Only actual controller/device evidence can be presented to the same live
@@ -125,8 +177,20 @@ internal fun AgentRecipeCameraScreen(
             state.phase == RecipeCameraPhase.PARTIAL -> AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL
             else -> null
         }
-        if (event != null && event != recordedSettings && timeline.recordSettings(event))
-            recordedSettings = event
+        if (event != null && event != recordedSettings) {
+            if (timeline.recordSettings(event,bindingTicket,applyTicket)) recordedSettings = event
+            else if (event != AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE) {
+                // No real admitted final device observation means no claim of readiness.
+                port.close()
+                state = controller.view()
+                mountedCurrent = false
+                stagedHost.clear(controller)
+                setupOutcomes = emptyMap()
+                showResult = false
+                resultBitmap = null
+                clearCelebration()
+            }
+        }
         actionVisual = if (mountedCurrent && authority.isCurrent() &&
             state.phase !in setOf(RecipeCameraPhase.CLOSED,RecipeCameraPhase.UNSUPPORTED))
             timeline.visualState() else null
@@ -134,6 +198,7 @@ internal fun AgentRecipeCameraScreen(
 
     fun leave(ordinary: Boolean) {
         port.close()
+        stagedHost.clear(controller)
         mountedCurrent = false
         actionVisual = null
         clearCelebration()
@@ -142,16 +207,114 @@ internal fun AgentRecipeCameraScreen(
         if (ordinary) onExitToOrdinaryCamera() else onExit()
     }
 
+    // This bridge never invokes a camera setter. It first obtains the current
+    // typed runtime stage, then waits for the real measured/drawn host frame.
+    // The port independently checks its binding/controller authority at invocation.
+    val setupPresentation = remember(controller,timeline,stagedHost,setupIdentity) {
+        object : RecipeSetupPresentation {
+            private var pending: CurrentRecipeSetup? = null
+            override suspend fun begin(binding: RecipeBindTicket,apply: RecipeApplyTicket?,
+                                       step: RecipeSetupStep,stillCurrent: () -> Boolean): RecipeSetupHandle? {
+                if (pending != null || !mountedCurrent || !authority.isCurrent() || !stillCurrent()) return null
+                if (!timeline.recordSetupStage(binding,apply,step.event)) return null
+                refresh()
+                val visual = stagedHost.begin(controller,setupIdentity,step.visualTarget(),step.visualStep())
+                if (visual == null) {
+                    timeline.clearSetupVisual(binding,apply,step.event)
+                    setupOutcomes = setupOutcomes + (step to RecipeSetupOutcome.NOT_APPLIED)
+                    refresh()
+                    return null
+                }
+                val handle = RecipeSetupHandle()
+                val stage = CurrentRecipeSetup(handle,visual,binding,apply,step) {
+                    mountedCurrent && authority.isCurrent() && stillCurrent() &&
+                        timeline.setupStageCurrent(binding,apply,step.event)
+                }
+                pending = stage
+                try {
+                    val acknowledged = stagedHost.awaitVisible(visual,reducedMotion = false,stillCurrent = stage.current)
+                    if (!acknowledged || pending !== stage || !stage.current()) {
+                        cancel(handle)
+                        return null
+                    }
+                    return handle
+                } catch (cancelled: CancellationException) {
+                    cancel(handle)
+                    throw cancelled
+                } catch (_: Exception) {
+                    cancel(handle)
+                    return null
+                } catch (_: OutOfMemoryError) {
+                    cancel(handle)
+                    return null
+                }
+            }
+
+            override fun invoked(handle: RecipeSetupHandle): Boolean {
+                val stage = pending?.takeIf { it.handle === handle } ?: return false
+                if (!stage.current() || !stagedHost.invoked(stage.visual)) {
+                    cancel(handle)
+                    return false
+                }
+                stage.invoked = true
+                return current(handle)
+            }
+
+            override fun current(handle: RecipeSetupHandle): Boolean {
+                val stage = pending?.takeIf { it.handle === handle } ?: return false
+                // Later async continuations require the same real invoked root as
+                // well as this exact runtime and actual controller binding.
+                return stage.invoked && stage.current() &&
+                    stagedHost.isInvokedCurrent(stage.visual) && stage.current()
+            }
+
+            override fun complete(handle: RecipeSetupHandle,outcome: RecipeSetupOutcome) {
+                val stage = pending?.takeIf { it.handle === handle } ?: return
+                if (!current(handle)) { cancel(handle); return }
+                pending = null
+                stagedHost.complete(stage.visual,outcome.visualOutcome())
+                setupOutcomes = setupOutcomes + (stage.step to outcome)
+                timeline.clearSetupVisual(stage.binding,stage.apply,stage.step.event)
+                refresh()
+            }
+
+            override fun cancel(handle: RecipeSetupHandle) {
+                val stage = pending?.takeIf { it.handle === handle } ?: return
+                pending = null
+                stagedHost.cancel(stage.visual)
+                if (mountedCurrent && authority.isCurrent()) {
+                    setupOutcomes = setupOutcomes + (stage.step to
+                        if (stage.invoked) RecipeSetupOutcome.UNKNOWN else RecipeSetupOutcome.NOT_APPLIED)
+                }
+                timeline.clearSetupVisual(stage.binding,stage.apply,stage.step.event)
+                refresh()
+            }
+        }
+    }
+
+    fun applyFinalSetupEvidence(verified: Boolean) {
+        // A later fresh readback can lose previously confirmed hardware state.
+        // Do not leave current-looking "verified" chips after a partial frame.
+        setupOutcomes = if (verified) RecipeSetupStep.entries.associateWith { step ->
+            if (setupOutcomes[step] == RecipeSetupOutcome.ALREADY_SET) RecipeSetupOutcome.ALREADY_SET
+            else RecipeSetupOutcome.VERIFIED
+        } else setupOutcomes.mapValues { (_,outcome) ->
+            if (outcome in setOf(RecipeSetupOutcome.VERIFIED,RecipeSetupOutcome.ALREADY_SET))
+                RecipeSetupOutcome.PARTIAL else outcome
+        } + (RecipeSetupStep.READBACK to RecipeSetupOutcome.PARTIAL)
+    }
+
     suspend fun applyCurrent(ticket: RecipeBindTicket) {
         val applying = controller.claimApply(ticket) ?: return
         applyTicket = applying
         refresh()
-        val actual = try { port.apply(applying) } catch (cancel: CancellationException) {
+        val actual = try { port.apply(applying,setupPresentation) } catch (cancel: CancellationException) {
             throw cancel
         } catch (_: Exception) { null } catch (_: OutOfMemoryError) { null }
-        if (actual != null) controller.observeReadback(applying,actual)
-        else {
-            timeline.recordSettings(AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE)
+        if (actual != null && controller.observeReadback(applying,actual)) {
+            applyFinalSetupEvidence(controller.view().readback == RecipeSettingsStatus.SETTINGS_VERIFIED)
+        } else {
+            timeline.recordSettings(AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE,ticket,applying)
             port.close()
         }
         refresh()
@@ -174,6 +337,7 @@ internal fun AgentRecipeCameraScreen(
             lifecycleOwner.lifecycle.removeObserver(observer)
             mountedCurrent = false
             actionVisual = null
+            stagedHost.clear(controller)
             clearCelebration()
             port.close()
         }
@@ -220,13 +384,21 @@ internal fun AgentRecipeCameraScreen(
         val ticket = controller.beginBinding() ?: return@LaunchedEffect
         bindingTicket = ticket
         refresh()
-        when (val result = port.bind(target,ticket)) {
+        when (val result = port.bind(target,ticket,setupPresentation)) {
             is AndroidRecipeBindResult.Failed -> controller.failBinding(ticket,result.issue)
             is AndroidRecipeBindResult.Bound -> {
-                controller.observeCapabilities(ticket,result.caps)
+                if (!controller.observeCapabilities(ticket,result.caps) ||
+                    !timeline.recordSetupStage(ticket,null,AgentTimelineEvent.CAMERA_CAPABILITIES_OBSERVED)) {
+                    port.close()
+                    refresh()
+                    return@LaunchedEffect
+                }
                 refresh()
                 if (state.phase == RecipeCameraPhase.BOUND) applyCurrent(ticket)
-                else if (state.phase == RecipeCameraPhase.UNSUPPORTED) port.stopBindingUnsupported()
+                else if (state.phase == RecipeCameraPhase.ADJUSTMENT_REQUIRED) {
+                    if (!timeline.recordSetupStage(ticket,null,AgentTimelineEvent.CAMERA_ADJUSTMENT_REQUIRED))
+                        port.close()
+                } else if (state.phase == RecipeCameraPhase.UNSUPPORTED) port.stopBindingUnsupported()
             }
         }
         refresh()
@@ -241,9 +413,13 @@ internal fun AgentRecipeCameraScreen(
                     RecipeCameraPhase.CAPTURE_FAILED,RecipeCameraPhase.RENDER_FAILED,RecipeCameraPhase.SAVE_FAILED,
                     RecipeCameraPhase.SAVE_UNKNOWN)) {
                 val observation = port.observation(applying)
-                if (observation != null) controller.observeReadback(applying,observation)
-                else {
-                    timeline.recordSettings(AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE)
+                if (observation != null) {
+                    if (controller.observeReadback(applying,observation)) {
+                        applyFinalSetupEvidence(controller.view().readback == RecipeSettingsStatus.SETTINGS_VERIFIED)
+                    }
+                } else {
+                    timeline.recordSettings(AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE,
+                        applying.binding,applying)
                     port.close()
                     refresh()
                     break
@@ -446,10 +622,26 @@ internal fun AgentRecipeCameraScreen(
             Surface(shape = RoundedCornerShape(22.dp),color = AppColor.backgroundElevated) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp,vertical = 8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally) {
-                    Text("后置 1× · 4:3 · 自动曝光 / 白平衡",fontSize = 12.sp,color = AppColor.textPrimary)
+                    // Actual semantic parameter labels; no simulated click or slider.
+                    // The user can distinguish a request from each real verified setter.
+                    Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.SpaceEvenly) {
+                        Text("后置 4:3" + setupSuffix(setupOutcomes[RecipeSetupStep.BIND]),
+                            fontSize = 11.sp,color = AppColor.textPrimary)
+                        Text("1×" + setupSuffix(setupOutcomes[RecipeSetupStep.ZOOM]),
+                            modifier = Modifier.agentVisualAnchor(stagedHost,AgentVisualTarget.CAMERA_ZOOM,setupIdentity),
+                            fontSize = 11.sp,color = AppColor.textPrimary)
+                        Text("自动曝光/白平衡" + setupSuffix(setupOutcomes[RecipeSetupStep.CONTROL_RESET]),
+                            modifier = Modifier.agentVisualAnchor(stagedHost,AgentVisualTarget.CAMERA_AUTO,setupIdentity),
+                            fontSize = 11.sp,color = AppColor.textPrimary)
+                    }
                     Text("EV 建议 $desired" + (actual?.let { " · 设备 " + it } ?: "") +
-                        " · " + recipe.localLookLabel + " " + recipe.strengthPercent + "%",
+                        setupSuffix(setupOutcomes[RecipeSetupStep.EV]),
+                        modifier = Modifier.agentVisualAnchor(stagedHost,AgentVisualTarget.CAMERA_EXPOSURE,setupIdentity),
                         fontSize = 12.sp,color = AppColor.textPrimary)
+                    Text(recipe.localLookLabel + " " + recipe.strengthPercent + "%" +
+                        setupSuffix(setupOutcomes[RecipeSetupStep.LOOK]),
+                        modifier = Modifier.agentVisualAnchor(stagedHost,AgentVisualTarget.CAMERA_LOOK,setupIdentity),
+                        fontSize = 11.sp,color = AppColor.textPrimary)
                     Text(if (configured) "应用参数已读回 · 本机单拍" else "以上是本次请求参数，等待设备核验",
                         color = if (configured) AppColor.accent else AppColor.textSecondary,fontSize = 11.sp)
                 }
@@ -457,7 +649,8 @@ internal fun AgentRecipeCameraScreen(
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(vertical = 8.dp),
                 contentAlignment = Alignment.Center) {
                 val width = minOf(maxWidth,maxHeight * .75f)
-                Box(Modifier.width(width).height(width * 4f / 3f).clipToBounds().background(Color.Black),
+                Box(Modifier.width(width).height(width * 4f / 3f).clipToBounds().background(Color.Black)
+                    .agentVisualAnchor(stagedHost,AgentVisualTarget.CAMERA_PREVIEW,setupIdentity),
                     contentAlignment = Alignment.Center) {
                     if (usable) AndroidView(
                         factory = { c ->
@@ -525,7 +718,8 @@ internal fun AgentRecipeCameraScreen(
         // Nonintercepting page-edge light for real active manual camera receipts;
         // the optional celebration is a separate one-shot from verified album bytes.
         if (mountedCurrent && authority.isCurrent()) {
-            AgentActionVisualOverlay(actionVisual,reducedMotion = false,modifier = Modifier.matchParentSize())
+            AgentActionVisualOverlay(actionVisual,reducedMotion = false,
+                modifier = Modifier.matchParentSize(),stagedHost = stagedHost)
             SuccessCelebrationOverlay(celebrationPulse,reducedMotion = false,modifier = Modifier.matchParentSize())
         }
     }
@@ -547,6 +741,15 @@ internal fun AgentRecipeCameraScreen(
     }
 }
 
+private fun setupSuffix(outcome: RecipeSetupOutcome?): String = when (outcome) {
+    RecipeSetupOutcome.VERIFIED -> " · 已核验"
+    RecipeSetupOutcome.ALREADY_SET -> " · 已是目标"
+    RecipeSetupOutcome.PARTIAL -> " · 待核验"
+    RecipeSetupOutcome.NOT_APPLIED -> " · 未执行"
+    RecipeSetupOutcome.UNKNOWN -> " · 未确认"
+    null -> ""
+}
+
 private fun recipeCameraStatus(state: RecipeCameraView): String = when (state.phase) {
     RecipeCameraPhase.IDLE, RecipeCameraPhase.BINDING -> "正在准备真实相机"
     RecipeCameraPhase.BOUND, RecipeCameraPhase.APPLYING -> "正在设置并核验设备参数"
@@ -560,11 +763,15 @@ private fun recipeCameraStatus(state: RecipeCameraView): String = when (state.ph
         RecipeCameraIssue.PREVIEW_UNAVAILABLE -> "本机滤镜预览尚不可用"
         else -> "该设备目前无法核实本次预设：" + (state.capabilityFailure?.name ?: "相机绑定失败")
     }
-    RecipeCameraPhase.READY -> "参数已核验，点按快门"
+    RecipeCameraPhase.READY -> if (state.readback == RecipeSettingsStatus.SETTINGS_VERIFIED)
+        "参数已核验，点按快门"
+    else "当前参数待核验，快门暂不可用"
     RecipeCameraPhase.CAPTURING -> "正在拍摄本次照片"
     RecipeCameraPhase.PROCESSING, RecipeCameraPhase.PROCESSED -> "正在本机处理照片"
     RecipeCameraPhase.SAVING -> "正在本机保存并读回"
-    RecipeCameraPhase.SAVED -> "本次成片已保存并核验，可主动拍下一张"
+    RecipeCameraPhase.SAVED -> if (state.readback == RecipeSettingsStatus.SETTINGS_VERIFIED)
+        "本次成片已保存并核验，可主动拍下一张"
+    else "本次成片已保存并核验；当前参数待核验"
     RecipeCameraPhase.CAPTURE_FAILED -> "本次拍摄未确认，请勿重复当前请求"
     RecipeCameraPhase.RENDER_FAILED -> "滤镜成片未完成；可查看原片或另存可用原色"
     RecipeCameraPhase.SAVE_FAILED -> "本次成片未保存；可查看本次原片"

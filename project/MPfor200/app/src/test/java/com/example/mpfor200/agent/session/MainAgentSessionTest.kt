@@ -882,10 +882,63 @@ class MainAgentSessionTest {
         assertFalse(rich.main.acknowledgeOrdinary(rich.active,rich.notice,rich.token,"收到"))
     }
 
+    @Test fun localPreparationIsExactOneShotAndStepOnlyUntilActualStart() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val tool = requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
+            AgentTimelineKind.THEME,"浅色模式"))
+        assertNull(s.main.activeLocalToolEntry(s.active,s.notice,s.token,tool))
+        val foreign = AgentToolObservation(tool.entryId)
+        assertFalse(s.main.beginLocalActionPreparation(s.active,s.notice,s.token,foreign))
+        assertTrue(s.main.beginLocalActionPreparation(s.active,s.notice,s.token,tool))
+        assertFalse(s.main.beginLocalActionPreparation(s.active,s.notice,s.token,tool))
+        assertNull(s.main.activeLocalToolEntry(s.active,s.notice,s.token,foreign))
+        val prepared = requireNotNull(s.main.activeLocalToolEntry(s.active,s.notice,s.token,tool))
+        assertEquals(tool.entryId,prepared.id)
+        assertEquals(AgentTimelineStage.PREPARED,prepared.stage)
+        assertTrue(prepared.messages.isEmpty())
+        assertEquals(listOf(AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.PREPARED),prepared.events)
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,tool,AgentTimelineEvent.THEME_LIGHT_APPLIED))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,tool,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        assertEquals(AgentTimelineStage.ATTEMPT_STARTED,
+            s.main.activeLocalToolEntry(s.active,s.notice,s.token,tool)!!.stage)
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,tool,AgentTimelineEvent.THEME_LIGHT_APPLIED))
+        assertNull(s.main.activeLocalToolEntry(s.active,s.notice,s.token,tool))
+        assertFalse(s.main.beginLocalActionPreparation(s.active,s.notice,s.token,tool))
+        assertEquals("浅色模式",s.snapshot().entries.single().messages.single().text)
+        assertTrue(MainAgentPresentation.ordinaryModelHistory(s.snapshot()).isEmpty())
+    }
+
+    @Test fun onlyClaimedPreparationCancelsOnSupersessionOrForegroundLoss() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val mere = requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
+            AgentTimelineKind.CAMERA_RECIPE,"相机提案"))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,mere,AgentTimelineEvent.PREPARED))
+        assertNull(s.main.activeLocalToolEntry(s.active,s.notice,s.token,mere))
+        val claimed = requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
+            AgentTimelineKind.APP_NAVIGATION,"打开设置"))
+        assertTrue(s.main.beginLocalActionPreparation(s.active,s.notice,s.token,claimed))
+        val next = requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
+            AgentTimelineKind.THEME,"深色模式"))
+        assertNull(s.main.activeLocalToolEntry(s.active,s.notice,s.token,claimed))
+        assertEquals(AgentTimelineStage.PREPARED,s.snapshot().entries[0].stage)
+        assertEquals(AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT,s.snapshot().entries[1].events.last())
+        assertTrue(s.main.beginLocalActionPreparation(s.active,s.notice,s.token,next))
+        val old = s.active
+        s.go(AgentSessionActivityRole.OTHER)
+        assertFalse(s.main.recordToolEvent(old,s.notice,s.token,next,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        s.go(AgentSessionActivityRole.ASSISTANT)
+        assertNull(s.main.activeLocalToolEntry(s.active,s.notice,s.token,next))
+        assertEquals(AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT,s.snapshot().entries.last().events.last())
+        val q = requireNotNull(s.main.observeProtectedToolAccepted(s.active,s.notice,s.token,AgentTimelineKind.CLOUD_REFINE))
+        assertFalse(s.main.beginLocalActionPreparation(s.active,s.notice,s.token,q))
+        assertNull(s.main.activeLocalToolEntry(s.active,s.notice,s.token,q))
+    }
+
     private fun cameraHandoff(s: Scenario): AgentCameraLaunchTicket {
         val tool = requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
             AgentTimelineKind.CAMERA_RECIPE,"索尼黑卡风格拍照"))
         assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,tool,AgentTimelineEvent.PREPARED))
+        assertTrue(s.main.beginLocalActionPreparation(s.active,s.notice,s.token,tool))
         assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,tool,AgentTimelineEvent.LOCAL_ACTION_STARTED))
         val ticket = AgentCameraLaunchTicket()
         assertTrue(s.main.recordCameraHandoffRequested(s.active,s.notice,s.token,tool,ticket))
@@ -902,6 +955,24 @@ class MainAgentSessionTest {
         return result
     }
 
+    private val bindingStages = listOf(AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED,
+        AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED,AgentTimelineEvent.CAMERA_CAPABILITIES_OBSERVED)
+    private val applyStages = listOf(AgentTimelineEvent.CAMERA_CONTROL_RESET_STARTED,
+        AgentTimelineEvent.CAMERA_ZOOM_APPLY_STARTED,AgentTimelineEvent.CAMERA_EV_APPLY_STARTED,
+        AgentTimelineEvent.CAMERA_READBACK_WAITING)
+
+    private fun setupCamera(s: Scenario,target: AgentCameraTargetObservation): Pair<Any,Any> {
+        val binding = Any()
+        val apply = Any()
+        bindingStages.forEach {
+            assertTrue(s.main.recordCameraSetupStage(s.active,s.notice,s.token,target,binding,null,it))
+        }
+        applyStages.forEach {
+            assertTrue(s.main.recordCameraSetupStage(s.active,s.notice,s.token,target,binding,apply,it))
+        }
+        return binding to apply
+    }
+
     @Test fun cameraHandoffRequiresExactOneShotTicketAndActualMountReadback() {
         val s = Scenario(AgentSessionActivityRole.ASSISTANT)
         val target = claimCamera(s)
@@ -909,23 +980,146 @@ class MainAgentSessionTest {
         assertFalse(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))
         assertTrue(s.main.observeCameraMounted(s.active,s.notice,s.token,target))
         assertFalse(s.main.observeCameraMounted(s.active,s.notice,s.token,target))
-        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL))
+        // A mounted route alone is still not actual parameter application.
+        assertFalse(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL))
+        val (binding,apply) = setupCamera(s,target)
+        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL,binding,apply))
         assertNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,target,Any()))
-        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))
-        assertFalse(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))
+        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED,binding,apply))
+        assertFalse(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED,binding,apply))
         s.go(AgentSessionActivityRole.ASSISTANT)
         assertEquals(listOf(AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.PREPARED,
             AgentTimelineEvent.LOCAL_ACTION_STARTED,AgentTimelineEvent.HANDOFF_REQUESTED,
-            AgentTimelineEvent.CAMERA_TARGET_MOUNTED,AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL,
-            AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED),s.snapshot().entries.single().events)
+            AgentTimelineEvent.CAMERA_TARGET_MOUNTED) + bindingStages + applyStages +
+            listOf(AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL,
+                AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED),s.snapshot().entries.single().events)
         assertTrue(MainAgentPresentation.ordinaryModelHistory(s.snapshot()).isEmpty())
+    }
+
+    @Test fun cameraSetupRejectsSkippedDuplicateAndForeignTicketsAndWaitsForAdjustment() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val target = claimCamera(s)
+        val binding = Any()
+        val apply = Any()
+        fun step(event: AgentTimelineEvent,b: Any = binding,a: Any? = null) =
+            s.main.recordCameraSetupStage(s.active,s.notice,s.token,target,b,a,event)
+        assertNull(s.main.cameraRecipeEntry(s.active,s.notice,s.token,target))
+        assertFalse(step(AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED))
+        assertTrue(s.main.observeCameraMounted(s.active,s.notice,s.token,target))
+        assertFalse(step(AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED))
+        assertTrue(step(AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED))
+        assertFalse(step(AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED))
+        val active = requireNotNull(s.main.cameraRecipeEntry(s.active,s.notice,s.token,target))
+        assertEquals(target.entryId,active.id)
+        assertTrue(active.messages.isEmpty())
+        assertEquals(AgentTimelineStage.ATTEMPT_STARTED,active.stage)
+        assertFalse(step(AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED,Any()))
+        assertTrue(step(AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED))
+        assertTrue(step(AgentTimelineEvent.CAMERA_CAPABILITIES_OBSERVED))
+        assertNull(s.main.cameraRecipeEntry(s.active,s.notice,s.token,target))
+        assertTrue(step(AgentTimelineEvent.CAMERA_ADJUSTMENT_REQUIRED))
+        assertFalse(step(AgentTimelineEvent.CAMERA_ADJUSTMENT_REQUIRED))
+        assertNull(s.main.cameraRecipeEntry(s.active,s.notice,s.token,target))
+        assertNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,target,Any()))
+        assertFalse(step(AgentTimelineEvent.CAMERA_CONTROL_RESET_STARTED,a=binding))
+        assertFalse(step(AgentTimelineEvent.CAMERA_CONTROL_RESET_STARTED))
+        assertTrue(step(AgentTimelineEvent.CAMERA_CONTROL_RESET_STARTED,a=apply))
+        assertFalse(step(AgentTimelineEvent.CAMERA_EV_APPLY_STARTED,a=apply))
+        assertFalse(step(AgentTimelineEvent.CAMERA_ZOOM_APPLY_STARTED,a=Any()))
+        assertTrue(step(AgentTimelineEvent.CAMERA_ZOOM_APPLY_STARTED,a=apply))
+        assertTrue(step(AgentTimelineEvent.CAMERA_EV_APPLY_STARTED,a=apply))
+        assertFalse(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,
+            AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED,binding,apply))
+        assertTrue(step(AgentTimelineEvent.CAMERA_READBACK_WAITING,a=apply))
+        assertFalse(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,
+            AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED,binding,Any()))
+        assertFalse(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,
+            AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE,Any(),apply))
+        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,
+            AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED,binding,apply))
+        assertNull(s.main.cameraRecipeEntry(s.active,s.notice,s.token,target))
+        assertFalse(step(AgentTimelineEvent.CAMERA_CONTROL_RESET_STARTED,a=apply))
+        assertNotNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,target,Any()))
+    }
+
+    @Test fun cameraSetupInterruptionNeverCreatesSettingsSuccessOrReplays() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val target = claimCamera(s)
+        assertTrue(s.main.observeCameraMounted(s.active,s.notice,s.token,target))
+        val binding = Any()
+        assertTrue(s.main.recordCameraSetupStage(s.active,s.notice,s.token,target,binding,null,
+            AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED))
+        val departed = s.active
+        s.go(AgentSessionActivityRole.ASSISTANT)
+        assertNull(s.main.cameraRecipeEntry(departed,s.notice,s.token,target))
+        assertFalse(s.main.recordCameraSetupStage(departed,s.notice,s.token,target,binding,null,
+            AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED))
+        assertEquals(AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN,s.snapshot().entries.single().events.last())
+        assertTrue(s.snapshot().entries.single().events.none { it == AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED })
+        // A newly mounted route that never began setup is not a verified success.
+        val fresh = claimCamera(s)
+        assertTrue(s.main.observeCameraMounted(s.active,s.notice,s.token,fresh))
+        assertFalse(s.main.recordCameraSetupStage(s.active,s.notice,s.token,target,binding,null,
+            AgentTimelineEvent.CAMERA_LOOK_CONFIGURE_STARTED))
+        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,fresh,
+            AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE))
+        assertNull(s.main.cameraRecipeEntry(s.active,s.notice,s.token,fresh))
+        s.go(AgentSessionActivityRole.ASSISTANT)
+        assertEquals(AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE,s.snapshot().entries.last().events.last())
+    }
+
+    @Test fun cameraReadbackFluctuationsPreserveSetupAndBoundTheHonestTerminal() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val target = claimCamera(s)
+        assertTrue(s.main.observeCameraMounted(s.active,s.notice,s.token,target))
+        val (binding,apply) = setupCamera(s,target)
+        repeat(32) { index ->
+            val event = if (index % 2 == 0) AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED
+                else AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL
+            assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,event,binding,apply))
+        }
+        assertNull(s.main.cameraRecipeEntry(s.active,s.notice,s.token,target))
+        assertNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,target,Any()))
+        s.go(AgentSessionActivityRole.ASSISTANT)
+        val events = s.snapshot().entries.single().events
+        assertTrue(events.size <= 18)
+        assertEquals(bindingStages + applyStages,events.drop(5).take(bindingStages.size + applyStages.size))
+        assertEquals(AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN,events.last())
+    }
+
+    @Test fun manyManualCapturesCannotEvictTheActiveRecipeOrRetainStaleVerifiedSettings() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val target = claimCamera(s)
+        assertTrue(s.main.observeCameraMounted(s.active,s.notice,s.token,target))
+        val (binding,apply) = setupCamera(s,target)
+        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,
+            AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED,binding,apply))
+        repeat(51) {
+            val op = requireNotNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,target,Any()))
+            listOf(AgentTimelineEvent.CAMERA_CAPTURE_ATTEMPT_STARTED,
+                AgentTimelineEvent.CAMERA_CAPTURE_PROCESSING,AgentTimelineEvent.CAMERA_CAPTURE_PREPARED,
+                AgentTimelineEvent.CAMERA_SAVE_ATTEMPT_STARTED,AgentTimelineEvent.CAMERA_SAVE_VERIFIED).forEach {
+                assertTrue(s.main.recordCameraOperationEvent(s.active,s.notice,s.token,target,op,it))
+            }
+        }
+        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,target,
+            AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL,binding,apply))
+        assertNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,target,Any()))
+        s.go(AgentSessionActivityRole.ASSISTANT)
+        val snapshot = s.snapshot()
+        val recipe = snapshot.entries.single { it.id == target.entryId }
+        assertEquals(AgentTimelineKind.CAMERA_RECIPE,recipe.kind)
+        assertEquals(AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN,recipe.events.last())
+        assertTrue(recipe.events.contains(AgentTimelineEvent.CAMERA_SETTINGS_PARTIAL))
+        assertTrue(snapshot.messages.size <= 48)
     }
 
     @Test fun cameraActualShutterAndSeparateOriginalNeverRestoreAnOldOperation() {
         val s = Scenario(AgentSessionActivityRole.ASSISTANT)
         val t = claimCamera(s)
         assertTrue(s.main.observeCameraMounted(s.active,s.notice,s.token,t))
-        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,t,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))
+        val (binding,apply) = setupCamera(s,t)
+        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,t,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED,binding,apply))
         val capture = Any()
         val op = requireNotNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,t,capture))
         assertNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,t,Any()))
@@ -954,7 +1148,8 @@ class MainAgentSessionTest {
         val s = Scenario(AgentSessionActivityRole.ASSISTANT)
         val t = claimCamera(s)
         assertTrue(s.main.observeCameraMounted(s.active,s.notice,s.token,t))
-        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,t,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED))
+        val (binding,apply) = setupCamera(s,t)
+        assertTrue(s.main.recordCameraTargetEvent(s.active,s.notice,s.token,t,AgentTimelineEvent.CAMERA_SETTINGS_VERIFIED,binding,apply))
         val first = requireNotNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,t,Any()))
         assertTrue(s.main.recordCameraOperationEvent(s.active,s.notice,s.token,t,first,AgentTimelineEvent.CAMERA_CAPTURE_FAILED))
         val op = requireNotNull(s.main.acceptCameraCapture(s.active,s.notice,s.token,t,Any()))

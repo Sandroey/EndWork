@@ -10,6 +10,12 @@ import com.example.mpfor200.ui.effects.AgentActionVisualRun
 import com.example.mpfor200.ui.effects.AgentActionVisualBoundary
 import com.example.mpfor200.ui.effects.AgentActionVisualOverlay
 import com.example.mpfor200.ui.effects.AgentActionTimelineSteps
+import com.example.mpfor200.ui.effects.AgentStagedVisualTicket
+import com.example.mpfor200.ui.effects.AgentVisualTarget
+import com.example.mpfor200.ui.effects.AgentVisualStep
+import com.example.mpfor200.ui.effects.AgentVisualStepOutcome
+import com.example.mpfor200.ui.effects.agentVisualAnchor
+import com.example.mpfor200.ui.effects.rememberAgentStagedVisualHost
 import android.content.Context
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityManager
@@ -311,6 +317,10 @@ private class ActualQueuedOrdinary(
 ) {
     override fun toString() = "ActualQueuedOrdinary(redacted)"
 }
+/** A source-only staged presentation. It has no camera/auth/paid capability. */
+private class ActualSourceVisualStage(
+    val tool: ActualMainTool, val ticket: AgentStagedVisualTicket
+)
 private class LiveCameraCard(
     val proposal: MainCameraProposal, val context: MainIntentContext,
     val tool: ActualMainTool, val lease: AgentPageAdmissionLease
@@ -407,6 +417,9 @@ private fun AiWorkspace(
     var sessionReady by remember { mutableStateOf(false) }
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     val pageOwner = remember { Any() }
+    val stagedVisualHost = rememberAgentStagedVisualHost(pageOwner)
+    var sourceStage by remember { mutableStateOf<ActualSourceVisualStage?>(null) }
+    var sourceStageJob by remember { mutableStateOf<Job?>(null) }
     val admission = remember(pageOwner) { AgentPageAdmission(pageOwner) }
     val boundary = ConsentWorkspaceUiBoundary
     val detachedScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate) }
@@ -476,7 +489,19 @@ private fun AiWorkspace(
         pendingCamera = null
         if (old != null) AgentCameraLaunchRegistry.process.cancel(old)
     }
+    fun cancelStagedSource() {
+        val old = sourceStage ?: return
+        val job = sourceStageJob
+        // Clear our exact pending reference before cancelling or signaling another observer.
+        sourceStage = null
+        sourceStageJob = null
+        stagedVisualHost.cancel(old.ticket)
+        job?.cancel()
+        old.tool.surface.recordToolEvent(old.tool.token,old.tool.observation,
+            AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+    }
     fun invalidateCards(resetContinuity: Boolean, retainDeparture: Boolean = false) {
+        cancelStagedSource()
         if (!retainDeparture) cancelPendingCamera()
         cameraCard = null
         preparedLocalTool = null
@@ -500,6 +525,8 @@ private fun AiWorkspace(
     fun refreshMain() {
         val actual = observedWorkbenchAuth()
         if (mainNotice?.same(actual) != true) {
+            cancelStagedSource()
+            stagedVisualHost.clear(pageOwner)
             cancelWaitingOrdinary()
             mainNotice = actual
             mainSnapshot = null
@@ -510,6 +537,8 @@ private fun AiWorkspace(
         val surface = if (actualResumed()) AndroidMainAgentRuntime.foregroundSurface(ownerActivity) else null
         val token = surface?.conversationToken()
         if (surface == null || token == null) {
+            cancelStagedSource()
+            stagedVisualHost.clear(pageOwner)
             cancelWaitingOrdinary()
             // If the Activity did not pause but actually lost exclusive runtime
             // foreground (e.g. multi-resumed), revoke this route rather than
@@ -541,11 +570,15 @@ private fun AiWorkspace(
         val snapshot = surface.conversationSnapshot(token) ?: return
         if (!actual.same(observedWorkbenchAuth())) return
         if (mainToken !== token) {
+            cancelStagedSource()
+            stagedVisualHost.clear(pageOwner)
             cancelWaitingOrdinary()
             newScrollHistory(armFollow = true)
             dropLiveHistory()
             invalidateCards(true)
         } else if (mainSurface !== surface && mainSurface != null) {
+            cancelStagedSource()
+            stagedVisualHost.clear(pageOwner)
             cancelWaitingOrdinary()
             dropLiveHistory()
             invalidateCards(true)
@@ -583,6 +616,86 @@ private fun AiWorkspace(
         refreshMain()
         return ok
     }
+    /** The renderer only acknowledges an actual visible frame. The real executor
+     * remains here and independently rechecks its exact current scope immediately
+     * before invoking the already-installed handler. No hardware/transport grant
+     * is minted while waiting for presentation.
+     */
+    fun stageLocalSource(tool: ActualMainTool, step: AgentVisualStep,
+        stillCurrent: () -> Boolean, invoke: (() -> Boolean) -> AgentVisualStepOutcome) {
+        if (sourceStage != null) return
+        fun ownsPreparation(): Boolean {
+            if (!stillCurrent()) return false
+            val current = currentMain() ?: return false
+            return current.first === tool.surface && current.second === tool.token &&
+                tool.surface.activeLocalToolEntry(tool.token,tool.observation)?.stage ==
+                    AgentTimelineStage.PREPARED
+        }
+        if (!stillCurrent() || !tool.surface.beginLocalActionPreparation(tool.token,tool.observation)) {
+            recordTool(tool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+            return
+        }
+        refreshMain()
+        if (!ownsPreparation()) {
+            recordTool(tool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+            return
+        }
+        val ticket = stagedVisualHost.begin(pageOwner,tool.observation,
+            AgentVisualTarget.COMMAND_CARD,step)
+        if (ticket == null) {
+            recordTool(tool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+            return
+        }
+        if (!ownsPreparation() || sourceStage != null) {
+            stagedVisualHost.cancel(ticket)
+            recordTool(tool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+            return
+        }
+        val staged = ActualSourceVisualStage(tool,ticket)
+        sourceStage = staged
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            var finished = false
+            try {
+                val visible = stagedVisualHost.awaitVisible(ticket,!pacedMotionAllowed()) {
+                    sourceStage === staged && ownsPreparation()
+                }
+                if (!visible || sourceStage !== staged || !ownsPreparation()) return@launch
+                if (!stagedVisualHost.invoked(ticket) || sourceStage !== staged ||
+                    !ownsPreparation() || sourceStage !== staged ||
+                    !stagedVisualHost.isInvokedCurrent(ticket)) return@launch
+                // Display validity is independent of the actual action authority.
+                val visualCurrent = { stagedVisualHost.isInvokedCurrent(ticket) }
+                // From this point the existing local handler executes synchronously.
+                // Its own deliberate departure must NOT cancel this coroutine between
+                // C0 authorization, leaving the old page, and actual dispatch.
+                sourceStage = null
+                sourceStageJob = null
+                val outcome = try { invoke(visualCurrent) } catch (cancel: CancellationException) {
+                    throw cancel
+                } catch (_: Exception) {
+                    val current = tool.surface.activeLocalToolEntry(tool.token,tool.observation)
+                    if (current?.stage == AgentTimelineStage.PREPARED)
+                        recordTool(tool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+                    else if (current?.stage == AgentTimelineStage.ATTEMPT_STARTED)
+                        recordTool(tool,AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN)
+                    AgentVisualStepOutcome.UNKNOWN
+                }
+                stagedVisualHost.complete(ticket,outcome)
+                finished = true
+            } finally {
+                if (!finished) stagedVisualHost.cancel(ticket)
+                if (sourceStage === staged) {
+                    sourceStage = null
+                    sourceStageJob = null
+                    stagedVisualHost.cancel(ticket)
+                    recordTool(tool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+                }
+            }
+        }
+        sourceStageJob = job
+        job.start()
+    }
+
     fun finishQTool(ticket: ConsentUiOperationTicket, outcome: ConsentUiFinished?) {
         val tool = qTool?.takeIf { qToolTicket === ticket } ?: return
         if (outcome == null) return
@@ -611,6 +724,8 @@ private fun AiWorkspace(
         cancelWorkbenchJob(old)
     }
     fun cancelLegacy() {
+        cancelStagedSource()
+        stagedVisualHost.clear(pageOwner)
         cancelWaitingOrdinary()
         ordinaryObservation?.let { it.surface.cancelOrdinaryObservation(it.token,it.observation) }
         ordinaryObservation = null
@@ -866,6 +981,7 @@ private fun AiWorkspace(
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
                 if (ordinaryChatSurface() && source == NestedScrollSource.UserInput && available.y != 0f) {
+                    cancelStagedSource()
                     conversationScroll = AiConversationScrollPolicy.manualInput(
                         conversationScroll, towardTail = available.y < 0f)
                 }
@@ -1213,6 +1329,7 @@ private fun AiWorkspace(
     // Explicit user handoffs leave the Agent route before presenting another destination.
     // They grant neither network permission nor a continuation of an old consent.
     fun departAgentSurface(retainCameraDeparture: Boolean = false) {
+        stagedVisualHost.clear(pageOwner)
         invalidateCards(true,retainDeparture = retainCameraDeparture)
         val private = privateWorkbenchFrame()
         val possiblySent = consentState.active?.stage is ConsentUiOperationStage.Executing
@@ -1245,6 +1362,7 @@ private fun AiWorkspace(
     }
 
     fun launchAgentHandoff(intent: Intent, suppliedTool: ActualMainTool? = null) {
+        cancelStagedSource()
         val lease = capturePageLease() ?: return
         if (!syncNotice() || !pageLeaseCurrent(lease)) return
         val tool = suppliedTool ?: if(noSelectedImage())
@@ -1262,6 +1380,7 @@ private fun AiWorkspace(
     }
 
     fun openManualShortcut(command: AppShortcut) {
+        cancelStagedSource()
         if (!syncNotice() || !actualResumed() || !noSelectedImage() || busy || actionBusy ||
             workJob != null || consentState.active != null || capturePageLease() == null) return
         val supplied = preparedLocalTool?.takeIf {
@@ -1909,11 +2028,24 @@ private fun AiWorkspace(
             themeForeground(),capability)
         val decision = themePlanner.plan(request.text,context).decision
         val tool=if(noThemeSelection(launch.images)) beginTool(AgentTimelineKind.THEME,request.text) ?: return else null
+        fun applyThemeAndPresent(visualCurrent: (() -> Boolean)? = null): AgentVisualStepOutcome {
+        var visualOutcome = AgentVisualStepOutcome.NOT_APPLIED
+        if (!samePageForFeedback() ||
+            (decision is ThemeDecision.DirectApply && visualCurrent?.invoke() != true)) {
+            tool?.let { recordTool(it,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT) }
+            return visualOutcome
+        }
         val trackedPort=object:LocalThemeSettingsPort {
             override fun read()=actualThemePort.read()
             override fun set(mode:ThemeMode) {
                 if(tool==null || !recordTool(tool,AgentTimelineEvent.LOCAL_ACTION_STARTED))
                     throw IllegalStateException("Actual theme observation changed")
+                // Observing the actual attempt can wake a foreground/identity observer.
+                // No stale action may reach the real setting after that wake.
+                if (!samePageForFeedback() || currentFence()?.admits(page) != true ||
+                    currentMain()?.let { it.first === tool.surface && it.second === tool.token } != true ||
+                    visualCurrent?.invoke() != true)
+                    throw IllegalStateException("Actual theme scope or rendered root changed")
                 actualThemePort.set(mode)
             }
         }
@@ -1943,7 +2075,14 @@ private fun AiWorkspace(
         val reply = when (decision) {
             is ThemeDecision.DirectApply -> {
                 val result = themeExecutor.execute(decision.action,context,::currentFence,trackedPort)
-                tool?.let { if(!recordTool(it,themeResultEvent(result))) recordTool(it,AgentTimelineEvent.LOCAL_NOT_APPLIED) }
+                val recorded = tool?.let { recordTool(it,themeResultEvent(result)) } == true
+                if (!recorded) tool?.let { recordTool(it,AgentTimelineEvent.LOCAL_NOT_APPLIED) }
+                visualOutcome = if (!recorded) AgentVisualStepOutcome.UNKNOWN else when(result) {
+                    is ThemeExecutionResult.Applied -> AgentVisualStepOutcome.VERIFIED
+                    is ThemeExecutionResult.AlreadySet -> AgentVisualStepOutcome.ALREADY_SET
+                    is ThemeExecutionResult.NotApplied -> AgentVisualStepOutcome.NOT_APPLIED
+                    ThemeExecutionResult.Unknown -> AgentVisualStepOutcome.UNKNOWN
+                }
                 offerSettings = result is ThemeExecutionResult.Unknown || result is ThemeExecutionResult.NotApplied
                 describe(result)
             }
@@ -1965,7 +2104,7 @@ private fun AiWorkspace(
         }
         if(decision !is ThemeDecision.DirectApply && decision !is ThemeDecision.AlreadySet && !directManual)
             tool?.let { recordTool(it,AgentTimelineEvent.LOCAL_EXPLANATION) }
-        if (!samePageForFeedback()) return
+        if (!samePageForFeedback()) return visualOutcome
         val mayOpen = currentFence()?.admits(page) == true
         // A local theme change is not evidence that a previous cloud action was unsent.
         val previousUnknown = consentState.finished?.let {
@@ -1976,9 +2115,9 @@ private fun AiWorkspace(
         if (input.isNotEmpty() || !themeRouteIdle(launch.images) || currentImages() != launch.images ||
             !sameInputOwner(launch.fence) || !themeNoticeCurrent(launch.fence) ||
             !themeForegroundEpoch.isCurrent(launch.foregroundMark) || !themeAccountCurrent(account,true) ||
-            !pageLeaseCurrent(pageLease)) return
+            !pageLeaseCurrent(pageLease)) return visualOutcome
         if (previousUnknown) pauseUncertainty = true
-        val feedbackScope = currentThemeScope() ?: return
+        val feedbackScope = currentThemeScope() ?: return visualOutcome
         val actions = if ((offerSettings || directManual) && mayOpen) listOf(AiChatAction(type="app_shortcut",
             target="settings",label="查看外观设置",subtitle="手动选择主题",extra=AppShortcut.ThemeMenu.name)) else emptyList()
         val feedback = LocalThemeFeedback(feedbackScope,account,pageLease,launch.foregroundMark,
@@ -1988,11 +2127,19 @@ private fun AiWorkspace(
             try {
                 launchAgentHandoff(Intent(ctx,SettingsActivity::class.java),tool)
                 latestThemeFeedback = null
-                return
+                return visualOutcome
             } catch (_: Exception) { /* Keep the exact local handoff card available. */ }
         }
         if(directManual) tool?.let { recordTool(it,AgentTimelineEvent.LOCAL_NOT_APPLIED) }
         latestThemeFeedback = feedback
+        return visualOutcome
+        }
+        if (decision is ThemeDecision.DirectApply) {
+            if (tool == null) return
+            stageLocalSource(tool,AgentVisualStep.THEME_CHANGE,
+                stillCurrent = { samePageForFeedback() && currentFence()?.admits(page) == true },
+                invoke = { visualCurrent -> applyThemeAndPresent(visualCurrent) })
+        } else applyThemeAndPresent()
     }
 
     // Actual direct theme tool: use the exact current page lease, no old-task IO or remote fallback.
@@ -2076,17 +2223,26 @@ private fun AiWorkspace(
             card.proposal.canOfferHandoff(card.context)
     }
 
-    fun openCameraRecipe(card: LiveCameraCard) {
-        if(!cameraCurrent(card)) return
+    fun performCameraRecipe(card: LiveCameraCard, visualCurrent: () -> Boolean): AgentVisualStepOutcome {
+        if(!cameraCurrent(card) || !visualCurrent()) {
+            recordTool(card.tool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+            return AgentVisualStepOutcome.NOT_APPLIED
+        }
         val registry=AgentCameraLaunchRegistry.process
+        // The actual one-shot C0 transfer is created only AFTER visible preparation,
+        // not while waiting for a renderer or a cosmetic animation.
         val ticket=registry.prepareClick(card.proposal,cameraCard?.proposal,card.context,admission,
-            card.lease,observedPageNotice()) ?: return
+            card.lease,observedPageNotice()) ?: run {
+            recordTool(card.tool,AgentTimelineEvent.LOCAL_NOT_APPLIED)
+            return AgentVisualStepOutcome.NOT_APPLIED
+        }
         if(!recordTool(card.tool,AgentTimelineEvent.LOCAL_ACTION_STARTED) || !cameraCurrent(card) ||
+            !visualCurrent() ||
             !registry.authorizeDeparture(ticket,cameraCard?.proposal,card.context,observedPageNotice())) {
             registry.cancel(ticket)
             recordTool(card.tool,AgentTimelineEvent.LOCAL_NOT_APPLIED)
             invalidateCards(true)
-            return
+            return AgentVisualStepOutcome.NOT_APPLIED
         }
         // Exact deliberate U0 leave has already happened. Clear Q/old visual state
         // on this same main stack before emitting the one opaque Activity extra.
@@ -2097,22 +2253,30 @@ private fun AiWorkspace(
             cancelPendingCamera()
             recordTool(card.tool,AgentTimelineEvent.HANDOFF_FAILED)
             resumeAgentSurfaceAfterManualBack()
-            return
+            return AgentVisualStepOutcome.NOT_APPLIED
         }
         try {
             ownerActivity.startActivity(Intent(ownerActivity,CameraActivity::class.java)
                 .putExtra(AgentCameraLaunchRegistry.EXTRA_NONCE,nonce))
             // The request to open is not target mount or applied parameters.
-            if(!card.tool.surface.recordCameraHandoffRequested(card.tool.token,card.tool.observation,ticket))
-                cancelPendingCamera()
+            val requested=card.tool.surface.recordCameraHandoffRequested(card.tool.token,card.tool.observation,ticket)
+            if(!requested) cancelPendingCamera()
             visualRun=null
             refreshMain()
+            return if(requested) AgentVisualStepOutcome.HANDOFF_REQUESTED else AgentVisualStepOutcome.UNKNOWN
         } catch (_:Exception) {
             cancelPendingCamera()
             recordTool(card.tool,AgentTimelineEvent.HANDOFF_FAILED)
             resumeAgentSurfaceAfterManualBack()
             toast(ctx,"暂时无法打开摄影相机。")
+            return AgentVisualStepOutcome.UNKNOWN
         }
+    }
+    fun openCameraRecipe(card: LiveCameraCard) {
+        if (sourceStage != null || !cameraCurrent(card)) return
+        stageLocalSource(card.tool,AgentVisualStep.CAMERA_OPEN,
+            stillCurrent = { cameraCurrent(card) },
+            invoke = { visualCurrent -> performCameraRecipe(card,visualCurrent) })
     }
 
     /** No-image ordinary dispatch only with frozen input, route and actual live admission. */
@@ -2392,8 +2556,20 @@ private fun AiWorkspace(
         currentRows().isNotEmpty() || currentVisibleFeedback()!=null || workMessage.isNotBlank() || pauseUncertainty
 
     val renderedRows=currentRows()
-    val visualState=AgentActionVisualBoundary.current(visualRun,mainSurface,mainToken,actualResumed(),
-        renderedRows.firstOrNull { it.entry.id==visualRun?.entryId }?.entry)
+    // Preparation is admitted from the actual live tool projection, never a historical
+    // PREPARED row. The run is stable for this exact staged observation across frames.
+    val stagedForVisual = sourceStage
+    val prepRun = remember(stagedForVisual) {
+        stagedForVisual?.tool?.let {
+            AgentActionVisualRun.preparation(it.surface,it.token,it.kind,it.observation)
+        }
+    }
+    val prepEntry = stagedForVisual?.tool?.takeIf {
+        actualResumed() && it.surface === mainSurface && it.token === mainToken
+    }?.let { it.surface.activeLocalToolEntry(it.token,it.observation) }
+    val visualState=AgentActionVisualBoundary.current(prepRun,mainSurface,mainToken,actualResumed(),prepEntry)
+        ?: AgentActionVisualBoundary.current(visualRun,mainSurface,mainToken,actualResumed(),
+            renderedRows.firstOrNull { it.entry.id==visualRun?.entryId }?.entry)
     val renderedTailIndex = currentTailIndex()
     // Capture the namespace for this item provider, never a mutable key closure over the next epoch.
     val renderedConversationEpoch = conversationScroll.historyEpoch
@@ -2551,7 +2727,17 @@ private fun AiWorkspace(
                     }
                     items(renderedRows,key={ it.key(renderedConversationEpoch) }) { row ->
                         val entry=row.entry
-                        entry.userText?.let { TurnUserBubble(it, acknowledged = row.acknowledged) }
+                        val staged=sourceStage?.takeIf {
+                            it.tool.observation.entryId==entry.id && it.tool.surface===mainSurface &&
+                                it.tool.token===mainToken && entry.stage==AgentTimelineStage.PREPARED
+                        }
+                        entry.userText?.let {
+                            val anchor=if(staged != null && staged.tool.kind==AgentTimelineKind.THEME)
+                                Modifier.agentVisualAnchor(stagedVisualHost,AgentVisualTarget.COMMAND_CARD,
+                                    staged.tool.observation)
+                            else Modifier
+                            TurnUserBubble(it,acknowledged = row.acknowledged,modifier=anchor)
+                        }
                         val live=row.liveTurn
                         if(live!=null) {
                             val activeRun=liveOrdinary
@@ -2590,6 +2776,9 @@ private fun AiWorkspace(
                         if(!row.acknowledged && (entry.kind!=AgentTimelineKind.ORDINARY ||
                             entry.stage!=AgentTimelineStage.COMPLETED))
                             AgentActionTimelineSteps(entry)
+                        if(staged!=null) TextButton(onClick={
+                            if(sourceStage===staged) cancelStagedSource()
+                        }) { Text("停止当前操作") }
                         val local=preparedLocalTool
                         val localTurn=preparedLocalTurn
                         if(local!=null && localTurn!=null && local.observation.entryId==entry.id &&
@@ -2620,7 +2809,10 @@ private fun AiWorkspace(
                                     Text("参数须进入真实相机核验；不会自动拍摄或联网。",color=AppColor.textSecondary,
                                         fontSize=FontSize.label)
                                     TextButton(onClick={ openCameraRecipe(camera) },
-                                        enabled=actualResumed() && !busy && !actionBusy && noSelectedImage()) {
+                                        modifier=Modifier.agentVisualAnchor(stagedVisualHost,
+                                            AgentVisualTarget.COMMAND_CARD,camera.tool.observation),
+                                        enabled=actualResumed() && !busy && !actionBusy &&
+                                            noSelectedImage() && sourceStage==null) {
                                         Text("打开相机并核验参数")
                                     }
                                 }
@@ -2758,7 +2950,7 @@ private fun AiWorkspace(
             )
         if (guide.visit != null) GuideHost(guide,::closeManualGuide)
         AgentActionVisualOverlay(visualState,reducedMotion=!pacedMotionAllowed(),
-            modifier=Modifier.matchParentSize())
+            modifier=Modifier.matchParentSize(),stagedHost=stagedVisualHost)
 
     }
 }
@@ -3107,13 +3299,14 @@ private fun CapabilityRow(title: String, desc: String) {
 // ============================================================
 
 @Composable
-private fun TurnUserBubble(text: String, acknowledged: Boolean = false) {
+private fun TurnUserBubble(text: String, acknowledged: Boolean = false, modifier: Modifier = Modifier) {
     // 用户气泡使用同色相的浅染色。
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
         Box(
             Modifier
                 .widthIn(max = 300.dp)
+                .then(modifier)
                 .clip(RoundedCornerShape(26.dp))
                 .background(AppColor.accent.copy(alpha = if (AppColor.isDark) .21f else .12f))
                 .padding(horizontal = 16.dp, vertical = 11.dp)
