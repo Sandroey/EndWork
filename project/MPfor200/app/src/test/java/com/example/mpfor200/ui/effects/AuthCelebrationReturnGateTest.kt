@@ -142,7 +142,7 @@ class AuthCelebrationReturnGateTest {
 
     @Test fun verifiedCurrentNoticeMustBeTheExactNewIdentityAndRealLoggedInSnapshot() {
         for (notice in listOf(ConsentAuthUiNotice(2L,true,false),ConsentAuthUiNotice(3L,false,false),
-            ConsentAuthUiNotice(4L,true,true),null)) {
+            ConsentAuthUiNotice(4L,false,true),null)) {
             val f = Fixture()
             val ticket = f.begin()
             f.verify(ticket)
