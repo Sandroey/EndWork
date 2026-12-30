@@ -29,7 +29,8 @@ internal class SuccessCelebrationSource internal constructor() {
 internal class SuccessCelebrationPulse internal constructor(
     val kind: SuccessCelebrationKind,
     private val issuedAtMs: Long,
-    private val clockMs: () -> Long
+    private val clockMs: () -> Long,
+    val displayNotice: ConsentAuthUiNotice? = null
 ) {
     private val displayed = AtomicBoolean(false)
 
@@ -210,15 +211,17 @@ internal class SuccessCelebrationBoundary(
         currentScopeRef: Any?,
         foreground: Boolean,
         mounted: Boolean,
-        enabled: Boolean = true
+        enabled: Boolean = true,
+        displayNotice: ConsentAuthUiNotice? = currentScopeRef as? ConsentAuthUiNotice
     ): SuccessCelebrationPulse? = synchronized(lock) {
         val now = nowAndPrune() ?: return@synchronized null
         val p = entries.singleOrNull { it.ticket === ticket } ?: return@synchronized null
         if (p.target.get() !== targetOwner || !foreground || !mounted) return@synchronized null
         val ready = p.ready ?: return@synchronized null
         entries.remove(p)
-        if (!enabled || ready.scopeRef !== currentScopeRef) return@synchronized null
-        SuccessCelebrationPulse(ready.kind, now, clockMs)
+        if (!enabled || ready.scopeRef !== currentScopeRef || displayNotice?.terminal == true ||
+            (currentScopeRef is ConsentAuthUiNotice && displayNotice !== currentScopeRef)) return@synchronized null
+        SuccessCelebrationPulse(ready.kind, now, clockMs,displayNotice)
     }
 
     /** Explicit return cancellation, page disposal or a newer lifecycle request. */

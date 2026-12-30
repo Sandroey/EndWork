@@ -221,9 +221,10 @@ internal class MainAgentRuntimeBridge(
         fun claimColdGreeting(expected: AgentConversationToken): AgentSessionMessage? =
             bridge.mutate(this, null, { it != null }) { activity, notice -> claimColdGreeting(activity, notice, expected) }
 
-        fun observeOrdinaryStarted(expected: AgentConversationToken, userText: String): AgentOrdinaryTurnObservation? =
+        fun observeOrdinaryStarted(expected: AgentConversationToken, userText: String,
+            quote: AgentQuoteSelection? = null): AgentOrdinaryTurnObservation? =
             bridge.mutate(this, null, { it != null }) { activity, notice ->
-                observeOrdinaryStarted(activity,notice,expected,userText)
+                observeOrdinaryStarted(activity,notice,expected,userText,quote)
             }
 
         fun enqueueOrdinary(expected: AgentConversationToken, userText: String): AgentQueuedOrdinaryObservation? =

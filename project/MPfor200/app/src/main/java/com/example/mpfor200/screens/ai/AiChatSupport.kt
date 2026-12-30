@@ -7,6 +7,7 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -48,12 +49,16 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.onLongClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -451,7 +456,8 @@ internal fun DotChatAiBlock(
     onSpotClick: (AiNearbySpot) -> Unit,
     progress: String? = null,
     displayReply: String? = null,
-    animateNewParagraph: Boolean = false
+    animateNewParagraph: Boolean = false,
+    onReplyLongPress: (() -> Unit)? = null
 ) {
     val palette = AppColor
     val tone = when {
@@ -534,6 +540,13 @@ internal fun DotChatAiBlock(
         // data, status, action cards and historical messages retain their original values.
         val visibleReply = displayReply ?: turn.reply
         val messages = remember(visibleReply) { dotParagraphs(visibleReply) }
+        // Only a final, complete plain reply may expose the optional quote action.
+        // The actual caller still independently rechecks the selected canonical turn.
+        val quoteCallback = rememberUpdatedState(onReplyLongPress)
+        val canQuote = onReplyLongPress != null && progress.isNullOrBlank() &&
+            !animateNewParagraph && visibleReply == turn.reply && visibleReply.isNotBlank() &&
+            !turn.failed && !turn.refusedOffTopic && turn.actions.isEmpty() &&
+            turn.nearbySpots.isEmpty() && turn.astronomy == null && turn.toolsUsed.isEmpty()
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             messages.forEachIndexed { index, paragraph ->
                 key(index) {
@@ -552,6 +565,16 @@ internal fun DotChatAiBlock(
                             .graphicsLayer { alpha = paragraphOpacity }
                             .clip(RoundedCornerShape(if (index == 0) 18.dp else 6.dp, 18.dp, 18.dp, if (tail) 18.dp else 6.dp))
                             .background(AppColor.backgroundElevated.copy(alpha = if (AppColor.isDark) .89f else .81f))
+                            .then(if (canQuote) Modifier
+                                .pointerInput(turn) {
+                                    detectTapGestures(onLongPress = { quoteCallback.value?.invoke() })
+                                }
+                                .semantics {
+                                    onLongClick(label = "精确回复") {
+                                        quoteCallback.value?.invoke()
+                                        true
+                                    }
+                                } else Modifier)
                             .padding(horizontal = 15.dp, vertical = 11.dp)
                     )
                 }

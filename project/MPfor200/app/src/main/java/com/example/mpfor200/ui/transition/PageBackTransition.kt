@@ -29,6 +29,7 @@ import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import androidx.annotation.RequiresApi
+import com.example.mpfor200.ui.effects.AppSuccessCelebrationVisuals
 import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -332,12 +333,15 @@ internal object PageBackCapture {
         val w = decor.width
         val h = decor.height
         if (w <= 0 || h <= 0) return
+        // A still-composited celebration must not become a cached, frozen replay.
+        val captureStamp = AppSuccessCelebrationVisuals.captureStamp(activity) ?: return
         val shot = runCatching { Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888) }.getOrNull() ?: return
         val activityId = System.identityHashCode(activity)
         val main = Handler(Looper.getMainLooper())
         runCatching {
             PixelCopy.request(window, shot, { result ->
-                if (result == PixelCopy.SUCCESS) {
+                if (result == PixelCopy.SUCCESS &&
+                    AppSuccessCelebrationVisuals.captureStillSafe(activity,captureStamp)) {
                     PageBackParentCache.put(activityId, shot)
                 } else {
                     if (!shot.isRecycled) shot.recycle()
@@ -357,6 +361,13 @@ internal object PageBackCapture {
         val window = activity.window
         val decor = window?.decorView
         if (window == null || decor == null || decor.width <= 0 || decor.height <= 0) {
+            onDone(null)
+            return
+        }
+        // Keep the existing no-frame return path. Never wait for a decoration,
+        // capture its old compositor buffer, or restart the live animation.
+        val captureStamp = AppSuccessCelebrationVisuals.captureStamp(activity)
+        if (captureStamp == null) {
             onDone(null)
             return
         }
@@ -395,7 +406,8 @@ internal object PageBackCapture {
                     if (!shot.isRecycled) shot.recycle()
                     return@request
                 }
-                if (result != PixelCopy.SUCCESS) {
+                if (result != PixelCopy.SUCCESS ||
+                    !AppSuccessCelebrationVisuals.captureStillSafe(activity,captureStamp)) {
                     shot.recycle()
                     deliver(null)
                     return@request
@@ -412,6 +424,9 @@ internal object PageBackCapture {
                     main.post {
                         if (finished.get()) {
                             frame?.recycle()
+                        } else if (!AppSuccessCelebrationVisuals.captureStillSafe(activity,captureStamp)) {
+                            frame?.recycle()
+                            deliver(null)
                         } else {
                             deliver(frame)
                         }

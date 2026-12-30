@@ -783,4 +783,51 @@ class MainAgentRuntimeBridgeTest {
         assertFalse(surface.observeOrdinaryCompleted(token, turn, "旧", "旧"))
         assertTrue(surface.conversationSnapshot(next)!!.messages.isEmpty())
     }
+
+    @Test fun bridgePassesExactQuoteToCurrentAcceptedEntryAndRejectsOldForegroundSurface() {
+        val h = Harness()
+        val ai = h.open(AgentSessionActivityRole.ASSISTANT)
+        val first = h.current(ai)
+        val token = h.token(first)
+        h.complete(first,token,"实际问题","实际回复")
+        val snapshot = requireNotNull(first.conversationSnapshot(token))
+        val row = snapshot.entries.single()
+        val quote = requireNotNull(MainAgentPresentation.selectQuote(snapshot,row.id,row.messages[1].id,
+            AgentSessionMessageRole.ASSISTANT,"实际回复"))
+        h.pause(ai); h.resume(ai)
+        val current = h.current(ai)
+        assertNotSame(first,current)
+        assertNull(first.observeOrdinaryStarted(token,"旧页不得发送",quote))
+        val accepted = requireNotNull(current.observeOrdinaryStarted(token,"新实际请求",quote))
+        val acceptedRow = current.conversationSnapshot(token)!!.entries.last()
+        assertEquals(accepted.entryId,acceptedRow.id)
+        assertEquals("新实际请求",acceptedRow.messages.single().text)
+        assertEquals("实际回复",acceptedRow.quote?.text)
+        assertFalse(current.acknowledgeOrdinary(token,"收到"))
+        assertTrue(current.markOrdinaryAttemptStarted(token,accepted))
+        assertTrue(current.observeOrdinaryCompleted(token,accepted,"新实际请求","真实新回复"))
+        assertEquals(listOf("实际问题","实际回复","新实际请求","真实新回复"),
+            MainAgentPresentation.ordinaryModelHistory(current.conversationSnapshot(token)!!).map { it.text })
+    }
+
+    @Test fun latestActualNoticeInvalidatesOldQuoteEvenBeforeWakeAndNoForeignHistoryRestored() {
+        val h = Harness()
+        val ai = h.open(AgentSessionActivityRole.ASSISTANT)
+        val surface = h.current(ai)
+        val token = h.token(surface)
+        h.complete(surface,token,"旧身份问题","旧身份回复")
+        val snapshot = requireNotNull(surface.conversationSnapshot(token))
+        val row = snapshot.entries.single()
+        val old = requireNotNull(MainAgentPresentation.selectQuote(snapshot,row.id,row.messages[0].id,
+            AgentSessionMessageRole.USER,"旧身份问题"))
+        h.nextNotice(2)
+        assertNull(surface.observeOrdinaryStarted(token,"旧引用",old))
+        val current = h.current(ai)
+        val newToken = h.token(current)
+        assertNotSame(token,newToken)
+        assertNull(current.observeOrdinaryStarted(newToken,"不能跨身份",old))
+        assertTrue(current.conversationSnapshot(newToken)!!.entries.isEmpty())
+        h.complete(current,newToken,"新身份问题","新身份普通回复")
+        assertNull(current.conversationSnapshot(newToken)!!.entries.single().quote)
+    }
 }

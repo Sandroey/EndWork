@@ -68,10 +68,41 @@ internal class ThemeActionExecutor(private val sessionId:String) {
             return ThemeExecutionResult.NotApplied(ThemeExecutionBlock.INVALID_ACTION)
         if(!live(action.scope,current)) return ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE)
         if(!claim(action.scope)) return ThemeExecutionResult.NotApplied(ThemeExecutionBlock.DUPLICATE)
+        return executeClaimed(action,expected,{ live(action.scope,current) },port)
+    }
+
+    /**
+     * The original proposal is immutable, while the actual settings visit is a new
+     * independent admission. Do not reuse the departed assistant page's live fence.
+     * The permit owns the once-only visit claim; our original high-water mark also
+     * prevents the same proposal generation from dispatching through either route.
+     */
+    fun executeGuided(target:GuidedThemeTarget,current:()->GuidedThemeTargetFence?,
+        port:LocalThemeSettingsPort,beforeSetter:()->Boolean={true}):ThemeExecutionResult {
+        val action=target.action
+        val expected=target.context
+        if(!action.currentFor(expected) || action.scope.sessionId!=sessionId)
+            return ThemeExecutionResult.NotApplied(ThemeExecutionBlock.INVALID_ACTION)
+        fun actualFence()=try { current() } catch (_:Exception) { null }
+        fun targetLive()=actualFence()?.let { target.current(it) }==true
+        val first=actualFence() ?: return ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE)
+        if(!target.current(first)) return ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE)
+        if(!target.claimExecution(first)) return ThemeExecutionResult.NotApplied(ThemeExecutionBlock.DUPLICATE)
+        if(!claim(action.scope)) return ThemeExecutionResult.NotApplied(ThemeExecutionBlock.DUPLICATE)
+        return executeClaimed(action,expected,::targetLive,port) {
+            // The actual drawn option and timeline START are acknowledged before the
+            // last fresh permit check. A false/throw here has not invoked the setter.
+            if(!(try { beforeSetter() } catch (_:Exception) { false })) false
+            else actualFence()?.let { target.current(it) && target.markSetterStarted(it) }==true
+        }
+    }
+
+    private fun executeClaimed(action:SetThemeAction,expected:ThemeIntentContext,current:()->Boolean,
+        port:LocalThemeSettingsPort,beforeSet:(()->Boolean)?=null):ThemeExecutionResult {
         val before=try { port.read() } catch (_:Exception) {
             return ThemeExecutionResult.NotApplied(ThemeExecutionBlock.READ_FAILED)
         }
-        if(!live(action.scope,current)) return ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE)
+        if(!current()) return ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE)
         // Another genuine user operation may already have selected the requested mode.
         // Observe that state without writing or pretending this action set it.
         if(before.verifiedMode()==action.target) return ThemeExecutionResult.AlreadySet(action.target)
@@ -80,13 +111,15 @@ internal class ThemeActionExecutor(private val sessionId:String) {
 
         // Last live fence immediately before the one synchronous local setter. The caller
         // owns main-thread serialization; never hold our claim lock across this operation.
-        if(!live(action.scope,current)) return ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE)
+        if(!current()) return ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE)
+        if(beforeSet!=null && !beforeSet())
+            return ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE)
         try { port.set(action.target) } catch (_:Exception) {
             // The actual setter may have changed runtime state before throwing. Only
             // verified readback can settle this attempt, never a second setter call.
         }
         val after=try { port.read() } catch (_:Exception) { return ThemeExecutionResult.Unknown }
-        if(!live(action.scope,current)) return ThemeExecutionResult.Unknown
+        if(!current()) return ThemeExecutionResult.Unknown
         val observation=ThemeApplyObservation(action.scope,action.actionId,action.evidence.evidenceId,true,
             before.verifiedMode(),after.runtimeMode,after.preferenceMode,before.settingGeneration,after.settingGeneration)
         return when(val verified=ThemeReceiptContract.verify(action,expected,action.scope,observation)) {

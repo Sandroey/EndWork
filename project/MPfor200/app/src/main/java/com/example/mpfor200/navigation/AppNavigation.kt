@@ -232,7 +232,8 @@ fun AppContent(
                     TAB_INDEX_CAMERA -> CameraScreen(
                         innerPadding = contentPadding,
                         initialStyleIndex = cameraStyleRequest,
-                        styleRequestToken = cameraStyleToken
+                        styleRequestToken = cameraStyleToken,
+                        isCurrentSurface = { state.selectedTab == TAB_INDEX_CAMERA }
                     )
 
                     TAB_INDEX_PROFILE -> ProfileScreen(

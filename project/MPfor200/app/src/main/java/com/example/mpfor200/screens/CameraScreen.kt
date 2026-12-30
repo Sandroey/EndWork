@@ -25,6 +25,12 @@ import androidx.activity.result.ActivityResultLauncher
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.example.mpfor200.agent.consent.AgentPageNotice
+import com.example.mpfor200.agent.consent.ConsentAuthUiNotice
+import com.example.mpfor200.imaging.AlbumSaveProof
+import com.example.mpfor200.imaging.LocalAlbumSaveVerification
+import com.example.mpfor200.ui.effects.LocalAlbumSaveCelebrationGate
+import com.example.mpfor200.ui.effects.SuccessCelebrationOverlay
+import com.example.mpfor200.ui.effects.SuccessCelebrationPulse
 import com.example.mpfor200.agent.photography.AgentCameraLaunchRegistry
 import com.example.mpfor200.agent.photography.AgentCameraRecipeSession
 import com.example.mpfor200.agent.session.AgentCameraOperationObservation
@@ -277,6 +283,8 @@ class CameraActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
     // The recipe entry is process-only and deliberately never saved or restored.
     // Ordinary camera launches do not enter any of these permission/receipt paths.
     private var recipeRoute = false
+    internal var ordinaryAlbumDeparting by mutableStateOf(false)
+        private set
     private val recipeOwner = Any()
     private val recipeCanExecute = AtomicBoolean(false)
     private var recipeNonce: String? = null
@@ -765,7 +773,11 @@ class CameraActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
         if (recipeRoute) {
             closeRecipeRoute("本次相机方案已结束")
             finishImmediately()
-        } else super.finish()
+        } else {
+            // Ordinary back/exit commits before the deferred transition finishes.
+            ordinaryAlbumDeparting = true
+            super.finish()
+        }
     }
 }
 @Composable
@@ -777,7 +789,8 @@ fun CameraScreen(
     styleRequestToken: Int = 0,
     initialMode: CameraUnifiedMode = CameraUnifiedMode.PHOTO,
     /** 沉浸 AI 拍摄模式开关回调，用于同步隐藏/恢复外层底部导航栏 */
-    onImmersiveModeChanged: (Boolean) -> Unit = {}
+    onImmersiveModeChanged: (Boolean) -> Unit = {},
+    isCurrentSurface: () -> Boolean = { true }
 ) {
     val ctx = LocalContext.current
     var hasPermission by remember { mutableStateOf(false) }
@@ -802,7 +815,7 @@ fun CameraScreen(
         }
     }
     if (hasPermission) {
-        CameraContent(innerPadding, initialStyleIndex, styleRequestToken, initialMode, onImmersiveModeChanged)
+        CameraContent(innerPadding, initialStyleIndex, styleRequestToken, initialMode, onImmersiveModeChanged,isCurrentSurface)
     } else {
         Box(
             Modifier
@@ -827,7 +840,8 @@ private fun CameraContent(
     initialStyleIndex: Int = -1,
     styleRequestToken: Int = 0,
     initialMode: CameraUnifiedMode = CameraUnifiedMode.PHOTO,
-    onImmersiveModeChanged: (Boolean) -> Unit = {}
+    onImmersiveModeChanged: (Boolean) -> Unit = {},
+    isCurrentSurface: () -> Boolean = { true }
 ) {
     val ctx = LocalContext.current
     SettingsManager.init(ctx)
@@ -993,6 +1007,44 @@ private fun CameraContent(
     val frameAnalyzer = remember { CompositionFrameAnalyzer { guide = it } }
     var analysisRevision by remember { mutableIntStateOf(0) }
     var foreground by remember { mutableStateOf(false) }
+    // Only decoration for a primary ordinary standard manual save. Detached or
+    // AnimatedContent's outgoing Camera tab cannot celebrate a late callback.
+    val albumCelebration = remember { LocalAlbumSaveCelebrationGate() }
+    val albumActivity = ctx as? ComponentActivity
+    val currentCameraSurface by rememberUpdatedState(isCurrentSurface)
+    var albumRootMounted by remember { mutableStateOf(false) }
+    var albumPulse by remember { mutableStateOf<SuccessCelebrationPulse?>(null) }
+    var albumPulseNotice by remember { mutableStateOf<ConsentAuthUiNotice?>(null) }
+    val albumNoticeSignal by UserManager.consentAuthNotices.collectAsState()
+    fun albumNotice() = runCatching { UserManager.consentAuthNoticeNow() }.getOrNull()
+    fun albumSurfaceCurrent() = albumActivity != null && !albumActivity.isFinishing &&
+        !albumActivity.isDestroyed &&
+        (albumActivity as? CameraActivity)?.ordinaryAlbumDeparting != true && currentCameraSurface()
+    fun albumForeground() = albumSurfaceCurrent() &&
+        lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+    fun albumMounted() = albumRootMounted && view.isAttachedToWindow && view.isShown &&
+        view.windowVisibility == android.view.View.VISIBLE
+    fun clearAlbumDecoration() {
+        albumCelebration.clear()
+        albumPulse = null
+        albumPulseNotice = null
+    }
+    val actualCameraTab = albumSurfaceCurrent()
+    LaunchedEffect(albumNoticeSignal,actualCameraTab) {
+        val notice = albumNotice()
+        albumCelebration.retainCurrent(notice,albumSurfaceCurrent())
+        if (!albumSurfaceCurrent() || albumPulseNotice !== notice) {
+            albumPulse = null
+            albumPulseNotice = null
+        }
+    }
+    LaunchedEffect(albumPulse) {
+        if (albumPulse != null) {
+            delay(900)
+            albumPulse = null
+            albumPulseNotice = null
+        }
+    }
     var capturing by remember { mutableStateOf(false) }
     var zoomJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var nextReviewAt by remember { mutableLongStateOf(0L) }
@@ -1063,6 +1115,7 @@ private fun CameraContent(
                 }
                 androidx.lifecycle.Lifecycle.Event.ON_PAUSE -> {
                     foreground = false
+                    clearAlbumDecoration()
                     burst30StopFlag.set(true)
                     liveVideoRecorder.stopInternal()
                     resetCoach()
@@ -1073,6 +1126,7 @@ private fun CameraContent(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
+            clearAlbumDecoration()
             burst30StopFlag.set(true)
             burstYuvGrabber.release()
             liveVideoRecorder.release()
@@ -3013,6 +3067,9 @@ private fun CameraContent(
     )
     Box(
         Modifier.fillMaxSize().then(aiEffect).background(Bg)
+            .onGloballyPositioned {
+                albumRootMounted = it.isAttached && it.size.width > 0 && it.size.height > 0
+            }
     ) {
         // 环境柔光背景铺满整屏（含状态栏与底部悬浮导航下方），消除顶部/底部色块硬分界
         CameraLight(cameraGlass)
@@ -3932,6 +3989,7 @@ private fun CameraContent(
                         paramsDrawerOpen = false
                         zoomDialExpanded = false
                         AppHaptics.shutter(view)
+                        clearAlbumDecoration()
 
                         if (portraitMode) {
                             if (!portraitSaveSlot.tryAcquire()) {
@@ -5146,6 +5204,18 @@ private fun CameraContent(
                         }
                         val tempFile = File(ctx.cacheDir, "negative_space_${System.currentTimeMillis()}.jpg")
                         val outputOptions = ImageCapture.OutputFileOptions.Builder(tempFile).build()
+                        val albumAttempt = if (snapEngine == CaptureEngineMode.STANDARD &&
+                            !aiFocusMode && !runAgent && !snapStyle.cloud)
+                            runCatching { albumCelebration.beginCamera(albumNotice(),albumSurfaceCurrent(),
+                                albumForeground(),albumMounted()) }.getOrNull() else null
+                        // IO reads only the exact newly written JPEG for decoration.
+                        // No Compose state or Activity access on this background check.
+                        val albumProofCurrent = {
+                            runCatching {
+                                albumAttempt != null && albumAttempt.isLive() &&
+                                    UserManager.consentAuthNoticeNow() === albumAttempt.notice
+                            }.getOrDefault(false)
+                        }
                         val stillCallback = object : ImageCapture.OnImageSavedCallback {
                             override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
                                 stdTracker.markFirstFrame(android.os.SystemClock.elapsedRealtime())
@@ -5159,6 +5229,7 @@ private fun CameraContent(
                                 val saveScope = if (queuedStyle) photoSaveScope else pipelineScope
                                 saveScope.launch {
                                     var processed: Bitmap? = null
+                                    var albumProof: AlbumSaveProof? = null
                                     try {
                                         val result = withStyleSaveTurn(queuedStyle) {
                                             try {
@@ -5178,7 +5249,19 @@ private fun CameraContent(
                                                         return@withStyleSaveTurn "AI 画面已采集"
                                                     }
                                                     val prefix = if (stdUseUltraHdr) "IMG_HDR" else "IMG"
-                                                    val savedUri = UltraHdrPipeline.saveUltraHdrFileDirect(ctx, tempFile, prefix)
+                                                    val witness = if (albumProofCurrent()) runCatching {
+                                                        LocalAlbumSaveVerification.fingerprintCacheJpeg(ctx,tempFile,
+                                                            stillCurrent=albumProofCurrent)
+                                                    }.getOrNull() else null
+                                                    var finalizedUri: String? = null
+                                                    val savedUri = UltraHdrPipeline.saveUltraHdrFileDirect(ctx,tempFile,prefix,
+                                                        onFinalized = if (witness != null) ({ uri -> finalizedUri = uri }) else null)
+                                                    if (witness != null && savedUri != null && finalizedUri == savedUri &&
+                                                        albumProofCurrent()) {
+                                                        albumProof = runCatching {
+                                                            LocalAlbumSaveVerification.verifyVisible(ctx,savedUri,witness,albumProofCurrent)
+                                                        }.getOrNull()
+                                                    }
                                                     val nowOpen = android.os.SystemClock.elapsedRealtime()
                                                     val optsBounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
                                                     android.graphics.BitmapFactory.decodeFile(tempFile.absolutePath, optsBounds)
@@ -5289,7 +5372,10 @@ private fun CameraContent(
                                                 val savedUri = if (keptGainmap) {
                                                     UltraHdrPipeline.saveBitmapPreservingGainmap(ctx, finalBmp, "IMG_HDR")
                                                 } else {
-                                                    saveBitmap(ctx, finalBmp, shotExif)
+                                                    saveBitmap(ctx,finalBmp,shotExif,
+                                                        onVerifiedAlbumSave = if (albumAttempt != null)
+                                                            ({ proof -> albumProof = proof }) else null,
+                                                        albumProofCurrent=albumProofCurrent)
                                                 }.also { snapStyle.onSaved(ctx, it) }
                                                 val nowOpen = android.os.SystemClock.elapsedRealtime()
                                                 if (savedUri == null) {
@@ -5309,6 +5395,7 @@ private fun CameraContent(
                                                     "${formatCameraZoomLabel(snapSelectedZoom)} 已保存$aspectNote$hdrTag$rawNote$zoomNote$upscaleNote$tierExtra"
                                                 }
                                             } catch (e: Exception) {
+                                                albumProof = null
                                                 Log.e("CameraX", "照片处理失败", e)
                                                 stdTracker.markAnomaly(CaptureAnomaly.CAMERA_ERROR)
                                                 "处理失败"
@@ -5322,6 +5409,20 @@ private fun CameraContent(
                                         photoRefreshTick++
                                         if (useDarkroom) captureFx.completeCapture(processed)
                                         if (!queuedStyle) capturing = false
+                                        if (albumAttempt != null) {
+                                            val notice = albumNotice()
+                                            if (albumForeground() && albumMounted() &&
+                                                albumCelebration.recordVerified(albumAttempt,albumProof,notice,albumSurfaceCurrent())) {
+                                                val claimed = albumCelebration.claimMounted(albumAttempt,notice,
+                                                    albumSurfaceCurrent(),albumForeground(),albumMounted())
+                                                if (claimed != null && albumNotice() === notice &&
+                                                    albumForeground() && albumMounted()) {
+                                                    albumPulseNotice = notice
+                                                    albumPulse = claimed
+                                                }
+                                            }
+                                            albumCelebration.cancel(albumAttempt)
+                                        }
 
                                         val baseBitmap = processed
                                         if (runAgent && baseBitmap != null && !baseBitmap.isRecycled) {
@@ -5367,10 +5468,12 @@ private fun CameraContent(
                                         }
                                         processed?.recycle()
                                         releaseStyleSave?.invoke()
+                                        albumCelebration.cancel(albumAttempt)
                                     }
                                 }
                             }
                             override fun onError(exception: ImageCaptureException) {
+                                albumCelebration.cancel(albumAttempt)
                                 if (manualTorchPulse) {
                                     runCatching { camera?.cameraControl?.enableTorch(false) }
                                 }
@@ -5499,6 +5602,12 @@ private fun CameraContent(
             }
         }
         }
+        SuccessCelebrationOverlay(
+            pulse = albumPulse.takeIf { albumForeground() && albumMounted() &&
+                albumPulseNotice === albumNotice() },
+            reducedMotion = false,
+            modifier = Modifier.matchParentSize()
+        )
     }
 }
 internal fun formatZoom(zoom: Float): String {
@@ -6271,7 +6380,9 @@ private fun saveBitmap(
     bitmap: Bitmap,
     exif: Map<String, String> = emptyMap(),
     namePrefix: String = "IMG",
-    takenAtMs: Long = 0L
+    takenAtMs: Long = 0L,
+    onVerifiedAlbumSave: ((AlbumSaveProof) -> Unit)? = null,
+    albumProofCurrent: () -> Boolean = { false }
 ): String? {
     val ts = if (takenAtMs > 0L) takenAtMs else System.currentTimeMillis()
     val tmp = java.io.File(ctx.cacheDir, "shot_${ts}_${System.nanoTime() and 0xFFFF}.jpg")
@@ -6290,6 +6401,9 @@ private fun saveBitmap(
         if (exif.isNotEmpty() && !writeExifToPath(tmp.absolutePath, exif)) {
             Log.w("Save", "拍摄参数写入失败，图片照常保存")
         }
+        val witness = if (onVerifiedAlbumSave != null && albumProofCurrent()) runCatching {
+            LocalAlbumSaveVerification.fingerprintCacheJpeg(ctx,tmp,bitmap.width,bitmap.height,albumProofCurrent)
+        }.getOrNull() else null
 
         val isQ = Build.VERSION.SDK_INT > Build.VERSION_CODES.P
         val values = ContentValues().apply {
@@ -6315,15 +6429,21 @@ private fun saveBitmap(
         ctx.contentResolver.openOutputStream(uri)?.use { out ->
             tmp.inputStream().use { it.copyTo(out, 64 * 1024) }
         } ?: error("打开相册输出流失败")
-        if (isQ) {
+        val finalized = if (isQ) {
             ctx.contentResolver.update(
                 uri,
                 ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
                 null,
                 null
-            )
-        }
+            ) == 1
+        } else false
         PhotoLabels.enqueue(ctx, uri)
+        if (finalized && witness != null && onVerifiedAlbumSave != null && albumProofCurrent()) {
+            runCatching {
+                LocalAlbumSaveVerification.verifyVisible(ctx,uri.toString(),witness,albumProofCurrent)
+                    ?.let(onVerifiedAlbumSave)
+            }
+        }
         uri.toString()
     } catch (e: Exception) {
         Log.e("Save", "保存失败", e)

@@ -12,7 +12,8 @@ internal class AgentVisibleTimelineStep internal constructor(
 internal class AgentVisibleTimelineEntry internal constructor(
     val id: Long, val kind: AgentTimelineKind, val stage: AgentTimelineStage,
     val userMessageId: Long?, val userText: String?, val assistantMessageId: Long?,
-    val assistantText: String?, steps: List<AgentVisibleTimelineStep>
+    val assistantText: String?, steps: List<AgentVisibleTimelineStep>,
+    val quote: AgentMessageQuote? = null
 ) {
     val steps: List<AgentVisibleTimelineStep> = Collections.unmodifiableList(steps.toList())
     override fun toString() = "AgentVisibleTimelineEntry(redacted)"
@@ -35,8 +36,54 @@ internal object MainAgentPresentation {
     internal fun visibleEntry(entry: AgentTimelineEntry): AgentVisibleTimelineEntry {
         val user = entry.messages.singleOrNull { it.role == AgentSessionMessageRole.USER }
         val assistant = entry.messages.singleOrNull { it.role == AgentSessionMessageRole.ASSISTANT }
+        // A quote only decorates its actual accepted ordinary user row. It does not
+        // become a third message, a tool result, or a selectable historical payload.
+        val quote = entry.quote?.takeIf {
+            entry.kind == AgentTimelineKind.ORDINARY &&
+                entry.events.firstOrNull() == AgentTimelineEvent.ACCEPTED &&
+                user != null && user.origin == AgentSessionMessageOrigin.ORDINARY && user.id == entry.id &&
+                it.sourceEntryId > 0L && it.sourceMessageId > 0L && validQuoteText(it.text)
+        }
         return AgentVisibleTimelineEntry(entry.id,entry.kind,entry.stage,user?.id,user?.text,
-            assistant?.id,assistant?.text,entry.events.map { AgentVisibleTimelineStep(it,label(it)) })
+            assistant?.id,assistant?.text,entry.events.map { AgentVisibleTimelineStep(it,label(it)) },quote)
+    }
+
+    /** Accept only the exact full displayed text of one canonical completed plain
+     * ordinary user/assistant message. Partial animation, truncation, status rows,
+     * selected/protected content, tool output and visible-only explanations are excluded. */
+    fun selectQuote(snapshot: AgentConversationSnapshot, entryId: Long, messageId: Long,
+        role: AgentSessionMessageRole, displayedText: String): AgentQuoteSelection? {
+        if (entryId <= 0L || messageId <= 0L || !validQuoteText(displayedText)) return null
+        val entry = snapshot.entries.singleOrNull { it.id == entryId } ?: return null
+        if (entry.kind != AgentTimelineKind.ORDINARY ||
+            entry.events != listOf(AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.ORDINARY_ATTEMPT_STARTED,
+                AgentTimelineEvent.ORDINARY_COMPLETED) || entry.messages.size != 2 ||
+            entry.messages.any { it.origin != AgentSessionMessageOrigin.ORDINARY } ||
+            entry.messages[0].role != AgentSessionMessageRole.USER ||
+            entry.messages[1].role != AgentSessionMessageRole.ASSISTANT ||
+            entry.messages[0].id != entry.id || entry.messages[1].id <= entry.messages[0].id)
+            return null
+        val message = entry.messages.singleOrNull { it.id == messageId && it.role == role } ?: return null
+        if (message.text != displayedText || snapshot.messages.count { it.id == messageId } != 1) return null
+        return AgentQuoteSelection(snapshot.token,AgentMessageQuote(entry.id,message.id,message.role,message.text))
+    }
+
+    fun quoteCurrent(snapshot: AgentConversationSnapshot, selection: AgentQuoteSelection): Boolean {
+        if (snapshot.token !== selection.token) return false
+        val quote = selection.quote
+        return selectQuote(snapshot,quote.sourceEntryId,quote.sourceMessageId,quote.role,quote.text) != null
+    }
+
+    private fun validQuoteText(text: String): Boolean {
+        if (text.length > MAX_AGENT_QUOTE_CHARS || text.isBlank() || '\u0000' in text) return false
+        var i = 0
+        while (i < text.length) {
+            val c = text[i++]
+            if (c.isHighSurrogate()) {
+                if (i == text.length || !text[i++].isLowSurrogate()) return false
+            } else if (c.isLowSurrogate()) return false
+        }
+        return true
     }
 
     /** Only exact completed ordinary pairs from this current conversation. An accepted
@@ -90,6 +137,10 @@ internal object MainAgentPresentation {
         AgentTimelineEvent.CAMERA_SAVE_UNKNOWN -> "本次照片可能已经保存，结果未确认，不会自动重试"
         AgentTimelineEvent.CAMERA_CAPTURE_FAILED -> "本次手动拍摄未完成，不会自动重试"
         AgentTimelineEvent.CAMERA_RENDER_FAILED -> "本机照片处理未完成，不会自动重试"
+        AgentTimelineEvent.THEME_TARGET_MOUNTED -> "已打开外观设置，尚未修改主题"
+        AgentTimelineEvent.THEME_ROW_LOCATED -> "已定位主题入口，尚未修改主题"
+        AgentTimelineEvent.THEME_MENU_OPENED -> "已打开主题选项，尚未修改主题"
+        AgentTimelineEvent.THEME_OPTION_READY -> "已定位可用的目标选项，尚未应用主题"
         AgentTimelineEvent.THEME_LIGHT_APPLIED -> "已核实切换到浅色模式"
         AgentTimelineEvent.THEME_DARK_APPLIED -> "已核实切换到深色模式"
         AgentTimelineEvent.THEME_SYSTEM_APPLIED -> "已核实切换到跟随系统"

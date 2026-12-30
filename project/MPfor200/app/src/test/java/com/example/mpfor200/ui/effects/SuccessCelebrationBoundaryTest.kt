@@ -344,4 +344,58 @@ class SuccessCelebrationBoundaryTest {
         }
     }
 
+
+    @Test fun exactRedactedNoticeIsStampedOnOrdinaryMountedClaim() {
+        for (notice in listOf(ConsentAuthUiNotice(7L,false,false), ConsentAuthUiNotice(8L,true,false))) {
+            val ticket = prepare(initial = notice)
+            val s = source(ticket,initial = notice)
+            assertTrue(registry.publishVerified(s,sourceOwner,editFact,notice,true))
+            val pulse = requireNotNull(registry.claimMounted(ticket,target,notice,true,true))
+            assertSame(notice,pulse.displayNotice)
+            assertTrue(pulse.consumeDisplay())
+            assertFalse(pulse.consumeDisplay())
+        }
+    }
+
+    @Test fun noticeOverrideCannotReplaceActualNoticeScopeOrPromoteTerminal() {
+        val actual = ConsentAuthUiNotice(10L,true,false)
+        for (falseStamp in listOf(null, ConsentAuthUiNotice(10L,true,false),
+            ConsentAuthUiNotice(11L,false,true))) {
+            val ticket = prepare(initial = actual)
+            val s = source(ticket,initial = actual)
+            assertTrue(registry.publishVerified(s,sourceOwner,editFact,actual,true))
+            assertNull(registry.claimMounted(ticket,target,actual,true,true,displayNotice = falseStamp))
+            assertNull(registry.claimMounted(ticket,target,actual,true,true))
+        }
+        val terminal = ConsentAuthUiNotice(12L,false,true)
+        val ticket = prepare(initial = terminal)
+        val s = source(ticket,initial = terminal)
+        assertTrue(registry.publishVerified(s,sourceOwner,editFact,terminal,true))
+        assertNull(registry.claimMounted(ticket,target,terminal,true,true))
+    }
+
+    @Test fun genericRecipeScopeMayCarryExplicitActualDisplayNoticeOnlyAfterExactClaim() {
+        val stamp = ConsentAuthUiNotice(19L,false,false)
+        val ticket = readyEdit()
+        assertNull(registry.claimMounted(ticket,Any(),scope,true,true,displayNotice = stamp))
+        val pulse = requireNotNull(registry.claimMounted(ticket,target,scope,true,true,displayNotice = stamp))
+        assertSame(stamp,pulse.displayNotice)
+        assertNull(registry.claimMounted(ticket,target,scope,true,true,displayNotice = stamp))
+        val legacy = readyEdit()
+        // Existing generic boundary clients remain source-compatible, but an unstamped
+        // pulse may not start the new process-local playback.
+        assertNull(requireNotNull(registry.claimMounted(legacy,target,scope,true,true)).displayNotice)
+    }
+
+    @Test fun authClaimStampsNewVerifiedNoticeRatherThanGuest() {
+        val guest = ConsentAuthUiNotice(20L,false,false)
+        val verified = ConsentAuthUiNotice(21L,true,false)
+        val kind = SuccessCelebrationKind.LOGIN
+        val ticket = prepare(kind,initial = guest)
+        val s = source(ticket,kind,initial = guest)
+        assertTrue(registry.publishVerified(s,sourceOwner,SuccessCelebrationFact.AUTH_LOGIN_VERIFIED,verified,true))
+        val pulse = requireNotNull(registry.claimMounted(ticket,target,verified,true,true))
+        assertSame(verified,pulse.displayNotice)
+        assertNotSame(guest,pulse.displayNotice)
+    }
 }

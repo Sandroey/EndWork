@@ -1245,4 +1245,255 @@ class MainAgentSessionTest {
         assertTrue(done.await(5,TimeUnit.SECONDS))
         assertTrue(exceptions.toString(),exceptions.isEmpty())
     }
+
+    @Test fun exactQuoteAcceptedAsNewRowMetadataAndNeverAThirdModelMessage() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        assertTrue(s.observeTurn("真实原问题", "完整真实原回复"))
+        val original = s.snapshot()
+        val entry = original.entries.single()
+        val prior = entry.messages[1]
+        val selection = requireNotNull(MainAgentPresentation.selectQuote(original,entry.id,prior.id,prior.role,prior.text))
+        val turn = requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"请展开这句",selection))
+        val accepted = s.snapshot()
+        val new = accepted.entries.last()
+        assertEquals(turn.entryId,new.id)
+        assertEquals(listOf("请展开这句"),new.messages.map { it.text })
+        val quote = requireNotNull(new.quote)
+        assertEquals(entry.id,quote.sourceEntryId)
+        assertEquals(prior.id,quote.sourceMessageId)
+        assertEquals(prior.role,quote.role)
+        assertEquals(prior.text,quote.text)
+        assertNotSame(selection.quote,quote) // independently resolved actual source under lock
+        assertNull(original.entries.single().quote)
+        assertEquals(listOf("真实原问题","完整真实原回复"),MainAgentPresentation.ordinaryModelHistory(accepted).map { it.text })
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,turn))
+        assertTrue(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,turn,"请展开这句","继续解释"))
+        val completed = s.snapshot()
+        assertSame(quote,completed.entries.last().quote)
+        assertEquals(listOf("真实原问题","完整真实原回复","请展开这句","继续解释"),
+            MainAgentPresentation.ordinaryModelHistory(completed).map { it.text })
+        assertEquals(4,completed.messages.size)
+    }
+
+    @Test fun quoteIsRejectedIfSourceEvictedOrTokenReplacedWithoutMutatingCurrentRows() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        assertTrue(s.observeTurn("旧源","旧回复"))
+        val initial = s.snapshot()
+        val row = initial.entries.single()
+        val source = row.messages[1]
+        val selected = requireNotNull(MainAgentPresentation.selectQuote(initial,row.id,source.id,source.role,source.text))
+        repeat(4) { assertTrue(s.observeTurn("甲".repeat(8000),"乙".repeat(16000))) }
+        val before = s.snapshot()
+        assertFalse(MainAgentPresentation.quoteCurrent(before,selected))
+        assertNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"不能重放",selected))
+        assertEquals(before.messages.map { it.id },s.snapshot().messages.map { it.id })
+        val shortTurn = requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"短句"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,shortTurn))
+        assertTrue(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,shortTurn,"短句","实际短回复"))
+        val latest = s.snapshot().entries.last()
+        val candidate = requireNotNull(MainAgentPresentation.selectQuote(s.snapshot(),latest.id,latest.messages[0].id,
+            AgentSessionMessageRole.USER,"短句"))
+        val next = requireNotNull(s.main.newConversation(s.active,s.notice,s.token))
+        s.token = next
+        assertNull(s.main.observeOrdinaryStarted(s.active,s.notice,next,"不能跨会话",candidate))
+        assertTrue(s.snapshot().entries.isEmpty())
+    }
+
+    @Test fun quotedMetadataConsumesBoundedWholeEntryCapacityAndSurvivesOnlyAcceptedSourceEviction() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        assertTrue(s.observeTurn("源".repeat(2000),"答".repeat(16000)))
+        val first = s.snapshot().entries.single()
+        val selection = requireNotNull(MainAgentPresentation.selectQuote(s.snapshot(),first.id,first.messages[0].id,
+            AgentSessionMessageRole.USER,first.messages[0].text))
+        assertTrue(s.observeTurn("甲".repeat(8000),"乙".repeat(16000)))
+        assertTrue(s.observeTurn("丙".repeat(4000),"丁".repeat(16000)))
+        assertTrue(MainAgentPresentation.quoteCurrent(s.snapshot(),selection))
+        val turn = requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"问".repeat(8000),selection))
+        val accepted = s.snapshot()
+        assertTrue(accepted.entries.none { it.id == first.id })
+        assertFalse(MainAgentPresentation.quoteCurrent(accepted,selection))
+        assertEquals("源".repeat(2000),accepted.entries.last().quote?.text)
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,turn))
+        val waiting = (1..4).map {
+            requireNotNull(s.main.enqueueOrdinary(s.active,s.notice,s.token,("待"+it).repeat(4000)))
+        }
+        assertTrue(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,turn,"问".repeat(8000),"答".repeat(16000)))
+        val completed = s.snapshot()
+        val active = completed.entries.first { it.id == turn.entryId }
+        assertEquals(2000,active.quote?.text?.length)
+        assertTrue(waiting.all { q -> completed.entries.any { it.id == q.entryId && it.quote == null } })
+        assertTrue(completed.entries.sumOf { row -> row.messages.sumOf { it.text.length } +
+            (row.quote?.text?.length ?: 0) } <= 64 * 1024)
+    }
+
+    @Test fun quoteCannotReleaseCurrentPreparedToolOrEnterActiveQueue() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        assertTrue(s.observeTurn("前次问题","前次普通回答"))
+        val prior = s.snapshot().entries.single()
+        val quote = requireNotNull(MainAgentPresentation.selectQuote(s.snapshot(),prior.id,prior.messages[1].id,
+            AgentSessionMessageRole.ASSISTANT,prior.messages[1].text))
+        val tool = requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
+            AgentTimelineKind.CAMERA_RECIPE,"真实摄影操作"))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,tool,AgentTimelineEvent.PREPARED))
+        assertNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"解释",quote))
+        assertTrue(s.main.beginLocalActionPreparation(s.active,s.notice,s.token,tool))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,tool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT))
+        val active = requireNotNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"当前普通问题"))
+        assertNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"引用不能排队",quote))
+        val waiting = requireNotNull(s.main.enqueueOrdinary(s.active,s.notice,s.token,"普通等待"))
+        assertEquals(waiting.entryId,s.snapshot().entries.last().id)
+        assertNull(s.snapshot().entries.last().quote)
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.active,s.notice,s.token,active))
+        assertTrue(s.main.observeOrdinaryCompleted(s.active,s.notice,s.token,active,"当前普通问题","已答"))
+        assertNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"不可越过队首",quote))
+    }
+
+    @Test fun forgedQuoteContentAndOldIdentityDoNotAcceptOrPoisonNormalTurn() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        assertTrue(s.observeTurn("旧账户问题","普通原文"))
+        val row = s.snapshot().entries.single()
+        val message = row.messages[1]
+        val forged = AgentQuoteSelection(s.token,AgentMessageQuote(row.id,message.id,message.role,"不同内容"))
+        val before = s.snapshot()
+        assertNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"提问",forged))
+        assertEquals(before.messages.map { it.id },s.snapshot().messages.map { it.id })
+        val old = requireNotNull(MainAgentPresentation.selectQuote(before,row.id,message.id,message.role,message.text))
+        s.observeNewNotice()
+        assertNull(s.main.observeOrdinaryStarted(s.active,s.notice,s.token,"提问",old))
+        assertTrue(s.observeTurn("新账户真实问题","新回复"))
+        assertNull(s.snapshot().entries.single().quote)
+    }
+
+    private fun guidedTheme(s: Scenario): AgentToolObservation {
+        val op = requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
+            AgentTimelineKind.THEME,"请切换到浅色模式"))
+        assertTrue(s.main.beginLocalActionPreparation(s.active,s.notice,s.token,op))
+        return op
+    }
+
+    private val guidedThemeSteps = listOf(AgentTimelineEvent.THEME_TARGET_MOUNTED,
+        AgentTimelineEvent.THEME_ROW_LOCATED,AgentTimelineEvent.THEME_MENU_OPENED,
+        AgentTimelineEvent.THEME_OPTION_READY)
+
+    @Test fun guidedThemeActualStagesSettleOneStableEntryInExactOrderWithoutHistory() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val op = guidedTheme(s)
+        for (milestone in guidedThemeSteps) {
+            assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,op,milestone))
+            val active = requireNotNull(s.main.activeLocalToolEntry(s.active,s.notice,s.token,op))
+            assertEquals(op.entryId,active.id)
+            assertEquals(AgentTimelineStage.PREPARED,active.stage)
+            assertEquals(milestone,active.events.last())
+            assertTrue(active.messages.isEmpty())
+            assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,op,milestone))
+            assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,op,AgentTimelineEvent.THEME_LIGHT_APPLIED))
+        }
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,op,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,op,AgentTimelineEvent.THEME_LIGHT_APPLIED))
+        assertNull(s.main.activeLocalToolEntry(s.active,s.notice,s.token,op))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,op,AgentTimelineEvent.THEME_DARK_APPLIED))
+        val row = s.snapshot().entries.single()
+        assertEquals(op.entryId,row.id)
+        assertEquals(listOf(AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.PREPARED) +
+            guidedThemeSteps + listOf(AgentTimelineEvent.LOCAL_ACTION_STARTED,AgentTimelineEvent.THEME_LIGHT_APPLIED),
+            row.events)
+        assertEquals(8,row.events.size)
+        assertEquals("请切换到浅色模式",row.messages.single().text)
+        assertTrue(MainAgentPresentation.ordinaryModelHistory(s.snapshot()).isEmpty())
+    }
+
+    @Test fun guidedThemeStagesRejectUnclaimedNonThemeSkippedAndForeignObservations() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val mere = requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
+            AgentTimelineKind.THEME,"提案"))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,mere,AgentTimelineEvent.PREPARED))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,mere,guidedThemeSteps.first()))
+        val other = requireNotNull(s.main.observeNoImageToolAccepted(s.active,s.notice,s.token,
+            AgentTimelineKind.CAMERA_RECIPE,"摄影提案"))
+        assertTrue(s.main.beginLocalActionPreparation(s.active,s.notice,s.token,other))
+        guidedThemeSteps.forEach { assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,other,it)) }
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,other,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT))
+        val op = guidedTheme(s)
+        val forged = AgentToolObservation(op.entryId)
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,forged,guidedThemeSteps.first()))
+        guidedThemeSteps.drop(1).forEach { assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,op,it)) }
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,op,guidedThemeSteps.first()))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,op,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,op,AgentTimelineEvent.HANDOFF_REQUESTED))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,op,AgentTimelineEvent.THEME_LIGHT_ALREADY_SET))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,op,guidedThemeSteps.last()))
+        assertEquals(guidedThemeSteps.first(),s.main.activeLocalToolEntry(s.active,s.notice,s.token,op)!!.events.last())
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,op,guidedThemeSteps[1]))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,op,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+    }
+
+    @Test fun guidedThemeCanCancelBeforeSetterAtEveryActualPhaseWithoutReplay() {
+        for (count in 1..guidedThemeSteps.size) {
+            val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+            val op = guidedTheme(s)
+            guidedThemeSteps.take(count).forEach {
+                assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,op,it))
+            }
+            assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,op,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT))
+            assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,op,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+            assertNull(s.main.activeLocalToolEntry(s.active,s.notice,s.token,op))
+            assertEquals(AgentTimelineStage.CANCELLED,s.snapshot().entries.single().stage)
+            assertTrue(s.observeTurn("新的普通问题","实答"))
+        }
+    }
+
+    @Test fun guidedThemeSupersessionAndActualPauseSettleBeforeAndAfterSetterTruthfully() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val before = guidedTheme(s)
+        guidedThemeSteps.forEach { assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,before,it)) }
+        val next = guidedTheme(s)
+        assertEquals(AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT,
+            s.snapshot().entries.first { it.id == before.entryId }.events.last())
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,before,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        guidedThemeSteps.forEach { assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,next,it)) }
+        val oldOwner = s.active
+        s.go(AgentSessionActivityRole.OTHER)
+        assertFalse(s.main.recordToolEvent(oldOwner,s.notice,s.token,next,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        s.go(AgentSessionActivityRole.ASSISTANT)
+        assertEquals(AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT,
+            s.snapshot().entries.first { it.id == next.entryId }.events.last())
+        val started = guidedTheme(s)
+        guidedThemeSteps.forEach { assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,started,it)) }
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,started,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        s.go(AgentSessionActivityRole.OTHER)
+        s.go(AgentSessionActivityRole.ASSISTANT)
+        val unknown = s.snapshot().entries.first { it.id == started.entryId }
+        assertEquals(8,unknown.events.size)
+        assertEquals(AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN,unknown.events.last())
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,started,AgentTimelineEvent.THEME_LIGHT_APPLIED))
+    }
+
+    @Test fun guidedThemeAlreadySetRequiresVisibleOptionAndNoSetterOrFalseSuccess() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val op = guidedTheme(s)
+        guidedThemeSteps.dropLast(1).forEach { assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,op,it)) }
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,op,AgentTimelineEvent.THEME_LIGHT_ALREADY_SET))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,op,guidedThemeSteps.last()))
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,op,AgentTimelineEvent.THEME_LIGHT_ALREADY_SET))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,op,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        assertEquals(listOf(AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.PREPARED) +
+            guidedThemeSteps + AgentTimelineEvent.THEME_LIGHT_ALREADY_SET,s.snapshot().entries.single().events)
+    }
+
+    @Test fun guidedThemeNewIdentityCannotAcceptOldMilestoneOrPoisonFreshObservation() {
+        val s = Scenario(AgentSessionActivityRole.ASSISTANT)
+        val stale = guidedTheme(s)
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,stale,guidedThemeSteps.first()))
+        val oldToken = s.token
+        val oldNotice = s.notice
+        s.observeNewNotice()
+        val fresh = guidedTheme(s)
+        assertFalse(s.main.recordToolEvent(s.active,oldNotice,oldToken,stale,guidedThemeSteps[1]))
+        assertFalse(s.main.recordToolEvent(s.active,s.notice,s.token,stale,guidedThemeSteps[1]))
+        guidedThemeSteps.forEach { assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,fresh,it)) }
+        assertTrue(s.main.recordToolEvent(s.active,s.notice,s.token,fresh,AgentTimelineEvent.LOCAL_NOT_APPLIED))
+        assertEquals(fresh.entryId,s.snapshot().entries.single().id)
+        assertEquals(AgentTimelineStage.NOT_APPLIED,s.snapshot().entries.single().stage)
+    }
+
 }

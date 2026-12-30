@@ -317,4 +317,135 @@ class MainAgentPresentationTest {
         assertTrue(s.visible().isEmpty())
         assertTrue(s.history().isEmpty())
     }
+
+    @Test fun exactLongPressSelectionRequiresFullCompletedPlainTextAndMatchingStableIdsRole() {
+        val s = Scenario()
+        s.ordinary("相机怎么用","完整答复请参考光线与构图")
+        val snapshot = s.snapshot()
+        val row = s.visible().single()
+        val user = requireNotNull(MainAgentPresentation.selectQuote(snapshot,row.id,requireNotNull(row.userMessageId),
+            AgentSessionMessageRole.USER,"相机怎么用"))
+        val reply = requireNotNull(MainAgentPresentation.selectQuote(snapshot,row.id,requireNotNull(row.assistantMessageId),
+            AgentSessionMessageRole.ASSISTANT,"完整答复请参考光线与构图"))
+        assertSame(snapshot.token,user.token)
+        assertEquals(row.id,reply.quote.sourceEntryId)
+        assertEquals(requireNotNull(row.assistantMessageId),reply.quote.sourceMessageId)
+        assertEquals(AgentSessionMessageRole.ASSISTANT,reply.quote.role)
+        assertTrue(MainAgentPresentation.quoteCurrent(snapshot,reply))
+        assertNull(MainAgentPresentation.selectQuote(snapshot,row.id,reply.quote.sourceMessageId,
+            AgentSessionMessageRole.ASSISTANT,"完整答复"))
+        assertNull(MainAgentPresentation.selectQuote(snapshot,row.id,reply.quote.sourceMessageId,
+            AgentSessionMessageRole.USER,reply.quote.text))
+        assertNull(MainAgentPresentation.selectQuote(snapshot,row.id+9,reply.quote.sourceMessageId,
+            AgentSessionMessageRole.ASSISTANT,reply.quote.text))
+        assertNull(MainAgentPresentation.selectQuote(snapshot,row.id,reply.quote.sourceMessageId+9,
+            AgentSessionMessageRole.ASSISTANT,reply.quote.text))
+        assertFalse(MainAgentPresentation.quoteCurrent(AgentConversationSnapshot(AgentConversationToken(),snapshot.entries),reply))
+        assertFalse(reply.toString().contains(reply.quote.text))
+        assertFalse(reply.quote.toString().contains(reply.quote.text))
+    }
+
+    @Test fun quoteRefusesPartialStatusRichProtectedAndOtherNonCanonicalRows() {
+        val s = Scenario()
+        assertNotNull(s.main.claimColdGreeting(s.ai,s.notice,s.token))
+        s.local(AgentTimelineKind.THEME,"浅色模式",AgentTimelineEvent.THEME_LIGHT_ALREADY_SET)
+        s.redactedTool(AgentTimelineKind.SELECTED_TEXT,listOf(AgentTimelineEvent.Q_EXECUTION_STARTED,AgentTimelineEvent.Q_TEXT_RETURNED))
+        val rich = requireNotNull(s.main.observeOrdinaryStarted(s.ai,s.notice,s.token,"本地说明"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.ai,s.notice,s.token,rich))
+        assertTrue(s.main.observeOrdinaryVisibleOnly(s.ai,s.notice,s.token,rich,"本地说明","可见而非普通模型答复"))
+        val pending = requireNotNull(s.main.observeOrdinaryStarted(s.ai,s.notice,s.token,"尚未完成"))
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.ai,s.notice,s.token,pending))
+        val waiting = requireNotNull(s.main.enqueueOrdinary(s.ai,s.notice,s.token,"等待"))
+        val snapshot = s.snapshot()
+        snapshot.entries.forEach { row -> row.messages.forEach { message ->
+            assertNull(MainAgentPresentation.selectQuote(snapshot,row.id,message.id,message.role,message.text))
+        } }
+        assertTrue(snapshot.entries.any { it.id == waiting.entryId })
+    }
+
+    @Test fun quoteBoundAndMalformedUtf16DuplicateIdsAreRejectedWithoutTruncation() {
+        fun pair(text:String): AgentConversationSnapshot {
+            val user = AgentSessionMessage(1,AgentSessionMessageRole.USER,AgentSessionMessageOrigin.ORDINARY,"问题")
+            val assistant = AgentSessionMessage(2,AgentSessionMessageRole.ASSISTANT,AgentSessionMessageOrigin.ORDINARY,text)
+            return AgentConversationSnapshot(AgentConversationToken(),listOf(AgentTimelineEntry(1,AgentTimelineKind.ORDINARY,
+                listOf(user,assistant),listOf(AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.ORDINARY_ATTEMPT_STARTED,
+                    AgentTimelineEvent.ORDINARY_COMPLETED))))
+        }
+        val exact = "甲".repeat(MAX_AGENT_QUOTE_CHARS)
+        assertEquals(exact,MainAgentPresentation.selectQuote(pair(exact),1,2,AgentSessionMessageRole.ASSISTANT,exact)?.quote?.text)
+        for (text in listOf(exact+"乙"," ",String(charArrayOf(0xD800.toChar())),String(charArrayOf(0.toChar())))) {
+            assertNull(MainAgentPresentation.selectQuote(pair(text),1,2,AgentSessionMessageRole.ASSISTANT,text))
+        }
+        val snapshot = pair("原文")
+        assertNull(MainAgentPresentation.selectQuote(AgentConversationSnapshot(snapshot.token,snapshot.entries+snapshot.entries),
+            1,2,AgentSessionMessageRole.ASSISTANT,"原文"))
+    }
+
+    @Test fun acceptedQuoteVisibleOnlyAsMetadataNotAsSyntheticMessagesOrHistory() {
+        val s = Scenario()
+        s.ordinary("原问题","原回复")
+        val first = s.snapshot().entries.single()
+        val selected = requireNotNull(MainAgentPresentation.selectQuote(s.snapshot(),first.id,first.messages[1].id,
+            AgentSessionMessageRole.ASSISTANT,"原回复"))
+        val current = requireNotNull(s.main.observeOrdinaryStarted(s.ai,s.notice,s.token,"请补充",selected))
+        val visible = s.visible().last()
+        assertEquals(current.entryId,visible.id)
+        assertEquals("请补充",visible.userText)
+        assertEquals("原回复",visible.quote?.text)
+        assertNull(visible.assistantText)
+        assertNull(MainAgentPresentation.selectQuote(s.snapshot(),visible.id,visible.userMessageId!!,
+            AgentSessionMessageRole.USER,"请补充")) // not yet a completed canonical pair
+        assertEquals(listOf("原问题","原回复"),s.history().map { it.text })
+        assertTrue(s.main.markOrdinaryAttemptStarted(s.ai,s.notice,s.token,current))
+        assertTrue(s.main.observeOrdinaryCompleted(s.ai,s.notice,s.token,current,"请补充","已补充"))
+        assertEquals(listOf("原问题","原回复","请补充","已补充"),s.history().map { it.text })
+        assertEquals("原回复",s.visible().last().quote?.text)
+    }
+
+    @Test fun malformedProtectedOrWaitingProjectionCannotCarryQuoteText() {
+        val source = AgentMessageQuote(1,2,AgentSessionMessageRole.ASSISTANT,"普通原回复")
+        val protectedLabel = AgentSessionMessage(3,AgentSessionMessageRole.USER,
+            AgentSessionMessageOrigin.TOOL_COMMAND,"仅固定状态")
+        val protected = AgentTimelineEntry(3,AgentTimelineKind.CLOUD_REFINE,listOf(protectedLabel),
+            listOf(AgentTimelineEvent.ACCEPTED),source)
+        val waitingUser = AgentSessionMessage(4,AgentSessionMessageRole.USER,AgentSessionMessageOrigin.ORDINARY,"排队问题")
+        val waiting = AgentTimelineEntry(4,AgentTimelineKind.ORDINARY,listOf(waitingUser),
+            listOf(AgentTimelineEvent.ORDINARY_QUEUED),source)
+        val snapshot = AgentConversationSnapshot(AgentConversationToken(),listOf(protected,waiting))
+        assertTrue(MainAgentPresentation.visibleEntries(snapshot).all { it.quote == null })
+        assertTrue(MainAgentPresentation.ordinaryModelHistory(snapshot).isEmpty())
+    }
+
+    @Test fun guidedThemeVisibleStepsAreActualPreparationNotASettingReceipt() {
+        val s = Scenario()
+        s.ordinary("普通问题","实际回复")
+        val tool = requireNotNull(s.main.observeNoImageToolAccepted(s.ai,s.notice,s.token,
+            AgentTimelineKind.THEME,"请切换浅色模式"))
+        assertTrue(s.main.beginLocalActionPreparation(s.ai,s.notice,s.token,tool))
+        val expected = listOf(AgentTimelineEvent.THEME_TARGET_MOUNTED to "已打开外观设置，尚未修改主题",
+            AgentTimelineEvent.THEME_ROW_LOCATED to "已定位主题入口，尚未修改主题",
+            AgentTimelineEvent.THEME_MENU_OPENED to "已打开主题选项，尚未修改主题",
+            AgentTimelineEvent.THEME_OPTION_READY to "已定位可用的目标选项，尚未应用主题")
+        for ((event,label) in expected) {
+            assertTrue(s.main.recordToolEvent(s.ai,s.notice,s.token,tool,event))
+            val step = MainAgentPresentation.visibleEntry(
+                requireNotNull(s.main.activeLocalToolEntry(s.ai,s.notice,s.token,tool)))
+            assertEquals(tool.entryId,step.id)
+            assertEquals(AgentTimelineStage.PREPARED,step.stage)
+            assertEquals(label,step.steps.last().text)
+            assertNull(step.userText)
+            assertNull(step.assistantText)
+            assertEquals(listOf("普通问题","实际回复"),s.history().map { it.text })
+        }
+        assertTrue(s.main.recordToolEvent(s.ai,s.notice,s.token,tool,AgentTimelineEvent.LOCAL_ACTION_STARTED))
+        assertTrue(s.main.recordToolEvent(s.ai,s.notice,s.token,tool,AgentTimelineEvent.THEME_LIGHT_APPLIED))
+        val completed = s.visible().last()
+        assertEquals(tool.entryId,completed.id)
+        assertEquals("请切换浅色模式",completed.userText)
+        assertEquals("已核实切换到浅色模式",completed.steps.last().text)
+        assertEquals(8,completed.steps.size)
+        assertNull(completed.quote)
+        assertEquals(listOf("普通问题","实际回复"),s.history().map { it.text })
+    }
+
 }

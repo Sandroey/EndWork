@@ -13,6 +13,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -47,6 +49,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -55,6 +58,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,6 +66,9 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
@@ -71,9 +78,23 @@ import androidx.compose.ui.unit.sp
 import com.example.mpfor200.tools.SettingsManager
 import com.example.mpfor200.screens.ai.GuidedVisit
 import com.example.mpfor200.screens.ai.AppShortcut
+import com.example.mpfor200.agent.appintent.LocalThemeSettingsPort
+import com.example.mpfor200.agent.appintent.ThemeExecutionResult
+import com.example.mpfor200.agent.appintent.ThemeMode
+import com.example.mpfor200.agent.appintent.ThemePortReadback
+import com.example.mpfor200.agent.session.AgentTimelineEvent
+import com.example.mpfor200.ui.effects.AgentActionVisualBoundary
+import com.example.mpfor200.ui.effects.AgentActionVisualOverlay
+import com.example.mpfor200.ui.effects.AgentActionVisualRun
+import com.example.mpfor200.ui.effects.AgentStagedVisualTicket
+import com.example.mpfor200.ui.effects.AgentVisualStep
+import com.example.mpfor200.ui.effects.AgentVisualStepOutcome
+import com.example.mpfor200.ui.effects.AgentVisualTarget
+import com.example.mpfor200.ui.effects.agentVisualAnchor
+import com.example.mpfor200.ui.effects.rememberAgentStagedVisualHost
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import com.example.mpfor200.ui.glass.AmbientStyle
 import com.example.mpfor200.ui.glass.DynamicAmbientBackground
 import com.example.mpfor200.ui.glass.LiquidGlassSelectPopup
@@ -115,6 +136,28 @@ class SettingsActivity : com.example.mpfor200.ui.transition.TransitionActivity()
 @Composable
 internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
     var loaded by remember { mutableStateOf(false) }
+    val ctx = LocalContext.current
+    val view = LocalView.current
+    val guideUi = visit?.themeTarget
+    val guidedHost = if (guideUi != null) rememberAgentStagedVisualHost(guideUi.owner) else null
+    var guidedCancelled by remember(visit) { mutableStateOf(false) }
+    var guidedFinished by remember(visit) { mutableStateOf(false) }
+    var guidedVisualTick by remember(visit) { mutableStateOf(Any()) }
+    var themeRowCoords by remember(visit) { mutableStateOf<LayoutCoordinates?>(null) }
+    var themeTriggerCoords by remember(visit) { mutableStateOf<LayoutCoordinates?>(null) }
+    var guidedMenuCoords by remember(visit) { mutableStateOf<LayoutCoordinates?>(null) }
+    var guidedOptionCoords by remember(visit) { mutableStateOf<LayoutCoordinates?>(null) }
+    var guidedOptionReady by remember(visit) { mutableStateOf(false) }
+    fun stopGuided() {
+        if (guideUi != null && !guidedCancelled && !guidedFinished) {
+            guidedCancelled = true
+            guideUi.cancel()
+            guidedHost?.clear(guideUi.owner)
+        }
+    }
+    if (guideUi != null) DisposableEffect(guideUi) {
+        onDispose { guideUi.cancel(); guidedHost?.clear(guideUi.owner) }
+    }
 
     // 拍摄与出片核心偏好
     var cloudFilters by remember { mutableStateOf(SettingsManager.cloudCameraFilters) }
@@ -132,9 +175,11 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
     var themeMorphActive by remember { mutableStateOf(false) }
     val settingsBackdrop = rememberLayerBackdrop()
     val watermarkTarget = remember { BringIntoViewRequester() }
+    val themeTarget = remember { BringIntoViewRequester() }
     val targetingMark = visit?.command?.watermark != null || visit?.command == AppShortcut.MarkMenu
     val targetingTheme = visit?.command?.theme != null || visit?.command == AppShortcut.ThemeMenu
     fun setWatermark(value: Boolean) {
+        stopGuided()
         watermarkEnabled = value
         SettingsManager.watermarkEnabled = value
     }
@@ -142,8 +187,12 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
         ThemeRuntime.set(value)
         showThemePicker = false
     }
+    fun toggleThemePicker() {
+        AppHaptics.lightTap(view)
+        showThemePicker = !showThemePicker
+    }
     LaunchedEffect(visit) {
-        if (visit == null || visit.stopped) return@LaunchedEffect
+        if (visit == null || visit.stopped || guideUi != null) return@LaunchedEffect
         // Manual navigation may locate a setting, never change its value or auto-return.
         if (targetingMark) watermarkTarget.bringIntoView()
         if (targetingTheme) showThemePicker = true
@@ -162,8 +211,6 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
         else -> Icons.Rounded.LightMode
     }
 
-    val ctx = LocalContext.current
-    val view = LocalView.current
     var cacheBytes by remember { mutableLongStateOf(0L) }
     var cacheClearing by remember { mutableStateOf(false) }
     val versionName = BuildConfig.VERSION_NAME
@@ -186,9 +233,135 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
         }
     }
 
+
+    // Only an explicitly minted theme visit can use these actual Settings controls.
+    // The visible target admission is distinct from the departed assistant page.
+    fun actualGuidedMount(): Boolean = loaded && visit?.navigationSettled == true &&
+        visit?.stopped == false && !guidedCancelled && !guidedFinished &&
+        view.isAttachedToWindow && view.isShown && view.windowVisibility == android.view.View.VISIBLE &&
+        guidedRootVisible(rootCoords)
+    fun actualGuidedCurrent(): Boolean = actualGuidedMount() && guideUi?.fence() != null
+    fun rowVisible(): Boolean = guidedNodeVisible(rootCoords,themeRowCoords) &&
+        guidedNodeVisible(rootCoords,themeTriggerCoords) && !themeMorphActive
+    fun optionVisible(): Boolean = showThemePicker && guidedOptionReady &&
+        guidedNodeVisible(rootCoords,guidedMenuCoords) && guidedNodeVisible(rootCoords,guidedOptionCoords)
+    fun observeGuide(event: AgentTimelineEvent): Boolean =
+        (guideUi?.record(event) == true).also { if (it) guidedVisualTick = Any() }
+
+    LaunchedEffect(visit,loaded,guidedCancelled) {
+        val ui = guideUi ?: return@LaunchedEffect
+        val host = guidedHost ?: return@LaunchedEffect
+        val exactVisit = visit ?: return@LaunchedEffect
+        if (!loaded || guidedCancelled || guidedFinished || exactVisit.stopped) return@LaunchedEffect
+        var finished = false
+        var active: AgentStagedVisualTicket? = null
+        suspend fun awaitActual(condition: () -> Boolean, admitted: Boolean): Boolean =
+            withTimeoutOrNull(3000L) {
+                while (!guidedCancelled && !exactVisit.stopped &&
+                    (!admitted || actualGuidedCurrent())) {
+                    if (condition()) return@withTimeoutOrNull true
+                    withFrameNanos { }
+                }
+                false
+            } == true
+        suspend fun beginActual(step: AgentVisualStep,target: AgentVisualTarget?,
+                                ready: () -> Boolean): AgentStagedVisualTicket? {
+            if (!actualGuidedCurrent() || !ready()) return null
+            val ticket = host.begin(ui.owner,ui.observation,target,step) ?: return null
+            active = ticket
+            if (!host.awaitVisible(ticket,ui.reducedMotion()) { actualGuidedCurrent() && ready() } ||
+                !actualGuidedCurrent() || !ready() || !host.invoked(ticket) ||
+                !host.isInvokedCurrent(ticket) || !actualGuidedCurrent() || !ready()) return null
+            return ticket
+        }
+        fun completeActual(ticket:AgentStagedVisualTicket,outcome:AgentVisualStepOutcome) {
+            host.complete(ticket,outcome)
+            if (active === ticket) active = null
+        }
+        try {
+            // No synthetic delay or simulated input. Wait for the actual destination
+            // transition/attachment and its measured settings row before real scrolling.
+            if (!awaitActual({ actualGuidedMount() && themeRowCoords?.isAttached == true },false) ||
+                !ui.mount(exactVisit,::actualGuidedMount)) return@LaunchedEffect
+            guidedVisualTick = Any()
+            val scroll = beginActual(AgentVisualStep.THEME_SETTINGS_SCROLL,null) {
+                themeRowCoords?.isAttached == true
+            } ?: return@LaunchedEffect
+            if (!host.isInvokedCurrent(scroll) || !actualGuidedCurrent()) return@LaunchedEffect
+            if (withTimeoutOrNull(3000L) { themeTarget.bringIntoView(); true } != true ||
+                !awaitActual(::rowVisible,true) || !host.isInvokedCurrent(scroll))
+                return@LaunchedEffect
+            completeActual(scroll,AgentVisualStepOutcome.VERIFIED)
+            if (!observeGuide(AgentTimelineEvent.THEME_ROW_LOCATED)) return@LaunchedEffect
+
+            val control = beginActual(AgentVisualStep.THEME_CONTROL_OPEN,AgentVisualTarget.THEME_CONTROL) {
+                rowVisible() && !showThemePicker
+            } ?: return@LaunchedEffect
+            if (!host.isInvokedCurrent(control) || !actualGuidedCurrent() || !rowVisible() ||
+                showThemePicker) return@LaunchedEffect
+            // Same actual handler as the visible trigger; never synthesize a touch event.
+            toggleThemePicker()
+            completeActual(control,AgentVisualStepOutcome.HANDOFF_REQUESTED)
+            if (!awaitActual({ showThemePicker && guidedNodeVisible(rootCoords,guidedMenuCoords) },true) ||
+                !observeGuide(AgentTimelineEvent.THEME_MENU_OPENED)) return@LaunchedEffect
+            if (!awaitActual(::optionVisible,true) ||
+                !observeGuide(AgentTimelineEvent.THEME_OPTION_READY)) return@LaunchedEffect
+
+            val option = beginActual(AgentVisualStep.THEME_MODE_SELECT,AgentVisualTarget.THEME_MODE_OPTION,::optionVisible)
+                ?: return@LaunchedEffect
+            // This exact drawn option may dismiss as a result of the actual setter.
+            // Before physical change require the visible option; afterwards only the
+            // fresh visit/authority and actual preference/runtime readback settle it.
+            val port = object: LocalThemeSettingsPort {
+                override fun read() = ThemePortReadback(ThemeMode.exact(ThemeRuntime.mode),
+                    ThemeMode.exact(SettingsManager.themeMode))
+                override fun set(mode:ThemeMode) {
+                    check(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+                    setTheme(mode.id)
+                }
+            }
+            val result = ui.executor.executeGuided(ui.permit,{
+                if (actualGuidedCurrent() && (ui.permit.setterStarted ||
+                        (optionVisible() && host.isInvokedCurrent(option)))) ui.fence() else null
+            },port) {
+                if (!actualGuidedCurrent() || !optionVisible() || !host.isInvokedCurrent(option)) false
+                else observeGuide(AgentTimelineEvent.LOCAL_ACTION_STARTED) &&
+                    actualGuidedCurrent() && optionVisible() && host.isInvokedCurrent(option)
+            }
+            val outcome = when(result) {
+                is ThemeExecutionResult.Applied -> AgentVisualStepOutcome.VERIFIED
+                is ThemeExecutionResult.AlreadySet -> AgentVisualStepOutcome.ALREADY_SET
+                is ThemeExecutionResult.NotApplied -> AgentVisualStepOutcome.NOT_APPLIED
+                ThemeExecutionResult.Unknown -> AgentVisualStepOutcome.UNKNOWN
+            }
+            completeActual(option,outcome)
+            ui.finish(result)
+            finished = true
+            guidedFinished = true
+        } catch (cancel: kotlinx.coroutines.CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            // A real failure stays in the visible Settings page for manual control.
+        } finally {
+            active?.let(host::cancel)
+            if (!finished) {
+                ui.cancel()
+                guidedCancelled = true
+            }
+        }
+    }
+
     Box(
         Modifier
             .fillMaxSize()
+            .then(if (guideUi != null && !guidedCancelled && !guidedFinished) Modifier.pointerInput(guideUi) {
+                // Observe real manual contact without consuming it. The normal controls
+                // still receive their original gesture/selection.
+                awaitEachGesture {
+                    awaitFirstDown(requireUnconsumed = false,pass = PointerEventPass.Initial)
+                    stopGuided()
+                }
+            } else Modifier)
             .onGloballyPositioned { rootCoords = it }
     ) {
         Box(
@@ -218,6 +391,7 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                 ) {
                     IconButton(
                         onClick = {
+                            stopGuided()
                             AppHaptics.lightTap(view)
                             onBack()
                         },
@@ -246,8 +420,11 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .then(if (guideUi != null) Modifier.bringIntoViewRequester(themeTarget)
+                                .onGloballyPositioned { themeRowCoords = it } else Modifier)
                             .background(if (targetingTheme) AppColor.accentSoft else Color.Transparent)
                             .clickable(remember { MutableInteractionSource() }, null) {
+                                stopGuided()
                                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                                 showThemePicker = !showThemePicker
                             }
@@ -266,10 +443,14 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                             snapJolt = themeSnapJolt,
                             morphActive = themeMorphActive,
                             onClick = {
-                                AppHaptics.lightTap(view)
-                                showThemePicker = !showThemePicker
+                                stopGuided()
+                                toggleThemePicker()
                             },
+                            modifier = if (guideUi != null && guidedHost != null &&
+                                !guidedCancelled && !guidedFinished) Modifier.agentVisualAnchor(
+                                guidedHost,AgentVisualTarget.THEME_CONTROL,guideUi.observation) else Modifier,
                             onPositioned = { coords ->
+                                if (guideUi != null) themeTriggerCoords = coords
                                 val root = rootCoords
                                 if (root != null && root.isAttached && coords.isAttached) {
                                     themeTriggerBounds = root.localBoundingBoxOf(coords, clipBounds = false)
@@ -289,6 +470,7 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                             else "在手机上套用滤镜。开启后上传至即梦，成功后替换原片",
                         checked = cloudFilters
                     ) {
+                        stopGuided()
                         cloudFilters = it
                         SettingsManager.cloudCameraFilters = it
                     }
@@ -307,6 +489,7 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                         subtitle = "拍照时自动写入 GPS 位置信息，用于本地地图标记",
                         checked = autoTagLocation
                     ) {
+                        stopGuided()
                         autoTagLocation = it
                         SettingsManager.autoTagLocation = it
                     }
@@ -316,6 +499,7 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                         subtitle = "AI 拍摄处理完成后自动发布到社区",
                         checked = autoPublish
                     ) {
+                        stopGuided()
                         autoPublish = it
                         SettingsManager.autoPublish = it
                     }
@@ -329,6 +513,7 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                         title = "清除图片缓存",
                         subtitle = if (cacheClearing) "正在清理…" else "当前占用 ${formatBytes(cacheBytes)}"
                     ) {
+                        stopGuided()
                         if (!cacheClearing) {
                             if (cacheBytes <= 0L) {
                                 Toast.makeText(ctx, "当前没有可清理的缓存", Toast.LENGTH_SHORT).show()
@@ -346,6 +531,7 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
                             "版本 $versionName · 毕业设计"
                         }
                     ) {
+                        stopGuided()
                         showAboutDialog = true
                     }
                 }
@@ -361,14 +547,26 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
             selectedValue = ThemeRuntime.mode,
             selectedLabel = ThemeRuntime.label(),
             selectedIcon = currentThemeIcon,
-            onSelect = ::setTheme,
+            onSelect = { value -> stopGuided(); setTheme(value) },
             onToggleTrigger = {
+                stopGuided()
                 view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
                 showThemePicker = !showThemePicker
             },
-            onDismiss = { showThemePicker = false },
+            onDismiss = { stopGuided(); showThemePicker = false },
             onMorphActiveChange = { themeMorphActive = it },
-            onSnapJoltChange = { themeSnapJolt = it }
+            onSnapJoltChange = { themeSnapJolt = it },
+            guidedOptionValue = guideUi?.permit?.action?.target?.id,
+            guidedOptionModifier = if (guideUi != null && guidedHost != null &&
+                !guidedCancelled && !guidedFinished) Modifier.agentVisualAnchor(
+                guidedHost,AgentVisualTarget.THEME_MODE_OPTION,guideUi.observation) else Modifier,
+            onGuidedMenuPositioned = if (guideUi != null && !guidedCancelled && !guidedFinished) ({ coords ->
+                guidedMenuCoords = coords
+            }) else null,
+            onGuidedOptionPositioned = if (guideUi != null && !guidedCancelled && !guidedFinished) ({ coords,ready ->
+                guidedOptionCoords = coords
+                guidedOptionReady = ready
+            }) else null
         )
 
         if (showClearCacheConfirm) {
@@ -402,8 +600,48 @@ internal fun SettingsContent(onBack: () -> Unit, visit: GuidedVisit? = null) {
         if (showDiagnosticsDialog) {
             DiagnosticsDialog(onDismiss = { showDiagnosticsDialog = false })
         }
+        if (guideUi != null && guidedHost != null && !guidedCancelled && !guidedFinished) {
+            // Stage receipts wake the actual mounted target visual, not a historical
+            // or source-page approximation of the operation.
+            @Suppress("UNUSED_VARIABLE") val revision = guidedVisualTick
+            val run = remember(guideUi) { AgentActionVisualRun.guidedTheme(
+                guideUi.surface,guideUi.token,guideUi.observation) }
+            val current = actualGuidedCurrent()
+            val live = if (current) guideUi.liveEntry() else null
+            val visual = AgentActionVisualBoundary.current(run,guideUi.surface,guideUi.token,current,live)
+            // Only the same actual guided operation keeps the decorative rim between
+            // true step tickets; no missing-ticket path can acknowledge an action.
+            AgentActionVisualOverlay(visual,reducedMotion=guideUi.reducedMotion(),
+                modifier=Modifier.matchParentSize(),stagedHost=guidedHost,
+                continuityRef=guideUi.observation,
+                continuityVisible=visual != null && actualGuidedCurrent())
+        }
     }
 }
+
+/** Real measured destination and exact child clipping. No visual rectangle is input authority. */
+private fun guidedRootVisible(root: LayoutCoordinates?): Boolean = try {
+    if (root == null || !root.isAttached || root.size.width <= 0 || root.size.height <= 0) false
+    else root.boundsInWindow().let { r ->
+        r.width.isFinite() && r.height.isFinite() && r.width + 1f >= root.size.width &&
+            r.height + 1f >= root.size.height
+    }
+} catch (_:Exception) { false }
+
+private fun guidedNodeVisible(root: LayoutCoordinates?,node: LayoutCoordinates?): Boolean = try {
+    if (!guidedRootVisible(root) || root == null || node == null || !node.isAttached ||
+        node.size.width <= 0 || node.size.height <= 0) false
+    else {
+        val full=root.localBoundingBoxOf(node,clipBounds=false)
+        val clip=root.localBoundingBoxOf(node,clipBounds=true)
+        val window=node.boundsInWindow()
+        full.left.isFinite() && full.top.isFinite() && full.right.isFinite() && full.bottom.isFinite() &&
+            full.width > 0f && full.height > 0f && full.left >= -1f && full.top >= -1f &&
+            full.right <= root.size.width+1f && full.bottom <= root.size.height+1f &&
+            clip.width + 1f >= full.width && clip.height + 1f >= full.height &&
+            window.width + 1f >= full.width && window.height + 1f >= full.height
+    }
+} catch (_:Exception) { false }
 
 // ===================== 组件 =====================
 

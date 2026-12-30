@@ -122,6 +122,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onLongClick
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.draw.drawBehind
@@ -182,6 +183,9 @@ import com.example.mpfor200.screens.FeedSearchActivity
 import com.example.mpfor200.screens.editor.PhotoEditorActivity
 import com.example.mpfor200.screens.gallery.PhotoPickerActivity
 import com.example.mpfor200.agent.appintent.LocalThemeSettingsPort
+import com.example.mpfor200.agent.appintent.GuidedThemeTarget
+import com.example.mpfor200.agent.appintent.GuidedThemeTargetFence
+import com.example.mpfor200.agent.appintent.SetThemeAction
 import com.example.mpfor200.agent.appintent.ThemeActionExecutor
 import com.example.mpfor200.agent.appintent.ThemeCapabilityEvidence
 import com.example.mpfor200.agent.appintent.ThemeDecision
@@ -210,7 +214,6 @@ import com.example.mpfor200.agent.consent.RemoteConsentPayload
 import com.example.mpfor200.agent.consent.RemoteConsentPhase
 import com.example.mpfor200.server.AgentPlan
 import com.example.mpfor200.server.AiChatAction
-import com.example.mpfor200.server.AiChatHistoryItem
 import com.example.mpfor200.server.AiChatRequest
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.tools.SettingsManager
@@ -325,6 +328,15 @@ private class ActualMainOrdinary(
     val token: AgentConversationToken,
     val observation: AgentOrdinaryTurnObservation
 )
+/** A selected plain message from this exact actual page. No persisted draft, tool
+ * capability, selected source, or remote authority is carried by the quotation. */
+private class ActualQuoteDraft(
+    val surface: MainAgentRuntimeBridge.ForegroundSurface,val token: AgentConversationToken,
+    val selection: AgentQuoteSelection,val lease: AgentPageAdmissionLease,
+    val notice: Any,val continuity: Any
+) {
+    override fun toString() = "ActualQuoteDraft(redacted)"
+}
 /** Page-local waiting text: the session owns its visible row, not execution permission. */
 private class ActualQueuedOrdinary(
     val surface: MainAgentRuntimeBridge.ForegroundSurface, val token: AgentConversationToken,
@@ -498,6 +510,7 @@ private fun AiWorkspace(
     var visualRun by remember { mutableStateOf<AgentActionVisualRun?>(null) }
     var ordinaryObservation by remember { mutableStateOf<ActualMainOrdinary?>(null) }
     var waitingOrdinary by remember { mutableStateOf<List<ActualQueuedOrdinary>>(emptyList()) }
+    var quoteDraft by remember { mutableStateOf<ActualQuoteDraft?>(null) }
     var liveOrdinary by remember { mutableStateOf<ActualMainOrdinary?>(null) }
     var preparedLocalTool by remember { mutableStateOf<ActualMainTool?>(null) }
     var preparedLocalTurn by remember { mutableStateOf<DotChatTurn?>(null) }
@@ -553,7 +566,7 @@ private fun AiWorkspace(
         preparedLocalTool = null
         preparedLocalTurn = null
         presentationFence = Any()
-        if (resetContinuity) { previousCamera = null; continuityBoundary = Any() }
+        if (resetContinuity) { previousCamera = null; continuityBoundary = Any(); quoteDraft = null }
     }
     fun dropLiveHistory() {
         visualRun = null
@@ -571,6 +584,7 @@ private fun AiWorkspace(
     fun refreshMain() {
         val actual = observedWorkbenchAuth()
         if (mainNotice?.same(actual) != true) {
+            quoteDraft = null
             cancelStagedSource()
             stagedVisualHost.clear(pageOwner)
             cancelWaitingOrdinary()
@@ -583,6 +597,7 @@ private fun AiWorkspace(
         val surface = if (actualResumed()) AndroidMainAgentRuntime.foregroundSurface(ownerActivity) else null
         val token = surface?.conversationToken()
         if (surface == null || token == null) {
+            quoteDraft = null
             cancelStagedSource()
             stagedVisualHost.clear(pageOwner)
             cancelWaitingOrdinary()
@@ -632,6 +647,11 @@ private fun AiWorkspace(
         mainSurface = surface
         mainToken = token
         mainSnapshot = snapshot
+        quoteDraft?.let { selected ->
+            if (selected.surface !== surface || selected.token !== token ||
+                selected.notice !== actual.reference || selected.continuity !== continuityBoundary ||
+                !MainAgentPresentation.quoteCurrent(snapshot,selected.selection)) quoteDraft = null
+        }
         // Terminal failure/leave may have already settled waiting rows; no history replay.
         waitingOrdinary = waitingOrdinary.filter { it.surface === surface && it.token === token &&
             AgentConversationUiProjection.isWaiting(snapshot,it.observation.entryId) }
@@ -840,6 +860,7 @@ private fun AiWorkspace(
         val next = boundary.observeAuth(consentState,pageOwner,mark)
         if (next === consentState) return admittedNotice && !consentState.closed
         // Synchronous presentation fence first. A current old run cannot write into a replacement.
+        guide.cancelThemeTarget()
         themeForegroundEpoch.invalidate()
         latestThemeFeedback = null
         publishConsent(next)
@@ -927,6 +948,20 @@ private fun AiWorkspace(
         consentState.selection !== ConsentUiSelection.None || selectedLocalUri != null || turns.isNotEmpty(),
         consentState.launch != null || consentState.localLaunch != null || expectedLaunch != null || workJob != null)
     fun noSelectedImage(): Boolean = currentImages().definitelyNone
+    fun quoteDraftCurrent(draft: ActualQuoteDraft,requireSource: Boolean = true): Boolean {
+        if (quoteDraft !== draft || !actualResumed() || !sessionReady || mode != AiMode.Chat ||
+            !UserManager.isLoggedIn || !noSelectedImage() ||
+            consentState.selection !== ConsentUiSelection.None || consentState.active != null ||
+            workChoice != null || workJob != null || expectedLaunch != null ||
+            mainSurface !== draft.surface || mainToken !== draft.token ||
+            AndroidMainAgentRuntime.foregroundSurface(ownerActivity) !== draft.surface ||
+            draft.surface.conversationToken() !== draft.token ||
+            observedPageNotice()?.reference !== draft.notice || draft.continuity !== continuityBoundary ||
+            !pageLeaseCurrent(draft.lease)) return false
+        return !requireSource || draft.surface.conversationSnapshot(draft.token)?.let {
+            MainAgentPresentation.quoteCurrent(it,draft.selection)
+        } == true
+    }
     fun sameInputOwner(expected: ConsentUiFence): Boolean = boundary.sameInputOwner(consentState,expected)
     fun startWork(block: suspend (Any) -> Unit) {
         cancelWork()
@@ -965,6 +1000,7 @@ private fun AiWorkspace(
         consentState.finished != null
     fun closeWorkbenchPage(): Boolean {
         val risk = privateWorkbenchFrame()
+        guide.stop()
         themeForegroundEpoch.invalidate()
         latestThemeFeedback = null
         invalidateCards(true)
@@ -1495,6 +1531,8 @@ private fun AiWorkspace(
                     }
                 }
                 Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    // A guided local setting never survives a real pause or reconnect.
+                    guide.cancelThemeTarget()
                     // Only this deliberate pending camera departure retains its ticket.
                     invalidateCards(true,retainDeparture = pendingCamera != null)
                     visualRun = null
@@ -1924,13 +1962,18 @@ private fun AiWorkspace(
     }
 
     fun sendLegacyChat(raw: String, pageLease: AgentPageAdmissionLease, approvedPreset: CapturePreset? = null,
-        queued: ActualQueuedOrdinary? = null) {
-        val text = raw.trim()
+        queued: ActualQueuedOrdinary? = null,quoted: ActualQuoteDraft? = null) {
+        // A quote is an additional data context only. The new user message is not
+        // rewritten or concatenated with quoted text.
+        val text = if (quoted != null) raw else raw.trim()
+        val quotedDraftFence = presentationFence
         if (text.isEmpty() || busy || !sessionReady || !syncNotice() || !actualResumed() ||
             !noSelectedImage() || !pageLeaseCurrent(pageLease)) return
         guide.stop()
         val preset = approvedPreset
         val shortcut = if (preset == null) ordinaryNonThemeShortcutFor(text) else null
+        if (quoted != null && (queued != null || preset != null || shortcut != null ||
+            input != raw || !quoteDraftCurrent(quoted) || quoted.lease !== pageLease)) return
         if (queued != null && (shortcut != null || preset != null)) return
         if (shortcut == null && preset == null && !UserManager.isLoggedIn) {
             needLogin = true
@@ -1967,7 +2010,9 @@ private fun AiWorkspace(
 
         val (surface,token) = currentMain() ?: return
         val snapshot = surface.conversationSnapshot(token) ?: return
-        val accepted = if (queued == null) surface.observeOrdinaryStarted(token,text)
+        val historyPayload = AgentConversationUiProjection.ordinaryRequestHistory(snapshot,quoted?.selection)
+            ?: return
+        val accepted = if (queued == null) surface.observeOrdinaryStarted(token,text,quoted?.selection)
             else {
                 if (waitingOrdinary.firstOrNull() !== queued || queued.surface !== surface ||
                     queued.token !== token || queued.lease !== pageLease || queued.text != text ||
@@ -1996,10 +2041,37 @@ private fun AiWorkspace(
                 return
             }
         }
-        val actual = ActualMainOrdinary(surface,token,accepted)
-        val historyPayload = MainAgentPresentation.ordinaryModelHistory(snapshot).map {
-            AiChatHistoryItem(if (it.role == AgentSessionMessageRole.USER) "user" else "assistant",it.text)
+        if (quoted != null) {
+            val acceptedEntry = surface.conversationSnapshot(token)?.entries?.singleOrNull {
+                it.id == accepted.entryId
+            }
+            val exact = acceptedEntry?.quote
+            val requested = quoted.selection.quote
+            // Runtime admission may evict the original row while accepting its exact
+            // immutable copy. Do not let a stale/foreign wake clear another draft.
+            if (!syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy ||
+                mainSurface !== surface || mainToken !== token ||
+                AndroidMainAgentRuntime.foregroundSurface(ownerActivity) !== surface ||
+                surface.conversationToken() !== token || !pageLeaseCurrent(pageLease) ||
+                observedPageNotice()?.reference !== quoted.notice || quoted.continuity !== continuityBoundary ||
+                (quoteDraft != null && quoteDraft !== quoted) || input != raw ||
+                presentationFence !== quotedDraftFence ||
+                !noSelectedImage() || mode != AiMode.Chat || consentState.active != null ||
+                exact == null || exact.sourceEntryId != requested.sourceEntryId ||
+                exact.sourceMessageId != requested.sourceMessageId || exact.role != requested.role ||
+                exact.text != requested.text) {
+                surface.cancelOrdinaryObservation(token,accepted)
+                refreshMain()
+                return
+            }
+            quoteDraft = null
+            previousCamera = null
+            invalidateCards(false)
+            dropLiveHistory()
+            conversationScroll = AiConversationScrollPolicy.explicitFollow(conversationScroll)
+            latestThemeFeedback = null
         }
+        val actual = ActualMainOrdinary(surface,token,accepted)
         refreshMain()
         if (queued == null) input = "" // queued promotion does not own a newer draft
         val run = Any()
@@ -2116,14 +2188,18 @@ private fun AiWorkspace(
                     else resp.reply
                 // No synthetic filler is a completed model reply.
                 if (reply.isBlank()) { finishOrdinaryFailure(); return@launch }
-                val actualActions=AgentConversationUiProjection.honestServerActions(resp.actions)
+                val actualActions=if (quoted == null)
+                    AgentConversationUiProjection.honestServerActions(resp.actions) else emptyList()
                 val finalTurn=DotChatTurn(userText=text,reply=reply,provider=resp.provider,
                     refusedOffTopic=resp.refused_off_topic,failed=false,actions=actualActions,
-                    nearbySpots=resp.nearby_spots,astronomy=resp.astronomy,
+                    nearbySpots=if (quoted == null) resp.nearby_spots else emptyList(),
+                    astronomy=if (quoted == null) resp.astronomy else null,
                     toolsUsed=(streamingTurn?.toolsUsed.orEmpty()+resp.tools_used).distinct())
+                // Suppressing rich quoted-response affordances cannot turn a tool
+                // response into a completed plain pair or a future quote source.
                 val plainReply=resp.need_client_tool.isBlank() && resp.reply.isNotBlank() &&
-                    reply==resp.reply && !finalTurn.refusedOffTopic && finalTurn.actions.isEmpty() && finalTurn.nearbySpots.isEmpty() &&
-                    finalTurn.astronomy==null && finalTurn.toolsUsed.isEmpty()
+                    reply==resp.reply && !finalTurn.refusedOffTopic && resp.actions.isEmpty() &&
+                    resp.nearby_spots.isEmpty() && resp.astronomy==null && finalTurn.toolsUsed.isEmpty()
                 completePresentation(finalTurn,plainReply)
             } catch (cancel: CancellationException) {
                 surface.cancelOrdinaryObservation(token,accepted)
@@ -2198,11 +2274,10 @@ private fun AiWorkspace(
         object:LocalThemeSettingsPort {
             override fun read()=ThemePortReadback(ThemeMode.exact(ThemeRuntime.mode),
                 ThemeMode.exact(SettingsManager.themeMode))
-            // Enum only: no arbitrary setting key or model string. No real observed
-            // mutation generation is available on ThemeRuntime, so no undo is claimed.
+            // Chat may inspect and confirm an already-set mode, never change it offscreen.
+            // The real enum setter exists only at the current mounted Settings target.
             override fun set(mode:ThemeMode) {
-                check(android.os.Looper.myLooper()==android.os.Looper.getMainLooper())
-                ThemeRuntime.set(mode.id)
+                error("Theme write requires the mounted Settings target")
             }
         }
     }
@@ -2238,7 +2313,8 @@ private fun AiWorkspace(
             boundary.current(consentState,launch.fence) && themeNoticeCurrent(launch.fence) &&
             themeForegroundEpoch.isCurrent(launch.foregroundMark) && themeAccountCurrent(launch.account,true)
 
-    /** Only a recognized Legacy theme candidate may reach this synchronous local setter. */
+    /** Only a recognized current Legacy theme proposal may enter the actual Settings target.
+     * No old source admission follows this one-shot local handoff. */
     fun handleLocalThemeRequest(request: LegacyDispatchRequest, pageLease: AgentPageAdmissionLease,
         launch: ThemeLocalLaunch) {
         val page = launch.scope
@@ -2263,27 +2339,6 @@ private fun AiWorkspace(
             themeForeground(),capability)
         val decision = themePlanner.plan(request.text,context).decision
         val tool=if(noThemeSelection(launch.images)) beginTool(AgentTimelineKind.THEME,request.text) ?: return else null
-        fun applyThemeAndPresent(visualCurrent: (() -> Boolean)? = null): AgentVisualStepOutcome {
-        var visualOutcome = AgentVisualStepOutcome.NOT_APPLIED
-        if (!samePageForFeedback() ||
-            (decision is ThemeDecision.DirectApply && visualCurrent?.invoke() != true)) {
-            tool?.let { recordTool(it,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT) }
-            return visualOutcome
-        }
-        val trackedPort=object:LocalThemeSettingsPort {
-            override fun read()=actualThemePort.read()
-            override fun set(mode:ThemeMode) {
-                if(tool==null || !recordTool(tool,AgentTimelineEvent.LOCAL_ACTION_STARTED))
-                    throw IllegalStateException("Actual theme observation changed")
-                // Observing the actual attempt can wake a foreground/identity observer.
-                // No stale action may reach the real setting after that wake.
-                if (!samePageForFeedback() || currentFence()?.admits(page) != true ||
-                    currentMain()?.let { it.first === tool.surface && it.second === tool.token } != true ||
-                    visualCurrent?.invoke() != true)
-                    throw IllegalStateException("Actual theme scope or rendered root changed")
-                actualThemePort.set(mode)
-            }
-        }
         fun themeResultEvent(result:ThemeExecutionResult): AgentTimelineEvent = when(result) {
             is ThemeExecutionResult.Applied -> when(result.receipt.actual) {
                 ThemeMode.LIGHT -> AgentTimelineEvent.THEME_LIGHT_APPLIED
@@ -2298,6 +2353,174 @@ private fun AiWorkspace(
             is ThemeExecutionResult.NotApplied -> AgentTimelineEvent.LOCAL_NOT_APPLIED
             ThemeExecutionResult.Unknown -> AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN
         }
+
+        fun openGuidedTheme(action: SetThemeAction, actualTool: ActualMainTool,
+            visualCurrent: () -> Boolean): AgentVisualStepOutcome {
+            fun sourceCurrent(): Boolean = samePageForFeedback() && currentFence()?.admits(page) == true &&
+                currentMain()?.let { it.first === actualTool.surface && it.second === actualTool.token } == true &&
+                visualCurrent()
+            if (!sourceCurrent()) {
+                recordTool(actualTool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+                return AgentVisualStepOutcome.NOT_APPLIED
+            }
+            val sourceNotice = observedPageNotice() ?: run {
+                recordTool(actualTool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+                return AgentVisualStepOutcome.NOT_APPLIED
+            }
+            val targetOwner = Any()
+            val targetAdmission = AgentPageAdmission(targetOwner)
+            val permit = GuidedThemeTarget.prepare(action,context,actualTool.surface,actualTool.token,
+                sourceNotice,pageLease,targetOwner) ?: run {
+                recordTool(actualTool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+                return AgentVisualStepOutcome.NOT_APPLIED
+            }
+            var exactVisit: GuidedVisit? = null
+            var mountedCheck: (() -> Boolean)? = null
+            var targetLease: AgentPageAdmissionLease? = null
+            var terminalSettled = false
+
+            // Do not use currentMain()/actualResumed() of the old Chat route here.
+            // The real same Activity's foreground runtime and exact new Settings visit,
+            // separate local-only admission, and actual screen mount are all required.
+            fun targetFence(): GuidedThemeTargetFence? {
+                val visit = exactVisit ?: return null
+                val lease = targetLease ?: return null
+                val notice = observedPageNotice()
+                val surface = AndroidMainAgentRuntime.foregroundSurface(ownerActivity) ?: return null
+                val token = surface.conversationToken() ?: return null
+                val attached = runCatching { mountedCheck?.invoke() == true }.getOrDefault(false)
+                val currentVisit = guide.visit === visit && !visit.stopped && visit.navigationSettled
+                val resumed = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                    !ownerActivity.isFinishing && !ownerActivity.isDestroyed && !consentState.closed &&
+                    !foreground.get() && pageLease.isRevoked() && attached
+                return GuidedThemeTargetFence(targetOwner,visit,surface,token,notice,lease,
+                    targetAdmission.verify(lease,targetOwner,notice),resumed,currentVisit)
+            }
+            fun liveFence(): GuidedThemeTargetFence? =
+                if (terminalSettled) null else targetFence()?.takeIf(permit::current)
+
+            fun settle(result: ThemeExecutionResult?) {
+                if (terminalSettled) return
+                // A current runtime/notice read can wake another observer. Own this
+                // terminal before any such reentry; cancellation never waits on a read.
+                terminalSettled = true
+                val stillCurrent = result != null && targetFence()?.let(permit::current) == true
+                // Distinguish an actual possibly-started setter from a stopped visual
+                // preparation. Never turn a lost post-write readback into unchanged.
+                val event = when {
+                    result == null || !stillCurrent -> if (permit.setterStarted)
+                        AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN else AgentTimelineEvent.LOCAL_NOT_APPLIED
+                    result is ThemeExecutionResult.Applied && !permit.setterStarted ->
+                        AgentTimelineEvent.LOCAL_NOT_APPLIED
+                    result is ThemeExecutionResult.NotApplied && permit.setterStarted ->
+                        AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN
+                    else -> themeResultEvent(result)
+                }
+                if (result == null) permit.cancel() else permit.finish()
+                targetAdmission.close(targetOwner)
+                mountedCheck = null
+                targetLease = null
+                // The runtime itself rejects lost/foreign/old Activity, notice or token.
+                // No old card is resurrected and the actual Settings page stays open.
+                actualTool.surface.recordToolEvent(actualTool.token,actualTool.observation,event)
+            }
+
+            val target = GuidedThemeVisitUi(
+                permit,actualTool.observation,actualTool.surface,actualTool.token,themeExecutor,
+                reducedMotion = { !pacedMotionAllowed() },
+                mount = mount@{ visit, mounted ->
+                    if (terminalSettled || exactVisit != null || guide.visit !== visit || visit.stopped ||
+                        !visit.navigationSettled || !pageLease.isRevoked() || foreground.get() ||
+                        !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) ||
+                        ownerActivity.isFinishing || ownerActivity.isDestroyed ||
+                        !sourceNotice.same(observedPageNotice()) || !mounted() ||
+                        AndroidMainAgentRuntime.foregroundSurface(ownerActivity) !== actualTool.surface ||
+                        actualTool.surface.conversationToken() !== actualTool.token)
+                        return@mount false
+                    exactVisit = visit
+                    mountedCheck = mounted
+                    val notice = observedPageNotice()
+                    if (!sourceNotice.same(notice) || !targetAdmission.resume(targetOwner,notice)) {
+                        settle(null); return@mount false
+                    }
+                    targetLease = targetAdmission.acquire(targetOwner,notice)
+                    val fence = targetFence()
+                    if (fence == null || !permit.mount(fence) ||
+                        !actualTool.surface.recordToolEvent(actualTool.token,actualTool.observation,
+                            AgentTimelineEvent.THEME_TARGET_MOUNTED) || liveFence() == null) {
+                        settle(null); return@mount false
+                    }
+                    true
+                },
+                fence = ::liveFence,
+                record = record@{ event ->
+                    if (event !in setOf(AgentTimelineEvent.THEME_ROW_LOCATED,AgentTimelineEvent.THEME_MENU_OPENED,
+                            AgentTimelineEvent.THEME_OPTION_READY,AgentTimelineEvent.LOCAL_ACTION_STARTED) ||
+                        liveFence() == null) return@record false
+                    actualTool.surface.recordToolEvent(actualTool.token,actualTool.observation,event) && liveFence() != null
+                },
+                liveEntry = {
+                    if (liveFence() == null) null else
+                        actualTool.surface.activeLocalToolEntry(actualTool.token,actualTool.observation)
+                            ?.takeIf { liveFence() != null }
+                },
+                finish = { result -> settle(result) },
+                cancel = { settle(null) }
+            )
+            if (!sourceCurrent() || !sourceNotice.same(observedPageNotice())) {
+                permit.cancel()
+                targetAdmission.close(targetOwner)
+                recordTool(actualTool,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
+                return AgentVisualStepOutcome.NOT_APPLIED
+            }
+            val previousUnknown = consentState.finished?.let {
+                it.kind == ConsentUiFinishKind.UNKNOWN && it.mayHaveDispatched
+            } == true
+            val command = when (action.target) {
+                ThemeMode.LIGHT -> AppShortcut.Light
+                ThemeMode.DARK -> AppShortcut.Dark
+                ThemeMode.SYSTEM -> AppShortcut.System
+            }
+            // Actual source leave and new semantic visit open are the same main stack.
+            // No target lease is acquired until its real mounted Settings content.
+            departAgentSurface()
+            if (previousUnknown) pauseUncertainty = true
+            try {
+                if (!pageLease.isRevoked() || !sourceNotice.same(observedPageNotice()) ||
+                    AndroidMainAgentRuntime.foregroundSurface(ownerActivity) !== actualTool.surface ||
+                    actualTool.surface.conversationToken() !== actualTool.token ||
+                    !guide.openTheme(command,target)) {
+                    target.cancel()
+                    resumeAgentSurfaceAfterManualBack()
+                    return AgentVisualStepOutcome.NOT_APPLIED
+                }
+                // User command is already recorded as its stable accepted row. Clear only
+                // this deliberately departed, image-free composer; no new input or Q grant.
+                input = ""
+                return AgentVisualStepOutcome.HANDOFF_REQUESTED
+            } catch (_: Exception) {
+                target.cancel()
+                if (guide.visit?.themeTarget === target) guide.stop()
+                resumeAgentSurfaceAfterManualBack()
+                return AgentVisualStepOutcome.NOT_APPLIED
+            }
+        }
+
+        // A true local action now takes the user to Settings and visibly operates on
+        // the real target. Never fall through to a hidden direct setter in the chat.
+        if (decision is ThemeDecision.DirectApply) {
+            if (tool == null) return
+            stageLocalSource(tool,AgentVisualStep.THEME_CHANGE,
+                stillCurrent = { samePageForFeedback() && currentFence()?.admits(page) == true },
+                invoke = { visualCurrent -> openGuidedTheme(decision.action,tool,visualCurrent) })
+            return
+        }
+        fun presentThemeReply(): AgentVisualStepOutcome {
+        val visualOutcome = AgentVisualStepOutcome.NOT_APPLIED
+        if (!samePageForFeedback()) {
+            tool?.let { recordTool(it,AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT) }
+            return visualOutcome
+        }
         guide.stop()
         var offerSettings = false
         var directManual = false
@@ -2308,19 +2531,6 @@ private fun AiWorkspace(
             ThemeExecutionResult.Unknown -> "主题切换结果尚未确认，可手动查看外观。不会自动重复操作。"
         }
         val reply = when (decision) {
-            is ThemeDecision.DirectApply -> {
-                val result = themeExecutor.execute(decision.action,context,::currentFence,trackedPort)
-                val recorded = tool?.let { recordTool(it,themeResultEvent(result)) } == true
-                if (!recorded) tool?.let { recordTool(it,AgentTimelineEvent.LOCAL_NOT_APPLIED) }
-                visualOutcome = if (!recorded) AgentVisualStepOutcome.UNKNOWN else when(result) {
-                    is ThemeExecutionResult.Applied -> AgentVisualStepOutcome.VERIFIED
-                    is ThemeExecutionResult.AlreadySet -> AgentVisualStepOutcome.ALREADY_SET
-                    is ThemeExecutionResult.NotApplied -> AgentVisualStepOutcome.NOT_APPLIED
-                    ThemeExecutionResult.Unknown -> AgentVisualStepOutcome.UNKNOWN
-                }
-                offerSettings = result is ThemeExecutionResult.Unknown || result is ThemeExecutionResult.NotApplied
-                describe(result)
-            }
             is ThemeDecision.AlreadySet -> {
                 val result=themeExecutor.confirmAlreadySet(decision.mode,context,::currentFence,actualThemePort)
                 tool?.let { recordTool(it,themeResultEvent(result)) }
@@ -2337,7 +2547,7 @@ private fun AiWorkspace(
             }
             else -> localThemeReply(decision)
         }
-        if(decision !is ThemeDecision.DirectApply && decision !is ThemeDecision.AlreadySet && !directManual)
+        if(decision !is ThemeDecision.AlreadySet && !directManual)
             tool?.let { recordTool(it,AgentTimelineEvent.LOCAL_EXPLANATION) }
         if (!samePageForFeedback()) return visualOutcome
         val mayOpen = currentFence()?.admits(page) == true
@@ -2369,12 +2579,7 @@ private fun AiWorkspace(
         latestThemeFeedback = feedback
         return visualOutcome
         }
-        if (decision is ThemeDecision.DirectApply) {
-            if (tool == null) return
-            stageLocalSource(tool,AgentVisualStep.THEME_CHANGE,
-                stillCurrent = { samePageForFeedback() && currentFence()?.admits(page) == true },
-                invoke = { visualCurrent -> applyThemeAndPresent(visualCurrent) })
-        } else applyThemeAndPresent()
+        presentThemeReply()
     }
 
     // Actual direct theme tool: use the exact current page lease, no old-task IO or remote fallback.
@@ -2561,7 +2766,7 @@ private fun AiWorkspace(
 
     fun enqueueFromComposer(raw: String) {
         val text = raw.trim()
-        if (!syncNotice() || !queueSurfaceReady() ||
+        if (quoteDraft != null || !syncNotice() || !queueSurfaceReady() ||
             (legacyRun == null && waitingOrdinary.isEmpty())) return
         if (waitingOrdinary.size >= 4) {
             toast(ctx,"等待队列已满，已保留草稿")
@@ -2633,8 +2838,42 @@ private fun AiWorkspace(
         }
     }
 
+    /** Quoted requests are admitted only as idle ordinary informational text.
+     * No quote goes through ACK, a waiting queue, MainIntent execution, or Q. */
+    fun sendQuoted(raw: String,draft: ActualQuoteDraft) {
+        if (raw.isBlank() || input != raw || !syncNotice() || !quoteDraftCurrent(draft)) {
+            if (quoteDraft === draft && !quoteDraftCurrent(draft)) quoteDraft = null
+            return
+        }
+        if (busy || actionBusy || legacyRun != null || waitingOrdinary.isNotEmpty() ||
+            replyPresentation != null) {
+            toast(ctx,"请等待当前回复完成后再发送引用回复")
+            return
+        }
+        if (requestOrdinal >= Long.MAX_VALUE-1 || sourceStage != null || preparedLocalTool != null ||
+            cameraCard != null) {
+            toast(ctx,"请先完成或取消当前操作，引用草稿已保留")
+            return
+        }
+        val ordinal = requestOrdinal + 1
+        val route = queuedPlainRoute(raw,draft.surface,draft.token,ordinal)
+        val request = route?.let { LegacyDispatchRequest(legacyDispatchSnapshot(),it,raw) }
+        val fence = boundary.fence(consentState)
+        if (route == null || request == null ||
+            decideLegacyDispatch(request,legacyDispatchSnapshot(),pageLeaseCurrent(draft.lease),
+                readyAndIdle = sessionReady && !busy && !actionBusy) != LegacyDispatchDecision.DISPATCH ||
+            !boundary.canDispatchLegacy(consentState,fence,route,currentImages(),pageLeaseCurrent(draft.lease)) ||
+            !quoteDraftCurrent(draft)) {
+            toast(ctx,"引用回复仅支持普通问答；操作、隐私或图片请求请先取消引用，草稿已保留")
+            return
+        }
+        requestOrdinal = ordinal
+        sendLegacyChat(raw,draft.lease,quoted=draft)
+    }
+
     /** All typed, quick, and voice text passes private preflight before any cloud decision. */
     fun send(raw: String) {
+        quoteDraft?.let { sendQuoted(raw,it); return }
         if (raw.isBlank() || !syncNotice() || !actualResumed() || !sessionReady || busy || actionBusy ||
             waitingOrdinary.isNotEmpty()) return
         if(requestOrdinal>=Long.MAX_VALUE-1 || currentMain()==null) return
@@ -2780,6 +3019,27 @@ private fun AiWorkspace(
         return AgentConversationUiProjection.rows(mainSnapshot,mainToken,
             mainSurface.takeIf { actualResumed() },payload)
     }
+    fun selectDisplayedQuote(expected: AgentVisibleQuoteTarget,renderedToken: AgentConversationToken?,
+                             renderedSurface: MainAgentRuntimeBridge.ForegroundSurface?) {
+        if (!syncNotice() || !actualResumed() || !sessionReady || mode != AiMode.Chat ||
+            !UserManager.isLoggedIn || !noSelectedImage() || consentState.selection !== ConsentUiSelection.None ||
+            consentState.active != null || workChoice != null || workJob != null || expectedLaunch != null)
+            return
+        val (surface,token) = currentMain() ?: return
+        if (surface !== renderedSurface || token !== renderedToken) return
+        val row = currentRows().singleOrNull { it.entry.id == expected.entryId } ?: return
+        val actual = AgentConversationUiProjection.quoteTarget(row,expected.role) ?: return
+        if (actual.messageId != expected.messageId || actual.displayedText != expected.displayedText) return
+        val lease = capturePageLease() ?: return
+        val notice = observedPageNotice()?.takeIf { it.valid && !it.terminal } ?: return
+        val snapshot = surface.conversationSnapshot(token) ?: return
+        val selected = MainAgentPresentation.selectQuote(snapshot,actual.entryId,actual.messageId,
+            actual.role,actual.displayedText) ?: return
+        if (mainSurface !== surface || mainToken !== token || !pageLeaseCurrent(lease) ||
+            observedPageNotice()?.reference !== notice.reference) return
+        quoteDraft = ActualQuoteDraft(surface,token,selected,lease,notice.reference,continuityBoundary)
+        AppHaptics.lightTap(view)
+    }
     fun currentTailIndex(): Int? {
         if (!ordinaryChatSurface()) return null
         val count=currentRows().size
@@ -2798,6 +3058,14 @@ private fun AiWorkspace(
         currentRows().isNotEmpty() || currentVisibleFeedback()!=null || workMessage.isNotBlank() || pauseUncertainty
 
     val renderedRows=currentRows()
+    val renderedQuoteToken = mainToken
+    val renderedQuoteSurface = mainSurface
+    val renderedQuote = quoteDraft?.takeIf { quoteDraftCurrent(it) }
+    LaunchedEffect(quoteDraft,renderedQuote) {
+        val selected = quoteDraft ?: return@LaunchedEffect
+        if (renderedQuote == null && !quoteDraftCurrent(selected) && quoteDraft === selected)
+            quoteDraft = null
+    }
     // Preparation is admitted from the actual live tool projection, never a historical
     // PREPARED row. The run is stable for this exact staged observation across frames.
     val stagedForVisual = sourceStage
@@ -2997,7 +3265,12 @@ private fun AiWorkspace(
                                 Modifier.agentVisualAnchor(stagedVisualHost,AgentVisualTarget.COMMAND_CARD,
                                     staged.tool.observation)
                             else Modifier
-                            TurnUserBubble(it,acknowledged = row.acknowledged,modifier=anchor)
+                            entry.quote?.let { quoted -> QuoteReplyChip(quoted,modifier=Modifier.fillMaxWidth()) }
+                            val target=AgentConversationUiProjection.quoteTarget(row,AgentSessionMessageRole.USER)
+                            TurnUserBubble(it,acknowledged = row.acknowledged,modifier=anchor,
+                                onReplyLongPress=target?.let { source ->
+                                    { selectDisplayedQuote(source,renderedQuoteToken,renderedQuoteSurface) }
+                                })
                         }
                         val live=row.liveTurn
                         if(live!=null) {
@@ -3009,15 +3282,17 @@ private fun AiWorkspace(
                                 progress=if(terminal) "" else status,
                                 animateNewParagraph=!terminal && row.displayReply!=null &&
                                     conversationScroll.following && pacedMotionAllowed(),
+                                onReplyLongPress=AgentConversationUiProjection.quoteTarget(row,AgentSessionMessageRole.ASSISTANT)
+                                    ?.let { source -> { selectDisplayedQuote(source,renderedQuoteToken,renderedQuoteSurface) } },
                                 onActionClick={ act ->
-                                    if(terminal && activeRun!=null && liveOrdinary===activeRun &&
+                                    if(entry.quote==null && terminal && activeRun!=null && liveOrdinary===activeRun &&
                                         activeRun.observation.entryId==entry.id && mainToken===activeRun.token &&
                                         mainSurface===activeRun.surface && chatTurns.lastOrNull()===live &&
                                         boundary.current(consentState,renderedFence) && live.actions.any { it===act })
                                         handleChatAction(act)
                                 },
                                 onSpotClick={ spot ->
-                                    if(terminal && activeRun!=null && liveOrdinary===activeRun &&
+                                    if(entry.quote==null && terminal && activeRun!=null && liveOrdinary===activeRun &&
                                         mainToken===activeRun.token && mainSurface===activeRun.surface &&
                                         activeRun.observation.entryId==entry.id && chatTurns.lastOrNull()===live &&
                                         syncNotice() && actualResumed() && noSelectedImage() &&
@@ -3032,7 +3307,9 @@ private fun AiWorkspace(
                                 })
                         } else entry.assistantText?.let { text ->
                             DotChatAiBlock(DotChatTurn(entry.userText.orEmpty(),text),
-                                onActionClick={},onSpotClick={})
+                                onActionClick={},onSpotClick={},
+                                onReplyLongPress=AgentConversationUiProjection.quoteTarget(row,AgentSessionMessageRole.ASSISTANT)
+                                    ?.let { source -> { selectDisplayedQuote(source,renderedQuoteToken,renderedQuoteSurface) } })
                         }
                         if(!row.acknowledged && (entry.kind!=AgentTimelineKind.ORDINARY ||
                             entry.stage!=AgentTimelineStage.COMPLETED))
@@ -3180,11 +3457,14 @@ private fun AiWorkspace(
                 value = input,
                 onValueChange = { if (sameInputOwner(renderedFence)) writeWorkbenchPrompt(it) },
                 busy = busy || workBusy || waitingOrdinary.isNotEmpty(),
-                canQueueOrdinary = queueSurfaceReady() && (legacyRun != null || waitingOrdinary.isNotEmpty()),
+                canQueueOrdinary = quoteDraft == null && queueSurfaceReady() &&
+                    (legacyRun != null || waitingOrdinary.isNotEmpty()),
+                quote = renderedQuote?.selection?.quote,
+                onClearQuote = { if (quoteDraft === renderedQuote) quoteDraft = null },
                 needLogin = needLogin,
                 pickedModel = displayModel,
                 selectedImagePresent = hasImage,
-                allowVoice = sessionReady && noSelectedImage() && actualResumed(),
+                allowVoice = quoteDraft == null && sessionReady && noSelectedImage() && actualResumed(),
                 canStartVoice = { syncNotice() && actualResumed() && sameInputOwner(renderedFence) &&
                     noSelectedImage() && !busy },
                 onVoiceValue = { value ->
@@ -3201,7 +3481,9 @@ private fun AiWorkspace(
                                 }
                 },
                 onSend = { if (boundary.current(consentState,renderedFence)) {
-                    if (legacyRun != null || waitingOrdinary.isNotEmpty()) enqueueFromComposer(input)
+                    if (quoteDraft != null) {
+                        if (legacyRun == null && waitingOrdinary.isEmpty()) send(input)
+                    } else if (legacyRun != null || waitingOrdinary.isNotEmpty()) enqueueFromComposer(input)
                     else send(input)
                 } },
                 onLogin = {
@@ -3210,7 +3492,7 @@ private fun AiWorkspace(
                 },
                 onOpenGuide = ::openManualShortcut
             )
-        if (guide.visit != null) GuideHost(guide,::closeManualGuide)
+        GuideHost(guide,::closeManualGuide)
         AgentActionVisualOverlay(visualState,reducedMotion=!pacedMotionAllowed(),
             modifier=Modifier.matchParentSize(),stagedHost=stagedVisualHost)
         SuccessCelebrationOverlay(editorCelebrationPulse,reducedMotion=!pacedMotionAllowed(),
@@ -3571,8 +3853,37 @@ private fun CapabilityRow(title: String, desc: String) {
 // 当前图
 // ============================================================
 
+/** Metadata is displayed as a small inert reply reference, not a duplicate message. */
 @Composable
-private fun TurnUserBubble(text: String, acknowledged: Boolean = false, modifier: Modifier = Modifier) {
+private fun QuoteReplyChip(quote: AgentMessageQuote,modifier: Modifier = Modifier,onClear: (() -> Unit)? = null) {
+    Surface(
+        modifier=modifier.padding(vertical=4.dp),
+        shape=RoundedCornerShape(Radius.l),color=AppColor.surfaceRaised
+    ) {
+        Row(Modifier.fillMaxWidth().padding(start=12.dp,end=if(onClear==null) 12.dp else 4.dp,top=6.dp,bottom=6.dp),
+            verticalAlignment=Alignment.CenterVertically) {
+            Box(Modifier.width(3.dp).height(30.dp).clip(RoundedCornerShape(2.dp)).background(AppColor.accent))
+            Column(Modifier.weight(1f).padding(start=9.dp)) {
+                Text(if (quote.role==AgentSessionMessageRole.USER) "引用 · 用户" else "引用 · 助手",
+                    color=AppColor.textSecondary,fontSize=FontSize.caption,fontWeight=FontWeight.Medium)
+                Text(quote.text,color=AppColor.textPrimary,fontSize=FontSize.caption,maxLines=2,
+                    overflow=TextOverflow.Ellipsis)
+            }
+            if (onClear != null) IconButton(onClick=onClear) {
+                Icon(Icons.Rounded.Close,contentDescription="取消引用",tint=AppColor.textSecondary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TurnUserBubble(text: String, acknowledged: Boolean = false, modifier: Modifier = Modifier,
+                           onReplyLongPress: (() -> Unit)? = null) {
+    val currentReply by rememberUpdatedState(onReplyLongPress)
+    val longPress = if (onReplyLongPress == null) Modifier else Modifier
+        .pointerInput(text) { detectTapGestures(onLongPress = { currentReply?.invoke() }) }
+        .semantics { onLongClick(label="引用回复") { currentReply?.invoke(); true } }
+
     // 用户气泡使用同色相的浅染色。
     Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.End) {
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
@@ -3580,6 +3891,7 @@ private fun TurnUserBubble(text: String, acknowledged: Boolean = false, modifier
             Modifier
                 .widthIn(max = 300.dp)
                 .then(modifier)
+                .then(longPress)
                 .clip(RoundedCornerShape(26.dp))
                 .background(AppColor.accent.copy(alpha = if (AppColor.isDark) .21f else .12f))
                 .padding(horizontal = 16.dp, vertical = 11.dp)
@@ -3750,6 +4062,8 @@ private fun AiInputDock(
     onValueChange: (String) -> Unit,
     busy: Boolean,
     canQueueOrdinary: Boolean,
+    quote: AgentMessageQuote?,
+    onClearQuote: () -> Unit,
     needLogin: Boolean,
     pickedModel: String?,
     selectedImagePresent: Boolean,
@@ -3816,6 +4130,9 @@ private fun AiInputDock(
                 }
                 return@Column
             }
+
+            if (quote != null && mode == AiMode.Chat && !selectedImagePresent)
+                QuoteReplyChip(quote,Modifier.fillMaxWidth(),onClear=onClearQuote)
 
             // 输入胶囊：真玻璃。图三那种"半透、带一点点蓝、边缘有一道亮线"的感觉就是它
             LiquidGlassSurface(

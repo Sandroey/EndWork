@@ -95,6 +95,10 @@ internal enum class AgentTimelineEvent(val stage: AgentTimelineStage) {
     CAMERA_SAVE_UNKNOWN(AgentTimelineStage.UNKNOWN),
     CAMERA_CAPTURE_FAILED(AgentTimelineStage.FAILED),
     CAMERA_RENDER_FAILED(AgentTimelineStage.FAILED),
+    THEME_TARGET_MOUNTED(AgentTimelineStage.PREPARED),
+    THEME_ROW_LOCATED(AgentTimelineStage.PREPARED),
+    THEME_MENU_OPENED(AgentTimelineStage.PREPARED),
+    THEME_OPTION_READY(AgentTimelineStage.PREPARED),
     THEME_LIGHT_APPLIED(AgentTimelineStage.VERIFIED),
     THEME_DARK_APPLIED(AgentTimelineStage.VERIFIED),
     THEME_SYSTEM_APPLIED(AgentTimelineStage.VERIFIED),
@@ -121,8 +125,26 @@ internal class AgentSessionMessage internal constructor(
     override fun toString() = "AgentSessionMessage(redacted)"
 }
 
+/** A frozen display-only quote of one exact fully displayed ordinary message. */
+internal class AgentMessageQuote internal constructor(
+    val sourceEntryId: Long, val sourceMessageId: Long,
+    val role: AgentSessionMessageRole, val text: String
+) {
+    override fun toString() = "AgentMessageQuote(redacted)"
+}
+
+/** Same-conversation selection evidence; never an action, network or tool grant. */
+internal class AgentQuoteSelection internal constructor(
+    val token: AgentConversationToken, val quote: AgentMessageQuote
+) {
+    override fun toString() = "AgentQuoteSelection(redacted)"
+}
+
+internal const val MAX_AGENT_QUOTE_CHARS = 2_000
+
 internal class AgentTimelineEntry internal constructor(
-    val id: Long, val kind: AgentTimelineKind, messages: List<AgentSessionMessage>, events: List<AgentTimelineEvent>
+    val id: Long, val kind: AgentTimelineKind, messages: List<AgentSessionMessage>, events: List<AgentTimelineEvent>,
+    val quote: AgentMessageQuote? = null
 ) {
     val messages: List<AgentSessionMessage> = Collections.unmodifiableList(messages.toList())
     val events: List<AgentTimelineEvent> = Collections.unmodifiableList(events.toList())
@@ -228,12 +250,12 @@ internal class MainAgentSession(
         var operation: CameraOperation? = null
     }
     private class Entry(val id: Long, val kind: AgentTimelineKind, first: List<AgentSessionMessage>,
-        initialEvent: AgentTimelineEvent) {
+        initialEvent: AgentTimelineEvent, val quote: AgentMessageQuote? = null) {
         val messages = ArrayList(first)
         val events = arrayListOf(initialEvent)
-        val chars: Int get() = messages.sumOf { it.text.length }
+        val chars: Int get() = messages.sumOf { it.text.length } + (quote?.text?.length ?: 0)
         val stage: AgentTimelineStage get() = events.last().stage
-        fun snapshot() = AgentTimelineEntry(id,kind,messages,events)
+        fun snapshot() = AgentTimelineEntry(id,kind,messages,events,quote)
     }
     private class BrowsePending(
         val ticket: AgentPublicBrowseTicket, val source: AgentSessionActivity, val sourceEpoch: Any,
@@ -424,16 +446,29 @@ internal class MainAgentSession(
 
     /** An actual accepted ordinary user send is visible immediately, before any request. */
     fun observeOrdinaryStarted(activity: AgentSessionActivity, notice: AgentSessionNotice?,
-        expected: AgentConversationToken, userText: String): AgentOrdinaryTurnObservation? = synchronized(lock) {
+        expected: AgentConversationToken, userText: String,
+        quote: AgentQuoteSelection? = null): AgentOrdinaryTurnObservation? = synchronized(lock) {
         if (activity.role != AgentSessionActivityRole.ASSISTANT || !validText(userText,MAX_USER_CHARS))
             return@synchronized null
         val s = currentLocked(activity, notice, expected) ?: return@synchronized null
-        if (s.turn != null || s.queue.isNotEmpty() || s.nextMessageId > Long.MAX_VALUE - 2L || !releasePreparedToolLocked(s))
+        if (s.turn != null || s.queue.isNotEmpty() || s.nextMessageId > Long.MAX_VALUE - 2L)
             return@synchronized null
+        // A quote is available only on an idle ordinary turn. Before any mutation,
+        // independently resolve the stable source IDs/role/full text on the current
+        // session under its lock. An evicted/foreign/stale quote cannot start a turn
+        // or release a prepared tool. Accepted metadata may survive source eviction.
+        val exactQuote = if (quote != null) {
+            if (quote.token !== s.token || s.tool != null || s.cameraHandoff != null || s.cameraTarget != null)
+                return@synchronized null
+            MainAgentPresentation.selectQuote(AgentConversationSnapshot(s.token,s.entries.map { it.snapshot() }),
+                quote.quote.sourceEntryId,quote.quote.sourceMessageId,quote.quote.role,quote.quote.text)
+                ?.quote ?: return@synchronized null
+        } else null
+        if (!releasePreparedToolLocked(s)) return@synchronized null
         s.cameraHandoff = null
         val user = AgentSessionMessage(s.nextMessageId++,AgentSessionMessageRole.USER,
             AgentSessionMessageOrigin.ORDINARY,userText)
-        val entry = appendEntryLocked(s,AgentTimelineKind.ORDINARY,listOf(user),AgentTimelineEvent.ACCEPTED)
+        val entry = appendEntryLocked(s,AgentTimelineKind.ORDINARY,listOf(user),AgentTimelineEvent.ACCEPTED,exactQuote)
         AgentOrdinaryTurnObservation(entry.id).also {
             s.turn = TurnPending(it,activity,activities.getValue(activity).visibleEpoch,entry)
         }
@@ -666,7 +701,7 @@ internal class MainAgentSession(
         val pending = s.tool ?: return true
         if (pending.entry.stage != AgentTimelineStage.PREPARED) return false
         // Superseding a real preparation cancels it; a mere proposal stays history.
-        if (pending.preparationClaimed && pending.entry.events.size < MAX_EVENTS_PER_ENTRY)
+        if (pending.preparationClaimed && pending.entry.events.size < toolEventLimit(pending.entry))
             pending.entry.events.add(AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT)
         s.tool = null
         return true
@@ -705,6 +740,9 @@ internal class MainAgentSession(
             p.entry.kind !in LOCAL_TOOL_KINDS || p.entry !in s.entries) return@synchronized null
         val active = when (p.entry.events.last()) {
             AgentTimelineEvent.PREPARED -> p.preparationClaimed
+            AgentTimelineEvent.THEME_TARGET_MOUNTED, AgentTimelineEvent.THEME_ROW_LOCATED,
+            AgentTimelineEvent.THEME_MENU_OPENED, AgentTimelineEvent.THEME_OPTION_READY ->
+                p.entry.kind == AgentTimelineKind.THEME && p.preparationClaimed
             AgentTimelineEvent.LOCAL_ACTION_STARTED -> true
             else -> false
         }
@@ -722,7 +760,8 @@ internal class MainAgentSession(
             if (pending.ticket !== observation || pending.activity !== activity ||
                 pending.epoch !== activities[activity]?.visibleEpoch) return@synchronized false
             val entry = pending.entry
-            if (entry.events.size >= MAX_EVENTS_PER_ENTRY || !validToolEvent(entry,event))
+            if (entry.events.size >= toolEventLimit(entry) ||
+                !validToolEvent(entry,event,pending.preparationClaimed))
                 return@synchronized false
             entry.events.add(event)
             if (event.stage != AgentTimelineStage.ATTEMPT_STARTED && event.stage != AgentTimelineStage.PREPARED)
@@ -1036,8 +1075,44 @@ internal class MainAgentSession(
                 else AgentTimelineEvent.CAMERA_SETTINGS_UNAVAILABLE)
     }
 
-    private fun validToolEvent(entry: Entry, event: AgentTimelineEvent): Boolean {
+    /** A guided theme records four real presentation facts in addition to the existing
+     * accepted/prepared, setter attempt and terminal receipt. Other tools keep their
+     * original bound, and presentation milestones never authorize a physical setter. */
+    private fun toolEventLimit(entry: Entry): Int =
+        if (entry.kind == AgentTimelineKind.THEME &&
+            AgentTimelineEvent.THEME_TARGET_MOUNTED in entry.events) MAX_GUIDED_THEME_EVENTS
+        else MAX_EVENTS_PER_ENTRY
+
+    private fun validGuidedThemeEvent(entry: Entry,event: AgentTimelineEvent): Boolean {
+        val last = entry.events.last()
+        if (event == AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT ||
+            event == AgentTimelineEvent.LOCAL_NOT_APPLIED) {
+            return entry.stage == AgentTimelineStage.PREPARED ||
+                (event == AgentTimelineEvent.LOCAL_NOT_APPLIED &&
+                    last == AgentTimelineEvent.LOCAL_ACTION_STARTED)
+        }
+        return when (last) {
+            AgentTimelineEvent.THEME_TARGET_MOUNTED -> event == AgentTimelineEvent.THEME_ROW_LOCATED
+            AgentTimelineEvent.THEME_ROW_LOCATED -> event == AgentTimelineEvent.THEME_MENU_OPENED
+            AgentTimelineEvent.THEME_MENU_OPENED -> event == AgentTimelineEvent.THEME_OPTION_READY
+            AgentTimelineEvent.THEME_OPTION_READY -> event == AgentTimelineEvent.LOCAL_ACTION_STARTED ||
+                event in THEME_ALREADY_SET_EVENTS
+            AgentTimelineEvent.LOCAL_ACTION_STARTED -> event in THEME_APPLIED_EVENTS ||
+                event in THEME_ALREADY_SET_EVENTS || event == AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN
+            else -> false
+        }
+    }
+
+    private fun validToolEvent(entry: Entry, event: AgentTimelineEvent,
+        preparationClaimed: Boolean): Boolean {
         val kind = entry.kind
+        if (event == AgentTimelineEvent.THEME_TARGET_MOUNTED)
+            return kind == AgentTimelineKind.THEME && preparationClaimed &&
+                entry.events == listOf(AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.PREPARED)
+        if (kind == AgentTimelineKind.THEME &&
+            AgentTimelineEvent.THEME_TARGET_MOUNTED in entry.events)
+            return preparationClaimed && validGuidedThemeEvent(entry,event)
+        if (event in THEME_GUIDED_TARGET_EVENTS) return false
         val stage = entry.stage
         val beforeAttempt = stage == AgentTimelineStage.ACCEPTED || stage == AgentTimelineStage.PREPARED
         val started = stage == AgentTimelineStage.ATTEMPT_STARTED
@@ -1079,7 +1154,7 @@ internal class MainAgentSession(
                     AgentTimelineEvent.Q_UNKNOWN_POSSIBLE_SEND else AgentTimelineEvent.LOCAL_OUTCOME_UNKNOWN
             else -> AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT
         }
-        if (event != null && entry.events.size < MAX_EVENTS_PER_ENTRY) entry.events.add(event)
+        if (event != null && entry.events.size < toolEventLimit(entry)) entry.events.add(event)
     }
 
     /** Explicit process-local opt-out. Re-enabling cannot resurrect old browsing observations. */
@@ -1378,8 +1453,8 @@ internal class MainAgentSession(
     /** Keep an entire visible entry together. Only accepted new entries or completed
      * real results consume capacity; no partial old record is restored or re-executed. */
     private fun appendEntryLocked(s: Session, kind: AgentTimelineKind, messages: List<AgentSessionMessage>,
-        initialEvent: AgentTimelineEvent): Entry {
-        val entry = Entry(messages.first().id,kind,messages,initialEvent)
+        initialEvent: AgentTimelineEvent, quote: AgentMessageQuote? = null): Entry {
+        val entry = Entry(messages.first().id,kind,messages,initialEvent,quote)
         while (s.entries.isNotEmpty() &&
             (s.messages + messages.size > MAX_MESSAGES || s.chars + entry.chars > MAX_TEXT_CHARS))
             removeAgedEntryLocked(s)
@@ -1467,6 +1542,14 @@ internal class MainAgentSession(
         const val MAX_ACTIVITIES = 16
         const val MAX_MESSAGES = 48
         const val MAX_EVENTS_PER_ENTRY = 6
+        const val MAX_GUIDED_THEME_EVENTS = 8
+        val THEME_GUIDED_TARGET_EVENTS = setOf(AgentTimelineEvent.THEME_TARGET_MOUNTED,
+            AgentTimelineEvent.THEME_ROW_LOCATED,AgentTimelineEvent.THEME_MENU_OPENED,
+            AgentTimelineEvent.THEME_OPTION_READY)
+        val THEME_APPLIED_EVENTS = setOf(AgentTimelineEvent.THEME_LIGHT_APPLIED,
+            AgentTimelineEvent.THEME_DARK_APPLIED,AgentTimelineEvent.THEME_SYSTEM_APPLIED)
+        val THEME_ALREADY_SET_EVENTS = setOf(AgentTimelineEvent.THEME_LIGHT_ALREADY_SET,
+            AgentTimelineEvent.THEME_DARK_ALREADY_SET,AgentTimelineEvent.THEME_SYSTEM_ALREADY_SET)
         const val MAX_CAMERA_EVENTS = 8
         const val MAX_CAMERA_RECIPE_EVENTS = 18
         val CAMERA_ACTIVE_SETUP_EVENTS = setOf(AgentTimelineEvent.CAMERA_BIND_ATTEMPT_STARTED,

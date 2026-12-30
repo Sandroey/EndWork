@@ -509,4 +509,157 @@ class AgentActionVisualBoundaryTest {
         assertFalse(f.gate.isInvokedCurrent(ticket))
         assertNull(f.gate.frame(f.root,f.state()))
     }
+    private class GuidedThemeFixture {
+        val owner=Any()
+        val surface=Any()
+        val token=AgentConversationToken()
+        val observation=AgentToolObservation(91)
+        val root=Any()
+        val rootRect=AgentVisualRect(0f,0f,400f,820f)
+        val row=AgentVisualRect(20f,100f,380f,156f)
+        val option=AgentVisualRect(100f,180f,300f,238f)
+        var now=100L
+        val gate=AgentStagedVisualGate(owner){now}
+        val run=requireNotNull(AgentActionVisualRun.guidedTheme(surface,token,observation))
+        fun state(event: AgentTimelineEvent) = AgentActionVisualState(run,event,"actual target phase")
+        fun begin(step:AgentVisualStep,target:AgentVisualTarget?=step.target) =
+            requireNotNull(gate.begin(owner,observation,target,step))
+        fun mount() {
+            assertTrue(gate.attachRoot(root));assertTrue(gate.positionRoot(root,rootRect))
+        }
+        fun anchor(target:AgentVisualTarget,rect:AgentVisualRect,registration:Any=Any(),
+                   instance:Any=observation):Any {
+            assertTrue(gate.attachAnchor(target,instance,registration))
+            assertTrue(gate.positionAnchor(target,instance,registration,rect))
+            return registration
+        }
+        fun draw(event:AgentTimelineEvent)=requireNotNull(gate.frame(root,state(event)))
+        fun ack(event:AgentTimelineEvent):AgentStagedVisualFrame {
+            val f=draw(event);assertTrue(gate.schedule(f));assertTrue(gate.acknowledge(f,true));return f
+        }
+    }
+
+    @Test fun guidedThemeUsesOnlyActualTargetEventsAndNeverTerminalOrForeignRun() {
+        val observation=AgentToolObservation(17)
+        val run=requireNotNull(AgentActionVisualRun.guidedTheme(owner,token,observation))
+        for(event in listOf(AgentTimelineEvent.THEME_TARGET_MOUNTED,AgentTimelineEvent.THEME_ROW_LOCATED,
+            AgentTimelineEvent.THEME_MENU_OPENED,AgentTimelineEvent.THEME_OPTION_READY,AgentTimelineEvent.LOCAL_ACTION_STARTED)) {
+            assertEquals(event,current(run,entry(AgentTimelineKind.THEME,event))?.event)
+            assertNull(current(run,entry(AgentTimelineKind.THEME,event),surface=Any()))
+            assertNull(current(run,entry(AgentTimelineKind.THEME,event),foreground=false))
+        }
+        for(event in listOf(AgentTimelineEvent.ACCEPTED,AgentTimelineEvent.PREPARED,
+            AgentTimelineEvent.THEME_DARK_APPLIED,AgentTimelineEvent.HANDOFF_REQUESTED))
+            assertNull(current(run,entry(AgentTimelineKind.THEME,event)))
+        assertNull(AgentActionVisualRun.guidedTheme(owner,token,AgentToolObservation(0)))
+    }
+
+    @Test fun actualSettingsScrollMayUseMountedPerimeterButClicksHaveMandatoryTarget() {
+        val f=GuidedThemeFixture()
+        val ticket=f.begin(AgentVisualStep.THEME_SETTINGS_SCROLL,null)
+        f.mount()
+        assertNull(f.gate.frame(f.root,f.state(AgentTimelineEvent.THEME_ROW_LOCATED)))
+        assertNull(f.ack(AgentTimelineEvent.THEME_TARGET_MOUNTED).focus)
+        assertTrue(f.gate.ready(ticket,0))
+        assertTrue(f.gate.invoked(ticket))
+        assertTrue(f.gate.complete(ticket,AgentVisualStepOutcome.VERIFIED))
+        assertNull(f.gate.begin(f.owner,f.observation,null,AgentVisualStep.THEME_CONTROL_OPEN))
+        assertNull(f.gate.begin(f.owner,f.observation,AgentVisualTarget.COMMAND_CARD,AgentVisualStep.THEME_MODE_SELECT))
+        assertNull(f.gate.begin(f.owner,AgentCameraTargetObservation(91),AgentVisualTarget.THEME_CONTROL,
+            AgentVisualStep.THEME_CONTROL_OPEN))
+    }
+
+    @Test fun strictControlCannotAcknowledgePerimeterOrForeignOffscreenAnchor() {
+        val f=GuidedThemeFixture()
+        val ticket=f.begin(AgentVisualStep.THEME_CONTROL_OPEN)
+        f.mount()
+        val event=AgentTimelineEvent.THEME_ROW_LOCATED
+        assertNull(f.gate.frame(f.root,f.state(event)))
+        f.anchor(AgentVisualTarget.THEME_CONTROL,f.row,instance=AgentToolObservation(91))
+        assertNull(f.gate.frame(f.root,f.state(event)))
+        val reg=f.anchor(AgentVisualTarget.THEME_CONTROL,AgentVisualRect(430f,10f,500f,70f))
+        assertNull(f.gate.frame(f.root,f.state(event)))
+        assertFalse(f.gate.ready(ticket,0))
+        assertFalse(f.gate.invoked(ticket))
+        assertTrue(f.gate.positionAnchor(AgentVisualTarget.THEME_CONTROL,f.observation,reg,f.row))
+        assertEquals(f.row,f.ack(event).focus)
+        assertTrue(f.gate.ready(ticket,0))
+        assertTrue(f.gate.invoked(ticket))
+        assertTrue(f.gate.isInvokedCurrent(ticket))
+    }
+
+    @Test fun strictOptionDrawAckCannotUseMenuOpenedOrWrongSemanticTarget() {
+        val f=GuidedThemeFixture()
+        val ticket=f.begin(AgentVisualStep.THEME_MODE_SELECT)
+        f.mount()
+        f.anchor(AgentVisualTarget.THEME_CONTROL,f.row)
+        assertNull(f.gate.frame(f.root,f.state(AgentTimelineEvent.THEME_OPTION_READY)))
+        f.anchor(AgentVisualTarget.THEME_MODE_OPTION,f.option)
+        assertNull(f.gate.frame(f.root,f.state(AgentTimelineEvent.THEME_MENU_OPENED)))
+        assertNull(f.gate.frame(f.root,f.state(AgentTimelineEvent.LOCAL_ACTION_STARTED)))
+        assertEquals(f.option,f.ack(AgentTimelineEvent.THEME_OPTION_READY).focus)
+        assertTrue(f.gate.ready(ticket,0))
+        assertTrue(f.gate.invoked(ticket))
+        assertNotNull(f.gate.frame(f.root,f.state(AgentTimelineEvent.LOCAL_ACTION_STARTED)))
+        assertTrue(f.gate.complete(ticket,AgentVisualStepOutcome.VERIFIED))
+        assertNull(f.gate.frame(f.root,f.state(AgentTimelineEvent.LOCAL_ACTION_STARTED)))
+    }
+
+    @Test fun strictAnchorChangesInvalidatePendingPriorDrawAndRequireFreshDraw() {
+        val f=GuidedThemeFixture()
+        val ticket=f.begin(AgentVisualStep.THEME_CONTROL_OPEN);f.mount()
+        val first=f.anchor(AgentVisualTarget.THEME_CONTROL,f.row)
+        val frame=f.draw(AgentTimelineEvent.THEME_ROW_LOCATED)
+        assertTrue(f.gate.schedule(frame))
+        val second=f.anchor(AgentVisualTarget.THEME_CONTROL,f.row)
+        assertFalse(f.gate.detachAnchor(AgentVisualTarget.THEME_CONTROL,f.observation,first))
+        assertFalse(f.gate.acknowledge(frame,true))
+        assertFalse(f.gate.invoked(ticket))
+        f.ack(AgentTimelineEvent.THEME_ROW_LOCATED)
+        assertTrue(f.gate.ready(ticket,0))
+        assertTrue(f.gate.positionAnchor(AgentVisualTarget.THEME_CONTROL,f.observation,second,null))
+        assertFalse(f.gate.invoked(ticket))
+        assertTrue(f.gate.positionAnchor(AgentVisualTarget.THEME_CONTROL,f.observation,second,f.row))
+        f.ack(AgentTimelineEvent.THEME_ROW_LOCATED)
+        assertTrue(f.gate.ready(ticket,0));assertTrue(f.gate.invoked(ticket))
+    }
+
+    @Test fun invokedStrictAnchorDetachSameRefRestoreCannotReviveOldPhysicalStep() {
+        val f=GuidedThemeFixture()
+        val ticket=f.begin(AgentVisualStep.THEME_MODE_SELECT);f.mount()
+        val reg=f.anchor(AgentVisualTarget.THEME_MODE_OPTION,f.option)
+        f.ack(AgentTimelineEvent.THEME_OPTION_READY)
+        assertTrue(f.gate.ready(ticket,0));assertTrue(f.gate.invoked(ticket))
+        assertTrue(f.gate.isInvokedCurrent(ticket))
+        assertTrue(f.gate.detachAnchor(AgentVisualTarget.THEME_MODE_OPTION,f.observation,reg))
+        assertFalse(f.gate.isInvokedCurrent(ticket))
+        f.anchor(AgentVisualTarget.THEME_MODE_OPTION,f.option,reg)
+        assertFalse(f.gate.isInvokedCurrent(ticket))
+        assertNull(f.gate.frame(f.root,f.state(AgentTimelineEvent.LOCAL_ACTION_STARTED)))
+        assertFalse(f.gate.invoked(ticket))
+    }
+
+    @Test fun strictInvokedGeometryMoveOrRootResizeRevokesWhileUnrelatedAnchorDoesNot() {
+        val f=GuidedThemeFixture()
+        val ticket=f.begin(AgentVisualStep.THEME_CONTROL_OPEN);f.mount()
+        val reg=f.anchor(AgentVisualTarget.THEME_CONTROL,f.row)
+        f.ack(AgentTimelineEvent.THEME_ROW_LOCATED)
+        assertTrue(f.gate.ready(ticket,0));assertTrue(f.gate.invoked(ticket))
+        f.anchor(AgentVisualTarget.THEME_MODE_OPTION,f.option)
+        assertTrue(f.gate.isInvokedCurrent(ticket))
+        assertTrue(f.gate.positionAnchor(AgentVisualTarget.THEME_CONTROL,f.observation,reg,
+            AgentVisualRect(20f,110f,380f,166f)))
+        assertFalse(f.gate.isInvokedCurrent(ticket))
+        assertTrue(f.gate.positionAnchor(AgentVisualTarget.THEME_CONTROL,f.observation,reg,f.row))
+        assertFalse(f.gate.isInvokedCurrent(ticket))
+        assertTrue(f.gate.cancel(ticket))
+        val next=f.begin(AgentVisualStep.THEME_CONTROL_OPEN)
+        f.ack(AgentTimelineEvent.THEME_ROW_LOCATED)
+        assertTrue(f.gate.ready(next,0));assertTrue(f.gate.invoked(next))
+        assertTrue(f.gate.positionRoot(f.root,AgentVisualRect(0f,0f,390f,810f)))
+        assertFalse(f.gate.isInvokedCurrent(next))
+        assertTrue(f.gate.positionRoot(f.root,f.rootRect))
+        assertFalse(f.gate.isInvokedCurrent(next))
+    }
+
 }

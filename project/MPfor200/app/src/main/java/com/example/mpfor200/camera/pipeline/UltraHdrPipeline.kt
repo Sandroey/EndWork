@@ -42,7 +42,8 @@ object UltraHdrPipeline {
     fun saveUltraHdrFileDirect(
         ctx: Context,
         srcFile: File,
-        namePrefix: String = "IMG_HDR"
+        namePrefix: String = "IMG_HDR",
+        onFinalized: ((String) -> Unit)? = null
     ): String? {
         if (!srcFile.exists() || srcFile.length() < 1024L) return null
         var inserted: android.net.Uri? = null
@@ -61,15 +62,18 @@ object UltraHdrPipeline {
             ctx.contentResolver.openOutputStream(uri)?.use { out ->
                 srcFile.inputStream().use { ins -> ins.copyTo(out, 64 * 1024) }
             } ?: return null
-            if (isQ) {
+            val finalized = if (isQ) {
                 ctx.contentResolver.update(
                     uri,
                     ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) },
                     null,
                     null
-                )
-            }
+                ) == 1
+            } else false
             PhotoLabels.enqueue(ctx, uri)
+            // Optional observation only; a finalization acknowledgement is not by itself
+            // a success receipt. The explicit caller must independently verify readable bytes.
+            if (finalized && onFinalized != null) runCatching { onFinalized(uri.toString()) }
             uri.toString()
         } catch (e: Exception) {
             Log.e(TAG, "Ultra HDR 零损直出失败: ${e.message}", e)

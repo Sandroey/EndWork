@@ -48,6 +48,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.key
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
@@ -63,10 +67,23 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import com.example.mpfor200.agent.consent.ConsentAuthUiNotice
+import com.example.mpfor200.agent.consent.ConsentImageSourceSyntax
+import com.example.mpfor200.screens.editor.EditorExportProof
+import com.example.mpfor200.screens.editor.EditorExportVerification
+import com.example.mpfor200.ui.effects.EditorSuccessCelebrations
+import com.example.mpfor200.ui.effects.SuccessCelebrationOverlay
+import com.example.mpfor200.ui.effects.SuccessCelebrationPulse
+import com.example.mpfor200.ui.effects.SuccessCelebrationTicket
 import com.example.mpfor200.ui.effects.MosaicImage
 import com.example.mpfor200.imaging.CardLayout
 import com.example.mpfor200.imaging.FilterProcessor
@@ -102,6 +119,8 @@ import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 发布作品。
@@ -115,6 +134,15 @@ import okhttp3.RequestBody.Companion.toRequestBody
  *   相册选图 → 套风格（可选）→ 写文案（可一键 AI）→ 定位（可编辑）→ 发布
  */
 class CreatePostActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
+    // TransitionActivity can delay super.finish() for its blur handoff. Revoke
+    // decoration/admission immediately on the real Back/finish, not on that later callback.
+    internal var editOwnerDeparting by mutableStateOf(false)
+        private set
+
+    override fun finish() {
+        editOwnerDeparting = true
+        super.finish()
+    }
 
     companion object {
         const val RESULT_POST_ID = "result_post_id"
@@ -143,6 +171,7 @@ class CreatePostActivity : com.example.mpfor200.ui.transition.TransitionActivity
                 CreatePostScreen(
                     initialUri = initialUri,
                     initialCaption = initialCaption,
+                    ownerActivity = this@CreatePostActivity,
                     onClose = { finish() },
                     onPublished = { postId ->
                         setResult(
@@ -175,10 +204,21 @@ private data class DraftImage(
     val exif: Map<String, String>
 )
 
+/** Receipt decorations are page-local; actual draft result admission stays independent. */
+private class PostEditLaunchReceipt(val request: PostEditRequest, val ticket: SuccessCelebrationTicket,
+                                    val notice: ConsentAuthUiNotice)
+private class PostEditDisplay(val launch: PostEditLaunchReceipt, val draft: DraftImage,
+                              val expected: EditorExportProof, val layout: CardLayout,
+                              val caption: String, val location: String)
+private class PostEditPreview(val display: PostEditDisplay, val bitmap: android.graphics.Bitmap,
+                              val proof: EditorExportProof)
+private class PostEditMount(val preview: PostEditPreview, val coordinates: LayoutCoordinates)
+
 @Composable
 fun CreatePostScreen(
     initialUri: Uri? = null,
     initialCaption: String = "",
+    ownerActivity: CreatePostActivity,
     onClose: () -> Unit,
     onPublished: (Long) -> Unit
 ) {
@@ -218,6 +258,214 @@ fun CreatePostScreen(
 
     // 已上传结果的缓存：key 是「uri + 风格」，风格一变就要整批重传
     var uploads by remember { mutableStateOf<Map<String, UploadResult>>(emptyMap()) }
+
+    val editOwner = remember(ownerActivity) { Any() }
+    val editGate = remember(editOwner) { PostEditResultGate() }
+    var pendingEdit by remember(editOwner) { mutableStateOf<PostEditRequest?>(null) }
+    var pendingReceipt by remember(editOwner) { mutableStateOf<PostEditLaunchReceipt?>(null) }
+    var editDisplay by remember(editOwner) { mutableStateOf<PostEditDisplay?>(null) }
+    val publishedEditDisplay = remember(editOwner) { AtomicReference<PostEditDisplay?>(null) }
+    var verifiedEditPreview by remember(editOwner) { mutableStateOf<PostEditPreview?>(null) }
+    var editMount by remember(editOwner) { mutableStateOf<PostEditMount?>(null) }
+    var editPulse by remember(editOwner) { mutableStateOf<SuccessCelebrationPulse?>(null) }
+    var editPulseDisplay by remember(editOwner) { mutableStateOf<PostEditDisplay?>(null) }
+    var editForeground by remember(editOwner) { mutableStateOf(ownerActivity.lifecycle.currentState == Lifecycle.State.RESUMED) }
+    val actualNotice by UserManager.consentAuthNotices.collectAsState()
+    val postScroll = rememberScrollState()
+
+    fun displayCurrent(display: PostEditDisplay): Boolean =
+        !ownerActivity.editOwnerDeparting && !ownerActivity.isFinishing && !ownerActivity.isDestroyed &&
+            !decoding && !uploading && !publishing && !exportingCard &&
+            UserManager.consentAuthNoticeNow() === display.launch.notice &&
+            currentIndex == display.launch.request.slot && drafts.getOrNull(currentIndex) === display.draft &&
+            styleIndex == -1 && cardLayout == display.layout &&
+            (cardLayout == CardLayout.NONE || currentIndex != 0 ||
+                (caption == display.caption && locationName == display.location))
+
+    fun clearEditDisplay(expected: PostEditDisplay? = editDisplay) {
+        if (expected == null || editDisplay !== expected) return
+        publishedEditDisplay.compareAndSet(expected, null)
+        editDisplay = null
+        verifiedEditPreview = null
+        editMount = null
+        runCatching { EditorSuccessCelebrations.returns.cancel(expected.launch.ticket, editOwner) }
+    }
+    fun clearEditPulse() {
+        editPulse = null
+        editPulseDisplay = null
+    }
+    fun cancelPendingReceipt(request: PostEditRequest) {
+        val receipt = pendingReceipt?.takeIf { it.request === request } ?: return
+        pendingReceipt = null
+        runCatching { EditorSuccessCelebrations.returns.cancel(receipt.ticket, editOwner) }
+    }
+
+    DisposableEffect(editOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> editForeground = true
+                Lifecycle.Event.ON_PAUSE, Lifecycle.Event.ON_STOP -> {
+                    editForeground = false
+                    clearEditDisplay()
+                    clearEditPulse()
+                    // Preserve only the exact outstanding local ActivityResult, not a pulse.
+                }
+                Lifecycle.Event.ON_DESTROY -> {
+                    editForeground = false
+                    clearEditDisplay()
+                    clearEditPulse()
+                    pendingEdit?.let { request -> cancelPendingReceipt(request); editGate.cancel(request) }
+                    pendingEdit = null
+                }
+                else -> Unit
+            }
+        }
+        ownerActivity.lifecycle.addObserver(observer)
+        onDispose {
+            ownerActivity.lifecycle.removeObserver(observer)
+            editForeground = false
+            clearEditDisplay()
+            clearEditPulse()
+            pendingEdit?.let { request -> cancelPendingReceipt(request); editGate.cancel(request) }
+            pendingEdit = null
+        }
+    }
+
+    LaunchedEffect(actualNotice, current, currentIndex, styleIndex, cardLayout, caption, locationName,
+        decoding, uploading, publishing, exportingCard) {
+        pendingReceipt?.takeIf { it.notice !== actualNotice }?.let { cancelPendingReceipt(it.request) }
+        editDisplay?.takeUnless(::displayCurrent)?.let { clearEditDisplay(it) }
+        if (editPulseDisplay?.let { !displayCurrent(it) } == true) clearEditPulse()
+    }
+
+    fun launchLocalEdit(route: PostEditRoute, launch: (Intent) -> Unit) {
+        val draft = drafts.getOrNull(currentIndex) ?: return
+        val notice = UserManager.consentAuthNoticeNow()
+        if (notice.terminal || !editForeground || ownerActivity.lifecycle.currentState != Lifecycle.State.RESUMED ||
+            ownerActivity.editOwnerDeparting || ownerActivity.isFinishing || ownerActivity.isDestroyed ||
+            decoding || uploading || publishing || pendingEdit != null) return
+        clearEditDisplay()
+        clearEditPulse()
+        val request = editGate.begin(route, editOwner, notice, currentIndex, draft) ?: return
+        pendingEdit = request
+        val ticket = runCatching {
+            EditorSuccessCelebrations.returns.prepare(editOwner, notice, request.nonce)
+        }.getOrNull()
+        if (ticket != null) pendingReceipt = PostEditLaunchReceipt(request, ticket, notice)
+        val destination = when (route) {
+            PostEditRoute.STUDIO -> StudioActivity.intent(ctx, draft.uri)
+            PostEditRoute.EDITOR -> Intent(ctx, PhotoEditorActivity::class.java)
+                .putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI, draft.uri.toString())
+        }.putExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST, request.nonce)
+        ticket?.let { destination.putExtra(EditorSuccessCelebrations.EXTRA_NONCE, it.nonce) }
+        if (pendingEdit !== request || !editGate.matches(request, editOwner, UserManager.consentAuthNoticeNow(),
+                currentIndex, drafts.getOrNull(currentIndex)) ||
+            !editForeground || ownerActivity.lifecycle.currentState != Lifecycle.State.RESUMED ||
+            ownerActivity.editOwnerDeparting || ownerActivity.isFinishing || ownerActivity.isDestroyed ||
+            decoding || uploading || publishing) {
+            if (editGate.cancel(request) && pendingEdit === request) pendingEdit = null
+            cancelPendingReceipt(request)
+            return
+        }
+        try {
+            launch(destination)
+        } catch (_: Exception) {
+            if (editGate.cancel(request) && pendingEdit === request) {
+                pendingEdit = null
+                error = "无法打开本机编辑器"
+            }
+            cancelPendingReceipt(request)
+        }
+    }
+
+    fun admitEditReturn(route: PostEditRoute, result: androidx.activity.result.ActivityResult) {
+        val notice = UserManager.consentAuthNoticeNow()
+        val resultOk = result.resultCode == android.app.Activity.RESULT_OK
+        val data = result.data
+        val nonce = data?.getStringExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST)
+        val settled = editGate.consume(route, nonce, resultOk, editOwner, notice,
+            currentIndex, drafts.getOrNull(currentIndex)) ?: return
+        val request = settled.request
+        if (pendingEdit !== request) return
+        pendingEdit = null
+        val receipt = pendingReceipt?.takeIf { it.request === request }
+        if (receipt != null) pendingReceipt = null
+        val raw = when (route) {
+            PostEditRoute.EDITOR -> data?.getStringExtra(PhotoEditorActivity.EXTRA_RESULT_URI)
+            PostEditRoute.STUDIO -> data?.getStringExtra(StudioActivity.EXTRA_RESULT_PATH)?.let { path ->
+                File(path).takeIf { it.isAbsolute && it.path == path }?.let { Uri.fromFile(it).toString() }
+            }
+        }
+        val acceptedPath = raw?.let { ConsentImageSourceSyntax.exactEditorPath(it, ctx.cacheDir.absolutePath) }
+        if (!settled.accepted || notice.terminal || ownerActivity.editOwnerDeparting ||
+            ownerActivity.isFinishing || ownerActivity.isDestroyed ||
+            decoding || uploading || publishing || raw == null || acceptedPath == null || UserManager.consentAuthNoticeNow() !== notice ||
+            drafts.getOrNull(request.slot) !== request.draft || request.slot != currentIndex) {
+            receipt?.let { runCatching { EditorSuccessCelebrations.returns.cancel(it.ticket, editOwner) } }
+            if (resultOk) error = "编辑结果已失效，未替换当前照片"
+            return
+        }
+        clearEditDisplay()
+        clearEditPulse()
+        val original = drafts[request.slot]
+        val replaced = DraftImage(Uri.parse(raw), original.exif)
+        drafts = drafts.toMutableList().also { it[request.slot] = replaced }
+        styleIndex = -1
+        uploads = emptyMap()
+        // Never let the old decoded bitmap stand in for the accepted new output.
+        preview = null
+        if (route == PostEditRoute.EDITOR) AppHaptics.confirm(view)
+        if (receipt == null) return
+        val expected = runCatching {
+            EditorSuccessCelebrations.returns.acceptReturned(receipt.ticket, editOwner, notice, nonce,
+                data?.getStringExtra(EditorSuccessCelebrations.EXTRA_NONCE), resultOk,
+                selectionAccepted = true, returnedUri = raw)
+        }.getOrNull()
+        if (expected == null) {
+            runCatching { EditorSuccessCelebrations.returns.cancel(receipt.ticket, editOwner) }
+            return
+        }
+        val display = PostEditDisplay(receipt, replaced, expected, cardLayout, caption, locationName)
+        if (!displayCurrent(display)) {
+            runCatching { EditorSuccessCelebrations.returns.cancel(receipt.ticket, editOwner) }
+            return
+        }
+        editDisplay = display
+        publishedEditDisplay.set(display)
+    }
+
+    fun mountCurrent(mount: PostEditMount): Boolean {
+        val proof = mount.preview
+        val display = proof.display
+        val coordinates = mount.coordinates
+        if (editMount !== mount || verifiedEditPreview !== proof || editDisplay !== display ||
+            preview !== proof.bitmap || !displayCurrent(display) || !editForeground ||
+            ownerActivity.lifecycle.currentState != Lifecycle.State.RESUMED ||
+            !view.isAttachedToWindow || !view.isShown || view.windowVisibility != android.view.View.VISIBLE ||
+            !coordinates.isAttached) return false
+        val bounds = runCatching { coordinates.boundsInWindow() }.getOrNull() ?: return false
+        return coordinates.isAttached && bounds.width.isFinite() && bounds.height.isFinite() &&
+            bounds.width > 0f && bounds.height > 0f
+    }
+
+    LaunchedEffect(editMount, verifiedEditPreview, editForeground,
+        if (editDisplay != null) postScroll.value else 0) {
+        val mount = editMount ?: return@LaunchedEffect
+        if (!mountCurrent(mount)) return@LaunchedEffect
+        withFrameNanos { }
+        if (!mountCurrent(mount)) return@LaunchedEffect
+        val display = mount.preview.display
+        val pulse = runCatching {
+            EditorSuccessCelebrations.returns.claimMounted(display.launch.ticket, editOwner,
+                display.launch.notice, mount.preview.proof, foreground = true, mounted = true)
+        }.getOrNull()
+        val stillCurrent = mountCurrent(mount)
+        clearEditDisplay(display)
+        if (pulse != null && stillCurrent && displayCurrent(display)) {
+            editPulseDisplay = display
+            editPulse = pulse
+        }
+    }
 
     /** 定位动作：拿坐标 + 反查地名，一并写进状态 */
     fun resolveLocation() {
@@ -286,39 +534,14 @@ fun CreatePostScreen(
         }
     }
 
-    // 调色盘 / 智能构图：处理完把图交回来，替换掉当前这一张（风格归零，因为已经手动调过）
+    // Both local editors return to the exact original draft slot and request.
     val studioLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
-        val path = result.data?.getStringExtra(StudioActivity.EXTRA_RESULT_PATH).orEmpty()
-        if (path.isBlank()) return@rememberLauncherForActivityResult
-        if (drafts.isEmpty()) return@rememberLauncherForActivityResult
-        val replaced = DraftImage(
-            uri = Uri.fromFile(java.io.File(path)),
-            exif = current?.exif ?: emptyMap()
-        )
-        drafts = drafts.toMutableList().also { it[currentIndex] = replaced }
-        styleIndex = -1
-        uploads = emptyMap()
-    }
+    ) { result -> admitEditReturn(PostEditRoute.STUDIO, result) }
 
-    // 专业编辑器（15 项参数 + 8 色带 HSL + 裁剪）：回传精修结果替换当前草稿
     val editorLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
-    ) { result ->
-        if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
-        val outStr = result.data?.getStringExtra(PhotoEditorActivity.EXTRA_RESULT_URI).orEmpty()
-        if (outStr.isBlank() || drafts.isEmpty()) return@rememberLauncherForActivityResult
-        val replaced = DraftImage(
-            uri = Uri.parse(outStr),
-            exif = current?.exif ?: emptyMap()
-        )
-        drafts = drafts.toMutableList().also { it[currentIndex] = replaced }
-        styleIndex = -1
-        uploads = emptyMap()
-        AppHaptics.confirm(view)
-    }
+    ) { result -> admitEditReturn(PostEditRoute.EDITOR, result) }
 
     // 选图：走自建相册页（PhotoPickerActivity），支持 1~9 张多选
     // 不用系统 PickVisualMedia —— 系统选择器只给一个 URI，拿不到拍摄时间/分辨率，
@@ -333,6 +556,12 @@ fun CreatePostScreen(
             .mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
             .take(PhotoPickerActivity.MAX_SELECTION)
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        clearEditDisplay()
+        clearEditPulse()
+        pendingEdit?.let { request ->
+            cancelPendingReceipt(request)
+            if (editGate.cancel(request) && pendingEdit === request) pendingEdit = null
+        }
         error = null
         decoding = true
         scope.launch {
@@ -359,6 +588,8 @@ fun CreatePostScreen(
     val cardPreviewCaption = if (cardLayout != CardLayout.NONE && currentIndex == 0) caption else ""
     val cardPreviewLocation = if (cardLayout != CardLayout.NONE && currentIndex == 0) locationName else ""
     LaunchedEffect(current, currentIndex, styleIndex, cardLayout, cardPreviewCaption, cardPreviewLocation) {
+        verifiedEditPreview = null
+        editMount = null
         val source = current ?: run {
             preview = null
             return@LaunchedEffect
@@ -366,21 +597,25 @@ fun CreatePostScreen(
         if (cardLayout != CardLayout.NONE && currentIndex == 0 && preview != null) {
             delay(120L)
         }
-        preview = withContext(Dispatchers.Default) {
+        val renderedStyle = styleIndex
+        val renderedLayout = cardLayout
+        val renderedSlot = currentIndex
+        val display = editDisplay?.takeIf { it.draft === source && displayCurrent(it) }
+        val rendered = withContext(Dispatchers.Default) {
             val bmp = ImageIo.decodeSampledFromUri(ctx, source.uri, maxEdge = 900) ?: return@withContext null
-            val styled = if (styleIndex < 0) {
+            val styled = if (renderedStyle < 0) {
                 bmp
             } else {
                 FilterProcessor.applyPreview(
                     bmp,
-                    PhotoStyle.fromIndex(styleIndex),
+                    PhotoStyle.fromIndex(renderedStyle),
                     maxEdge = 900
                 )
             }
-            if (cardLayout != CardLayout.NONE && currentIndex == 0) {
+            if (renderedLayout != CardLayout.NONE && renderedSlot == 0) {
                 val composed = PhotoCardComposer.compose(
                     source = styled,
-                    layout = cardLayout,
+                    layout = renderedLayout,
                     caption = cardPreviewCaption,
                     location = cardPreviewLocation,
                     exif = source.exif,
@@ -393,6 +628,19 @@ fun CreatePostScreen(
                 styled
             }
         }
+        preview = rendered
+        // Preview can appear immediately; receipt verification never delays ordinary editing.
+        if (display != null && rendered != null && editDisplay === display && displayCurrent(display)) {
+            val proof = withContext(Dispatchers.IO) {
+                EditorExportVerification.inspect(ctx.cacheDir, display.draft.uri.toString(),
+                    stillCurrent = { publishedEditDisplay.get() === display &&
+                        UserManager.consentAuthNoticeNow() === display.launch.notice },
+                    expectedWidth = display.expected.width, expectedHeight = display.expected.height)
+            }
+            if (proof != null && proof == display.expected && editDisplay === display && preview === rendered && displayCurrent(display))
+                verifiedEditPreview = PostEditPreview(display, rendered, proof)
+            else clearEditDisplay(display)
+        } else if (display != null) clearEditDisplay(display)
     }
 
     /** 把第 [index] 张按当前风格（及可选展签排版）编码上传，结果按组合键缓存 */
@@ -624,7 +872,7 @@ fun CreatePostScreen(
         Column(
             Modifier
                 .weight(1f)
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(postScroll)
                 .padding(horizontal = Space.l)
                 .padding(bottom = Space.huge)
         ) {
@@ -638,22 +886,45 @@ fun CreatePostScreen(
                     .clip(RoundedCornerShape(Radius.l))
                     .background(AppColor.placeholder)
                     .border(0.8.dp, AppColor.stroke, RoundedCornerShape(Radius.l))
-                    .clickable { picker.launch(PhotoPickerActivity.intent(ctx)) },
+                    .clickable {
+                        clearEditDisplay()
+                        clearEditPulse()
+                        picker.launch(PhotoPickerActivity.intent(ctx))
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 val p = preview
                 when {
                     decoding -> LoadingState(label = "正在读取图片")
-                    p != null -> Image(
-                        bitmap = p.asImageBitmap(),
-                        contentDescription = "待发布的作品",
-                        contentScale = if (cardLayout != CardLayout.NONE && currentIndex == 0) {
-                            ContentScale.Fit
-                        } else {
-                            ContentScale.Crop
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
+                    p != null -> {
+                        val receipt = verifiedEditPreview?.takeIf { it.bitmap === p && it.display === editDisplay }
+                        key(p, receipt) {
+                            DisposableEffect(receipt) {
+                                onDispose {
+                                    if (receipt != null && editMount?.preview === receipt) editMount = null
+                                }
+                            }
+                            Image(
+                                bitmap = p.asImageBitmap(),
+                                contentDescription = "待发布的作品",
+                                contentScale = if (cardLayout != CardLayout.NONE && currentIndex == 0) {
+                                    ContentScale.Fit
+                                } else {
+                                    ContentScale.Crop
+                                },
+                                modifier = Modifier.fillMaxSize().onGloballyPositioned { coordinates ->
+                                    if (receipt != null && verifiedEditPreview === receipt &&
+                                        editDisplay === receipt.display && preview === p) {
+                                        if (!coordinates.isAttached) {
+                                            if (editMount?.preview === receipt) editMount = null
+                                        } else if (editMount?.let { it.preview === receipt && it.coordinates === coordinates } != true) {
+                                            editMount = PostEditMount(receipt, coordinates)
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
 
                     else -> EmptyState(
                         title = "选择照片",
@@ -723,7 +994,13 @@ fun CreatePostScreen(
                                         Modifier.border(2.dp, AppColor.accent, RoundedCornerShape(Radius.s))
                                     } else Modifier
                                 )
-                                .clickable { currentIndex = index }
+                                .clickable {
+                                    if (currentIndex != index) {
+                                        clearEditDisplay()
+                                        clearEditPulse()
+                                        currentIndex = index
+                                    }
+                                }
                         ) {
                             MosaicImage(
                                 model = drafts[index].uri,
@@ -741,6 +1018,8 @@ fun CreatePostScreen(
                                 .background(AppColor.surface)
                                 .border(0.8.dp, AppColor.stroke, RoundedCornerShape(Radius.s))
                                 .clickable(enabled = !uploading && !decoding) {
+                                    clearEditDisplay()
+                                    clearEditPulse()
                                     picker.launch(PhotoPickerActivity.intent(ctx))
                                 },
                             contentAlignment = Alignment.Center
@@ -766,9 +1045,13 @@ fun CreatePostScreen(
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(Space.s)
                     ) {
-                        StyleChip("原图", styleIndex == -1) { styleIndex = -1 }
+                        StyleChip("原图", styleIndex == -1) {
+                            if (styleIndex != -1) { clearEditDisplay(); clearEditPulse(); styleIndex = -1 }
+                        }
                         PhotoStyle.ALL.forEachIndexed { index, style ->
-                            StyleChip(style.label, styleIndex == index) { styleIndex = index }
+                            StyleChip(style.label, styleIndex == index) {
+                                if (styleIndex != index) { clearEditDisplay(); clearEditPulse(); styleIndex = index }
+                            }
                         }
                     }
                     if (styleIndex >= 0) {
@@ -792,26 +1075,18 @@ fun CreatePostScreen(
                             text = "调色盘 · 构图",
                             onClick = {
                                 AppHaptics.tap(view)
-                                current?.uri?.let { uri ->
-                                    studioLauncher.launch(StudioActivity.intent(ctx, uri))
-                                }
+                                launchLocalEdit(PostEditRoute.STUDIO) { studioLauncher.launch(it) }
                             },
-                            enabled = !decoding && !uploading,
+                            enabled = !decoding && !uploading && !publishing && pendingEdit == null,
                             icon = Icons.Rounded.Tune
                         )
                         CompactButton(
                             text = "专业精修",
                             onClick = {
                                 AppHaptics.tap(view)
-                                current?.uri?.let { uri ->
-                                    editorLauncher.launch(
-                                        Intent(ctx, PhotoEditorActivity::class.java).apply {
-                                            putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI, uri.toString())
-                                        }
-                                    )
-                                }
+                                launchLocalEdit(PostEditRoute.EDITOR) { editorLauncher.launch(it) }
                             },
-                            enabled = !decoding && !uploading,
+                            enabled = !decoding && !uploading && !publishing && pendingEdit == null,
                             icon = Icons.Rounded.Edit
                         )
                     }
@@ -848,6 +1123,10 @@ fun CreatePostScreen(
                         CardLayout.entries.forEach { layout ->
                             StyleChip(layout.label, cardLayout == layout) {
                                 AppHaptics.detent(view)
+                                if (cardLayout != layout || currentIndex != 0) {
+                                    clearEditDisplay()
+                                    clearEditPulse()
+                                }
                                 cardLayout = layout
                                 currentIndex = 0
                             }
@@ -1138,6 +1417,10 @@ fun CreatePostScreen(
             }
         }
         }
+        SuccessCelebrationOverlay(
+            pulse = editPulse.takeIf { editForeground && editPulseDisplay?.let(::displayCurrent) == true },
+            reducedMotion = false, modifier = Modifier.matchParentSize()
+        )
     }
 }
 

@@ -1,13 +1,9 @@
 package com.example.mpfor200
 
-import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
-import android.provider.MediaStore
 import android.widget.Toast
-import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
@@ -41,6 +37,8 @@ import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,10 +50,26 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.mpfor200.ui.effects.MosaicImage
+import com.example.mpfor200.ui.effects.EditorSuccessCelebrations
+import com.example.mpfor200.ui.effects.LocalAlbumSaveAttempt
+import com.example.mpfor200.ui.effects.LocalAlbumSaveCelebrationGate
+import com.example.mpfor200.ui.effects.LocalAlbumSaveOrigin
+import com.example.mpfor200.ui.effects.SuccessCelebrationOverlay
+import com.example.mpfor200.ui.effects.SuccessCelebrationPulse
+import com.example.mpfor200.agent.consent.ConsentAuthUiNotice
+import com.example.mpfor200.imaging.AlbumReturnedSourceKind
+import com.example.mpfor200.imaging.AlbumSaveOutcome
+import com.example.mpfor200.imaging.LocalAlbumSaveVerification
+import com.example.mpfor200.screens.gallery.PhotoPickerActivity
+import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.screens.FeedAiActivity
 import com.example.mpfor200.screens.StudioActivity
 import com.example.mpfor200.screens.editor.PhotoEditorActivity
@@ -66,6 +80,8 @@ import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -82,22 +98,104 @@ import java.io.File
  * 这样能拿到 [GalleryPhoto]（含宽高、尺寸等），喂给同一个大图浏览页。
  */
 class GalleryActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
+    internal var albumSurfaceDeparting by mutableStateOf(false)
+        private set
+
+    override fun finish() {
+        // TransitionActivity defers actual super.finish until a capture callback.
+        // Revoke the decoration when Back/exit commits, not only at ON_PAUSE.
+        albumSurfaceDeparting = true
+        super.finish()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
-            NegativeSpaceTheme { GalleryContent(onBack = { finish() }) }
+            NegativeSpaceTheme { GalleryContent(this@GalleryActivity,onBack = { finish() }) }
         }
     }
 }
 
 @Composable
-private fun GalleryContent(onBack: () -> Unit) {
+private fun GalleryContent(owner: GalleryActivity,onBack: () -> Unit) {
     val ctx = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var loaded by remember { mutableStateOf(false) }
     var photos by remember { mutableStateOf(listOf<GalleryPhoto>()) }
     var viewerIndex by remember { mutableStateOf(-1) }
+    val albumCelebration = remember(owner) { LocalAlbumSaveCelebrationGate() }
+    val rootView = LocalView.current
+    var rootMounted by remember(owner) { mutableStateOf(false) }
+    var rootResumed by remember(owner) {
+        mutableStateOf(owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
+    }
+    var readyAttempt by remember(owner) { mutableStateOf<LocalAlbumSaveAttempt?>(null) }
+    var pulse by remember(owner) { mutableStateOf<SuccessCelebrationPulse?>(null) }
+    var pulseNotice by remember(owner) { mutableStateOf<ConsentAuthUiNotice?>(null) }
+    val noticeSignal by UserManager.consentAuthNotices.collectAsState()
+    fun actualNotice() = runCatching { UserManager.consentAuthNoticeNow() }.getOrNull()
+    fun currentSurface() = !owner.albumSurfaceDeparting && !owner.isFinishing && !owner.isDestroyed
+    fun foregroundNow() = currentSurface() &&
+        owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+    fun mountedNow() = rootMounted && rootView.isAttachedToWindow && rootView.isShown &&
+        rootView.windowVisibility == android.view.View.VISIBLE
+    fun clearDecoration() {
+        albumCelebration.clear()
+        readyAttempt = null
+        pulse = null
+        pulseNotice = null
+    }
+    DisposableEffect(owner) {
+        val observer = LifecycleEventObserver { _, event ->
+            rootResumed = foregroundNow()
+            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
+                albumCelebration.onPause()
+                readyAttempt = null
+                pulse = null
+                pulseNotice = null
+            }
+            if (event == Lifecycle.Event.ON_DESTROY) clearDecoration()
+        }
+        owner.lifecycle.addObserver(observer)
+        onDispose {
+            owner.lifecycle.removeObserver(observer)
+            clearDecoration()
+        }
+    }
+    LaunchedEffect(noticeSignal,owner.albumSurfaceDeparting) {
+        val notice = actualNotice()
+        albumCelebration.retainCurrent(notice,currentSurface())
+        if (readyAttempt?.notice !== notice) readyAttempt = null
+        if (!currentSurface() || pulseNotice !== notice) { pulse = null; pulseNotice = null }
+    }
+    LaunchedEffect(readyAttempt,rootResumed,rootMounted,viewerIndex,noticeSignal) {
+        val ready = readyAttempt ?: return@LaunchedEffect
+        if (viewerIndex >= 0 || !foregroundNow() || !mountedNow()) return@LaunchedEffect
+        val notice = actualNotice()
+        val claimed = albumCelebration.claimMounted(ready,notice,currentSurface(),foregroundNow(),mountedNow())
+        readyAttempt = null
+        if (claimed != null && actualNotice() === notice && foregroundNow() && mountedNow()) {
+            pulseNotice = notice
+            pulse = claimed
+        }
+    }
+    LaunchedEffect(pulse) {
+        if (pulse != null) {
+            delay(900)
+            pulse = null
+            pulseNotice = null
+        }
+    }
+
+    fun decorateLaunch(intent: Intent,origin: LocalAlbumSaveOrigin): Intent {
+        clearDecoration()
+        val attempt = runCatching {
+            albumCelebration.beginGallery(origin,actualNotice(),currentSurface(),foregroundNow(),mountedNow())
+        }.getOrNull() ?: return intent
+        return intent.putExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST,attempt.selectionNonce)
+            .putExtra(EditorSuccessCelebrations.EXTRA_NONCE,attempt.exportNonce)
+    }
 
     fun reload() {
         scope.launch {
@@ -113,44 +211,65 @@ private fun GalleryContent(onBack: () -> Unit) {
         reload()
     }
 
-    /** 编辑/调色盘产出的临时文件 -> 写回系统相册，然后刷新网格。 */
-    fun saveResultAndReload(path: String) {
-        if (path.isBlank()) return
+    /** Existing confirmed edit/grade result -> actual local album write, then reload. */
+    fun saveResultAndReload(path: String,kind: AlbumReturnedSourceKind,attempt: LocalAlbumSaveAttempt?) {
+        if (path.isBlank()) { albumCelebration.cancel(attempt); return }
         scope.launch {
-            val ok = withContext(Dispatchers.IO) {
-                runCatching {
-                    val file = File(Uri.parse(path).path!!)
-                    if (!file.exists()) return@runCatching false
-                    saveJpegToGallery(ctx, file.readBytes())
-                }.getOrDefault(false)
+            val job = currentCoroutineContext()[Job]
+            val outcome = withContext(Dispatchers.IO) {
+                LocalAlbumSaveVerification.saveReturnedJpeg(ctx,path,kind) { job?.isActive == true }
             }
-            if (ok) {
-                viewerIndex = -1
-                Toast.makeText(ctx, "已保存到相册", Toast.LENGTH_SHORT).show()
-                delay(250)
-                reload()
-            } else {
-                Toast.makeText(ctx, "保存失败", Toast.LENGTH_SHORT).show()
+            when (outcome) {
+                is AlbumSaveOutcome.Verified, AlbumSaveOutcome.LegacyWritten -> {
+                    viewerIndex = -1
+                    Toast.makeText(ctx, "已保存到相册", Toast.LENGTH_SHORT).show()
+                    if (attempt != null) {
+                        val proof = (outcome as? AlbumSaveOutcome.Verified)?.proof
+                        if (albumCelebration.recordVerified(attempt,proof,actualNotice(),currentSurface()))
+                            readyAttempt = attempt
+                    }
+                    delay(250)
+                    reload()
+                }
+                AlbumSaveOutcome.Unknown -> {
+                    albumCelebration.cancel(attempt)
+                    Toast.makeText(ctx,"保存结果未能核验，请在相册确认",Toast.LENGTH_SHORT).show()
+                    reload()
+                }
+                AlbumSaveOutcome.NotSaved -> {
+                    albumCelebration.cancel(attempt)
+                    Toast.makeText(ctx, "保存失败", Toast.LENGTH_SHORT).show()
+                }
             }
         }
     }
 
+    fun acceptReturn(result: androidx.activity.result.ActivityResult,origin: LocalAlbumSaveOrigin,
+                     returnedUri: String?): LocalAlbumSaveAttempt? =
+        albumCelebration.acceptGalleryReturn(origin,
+            result.data?.getStringExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST),
+            result.data?.getStringExtra(EditorSuccessCelebrations.EXTRA_NONCE),
+            result.resultCode == android.app.Activity.RESULT_OK,returnedUri,actualNotice(),currentSurface())
+
     val editorLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        val path = result.data?.getStringExtra(PhotoEditorActivity.EXTRA_RESULT_URI).orEmpty()
+        val attempt = acceptReturn(result,LocalAlbumSaveOrigin.GALLERY_EDITOR,path)
         if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
-        saveResultAndReload(
-            result.data?.getStringExtra(PhotoEditorActivity.EXTRA_RESULT_URI).orEmpty()
-        )
+        saveResultAndReload(path,AlbumReturnedSourceKind.EDITOR,attempt)
     }
 
     val studioLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        val path = result.data?.getStringExtra(StudioActivity.EXTRA_RESULT_PATH).orEmpty()
+        // Studio retains its existing absolute cache path result ABI. Its verified
+        // export proof hashes the corresponding file URI, not an arbitrary alias.
+        val returnedUri = path.takeIf { it.startsWith("/") }?.let { Uri.fromFile(File(it)).toString() }
+        val attempt = acceptReturn(result,LocalAlbumSaveOrigin.GALLERY_STUDIO,returnedUri)
         if (result.resultCode != android.app.Activity.RESULT_OK) return@rememberLauncherForActivityResult
-        saveResultAndReload(
-            result.data?.getStringExtra(StudioActivity.EXTRA_RESULT_PATH).orEmpty()
-        )
+        saveResultAndReload(path,AlbumReturnedSourceKind.STUDIO,attempt)
     }
 
     val aiLauncher = rememberLauncherForActivityResult(
@@ -161,6 +280,7 @@ private fun GalleryContent(onBack: () -> Unit) {
         modifier = Modifier
             .fillMaxSize()
             .background(AppColor.background)
+            .onGloballyPositioned { rootMounted = it.isAttached && it.size.width > 0 && it.size.height > 0 }
     ) {
         AnimatedVisibility(visible = loaded, enter = fadeIn(), exit = fadeOut()) {
             Column(
@@ -187,6 +307,7 @@ private fun GalleryContent(onBack: () -> Unit) {
                                 indication = null
                             ) {
                                 AppHaptics.lightTap(galleryView)
+                                clearDecoration()
                                 onBack()
                             }
                     )
@@ -280,14 +401,16 @@ private fun GalleryContent(onBack: () -> Unit) {
                 onClose = { viewerIndex = -1 },
                 onEdit = { photo ->
                     editorLauncher.launch(
-                        Intent(ctx, PhotoEditorActivity::class.java)
-                            .putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI, photo.uri.toString())
+                        decorateLaunch(Intent(ctx, PhotoEditorActivity::class.java)
+                            .putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI, photo.uri.toString()),
+                            LocalAlbumSaveOrigin.GALLERY_EDITOR)
                     )
                 },
                 onGrade = { photo ->
-                    studioLauncher.launch(StudioActivity.intent(ctx, photo.uri))
+                    studioLauncher.launch(decorateLaunch(StudioActivity.intent(ctx,photo.uri),LocalAlbumSaveOrigin.GALLERY_STUDIO))
                 },
                 onAiEnhance = { photo ->
+                    clearDecoration()
                     aiLauncher.launch(
                         Intent(ctx, FeedAiActivity::class.java)
                             .putExtra(FeedAiActivity.EXTRA_IMAGE_URI, photo.uri.toString())
@@ -295,24 +418,11 @@ private fun GalleryContent(onBack: () -> Unit) {
                 }
             )
         }
-    }
-}
-
-/** 把 JPEG 字节写进系统相册（不解码位图，避免大图 OOM）。 */
-private fun saveJpegToGallery(ctx: android.content.Context, bytes: ByteArray): Boolean {
-    return try {
-        val values = ContentValues().apply {
-            put(MediaStore.MediaColumns.DISPLAY_NAME, "IMG_EDIT_${System.currentTimeMillis()}")
-            put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-            if (Build.VERSION.SDK_INT > Build.VERSION_CODES.P) {
-                put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/BlackWhite")
-            }
-        }
-        val uri = ctx.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: return false
-        ctx.contentResolver.openOutputStream(uri)?.use { it.write(bytes) } ?: return false
-        true
-    } catch (e: Exception) {
-        false
+        SuccessCelebrationOverlay(
+            pulse = pulse.takeIf { viewerIndex < 0 && foregroundNow() && mountedNow() &&
+                pulseNotice === actualNotice() },
+            reducedMotion = false,
+            modifier = Modifier.matchParentSize()
+        )
     }
 }

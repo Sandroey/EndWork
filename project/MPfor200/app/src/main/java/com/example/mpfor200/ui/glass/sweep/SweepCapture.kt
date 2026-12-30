@@ -7,6 +7,7 @@ import android.os.Looper
 import android.view.PixelCopy
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.IntSize
+import com.example.mpfor200.ui.effects.AppSuccessCelebrationVisuals
 import kotlin.math.max
 import kotlin.math.min
 
@@ -58,6 +59,9 @@ object SweepCapture {
         val w = decor.width
         val h = decor.height
         if (w <= 0 || h <= 0) return done(null)
+        // The live top-level decoration owns its own elapsed time; do not
+        // capture it into a frozen navigation frame or delay navigation for it.
+        val captureStamp = AppSuccessCelebrationVisuals.captureStamp(activity) ?: return done(null)
 
         val shot = runCatching {
             Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
@@ -66,7 +70,8 @@ object SweepCapture {
 
         runCatching {
             PixelCopy.request(activity.window, shot, { result ->
-                if (result != PixelCopy.SUCCESS) {
+                if (result != PixelCopy.SUCCESS ||
+                    !AppSuccessCelebrationVisuals.captureStillSafe(activity,captureStamp)) {
                     shot.recycle()
                     done(null)
                     return@request
@@ -75,7 +80,14 @@ object SweepCapture {
                 Thread {
                     val frame = runCatching { build(shot, origin, startRadius, dark) }.getOrNull()
                     shot.recycle()
-                    main.post { done(frame) }
+                    main.post {
+                        if (AppSuccessCelebrationVisuals.captureStillSafe(activity,captureStamp)) {
+                            done(frame)
+                        } else {
+                            frame?.recycle()
+                            done(null)
+                        }
+                    }
                 }.apply { priority = Thread.NORM_PRIORITY - 1 }.start()
             }, main)
         }.onFailure {

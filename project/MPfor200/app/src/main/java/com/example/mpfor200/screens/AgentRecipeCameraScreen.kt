@@ -25,6 +25,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -55,6 +56,8 @@ import com.example.mpfor200.ui.effects.SuccessCelebrationBoundary
 import com.example.mpfor200.ui.effects.SuccessCelebrationFact
 import com.example.mpfor200.ui.effects.SuccessCelebrationKind
 import com.example.mpfor200.ui.effects.SuccessCelebrationOverlay
+import com.example.mpfor200.ui.effects.SuccessCelebrationRecipeDialogLayer
+import com.example.mpfor200.tools.UserManager
 import com.example.mpfor200.ui.effects.SuccessCelebrationPulse
 import com.example.mpfor200.ui.effects.SuccessCelebrationTicket
 import com.example.mpfor200.ui.theme.AppColor
@@ -112,6 +115,7 @@ internal fun AgentRecipeCameraScreen(
     onExitToOrdinaryCamera: () -> Unit
 ) {
     val ctx = LocalContext.current
+    val recipeOwnerView = LocalView.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val recipe = remember(authority) { authority.recipe }
@@ -462,9 +466,12 @@ internal fun AgentRecipeCameraScreen(
         val foreground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
         if (mountedCurrent && foreground && authority.isCurrent() && captureTicket === save.capture &&
             visibleReceipt?.matches(save.prepared) == true && currentReceipt?.matches(save.prepared) == true) {
-            val pulse = celebration.claimMounted(pending.ticket,celebrationOwner,authority.launchIdentity,
-                foreground = true,mounted = true)
-            if (pulse != null && authority.isCurrent() && captureTicket === save.capture)
+            val notice = runCatching { UserManager.consentAuthNoticeNow() }.getOrNull()
+            val pulse = if (notice != null && !notice.terminal && authority.isCurrent())
+                celebration.claimMounted(pending.ticket,celebrationOwner,authority.launchIdentity,
+                    foreground = true,mounted = true,displayNotice=notice) else null
+            if (pulse != null && authority.isCurrent() && captureTicket === save.capture &&
+                UserManager.consentAuthNoticeNow() === notice)
                 celebrationPulse = pulse
             else celebration.cancel(pending.ticket,celebrationOwner)
         } else celebration.cancel(pending.ticket,celebrationOwner)
@@ -724,6 +731,7 @@ internal fun AgentRecipeCameraScreen(
         }
     }
     if (showResult && usable && captureTicket?.let(controller::captureCurrent) == true) Dialog(onDismissRequest = { showResult = false; resultBitmap = null }) {
+        SuccessCelebrationRecipeDialogLayer(recipeOwnerView)
         Surface(shape = RoundedCornerShape(20.dp),color = AppColor.backgroundElevated) {
             Column(Modifier.fillMaxWidth().padding(14.dp),horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(if (showOriginal) "本次原色预览" else "本次成片预览",color = AppColor.textPrimary,fontWeight = FontWeight.SemiBold)

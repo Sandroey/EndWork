@@ -32,11 +32,13 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -347,7 +349,11 @@ fun <T> LiquidGlassSelectPopup(
     onMorphActiveChange: (Boolean) -> Unit,
     onSnapJoltChange: (Float) -> Unit,
     modifier: Modifier = Modifier,
-    menuWidth: Dp = 184.dp
+    menuWidth: Dp = 184.dp,
+    guidedOptionValue: T? = null,
+    guidedOptionModifier: Modifier = Modifier,
+    onGuidedMenuPositioned: ((LayoutCoordinates?) -> Unit)? = null,
+    onGuidedOptionPositioned: ((LayoutCoordinates?, Boolean) -> Unit)? = null
 ) {
     val density = LocalDensity.current
     val view = LocalView.current
@@ -654,6 +660,10 @@ fun <T> LiquidGlassSelectPopup(
 
         // 3. 下拉选项交互层（等水滴开始摊开后再按顺序涟漪浮现）
         if (p > 0.52f) {
+            val menuObserver = rememberUpdatedState(onGuidedMenuPositioned)
+            if (onGuidedMenuPositioned != null) DisposableEffect(Unit) {
+                onDispose { menuObserver.value?.invoke(null) }
+            }
             Column(
                 modifier = Modifier
                     .offset { IntOffset(menuLeft.roundToInt(), curTop.roundToInt()) }
@@ -662,6 +672,9 @@ fun <T> LiquidGlassSelectPopup(
                         height = with(density) { curH.toDp() }
                     )
                     .clip(RoundedCornerShape(curCornerDp))
+                    .then(if (onGuidedMenuPositioned != null) Modifier.onGloballyPositioned {
+                        menuObserver.value?.invoke(it.takeIf { coords -> coords.isAttached })
+                    } else Modifier)
                     .padding(horizontal = 6.dp, vertical = menuVerticalPad)
             ) {
                 options.forEachIndexed { index, option ->
@@ -669,6 +682,21 @@ fun <T> LiquidGlassSelectPopup(
                     val itemT = ((p - start) / 0.24f).coerceIn(0f, 1f)
                     val easedItem = easeOutCubic(itemT)
                     val selected = option.value == selectedValue
+                    // Reporting geometry does not click or authorize the option. The
+                    // guided caller must verify attachment, clipping, actual visual
+                    // draw and its exact permit before invoking the shared setter.
+                    val guided = guidedOptionValue != null && option.value == guidedOptionValue &&
+                        onGuidedOptionPositioned != null
+                    val optionReady = guided && expanded && p >= 1f && itemT >= 1f
+                    val optionObserver = rememberUpdatedState(onGuidedOptionPositioned)
+                    var optionCoords by remember(option.value) { mutableStateOf<LayoutCoordinates?>(null) }
+                    if (guided) {
+                        LaunchedEffect(optionReady,optionCoords) {
+                            val coords = optionCoords?.takeIf { it.isAttached }
+                            optionObserver.value?.invoke(coords,optionReady && coords != null)
+                        }
+                        DisposableEffect(Unit) { onDispose { optionObserver.value?.invoke(null,false) } }
+                    }
 
                     Row(
                         modifier = Modifier
@@ -682,6 +710,13 @@ fun <T> LiquidGlassSelectPopup(
                                 transformOrigin = TransformOrigin(0.5f, 0.15f)
                             }
                             .clip(RoundedCornerShape(13.dp))
+                            .then(if (guided) Modifier
+                                .then(if (optionReady) guidedOptionModifier else Modifier)
+                                .onGloballyPositioned { coords ->
+                                    optionCoords = coords
+                                    optionObserver.value?.invoke(coords.takeIf { it.isAttached },
+                                        optionReady && coords.isAttached)
+                                } else Modifier)
                             .background(
                                 if (selected) {
                                     AppColor.accent.copy(alpha = (if (dark) 0.22f else 0.13f) * easedItem)

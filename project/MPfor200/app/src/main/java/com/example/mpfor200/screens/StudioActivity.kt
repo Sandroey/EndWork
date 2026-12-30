@@ -9,6 +9,7 @@ import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.lifecycle.Lifecycle
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -65,6 +66,14 @@ import com.example.mpfor200.imaging.ImageIo
 import com.example.mpfor200.imaging.PaletteSwatch
 import com.example.mpfor200.imaging.RecommendedScheme
 import com.example.mpfor200.imaging.SavedGradePreset
+import com.example.mpfor200.screens.editor.EditorCappedOutput
+import com.example.mpfor200.screens.editor.EditorExportProof
+import com.example.mpfor200.screens.editor.EditorExportVerification
+import com.example.mpfor200.screens.editor.EDITOR_EXPORT_EDGE
+import com.example.mpfor200.screens.gallery.PhotoPickerActivity
+import com.example.mpfor200.tools.UserManager
+import com.example.mpfor200.ui.effects.EditorSuccessCelebrations
+import com.example.mpfor200.ui.effects.EditorSuccessSource
 import com.example.mpfor200.ui.glass.GlassButton
 import com.example.mpfor200.ui.glass.LiquidGlassSegmentedTabs
 import com.example.mpfor200.ui.glass.LiquidGlassSlider
@@ -76,9 +85,14 @@ import com.example.mpfor200.ui.theme.NegativeSpaceTheme
 import com.example.mpfor200.ui.theme.Radius
 import com.example.mpfor200.ui.theme.Space
 import com.example.mpfor200.ui.theme.rememberPalette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
@@ -95,6 +109,17 @@ import kotlin.math.sqrt
  * 入口：发布页"调色盘 / 构图"。返回时把处理后的图交回发布页，后续照常上传发布。
  */
 class StudioActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
+    private val editorOwner = Any()
+    private val departing = AtomicBoolean(false)
+    @Volatile private var foreground = false
+    @Volatile private var activeExport: StudioExportAttempt? = null
+    private var resultCommitted = false
+
+    private class StudioExportAttempt {
+        val stopped = AtomicBoolean(false)
+        var ownedFile: File? = null // allocated and cleaned only by this attempt
+    }
+    private class VerifiedStudioExport(val file: File, val proof: EditorExportProof, val edited: Boolean)
 
     companion object {
         const val EXTRA_URI = "extra_uri"
@@ -108,6 +133,10 @@ class StudioActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val ctx = this
+        val selectionNonce = intent.getStringExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST)
+            ?.takeIf { it.matches(Regex("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")) }
+        val celebrationNonce = if (savedInstanceState == null && selectionNonce != null)
+            intent.getStringExtra(EditorSuccessCelebrations.EXTRA_NONCE) else null
         val uriString = intent.getStringExtra(EXTRA_URI).orEmpty()
         if (uriString.isBlank()) {
             finish()
@@ -143,28 +172,134 @@ class StudioActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
                     else -> StudioScreen(
                         source = bitmap,
                         onCancel = { finish() },
-                        onDone = { result ->
-                            val file = withContext(Dispatchers.IO) {
-                                ImageIo.saveToCache(ctx, result, "studio_${System.currentTimeMillis()}.jpg", 95)
-                            }
-                            setResult(
-                                RESULT_OK,
-                                Intent().putExtra(EXTRA_RESULT_PATH, file.absolutePath)
-                            )
-                            finish()
+                        onDone = { request ->
+                            completeExport(bitmap, request, selectionNonce, celebrationNonce)
                         }
                     )
                 }
             }
         }
     }
+
+    private suspend fun completeExport(
+        sourceBitmap: Bitmap, request: StudioEditRequest, selectionNonce: String?, celebrationNonce: String?
+    ) {
+        if (departing.get() || resultCommitted || activeExport != null || !foreground ||
+            lifecycle.currentState != Lifecycle.State.RESUMED || isFinishing || isDestroyed) return
+        val attempt = StudioExportAttempt()
+        activeExport = attempt
+        val notice = UserManager.consentAuthNoticeNow()
+        fun current(): Boolean = activeExport === attempt && !attempt.stopped.get() &&
+            !departing.get() && foreground && UserManager.consentAuthNoticeNow() === notice
+        var receiptSource: EditorSuccessSource? = null
+        try {
+            if (celebrationNonce != null && selectionNonce != null && !notice.terminal && current()) {
+                receiptSource = runCatching {
+                    EditorSuccessCelebrations.returns.attachSource(celebrationNonce, selectionNonce, editorOwner, notice)
+                }.getOrNull()
+            }
+            val exported = withContext(Dispatchers.Default) {
+                if (!current()) throw CancellationException("Studio export stopped")
+                var composed = sourceBitmap
+                var rendered = sourceBitmap
+                try {
+                    if (request.report != null && (request.straighten || request.crop)) {
+                        composed = CompositionOps.apply(sourceBitmap, request.report, request.straighten, request.crop)
+                    }
+                    rendered = ColorGrader.apply(composed, request.params, maxEdge = 2560)
+                    val width = rendered.width
+                    val height = rendered.height
+                    if (!current() || width !in 1..EDITOR_EXPORT_EDGE || height !in 1..EDITOR_EXPORT_EDGE)
+                        throw IOException("Invalid Studio output")
+                    withContext(Dispatchers.IO) {
+                        val file = EditorExportVerification.allocateOwned(cacheDir)
+                            ?: throw IOException("Studio output unavailable")
+                        attempt.ownedFile = file
+                        EditorCappedOutput(EditorExportVerification.openOwnedOutput(cacheDir, file), current = ::current).use { sink ->
+                            val compressed = rendered.compress(Bitmap.CompressFormat.JPEG, 95, sink)
+                            if (!sink.accepted(compressed)) throw IOException("Studio compression failed")
+                        }
+                        val proof = EditorExportVerification.inspect(cacheDir, Uri.fromFile(file).toString(),
+                            ::current, width, height) ?: throw IOException("Studio readback failed")
+                        VerifiedStudioExport(file, proof, rendered !== sourceBitmap)
+                    }
+                } finally {
+                    if (rendered !== sourceBitmap) rendered.recycle()
+                    if (composed !== sourceBitmap && composed !== rendered) composed.recycle()
+                }
+            }
+            if (!current() || lifecycle.currentState != Lifecycle.State.RESUMED || isFinishing || isDestroyed) return
+            // A celebration is optional; normal verified local return keeps the old path ABI.
+            // Do not celebrate an unchanged original export as an applied edit.
+            val returnedNonce = receiptSource?.let { source ->
+                if (exported.edited && celebrationNonce != null && !notice.terminal) runCatching {
+                    celebrationNonce.takeIf {
+                        current() && EditorSuccessCelebrations.returns.publishVerified(
+                            source, editorOwner, notice, exported.proof, foreground = true)
+                    }
+                }.getOrNull() else null
+            }
+            if (!current()) return
+            val resultIntent = Intent().putExtra(EXTRA_RESULT_PATH, exported.file.absolutePath)
+            selectionNonce?.let { resultIntent.putExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST, it) }
+            returnedNonce?.let { resultIntent.putExtra(EditorSuccessCelebrations.EXTRA_NONCE, it) }
+            if (returnedNonce == null) receiptSource?.let {
+                runCatching { EditorSuccessCelebrations.returns.releaseSource(it, editorOwner) }
+            }
+            setResult(RESULT_OK, resultIntent)
+            resultCommitted = true
+            finish()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            if (current()) Toast.makeText(this, "调色成片导出失败，请重试", Toast.LENGTH_SHORT).show()
+        } catch (_: OutOfMemoryError) {
+            if (current()) Toast.makeText(this, "调色成片导出失败，请重试", Toast.LENGTH_SHORT).show()
+        } finally {
+            if (!resultCommitted) {
+                receiptSource?.let { runCatching { EditorSuccessCelebrations.returns.releaseSource(it, editorOwner) } }
+                // Only clean this attempt's new, unreturned private file.
+                withContext(NonCancellable + Dispatchers.IO) {
+                    attempt.ownedFile?.let { EditorExportVerification.removeOwned(cacheDir, it) }
+                }
+            }
+            if (activeExport === attempt) activeExport = null
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        foreground = true
+    }
+
+    override fun onPause() {
+        foreground = false
+        activeExport?.stopped?.set(true)
+        super.onPause()
+    }
+
+    override fun finish() {
+        departing.set(true)
+        if (!resultCommitted) activeExport?.stopped?.set(true)
+        super.finish()
+    }
+
+    override fun onDestroy() {
+        departing.set(true)
+        activeExport?.stopped?.set(true)
+        super.onDestroy()
+    }
 }
+
+private class StudioEditRequest(
+    val params: GradeParams, val report: CompositionReport?, val straighten: Boolean, val crop: Boolean
+)
 
 @Composable
 private fun StudioScreen(
     source: Bitmap,
     onCancel: () -> Unit,
-    onDone: suspend (Bitmap) -> Unit
+    onDone: suspend (StudioEditRequest) -> Unit
 ) {
     val ctx = LocalContext.current
     val view = LocalView.current
@@ -276,19 +411,14 @@ private fun StudioScreen(
                     backdrop = null,
                     text = "完成",
                     onClick = {
-                        AppHaptics.confirm(view)
-                        saving = true
-                        scope.launch {
-                            val out = withContext(Dispatchers.Default) {
-                                val currentReport = report
-                                val composed = if (currentReport != null && (straighten || crop)) {
-                                    CompositionOps.apply(source, currentReport, straighten, crop)
-                                } else {
-                                    source
-                                }
-                                ColorGrader.apply(composed, params, maxEdge = 2560)
+                        if (!saving) {
+                            AppHaptics.confirm(view)
+                            val request = StudioEditRequest(params, report, straighten, crop)
+                            saving = true
+                            scope.launch {
+                                try { onDone(request) }
+                                finally { saving = false }
                             }
-                            onDone(out)
                         }
                     },
                     accent = true,

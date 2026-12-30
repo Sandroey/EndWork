@@ -40,12 +40,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.geometry.Size
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.PathMeasure
-import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
@@ -55,6 +55,9 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.mpfor200.agent.session.AgentTimelineStage
+import com.example.mpfor200.agent.session.AgentTimelineEvent
+import com.example.mpfor200.agent.session.AgentTimelineKind
+import com.example.mpfor200.agent.session.AgentToolObservation
 import com.example.mpfor200.agent.session.AgentVisibleTimelineEntry
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.FontSize
@@ -222,13 +225,29 @@ internal fun AgentActionVisualOverlay(
     state: AgentActionVisualState?,
     reducedMotion: Boolean,
     modifier: Modifier = Modifier,
-    stagedHost: AgentStagedVisualHost? = null
+    stagedHost: AgentStagedVisualHost? = null,
+    continuityRef: Any? = null,
+    continuityVisible: Boolean = false
 ) {
     val resumed = visualEffectsForeground()
     if (state == null || !resumed) return
-    // Prepared/source and setup programs must carry the actual current staged ticket.
+    // Only the current actual guided Settings target may opt into a continuous
+    // decorative perimeter between real stages (e.g. the visible menu morph).
+    // No historical/source proposal, other tool kind, or naked Boolean can use it.
+    val continuous = continuityVisible && continuityRef is AgentToolObservation &&
+        state.run.observationRef === continuityRef && state.run.kind == AgentTimelineKind.THEME &&
+        state.run.stagedOnly && state.event in setOf(AgentTimelineEvent.THEME_TARGET_MOUNTED,
+            AgentTimelineEvent.THEME_ROW_LOCATED,AgentTimelineEvent.THEME_MENU_OPENED,
+            AgentTimelineEvent.THEME_OPTION_READY,AgentTimelineEvent.LOCAL_ACTION_STARTED)
+    if (continuityRef != null && !continuous) return
+    // Actual staged proof still requires the exact current ticket. In a gap the
+    // root and painter stay attached across the same live observation, but there
+    // is no draw-frame request, focus mark, acknowledgment or execution effect.
     val stagedTicket = stagedHost?.activeTicket
-    if (state.run.stagedOnly && (stagedTicket == null || stagedHost?.matches(state) != true)) return
+    val stageState = state.takeIf { !it.run.stagedOnly ||
+        (stagedTicket != null && stagedHost?.matches(it) == true) }
+    if (stageState == null && !continuous) return
+    val visualIdentity = if (continuous) continuityRef else state.run
     val rootRegistration = remember(stagedHost) { Any() }
     DisposableEffect(stagedHost,rootRegistration) {
         stagedHost?.attachRoot(rootRegistration)
@@ -237,9 +256,9 @@ internal fun AgentActionVisualOverlay(
     val context = LocalContext.current
     val accent = AppColor.accent
     val motion = visualMotionAllowed(context, reducedMotion)
-    val phase = remember(state.run) { mutableFloatStateOf(0f) }
-    val moving = remember(state.run, motion) { mutableStateOf(motion) }
-    LaunchedEffect(state.run, motion, resumed) {
+    val phase = remember(visualIdentity) { mutableFloatStateOf(0f) }
+    val moving = remember(visualIdentity, motion) { mutableStateOf(motion) }
+    LaunchedEffect(visualIdentity, motion, resumed) {
         if (!motion) {
             moving.value = false
             return@LaunchedEffect
@@ -253,59 +272,34 @@ internal fun AgentActionVisualOverlay(
                 moving.value = false
                 break
             }
-            phase.floatValue = ((now - started).coerceAtLeast(0L) % 3_200_000_000L) /
-                3_200_000_000f
+            phase.floatValue = ((now - started).coerceAtLeast(0L) % 5_100_000_000L) /
+                5_100_000_000f
         }
     }
 
     Spacer(modifier.onGloballyPositioned { coords ->
         stagedHost?.positionRoot(rootRegistration,coords.visibleVisualRect())
     }.drawWithCache {
-        val inset = 7.dp.toPx()
-        val width = (size.width - 2f * inset).coerceAtLeast(0f)
-        val height = (size.height - 2f * inset).coerceAtLeast(0f)
-        val corner = minOf(24.dp.toPx(), width / 2f, height / 2f)
-        val outline = Path().apply {
-            if (width > 0f && height > 0f) addRoundRect(
-                RoundRect(Rect(inset, inset, inset + width, inset + height),
-                    CornerRadius(corner, corner))
-            )
-        }
-        val measure = PathMeasure().apply { setPath(outline, true) }
-        val trace = Path()
-        val length = measure.length
-        val line = 1.2.dp.toPx()
-        val glow = 8.dp.toPx()
-        val soft = 4.dp.toPx()
-
+        val inset = 3.dp.toPx() // focus ornament inset, not the screen-edge rim
+        val hue = perimeterHue(accent)
         onDrawBehind {
-            if (width <= 0f || height <= 0f || !length.isFinite() || length <= 0f)
+            if (!size.width.isFinite() || !size.height.isFinite() || size.minDimension <= 0f)
                 return@onDrawBehind
 
-            // A measured root alone is insufficient. Only this actual drawn typed state
-            // and matching host/ticket can schedule a post-draw acknowledgment.
-            stagedHost?.geometrySignal
-            val frame = stagedHost?.drawFrame(rootRegistration,state)
-            if (state.run.stagedOnly && frame == null) return@onDrawBehind
-            drawRoundRect(
-                color = accent.copy(alpha = if (moving.value) 0.15f else 0.50f),
-                topLeft = Offset(inset, inset),
-                size = Size(width, height),
-                cornerRadius = CornerRadius(corner, corner),
-                style = Stroke(width = line)
-            )
-            if (moving.value) {
-
-            // Geometry is cached; each frame updates only the highlighted arc.
-            trace.reset()
-            val start = phase.floatValue.coerceIn(0f, 0.999999f) * length
-            val end = start + 0.19f * length
-            measure.getSegment(start, minOf(end, length), trace, true)
-            if (end > length) measure.getSegment(0f, end - length, trace, true)
-            drawPath(trace, accent.copy(alpha = 0.09f), style = Stroke(glow, cap = StrokeCap.Round))
-            drawPath(trace, accent.copy(alpha = 0.22f), style = Stroke(soft, cap = StrokeCap.Round))
-            drawPath(trace, accent.copy(alpha = 0.86f), style = Stroke(line * 1.8f, cap = StrokeCap.Round))
+            // The old-like perimeter is only a painter. Keep the actual matching
+            // typed draw + posted acknowledgment before any executor can proceed.
+            val frame = stageState?.let { exact ->
+                stagedHost?.let { host ->
+                    host.geometrySignal
+                    // Composition may still describe a stage whose ticket ended
+                    // before this draw. A continuity-only rim must not request proof.
+                    if (host.activeTicket != null && host.matches(exact))
+                        host.drawFrame(rootRegistration,exact)
+                    else null
+                }
             }
+            if (!continuous && state.run.stagedOnly && frame == null) return@onDrawBehind
+            drawAgentPerimeter(accent,hue,phase.floatValue,moving.value)
             if (frame != null) {
                 // Window rect is clipped to this actual measured root; transform only for drawing.
                 frame.focus?.let { focus ->
@@ -328,6 +322,70 @@ internal fun AgentActionVisualOverlay(
                 stagedHost?.finishedDraw(frame)
             }
         }
+    })
+}
+
+/** The original Guide visual language: full rounded screen perimeter, a continuous
+ * hue sweep with a soft white crest and wide luminous falloff, not a small progress arc.
+ * This is rendering only; no shutter/coordinate simulation or execution grant. */
+private fun perimeterHue(accent: Color): Float {
+    val hsv = FloatArray(3)
+    android.graphics.Color.colorToHSV(accent.toArgb(),hsv)
+    return hsv[0]
+}
+
+private fun DrawScope.drawAgentPerimeter(accent: Color, hue: Float, phase: Float, moving: Boolean) {
+    if (!size.width.isFinite() || !size.height.isFinite() || size.minDimension <= 0f) return
+    val colors = if (moving) List(24) { i ->
+        val t = (i / 24f - phase + 1f) % 1f
+        val tint = Color.hsv((hue + t * 360f) % 360f,.86f,1f)
+        val crest = (1f-kotlin.math.abs(t-.5f)*12f).coerceAtLeast(0f)
+        lerp(lerp(accent,tint,.62f),Color.White,crest*.82f)
+    } else List(24) { accent }
+    val rim = Brush.sweepGradient(colors + colors.first(),center = center)
+    val corner = minOf(30.dp.toPx(),size.width/2f,size.height/2f)
+    // Soft wider strokes are painted behind the bright thin outer rim.
+    for (i in (if (moving) 11 else 3) downTo 0) {
+        val stroke = (2.5f+i*i*.36f).dp.toPx()
+        if (stroke >= size.minDimension) continue
+        val half = stroke/2f
+        val width = size.width-stroke
+        val height = size.height-stroke
+        val radius = (corner-half).coerceAtLeast(0f)
+        drawRoundRect(brush = rim,topLeft = Offset(half,half),size = Size(width,height),
+            cornerRadius = CornerRadius(radius,radius),style = Stroke(stroke),
+            alpha = if (i==0) (if (moving) 1f else .75f) else (if (moving) .106f else .10f))
+    }
+}
+
+/** Decorative only for the actual current mounted in-page navigation transition.
+ * Never schedules a staged frame proof or represents successful target effects. */
+@Composable
+internal fun AgentNavigationRim(visible: Boolean, modifier: Modifier = Modifier,
+    reducedMotion: Boolean = false) {
+    val resumed = visualEffectsForeground()
+    if (!visible || !resumed) return
+    val context = LocalContext.current
+    val accent = AppColor.accent
+    val motion = visualMotionAllowed(context,reducedMotion)
+    val phase = remember { mutableFloatStateOf(0f) }
+    val moving = remember(motion) { mutableStateOf(motion) }
+    LaunchedEffect(motion,resumed) {
+        moving.value = motion
+        if (!motion) return@LaunchedEffect
+        val started = withFrameNanos { it }
+        while (isActive) {
+            val now = withFrameNanos { it }
+            if (!visualMotionAllowed(context,reducedMotion)) {
+                moving.value = false
+                break
+            }
+            phase.floatValue = ((now-started).coerceAtLeast(0L) % 5_100_000_000L) / 5_100_000_000f
+        }
+    }
+    Spacer(modifier.drawWithCache {
+        val hue = perimeterHue(accent)
+        onDrawBehind { drawAgentPerimeter(accent,hue,phase.floatValue,moving.value) }
     })
 }
 

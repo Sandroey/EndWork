@@ -1,5 +1,7 @@
 package com.example.mpfor200.agent.appintent
 
+import com.example.mpfor200.agent.consent.AgentPageAdmission
+import com.example.mpfor200.agent.consent.AgentPageNotice
 import org.junit.Assert.*
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
@@ -246,5 +248,134 @@ class ThemeActionExecutorTest {
         assertEquals(ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE),
             e.execute(a,ctx,{fence(ordinary=epoch.isCurrent(resumed))},p))
         assertEquals(0,p.writes.get())
+    }
+
+    private class GuidedFixture(
+        val target: GuidedThemeTarget,
+        val fence: GuidedThemeTargetFence,
+        val admission: AgentPageAdmission,
+        val owner: Any
+    )
+    private fun guided(ctx:ThemeIntentContext=context(),proposal:SetThemeAction=action(ctx)):GuidedFixture {
+        val notice=AgentPageNotice(Any(),1L)
+        val previousOwner=Any()
+        val owner=Any()
+        val visit=Any()
+        val surface=Any()
+        val conversation=Any()
+        val former=AgentPageAdmission(previousOwner)
+        assertTrue(former.resume(previousOwner,notice))
+        val sourceLease=requireNotNull(former.acquire(previousOwner,notice))
+        val target=requireNotNull(GuidedThemeTarget.prepare(proposal,ctx,surface,conversation,notice,
+            sourceLease,owner,{100L}))
+        assertTrue(target.bindVisit(visit))
+        assertTrue(former.leaveRoute(previousOwner))
+        val admission=AgentPageAdmission(owner)
+        assertTrue(admission.resume(owner,notice))
+        val lease=requireNotNull(admission.acquire(owner,notice))
+        val fence=GuidedThemeTargetFence(owner,visit,surface,conversation,notice,lease,
+            admission.verify(lease,owner,notice),true,true)
+        assertTrue(target.mount(fence))
+        return GuidedFixture(target,fence,admission,owner)
+    }
+
+    @Test fun guidedExactMountedTargetRunsSameSetterAndActualReadbackOnlyOnce() {
+        val visit=guided()
+        val executor=exec()
+        val port=FakePort()
+        var started=0
+        val result=executor.executeGuided(visit.target,{visit.fence},port) { started++; true }
+        assertTrue(result is ThemeExecutionResult.Applied)
+        assertTrue(visit.target.setterStarted)
+        assertEquals(1,started)
+        assertEquals(1,port.writes.get())
+        assertEquals(2,port.reads.get())
+        assertTrue(executor.executeGuided(visit.target,{visit.fence},port) is ThemeExecutionResult.NotApplied)
+        assertEquals(1,port.writes.get())
+    }
+
+    @Test fun guidedBeforeStartVisualOrTimelineRefusalDoesNotTouchSetting() {
+        for (callback in listOf<()->Boolean>({false},{throw IllegalStateException("synthetic")})) {
+            val visit=guided()
+            val executor=exec()
+            val port=FakePort()
+            assertEquals(ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE),
+                executor.executeGuided(visit.target,{visit.fence},port,callback))
+            assertFalse(visit.target.setterStarted)
+            assertEquals(0,port.writes.get())
+            assertEquals(1,port.reads.get())
+            assertTrue(executor.executeGuided(visit.target,{visit.fence},port) is ThemeExecutionResult.NotApplied)
+            assertEquals(0,port.writes.get())
+        }
+    }
+
+    @Test fun guidedRevokedTargetLeaseAfterActualReadCannotDispatch() {
+        val visit=guided()
+        val port=FakePort()
+        port.onRead={visit.admission.leaveRoute(visit.owner)}
+        assertEquals(ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE),
+            exec().executeGuided(visit.target,{visit.fence},port))
+        assertFalse(visit.target.setterStarted)
+        assertEquals(0,port.writes.get())
+        assertEquals(1,port.reads.get())
+    }
+
+    @Test fun guidedRevocationDuringStartCallbackStillCannotTouchSetter() {
+        val visit=guided()
+        val port=FakePort()
+        assertEquals(ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE),
+            exec().executeGuided(visit.target,{visit.fence},port) {
+                visit.admission.pause(visit.owner)
+                true
+            })
+        assertFalse(visit.target.setterStarted)
+        assertEquals(0,port.writes.get())
+    }
+
+    @Test fun guidedAfterSetterScopeChangeReportsUnknownNeverAutomaticallyRepeats() {
+        val visit=guided()
+        val port=FakePort()
+        val executor=exec()
+        port.onSet={mode->port.actual=ThemePortReadback(mode,mode);visit.admission.pause(visit.owner)}
+        assertEquals(ThemeExecutionResult.Unknown,executor.executeGuided(visit.target,{visit.fence},port))
+        assertTrue(visit.target.setterStarted)
+        assertTrue(executor.executeGuided(visit.target,{visit.fence},port) is ThemeExecutionResult.NotApplied)
+        assertEquals(1,port.writes.get())
+    }
+
+    @Test fun guidedAlreadySetIsObservedWithoutActualSetterOrStartCallback() {
+        val visit=guided()
+        val port=FakePort(ThemePortReadback(ThemeMode.LIGHT,ThemeMode.LIGHT))
+        var starts=0
+        assertEquals(ThemeExecutionResult.AlreadySet(ThemeMode.LIGHT),
+            exec().executeGuided(visit.target,{visit.fence},port) { starts++; true })
+        assertFalse(visit.target.setterStarted)
+        assertEquals(0,starts)
+        assertEquals(0,port.writes.get())
+        assertEquals(1,port.reads.get())
+    }
+
+    @Test fun guidedAndOrdinaryPathsShareOriginalCommandGenerationHighWaterMark() {
+        val ctx=context()
+        val proposal=action(ctx)
+        val visit=guided(ctx,proposal)
+        val e=exec()
+        val port=FakePort()
+        assertTrue(e.execute(proposal,ctx,{fence()},port) is ThemeExecutionResult.Applied)
+        assertEquals(ThemeExecutionResult.NotApplied(ThemeExecutionBlock.DUPLICATE),
+            e.executeGuided(visit.target,{visit.fence},port))
+        assertEquals(1,port.writes.get())
+        assertFalse(visit.target.setterStarted)
+    }
+
+    @Test fun guidedMissingFreshFenceOrWrongWorkspaceHasNoReadOrWrite() {
+        val visit=guided()
+        val port=FakePort()
+        assertEquals(ThemeExecutionResult.NotApplied(ThemeExecutionBlock.STALE_ROUTE),
+            exec().executeGuided(visit.target,{null},port))
+        assertEquals(ThemeExecutionResult.NotApplied(ThemeExecutionBlock.INVALID_ACTION),
+            ThemeActionExecutor("other_workspace").executeGuided(visit.target,{visit.fence},port))
+        assertEquals(0,port.writes.get())
+        assertEquals(0,port.reads.get())
     }
 }
