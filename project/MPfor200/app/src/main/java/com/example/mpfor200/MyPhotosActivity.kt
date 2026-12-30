@@ -1,6 +1,9 @@
 package com.example.mpfor200
 
 import android.content.Intent
+import com.example.mpfor200.ui.effects.AuthCelebrationHost
+import com.example.mpfor200.ui.effects.LocalAuthCelebrationLauncher
+import com.example.mpfor200.ui.effects.launchLoginWithCelebration
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -98,7 +101,9 @@ class MyPhotosActivity : com.example.mpfor200.ui.transition.TransitionActivity()
         enableEdgeToEdge()
         setContent {
             NegativeSpaceTheme {
-                MyWorksScreen(onBack = { finish() })
+                AuthCelebrationHost(ownerActivity = this@MyPhotosActivity) {
+                    MyWorksScreen(onBack = { finish() })
+                }
             }
         }
     }
@@ -107,6 +112,7 @@ class MyPhotosActivity : com.example.mpfor200.ui.transition.TransitionActivity()
 @Composable
 private fun MyWorksScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
+    val loginLauncher = LocalAuthCelebrationLauncher.current
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
     val listState = rememberLazyListState()
@@ -233,7 +239,7 @@ private fun MyWorksScreen(onBack: () -> Unit) {
                 subtitle = "你发布的作品会按时间倒序排在这里",
                 icon = Icons.Rounded.PhotoLibrary,
                 actionLabel = "去登录",
-                onAction = { ctx.startActivity(Intent(ctx, LoginActivity::class.java)) },
+                onAction = { launchLoginWithCelebration(ctx,loginLauncher) },
                 modifier = Modifier.fillMaxSize()
             )
 

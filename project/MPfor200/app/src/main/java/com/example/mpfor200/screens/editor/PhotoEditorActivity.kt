@@ -6,6 +6,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.lifecycle.Lifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -20,14 +21,25 @@ import androidx.compose.ui.Modifier
 import com.example.mpfor200.imaging.EditParams
 import com.example.mpfor200.imaging.ImageIo
 import com.example.mpfor200.imaging.PhotoEditor
+import com.example.mpfor200.screens.gallery.PhotoPickerActivity
+import com.example.mpfor200.tools.UserManager
+import com.example.mpfor200.ui.effects.EditorSuccessCelebrations
+import com.example.mpfor200.ui.effects.EditorSuccessSource
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 编辑器宿主。
@@ -57,6 +69,20 @@ class PhotoEditorActivity : com.example.mpfor200.ui.transition.TransitionActivit
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val editorSuccessOwner = Any()
+    private var activeExport: ExportAttempt? = null
+    private var resultCommitted = false
+    private var departing = false
+
+    private class ExportAttempt {
+        private val live = AtomicBoolean(true)
+        val handedOff = AtomicBoolean(false)
+        @Volatile var ownedFile: File? = null
+        var source: EditorSuccessSource? = null
+        fun current(): Boolean = live.get()
+        fun stop() { live.set(false) }
+    }
+    private class VerifiedExport(val file: File,val proof: EditorExportProof)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -70,6 +96,14 @@ class PhotoEditorActivity : com.example.mpfor200.ui.transition.TransitionActivit
         val uri = Uri.parse(uriStr)
         // 参数结构不是 Parcelable：先按默认值进入，重进编辑不复原上次效果（后续可加序列化）
         val initial = EditParams()
+        // Optional decoration is independent from the existing selection/admission
+        // nonce. A restored or bare editor never publishes a celebration receipt.
+        val celebrationNonce = if (savedInstanceState == null) runCatching {
+            intent.getStringExtra(EditorSuccessCelebrations.EXTRA_NONCE)
+        }.getOrNull() else null
+        val selectionNonce = if (celebrationNonce != null) runCatching {
+            intent.getStringExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST)
+        }.getOrNull() else null
 
         var loading by mutableStateOf(true)
         var error by mutableStateOf<String?>(null)
@@ -92,45 +126,77 @@ class PhotoEditorActivity : com.example.mpfor200.ui.transition.TransitionActivit
                         initial = initial,
                         onCancel = { finish() },
                         onDone = { params ->
-                            val src = full
-                            if (src == null) {
-                                finish()
-                            } else {
-                                loading = true
-                                scope.launch {
-                                    val out = withContext(Dispatchers.Default) {
-                                        runCatching {
-                                            val edited = PhotoEditor.render(src, params, geometry = true)
-                                            val scaled = if (maxOf(edited.width, edited.height) > EXPORT_EDGE) {
-                                                val s = EXPORT_EDGE.toFloat() / maxOf(edited.width, edited.height)
-                                                Bitmap.createScaledBitmap(
-                                                    edited,
-                                                    (edited.width * s).toInt().coerceAtLeast(1),
-                                                    (edited.height * s).toInt().coerceAtLeast(1),
-                                                    true
-                                                ).also { if (it !== edited) edited.recycle() }
-                                            } else edited
-
-                                            val file = File(
-                                                cacheDir,
-                                                "edit_${System.currentTimeMillis()}.jpg"
-                                            )
-                                            file.outputStream().use { os ->
-                                                scaled.compress(Bitmap.CompressFormat.JPEG, 92, os)
+                            if (!loading && !departing && activeExport == null && !isFinishing && !isDestroyed &&
+                                lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                                val src = full
+                                if (src == null) finish()
+                                else {
+                                    val attempt = ExportAttempt()
+                                    activeExport = attempt
+                                    loading = true
+                                    val sourceNotice = if (celebrationNonce != null && selectionNonce != null)
+                                        runCatching { UserManager.consentAuthNoticeNow().takeIf { !it.terminal } }.getOrNull()
+                                        else null
+                                    val source = if (celebrationNonce != null && selectionNonce != null &&
+                                        sourceNotice != null) runCatching {
+                                            if (UserManager.consentAuthNoticeNow() !== sourceNotice) null
+                                            else EditorSuccessCelebrations.returns.attachSource(celebrationNonce,selectionNonce,
+                                                editorSuccessOwner,sourceNotice)
+                                        }.getOrNull() else null
+                                    attempt.source = source
+                                    scope.launch {
+                                        try {
+                                            val exported = withContext(Dispatchers.Default) {
+                                                exportVerified(src,params,uri,attempt)
                                             }
-                                            scaled.recycle()
-                                            // 回写原图 EXIF（镜头/EV/光圈/快门/ISO/GPS），避免二次编辑丢失拍摄参数
-                                            ImageIo.copyExifMetadata(this@PhotoEditorActivity, uri, file)
-                                            file
+                                            currentCoroutineContext().ensureActive()
+                                            if (activeExport !== attempt || !attempt.current() ||
+                                                departing || isFinishing || isDestroyed) return@launch
+                                            // This is proof of local editor export only, never album save,
+                                            // publishing, or online processing. Decoration cannot change RESULT_OK.
+                                            val returnedNonce = if (source != null && sourceNotice != null &&
+                                                celebrationNonce != null) runCatching {
+                                                val foreground = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                                                celebrationNonce.takeIf { foreground &&
+                                                    UserManager.consentAuthNoticeNow() === sourceNotice &&
+                                                    !sourceNotice.terminal &&
+                                                    EditorSuccessCelebrations.returns.publishVerified(source,editorSuccessOwner,
+                                                        sourceNotice,exported.proof,foreground) }
+                                            }.getOrNull() else null
+                                            val resultIntent = intent.apply {
+                                                putExtra(EXTRA_RESULT_URI,Uri.fromFile(exported.file).toString())
+                                                // Never accidentally echo the incoming optional challenge.
+                                                // Existing editor selection request and ordinary extras survive unchanged.
+                                                removeExtra(EditorSuccessCelebrations.EXTRA_NONCE)
+                                                if (returnedNonce != null) putExtra(EditorSuccessCelebrations.EXTRA_NONCE,returnedNonce)
+                                            }
+                                            setResult(RESULT_OK,resultIntent)
+                                            attempt.handedOff.set(true)
+                                            resultCommitted = true
+                                            activeExport = null
+                                            finish()
+                                        } catch (cancel: CancellationException) {
+                                            throw cancel
+                                        } catch (_: Exception) {
+                                            if (activeExport === attempt && attempt.current() && !isFinishing && !isDestroyed)
+                                                error = "图片导出失败，请重新编辑"
+                                        } catch (_: OutOfMemoryError) {
+                                            if (activeExport === attempt && attempt.current() && !isFinishing && !isDestroyed)
+                                                error = "图片导出失败，当前设备内存不足"
+                                        } finally {
+                                            if (!attempt.handedOff.get()) {
+                                                attempt.stop()
+                                                if (source != null) runCatching {
+                                                    EditorSuccessCelebrations.returns.releaseSource(source,editorSuccessOwner)
+                                                }
+                                                // Own only the exact file allocated for this attempt, including
+                                                // cancellation at the withContext return boundary.
+                                                withContext(NonCancellable + Dispatchers.IO) {
+                                                    attempt.ownedFile?.let { EditorExportVerification.removeOwned(cacheDir,it) }
+                                                }
+                                            }
+                                            if (activeExport === attempt) activeExport = null
                                         }
-                                    }
-                                    out.onSuccess { file ->
-                                        setResult(RESULT_OK, intent.apply {
-                                            putExtra(EXTRA_RESULT_URI, Uri.fromFile(file).toString())
-                                        })
-                                        finish()
-                                    }.onFailure { e ->
-                                        error = e.message ?: e.javaClass.simpleName
                                     }
                                 }
                             }
@@ -148,6 +214,8 @@ class PhotoEditorActivity : com.example.mpfor200.ui.transition.TransitionActivit
                 }.getOrNull()
             }
 
+            currentCoroutineContext().ensureActive()
+            if (isFinishing || isDestroyed) return@launch
             if (loaded == null) {
                 error = "无法解码"
                 loading = false
@@ -167,14 +235,84 @@ class PhotoEditorActivity : com.example.mpfor200.ui.transition.TransitionActivit
                     )
                 }
             }
+            currentCoroutineContext().ensureActive()
+            if (isFinishing || isDestroyed) return@launch
             full = loaded
             preview = prev
             loading = false
         }
     }
 
+    private suspend fun exportVerified(src: Bitmap,params: EditParams,uri: Uri,
+                                       attempt: ExportAttempt): VerifiedExport {
+        fun current() = attempt.current()
+        currentCoroutineContext().ensureActive()
+        if (!current()) throw CancellationException("Editor export stopped")
+        var edited: Bitmap? = null
+        var scaled: Bitmap? = null
+        val encoded = try {
+            val rendered = PhotoEditor.render(src,params,geometry = true)
+            edited = rendered
+            val actual = if (maxOf(rendered.width,rendered.height) > EXPORT_EDGE) {
+                val ratio = EXPORT_EDGE.toFloat() / maxOf(rendered.width,rendered.height)
+                Bitmap.createScaledBitmap(rendered,
+                    (rendered.width * ratio).toInt().coerceAtLeast(1),
+                    (rendered.height * ratio).toInt().coerceAtLeast(1),true)
+            } else rendered
+            scaled = actual
+            if (actual !== rendered && rendered !== src && !rendered.isRecycled) rendered.recycle()
+            val width = actual.width
+            val height = actual.height
+            if (width !in 1..EXPORT_EDGE || height !in 1..EXPORT_EDGE || !current())
+                throw IOException("Invalid editor output")
+            currentCoroutineContext().ensureActive()
+            val file = EditorExportVerification.allocateOwned(cacheDir) ?: throw IOException("Editor output unavailable")
+            attempt.ownedFile = file
+            EditorCappedOutput(EditorExportVerification.openOwnedOutput(cacheDir,file),current = ::current).use { sink ->
+                val compressed = actual.compress(Bitmap.CompressFormat.JPEG,92,sink)
+                if (!sink.accepted(compressed)) throw IOException("Editor compression failed")
+                sink.flush()
+            }
+            Triple(file,width,height)
+        } finally {
+            // Never recycle the source bitmap still owned by Compose.
+            scaled?.takeIf { it !== src && it !== edited && !it.isRecycled }?.recycle()
+            edited?.takeIf { it !== src && !it.isRecycled }?.recycle()
+        }
+        val (file,width,height) = encoded
+        currentCoroutineContext().ensureActive()
+        if (!current()) throw CancellationException("Editor export stopped")
+        // Existing ordinary editor metadata preservation semantics, unchanged.
+        // No new metadata or GPS request is introduced.
+        ImageIo.copyExifMetadata(this@PhotoEditorActivity,uri,file)
+        currentCoroutineContext().ensureActive()
+        if (!current()) throw CancellationException("Editor export stopped")
+        val proof = EditorExportVerification.inspect(cacheDir,Uri.fromFile(file).toString(),::current,width,height)
+            ?: throw IOException("Editor readback failed")
+        return VerifiedExport(file,proof)
+    }
+
+    private fun stopUncommittedExport() {
+        activeExport?.let { attempt ->
+            attempt.stop()
+            if (!attempt.handedOff.get()) attempt.source?.let { source ->
+                runCatching { EditorSuccessCelebrations.returns.releaseSource(source,editorSuccessOwner) }
+            }
+        }
+        scope.cancel()
+    }
+
+    override fun finish() {
+        // TransitionActivity may finish asynchronously; no second export may start.
+        departing = true
+        if (!resultCommitted) stopUncommittedExport()
+        super.finish()
+    }
+
     override fun onDestroy() {
+        departing = true
+        stopUncommittedExport()
         super.onDestroy()
-        // full/preview 由 Compose 持有，这里不强回收，交给 GC（避免误回收正在绘制的图）
+        // full/preview are owned by Compose; no forced recycle of live drawing bitmaps.
     }
 }

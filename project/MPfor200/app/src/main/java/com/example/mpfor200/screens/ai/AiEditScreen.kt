@@ -10,6 +10,15 @@ import com.example.mpfor200.ui.effects.AgentActionVisualRun
 import com.example.mpfor200.ui.effects.AgentActionVisualBoundary
 import com.example.mpfor200.ui.effects.AgentActionVisualOverlay
 import com.example.mpfor200.ui.effects.AgentActionTimelineSteps
+import com.example.mpfor200.ui.effects.AuthCelebrationHost
+import com.example.mpfor200.ui.effects.LocalAuthCelebrationLauncher
+import com.example.mpfor200.ui.effects.EditorSuccessCelebrations
+import com.example.mpfor200.ui.effects.SuccessCelebrationTicket
+import com.example.mpfor200.ui.effects.SuccessCelebrationPulse
+import com.example.mpfor200.ui.effects.SuccessCelebrationOverlay
+import com.example.mpfor200.agent.consent.ConsentAuthUiNotice
+import com.example.mpfor200.screens.editor.EditorExportProof
+import com.example.mpfor200.screens.editor.EditorExportVerification
 import com.example.mpfor200.ui.effects.AgentStagedVisualTicket
 import com.example.mpfor200.ui.effects.AgentVisualTarget
 import com.example.mpfor200.ui.effects.AgentVisualStep
@@ -142,6 +151,7 @@ import androidx.compose.foundation.interaction.collectIsDraggedAsState
 import androidx.compose.runtime.withFrameNanos
 import kotlinx.coroutines.CancellationException
 import com.example.mpfor200.screens.FeedPostDetailActivity
+import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
@@ -295,7 +305,13 @@ internal fun AiEditScreen(
     initialUri: Uri? = null,
     exitGate: ConsentUiExitGate? = null,
     onBack: (origin: Offset?, startRadius: Float) -> Unit
-) = GazeHost { AiWorkspace(ownerActivity, initialUri, exitGate, onBack) }
+) = GazeHost {
+    // The real Activity/root stays the same across a successful guest identity
+    // transition. The visual host never restores the old Assistant/Q authority.
+    AuthCelebrationHost(ownerActivity=ownerActivity) {
+        AiWorkspace(ownerActivity, initialUri, exitGate, onBack)
+    }
+}
 
 /** Page-owned transient data only; never placed in the legacy session stores. */
 private class ActualMainTool(
@@ -337,10 +353,31 @@ private class WorkbenchPreview(
 }
 
 private class WorkbenchPickResult(
-    val route: ConsentFreshSelectionRoute, val nonce: String?, val uri: Uri?, val resultOk: Boolean
+    val route: ConsentFreshSelectionRoute, val nonce: String?, val uri: Uri?, val resultOk: Boolean,
+    val editorCelebrationNonce: String? = null
 ) {
     override fun toString() = "WorkbenchPickResult(redacted)"
 }
+
+/** Local display-only editor decoration. The original U0/Q callback remains the
+ * sole selection admission; neither ticket can authorize a new file, upload or save. */
+private class EditorCelebrationLaunch(
+    val ticket: SuccessCelebrationTicket, val picker: AgentPagePickerTicket,
+    val notice: ConsentAuthUiNotice
+) {
+    override fun toString() = "EditorCelebrationLaunch(redacted)"
+}
+private class EditorCelebrationDisplay(
+    val launch: EditorCelebrationLaunch, val uri: Uri, val selection: ConsentUiSelection,
+    val lease: AgentPageAdmissionLease, val fence: ConsentUiFence, val expected: EditorExportProof
+) {
+    override fun toString() = "EditorCelebrationDisplay(redacted)"
+}
+/** Page-local actual layout proof, never transferred to a receipt registry. */
+private class EditorCelebrationMount(
+    val display: EditorCelebrationDisplay, val coordinates: LayoutCoordinates
+)
+private const val EDITOR_PREVIEW_ITEM_KEY = "agent_workbench_editor_source"
 
 // Never make lifecycle cancellation synchronously close a transport on the UI thread.
 private val workbenchCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2))
@@ -362,6 +399,7 @@ private fun AiWorkspace(
 ) {
     val ctx = LocalContext.current
     val view = LocalView.current
+    val authCelebrationLauncher = LocalAuthCelebrationLauncher.current
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     // Page-local presentation state only; the existing DotChatTurn/disk schema is unchanged.
@@ -440,6 +478,14 @@ private fun AiWorkspace(
     var workJobOwner by remember { mutableStateOf<Any?>(null) }
     var expectedLaunch by remember { mutableStateOf<Any?>(null) }
     var expectedPagePicker by remember { mutableStateOf<AgentPagePickerTicket?>(null) }
+    var editorCelebrationLaunch by remember { mutableStateOf<EditorCelebrationLaunch?>(null) }
+    var editorCelebrationDisplay by remember { mutableStateOf<EditorCelebrationDisplay?>(null) }
+    val publishedEditorDisplay = remember { AtomicReference<EditorCelebrationDisplay?>(null) }
+    var editorVerifiedProof by remember { mutableStateOf<EditorExportProof?>(null) }
+    var editorDecoded by remember { mutableStateOf<EditorCelebrationDisplay?>(null) }
+    var editorMounted by remember { mutableStateOf<EditorCelebrationMount?>(null) }
+    var editorVerificationJob by remember { mutableStateOf<Job?>(null) }
+    var editorCelebrationPulse by remember { mutableStateOf<SuccessCelebrationPulse?>(null) }
     var legacyEditorAfterPick by remember { mutableStateOf<ConsentUiLocalLaunchTicket?>(null) }
     var earlyPick by remember { mutableStateOf<WorkbenchPickResult?>(null) }
     var legacyJob by remember { mutableStateOf<Job?>(null) }
@@ -744,7 +790,26 @@ private fun AiWorkspace(
         if (guide.visit == null) guide.stop()
         cancelWorkbenchJob(old)
     }
+    fun clearEditorCelebration() {
+        val launched = editorCelebrationLaunch
+        val displaying = editorCelebrationDisplay
+        val oldJob = editorVerificationJob
+        // Synchronously revoke local display state first. Optional readback never
+        // outlives the actual selection authority or blocks its ordinary preview.
+        editorCelebrationLaunch = null
+        editorCelebrationDisplay = null
+        publishedEditorDisplay.set(null)
+        editorVerifiedProof = null
+        editorDecoded = null
+        editorMounted = null
+        editorVerificationJob = null
+        editorCelebrationPulse = null
+        oldJob?.cancel()
+        launched?.let { runCatching { EditorSuccessCelebrations.returns.cancel(it.ticket,pageOwner) } }
+        displaying?.let { runCatching { EditorSuccessCelebrations.returns.cancel(it.launch.ticket,pageOwner) } }
+    }
     fun clearConsentPresentation(clearSelection: Boolean = true) {
+        clearEditorCelebration()
         qTool?.let { old -> recordTool(old,if(qStarted) AgentTimelineEvent.Q_UNKNOWN_POSSIBLE_SEND
             else AgentTimelineEvent.CANCELLED_BEFORE_ATTEMPT) }
         qTool=null; qToolTicket=null; qStarted=false
@@ -1056,6 +1121,7 @@ private fun AiWorkspace(
 
     fun cancelPendingSelection(expected: Any?) {
         if (expected == null || expectedLaunch !== expected || !syncNotice()) return
+        clearEditorCelebration()
         val pageTicket = expectedPagePicker
         when (val pending = expectedLaunch) {
             is ConsentUiLaunchTicket -> {
@@ -1072,6 +1138,113 @@ private fun AiWorkspace(
         earlyPick = null
         cancelWork()
         workMessage = "已取消本次选图。"
+    }
+
+    fun editorPreviewVisible(): Boolean {
+        val layout = listState.layoutInfo
+        return layout.visibleItemsInfo.any { it.key == EDITOR_PREVIEW_ITEM_KEY &&
+            it.offset + it.size > layout.viewportStartOffset && it.offset < layout.viewportEndOffset }
+    }
+    fun editorMountCurrent(expected: EditorCelebrationDisplay): Boolean {
+        val coordinates = editorMounted?.takeIf { it.display === expected }?.coordinates ?: return false
+        if (!coordinates.isAttached || !editorPreviewVisible()) return false
+        val bounds = runCatching { coordinates.boundsInWindow() }.getOrNull() ?: return false
+        return coordinates.isAttached && bounds.width.isFinite() && bounds.height.isFinite() &&
+            bounds.width > 0f && bounds.height > 0f
+    }
+    fun editorDisplayCurrent(expected: EditorCelebrationDisplay): Boolean =
+        editorCelebrationDisplay === expected && publishedEditorDisplay.get() === expected &&
+            actualResumed() && view.isAttachedToWindow && view.isShown &&
+            view.windowVisibility == android.view.View.VISIBLE &&
+            UserManager.consentAuthNoticeNow() === expected.launch.notice &&
+            consentState.selection === expected.selection && selectedLocalUri == expected.uri &&
+            boundary.current(consentState,expected.fence) && pageLeaseCurrent(expected.lease)
+
+    fun maybeClaimEditorCelebration(expected: EditorCelebrationDisplay) {
+        if (!syncNotice() || !editorDisplayCurrent(expected) ||
+            editorDecoded !== expected || !editorMountCurrent(expected)) return
+        val proof = editorVerifiedProof?.takeIf { it == expected.expected } ?: return
+        val pulse = runCatching {
+            EditorSuccessCelebrations.returns.claimMounted(expected.launch.ticket,pageOwner,
+                expected.launch.notice,proof,foreground=true,mounted=true)
+        }.getOrNull()
+        // The claim is single-use even when an intervening identity/lifecycle wake
+        // makes the actual owner no longer suitable for drawing the decoration.
+        val stillMounted = editorDisplayCurrent(expected) && editorDecoded === expected &&
+            editorMountCurrent(expected)
+        if (editorCelebrationDisplay !== expected) return
+        editorCelebrationDisplay = null
+        publishedEditorDisplay.compareAndSet(expected,null)
+        editorVerifiedProof = null
+        editorDecoded = null
+        editorMounted = null
+        editorVerificationJob = null
+        if (pulse != null && stillMounted) editorCelebrationPulse = pulse
+        else runCatching { EditorSuccessCelebrations.returns.cancel(expected.launch.ticket,pageOwner) }
+    }
+    fun adoptEditorCelebration(result: WorkbenchPickResult, picker: AgentPagePickerTicket,
+        uri: Uri, selection: ConsentUiSelection, acceptedLease: AgentPageAdmissionLease) {
+        val launch = editorCelebrationLaunch ?: return
+        if (result.route != ConsentFreshSelectionRoute.EDITOR || launch.picker !== picker) return
+        editorCelebrationLaunch = null
+        if (!syncNotice() || !actualResumed() ||
+            UserManager.consentAuthNoticeNow() !== launch.notice ||
+            result.nonce != picker.nonce || !pageLeaseCurrent(acceptedLease) ||
+            selectedLocalUri != uri || consentState.selection !== selection ||
+            (selection !is ConsentUiSelection.LocalPreviewOnly && selection !is ConsentUiSelection.Fresh)) {
+            runCatching { EditorSuccessCelebrations.returns.cancel(launch.ticket,pageOwner) }
+            return
+        }
+        // The existing result and U0 selection have already been accepted. This
+        // independent exact receipt cannot promote a picker or authorize a source.
+        val proof = runCatching {
+            EditorSuccessCelebrations.returns.acceptReturned(launch.ticket,pageOwner,
+                launch.notice,result.nonce,result.editorCelebrationNonce,result.resultOk,
+                selectionAccepted=true,returnedUri=uri.toString())
+        }.getOrNull() ?: run {
+            runCatching { EditorSuccessCelebrations.returns.cancel(launch.ticket,pageOwner) }
+            return
+        }
+        val display = EditorCelebrationDisplay(launch,uri,selection,acceptedLease,
+            boundary.fence(consentState),proof)
+        editorCelebrationDisplay = display
+        publishedEditorDisplay.set(display)
+        editorVerifiedProof = null
+        editorDecoded = null
+        editorMounted = null
+        val verify = scope.launch(start=CoroutineStart.LAZY) {
+            try {
+                val actual = withContext(Dispatchers.IO) {
+                    // Local readback only of the exact already-admitted editor output,
+                    // never the previous image, cloud result or broader file library.
+                    EditorExportVerification.inspect(ctx.cacheDir,uri.toString(),stillCurrent={
+                        publishedEditorDisplay.get() === display && foreground.get() &&
+                            !acceptedLease.isRevoked() && UserManager.consentAuthNoticeNow() === launch.notice &&
+                            publishedConsent.get().let { state ->
+                                state.selection === selection && boundary.current(state,display.fence)
+                            }
+                    },expectedWidth=proof.width,expectedHeight=proof.height)
+                }
+                currentCoroutineContext().ensureActive()
+                if (!syncNotice() || !editorDisplayCurrent(display)) {
+                    if (editorCelebrationDisplay === display) clearEditorCelebration()
+                    return@launch
+                }
+                if (actual != proof) {
+                    clearEditorCelebration()
+                    return@launch
+                }
+                editorVerifiedProof = actual
+                maybeClaimEditorCelebration(display)
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (_: Exception) {
+                if (editorCelebrationDisplay === display) clearEditorCelebration()
+            } finally {
+                if (editorCelebrationDisplay === display) editorVerificationJob = null
+            }
+        }
+        editorVerificationJob = verify
+        verify.start()
     }
 
     fun handleWorkbenchPick(result: WorkbenchPickResult) {
@@ -1133,6 +1306,7 @@ private fun AiWorkspace(
                 selectedLocalUri = uri
                 sourceCandidate = null
                 workMessage = "已选择本地照片。云端处理需重新选择并明确确认。"
+                adoptEditorCelebration(result,pageTicket,uri,next.selection,lease)
             }
             return
         }
@@ -1171,7 +1345,11 @@ private fun AiWorkspace(
                 sourceCandidate = candidate
                 workMessage = "已选当前照片。上传和精修须单独确认。"
                 AppHaptics.confirm(view)
+                val lease = capturePageLease()
+                if (lease != null) adoptEditorCelebration(result,pageTicket,uri,next.selection,lease)
+                else if (editorCelebrationLaunch?.picker === pageTicket) clearEditorCelebration()
             } else {
+                if (editorCelebrationLaunch?.picker === pageTicket) clearEditorCelebration()
                 selectedLocalUri = null
                 sourceCandidate = null
                 workMessage = "选图权限或页面已变化，请重新选择。"
@@ -1192,7 +1370,8 @@ private fun AiWorkspace(
             result.data?.getStringExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST),
             validReturnedLocal(ConsentFreshSelectionRoute.EDITOR,
                 result.data?.getStringExtra(PhotoEditorActivity.EXTRA_RESULT_URI)),
-            result.resultCode == android.app.Activity.RESULT_OK))
+            result.resultCode == android.app.Activity.RESULT_OK,
+            result.data?.getStringExtra(EditorSuccessCelebrations.EXTRA_NONCE)))
     }
 
     fun launchWorkbenchSelection(route: ConsentFreshSelectionRoute, editorUri: Uri? = null,
@@ -1244,18 +1423,48 @@ private fun AiWorkspace(
             expectedPagePicker = pageTicket
             expectedLaunch = ticket
         }
-        val nonce = expectedPagePicker?.nonce ?: return false
+        val issuedLaunch = expectedLaunch ?: return false
+        val issuedPicker = expectedPagePicker ?: return false
+        val nonce = issuedPicker.nonce
         try {
             if (route == ConsentFreshSelectionRoute.PICKER)
                 picker.launch(PhotoPickerActivity.intent(ctx,maxCount = 1)
                     .putExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST,nonce))
-            else editorLauncher.launch(Intent(ctx,PhotoEditorActivity::class.java)
-                .putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI,requireNotNull(editorUri).toString())
-                .putExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST,nonce))
+            else {
+                val pickerTicket = issuedPicker
+                val notice = UserManager.consentAuthNoticeNow()
+                // The original picker ticket is already installed; mint an optional
+                // separate visual receipt only for this exact explicit EDITOR launch.
+                val celebration = if (nonce == pickerTicket.nonce &&
+                    !notice.terminal && originNotice?.reference === notice &&
+                    admission.verifyPicker(pickerTicket,pageOwner,observedPageNotice()))
+                    runCatching { EditorSuccessCelebrations.returns.prepare(pageOwner,notice,nonce) }.getOrNull()
+                    else null
+                val editorIntent = Intent(ctx,PhotoEditorActivity::class.java)
+                    .putExtra(PhotoEditorActivity.EXTRA_IMAGE_URI,requireNotNull(editorUri).toString())
+                    .putExtra(PhotoPickerActivity.EXTRA_CONSENT_SELECTION_REQUEST,nonce)
+                celebration?.let { editorIntent.putExtra(EditorSuccessCelebrations.EXTRA_NONCE,it.nonce) }
+                // Optional receipt mint is not selection admission. Check the exact
+                // original pending launch again before the physical Activity call.
+                if (!syncNotice() || !actualResumed() || expectedLaunch !== issuedLaunch ||
+                    expectedPagePicker !== pickerTicket || originNotice?.reference !== notice ||
+                    UserManager.consentAuthNoticeNow() !== notice ||
+                    !admission.verifyPicker(pickerTicket,pageOwner,observedPageNotice())) {
+                    celebration?.let { runCatching { EditorSuccessCelebrations.returns.cancel(it,pageOwner) } }
+                    if (expectedLaunch === issuedLaunch && expectedPagePicker === pickerTicket)
+                        cancelPendingSelection(issuedLaunch)
+                    return false
+                }
+                if (celebration != null) editorCelebrationLaunch =
+                    EditorCelebrationLaunch(celebration,pickerTicket,notice)
+                editorLauncher.launch(editorIntent)
+            }
             return true
         } catch (_: Exception) {
-            cancelPendingSelection(expectedLaunch)
-            workMessage = "无法打开选择页面。"
+            if (expectedLaunch === issuedLaunch && expectedPagePicker === issuedPicker) {
+                cancelPendingSelection(issuedLaunch)
+                workMessage = "无法打开选择页面。"
+            }
             return false
         }
     }
@@ -1361,17 +1570,43 @@ private fun AiWorkspace(
         refreshMain()
     }
 
-    fun launchAgentHandoff(intent: Intent, suppliedTool: ActualMainTool? = null) {
+    fun launchAgentHandoff(intent: Intent, suppliedTool: ActualMainTool? = null,
+        celebrateAuth: Boolean = false) {
         cancelStagedSource()
         val lease = capturePageLease() ?: return
         if (!syncNotice() || !pageLeaseCurrent(lease)) return
         val tool = suppliedTool ?: if(noSelectedImage())
             beginTool(AgentTimelineKind.APP_NAVIGATION,"打开应用页面") ?: return else null
         if(tool!=null && !recordTool(tool,AgentTimelineEvent.LOCAL_ACTION_STARTED)) return
+        // Only the existing true guest Login click gets an optional return receipt.
+        // Prepare on the real current origin, then close the old U0/Q before launch.
+        val authLaunch = if (celebrateAuth) {
+            if(!syncNotice() || !actualResumed() || !pageLeaseCurrent(lease)) {
+                tool?.let { recordTool(it,AgentTimelineEvent.HANDOFF_FAILED) }
+                return
+            }
+            // Optional preparation has not launched anything. If unavailable,
+            // preserve the original single business launch.
+            val prepared = runCatching { authCelebrationLauncher?.prepare(intent) }.getOrNull()
+            if(!syncNotice() || !actualResumed() || !pageLeaseCurrent(lease)) {
+                prepared?.let { runCatching { it.cancel() } }
+                tool?.let { recordTool(it,AgentTimelineEvent.HANDOFF_FAILED) }
+                return
+            }
+            prepared
+        } else null
         departAgentSurface()
         try {
-            ownerActivity.startActivity(intent)
-            if(tool!=null) recordTool(tool,AgentTimelineEvent.HANDOFF_REQUESTED)
+            val launched = if(authLaunch!=null) authLaunch.launch() else {
+                ownerActivity.startActivity(intent)
+                true
+            }
+            if(launched) {
+                if(tool!=null) recordTool(tool,AgentTimelineEvent.HANDOFF_REQUESTED)
+            } else {
+                if(tool!=null) recordTool(tool,AgentTimelineEvent.HANDOFF_FAILED)
+                resumeAgentSurfaceAfterManualBack()
+            }
         } catch (_:Exception) {
             if(tool!=null) recordTool(tool,AgentTimelineEvent.HANDOFF_FAILED)
             resumeAgentSurfaceAfterManualBack()
@@ -2484,6 +2719,13 @@ private fun AiWorkspace(
         drainOrdinary()
     }
 
+    LaunchedEffect(editorCelebrationDisplay) {
+        val expected = editorCelebrationDisplay ?: return@LaunchedEffect
+        snapshotFlow { editorPreviewVisible() }.collect { visible ->
+            if (visible && editorCelebrationDisplay === expected) maybeClaimEditorCelebration(expected)
+        }
+    }
+
     val aiBackdrop = rememberLayerBackdrop()
     val colors = AppColor
     val renderedFence = boundary.fence(consentState)
@@ -2628,9 +2870,28 @@ private fun AiWorkspace(
                 verticalArrangement = Arrangement.spacedBy(Space.m)
             ) {
                 if (!noSelectedImage() || workChoice != null || consentState.active != null || consentState.finished != null) {
-                    item {
+                    item(key=EDITOR_PREVIEW_ITEM_KEY) {
+                        val renderedEditor = editorCelebrationDisplay?.takeIf {
+                            it.uri == renderedSelection && it.selection === consentState.selection
+                        }
                         WorkbenchSourcePanel(
                             model = displayModel,
+                            previewIdentity = renderedEditor,
+                            onPreviewMount = renderedEditor?.let { exact -> { coordinates: LayoutCoordinates? ->
+                                if (editorCelebrationDisplay === exact) {
+                                    editorMounted = coordinates?.let { EditorCelebrationMount(exact,it) }
+                                    if (coordinates != null) maybeClaimEditorCelebration(exact)
+                                }
+                            } },
+                            onPreviewSettled = renderedEditor?.let { exact -> { decoded: Boolean ->
+                                if (editorCelebrationDisplay === exact) {
+                                    if (!decoded) clearEditorCelebration()
+                                    else {
+                                        editorDecoded = exact
+                                        maybeClaimEditorCelebration(exact)
+                                    }
+                                }
+                            } },
                             historical = hasImage && displayModel == null && consentState.selection !is ConsentUiSelection.AcceptedRemote,
                             accepted = consentState.selection is ConsentUiSelection.AcceptedRemote,
                             localOnly = consentState.selection is ConsentUiSelection.LocalPreviewOnly,
@@ -2944,13 +3205,16 @@ private fun AiWorkspace(
                     else send(input)
                 } },
                 onLogin = {
-                    if (syncNotice() && actualResumed()) launchAgentHandoff(Intent(ctx, LoginActivity::class.java))
+                    if (syncNotice() && actualResumed())
+                        launchAgentHandoff(Intent(ctx, LoginActivity::class.java),celebrateAuth=true)
                 },
                 onOpenGuide = ::openManualShortcut
             )
         if (guide.visit != null) GuideHost(guide,::closeManualGuide)
         AgentActionVisualOverlay(visualState,reducedMotion=!pacedMotionAllowed(),
             modifier=Modifier.matchParentSize(),stagedHost=stagedVisualHost)
+        SuccessCelebrationOverlay(editorCelebrationPulse,reducedMotion=!pacedMotionAllowed(),
+            modifier=Modifier.matchParentSize())
 
     }
 }
@@ -2962,7 +3226,9 @@ private fun AiWorkspace(
 @Composable
 private fun WorkbenchSourcePanel(
     model: String?, historical: Boolean, accepted: Boolean, localOnly: Boolean, enabled: Boolean,
-    onPick: () -> Unit, onLocalEdit: () -> Unit, onPublishLocal: () -> Unit, onClear: () -> Unit
+    onPick: () -> Unit, onLocalEdit: () -> Unit, onPublishLocal: () -> Unit, onClear: () -> Unit,
+    previewIdentity: Any? = null, onPreviewMount: ((LayoutCoordinates?) -> Unit)? = null,
+    onPreviewSettled: ((Boolean) -> Unit)? = null
 ) {
     Surface(shape = RoundedCornerShape(Radius.l),color = AppColor.surfaceRaised,
         modifier = Modifier.fillMaxWidth()) {
@@ -2970,8 +3236,15 @@ private fun WorkbenchSourcePanel(
             Text("照片工作台",fontWeight = FontWeight.SemiBold,color = AppColor.textPrimary,fontSize = FontSize.body)
             when {
                 model != null -> {
+                    DisposableEffect(model,previewIdentity) {
+                        onDispose { onPreviewMount?.invoke(null) }
+                    }
                     MosaicImage(model = model,contentDescription = "当前本机照片预览",contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxWidth().heightIn(max = 230.dp).clip(RoundedCornerShape(Radius.m)))
+                        onSettled = onPreviewSettled,
+                        modifier = Modifier.fillMaxWidth().heightIn(max = 230.dp)
+                            .clip(RoundedCornerShape(Radius.m)).onGloballyPositioned { coordinates ->
+                                onPreviewMount?.invoke(coordinates.takeIf { it.isAttached })
+                            })
                     Text(if (localOnly) "仅本机预览。云端操作需重新可信选图。"
                         else "本机原图预览。联网前将展示真正待发送的处理后 JPEG。",
                         color = AppColor.textSecondary,fontSize = FontSize.label)

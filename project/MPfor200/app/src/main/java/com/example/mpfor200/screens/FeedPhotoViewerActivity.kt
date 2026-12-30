@@ -113,7 +113,9 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import com.example.mpfor200.ui.effects.MosaicImage
 import coil.compose.AsyncImage
-import com.example.mpfor200.LoginActivity
+import com.example.mpfor200.ui.effects.AuthCelebrationHost
+import com.example.mpfor200.ui.effects.LocalAuthCelebrationLauncher
+import com.example.mpfor200.ui.effects.launchLoginWithCelebration
 import com.example.mpfor200.screens.gallery.ZoomablePhoto
 import com.example.mpfor200.server.ApiClient
 import com.example.mpfor200.server.CommentRequest
@@ -283,15 +285,17 @@ class FeedPhotoViewerActivity : com.example.mpfor200.ui.transition.TransitionAct
 
         setContent {
             NegativeSpaceTheme(theme = AppTheme.BLACK) {
-                FeedPhotoViewer(
-                    urls = urls,
-                    initialIndex = index,
-                    originalUrls = originals,
-                    thumbUrls = thumbs,
-                    provenanceJson = provenance,
-                    postMeta = postMeta,
-                    onClose = { finish() }
-                )
+                AuthCelebrationHost(ownerActivity = this@FeedPhotoViewerActivity) {
+                    FeedPhotoViewer(
+                        urls = urls,
+                        initialIndex = index,
+                        originalUrls = originals,
+                        thumbUrls = thumbs,
+                        provenanceJson = provenance,
+                        postMeta = postMeta,
+                        onClose = { finish() }
+                    )
+                }
             }
         }
     }
@@ -310,6 +314,7 @@ private fun FeedPhotoViewer(
     postMeta: ViewerPostMeta? = null,
     onClose: () -> Unit
 ) {
+    val loginLauncher = LocalAuthCelebrationLauncher.current
     val ctx = LocalContext.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
@@ -442,7 +447,7 @@ private fun FeedPhotoViewer(
     fun requireLogin(action: String): Boolean {
         if (UserManager.isLoggedIn) return true
         Toast.makeText(ctx, "请先登录后$action", Toast.LENGTH_SHORT).show()
-        ctx.startActivity(Intent(ctx, LoginActivity::class.java))
+        launchLoginWithCelebration(ctx,loginLauncher)
         return false
     }
 

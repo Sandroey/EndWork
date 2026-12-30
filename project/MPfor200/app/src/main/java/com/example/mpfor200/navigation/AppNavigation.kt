@@ -50,6 +50,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.getValue
@@ -71,7 +72,9 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import com.example.mpfor200.LoginActivity
+import com.example.mpfor200.ui.effects.AuthCelebrationHost
+import com.example.mpfor200.ui.effects.LocalAuthCelebrationLauncher
+import com.example.mpfor200.ui.effects.launchLoginWithCelebration
 import com.example.mpfor200.screens.CameraScreen
 import com.example.mpfor200.screens.CreatePostActivity
 import com.example.mpfor200.screens.FeedAiActivity
@@ -146,6 +149,7 @@ fun AppContent(
     onCreatePost: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val rootAuthLauncher = LocalAuthCelebrationLauncher.current
     val tabStateHolder = rememberSaveableStateHolder()
     val feedNavOwner = remember { MapFeedNavOwnerGate() }
     val latestLocalModeChanged by rememberUpdatedState(onLocalModeChanged)
@@ -183,6 +187,8 @@ fun AppContent(
                 },
                 label = "tab_content"
             ) { tab ->
+                CompositionLocalProvider(LocalAuthCelebrationLauncher provides
+                    rootAuthLauncher.takeIf { state.selectedTab == tab }) {
                 when (tab) {
                     TAB_INDEX_FEED -> {
                         val owner = remember { Any() }
@@ -237,6 +243,7 @@ fun AppContent(
 
                     else -> Unit
                 }
+                }
             }
         }
     }
@@ -249,9 +256,15 @@ fun AppContent(
  * 整个界面只有一个 ComposeView：不再需要 contentView / native glass / overlayView 三层。
  */
 @Composable
-fun AppRoot(state: AppNavState) {
+fun AppRoot(state: AppNavState) = AuthCelebrationHost(
+    routeKey = state.selectedTab,currentRoute = { state.selectedTab }
+) { AppRootContent(state) }
+
+@Composable
+private fun AppRootContent(state: AppNavState) {
     val pageBackdrop = rememberLayerBackdrop()
     val context = LocalContext.current
+    val loginLauncher = LocalAuthCelebrationLauncher.current
     // 转场用：等截图落地再起 Activity
     val scope = rememberCoroutineScope()
     val dark = AppColor.isDark
@@ -269,7 +282,7 @@ fun AppRoot(state: AppNavState) {
 
     fun openCreatePost() {
         if (!UserManager.isLoggedIn) {
-            context.startActivity(Intent(context, LoginActivity::class.java))
+            launchLoginWithCelebration(context,loginLauncher)
             return
         }
         createPostLauncher.launch(Intent(context, CreatePostActivity::class.java))

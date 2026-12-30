@@ -1,4 +1,4 @@
-﻿package com.example.mpfor200.screens
+package com.example.mpfor200.screens
 
 import com.example.mpfor200.ui.theme.AppColor
 
@@ -58,7 +58,8 @@ import androidx.compose.ui.unit.sp
 import com.example.mpfor200.ui.effects.MosaicImage
 import coil.compose.AsyncImage
 import com.example.mpfor200.GalleryActivity
-import com.example.mpfor200.LoginActivity
+import com.example.mpfor200.ui.effects.LocalAuthCelebrationLauncher
+import com.example.mpfor200.ui.effects.launchLoginWithCelebration
 import com.example.mpfor200.MyFavoritesActivity
 import com.example.mpfor200.MyPhotosActivity
 import com.example.mpfor200.SettingsActivity
@@ -79,6 +80,7 @@ fun ProfileScreen(
     onCreatePost: () -> Unit = {},
     onPostClick: (Int) -> Unit = {}
 ) {
+    val loginLauncher = LocalAuthCelebrationLauncher.current
     val ctx = LocalContext.current
     var loaded by remember { mutableStateOf(false) }
     var stats by remember { mutableStateOf(UserStats()) }
@@ -134,7 +136,7 @@ fun ProfileScreen(
                         if (UserManager.isLoggedIn) {
                             ctx.startActivity(Intent(ctx, UserInfoActivity::class.java))
                         } else {
-                            ctx.startActivity(Intent(ctx, LoginActivity::class.java))
+                            launchLoginWithCelebration(ctx,loginLauncher)
                         }
                     }
                 )
@@ -205,7 +207,7 @@ fun ProfileScreen(
                 } else {
                     // 未登录状态
                     LoginPromptCard {
-                        ctx.startActivity(Intent(ctx, LoginActivity::class.java))
+                        launchLoginWithCelebration(ctx,loginLauncher)
                     }
                     Spacer(modifier = Modifier.height(16.dp))
                     ProfileItem(

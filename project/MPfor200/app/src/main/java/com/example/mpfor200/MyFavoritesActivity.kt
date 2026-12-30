@@ -1,6 +1,9 @@
 package com.example.mpfor200
 
 import android.content.Intent
+import com.example.mpfor200.ui.effects.AuthCelebrationHost
+import com.example.mpfor200.ui.effects.LocalAuthCelebrationLauncher
+import com.example.mpfor200.ui.effects.launchLoginWithCelebration
 import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -97,7 +100,9 @@ class MyFavoritesActivity : com.example.mpfor200.ui.transition.TransitionActivit
         enableEdgeToEdge()
         setContent {
             NegativeSpaceTheme {
-                FavoritesScreen(onBack = { finish() })
+                AuthCelebrationHost(ownerActivity = this@MyFavoritesActivity) {
+                    FavoritesScreen(onBack = { finish() })
+                }
             }
         }
     }
@@ -106,6 +111,7 @@ class MyFavoritesActivity : com.example.mpfor200.ui.transition.TransitionActivit
 @Composable
 private fun FavoritesScreen(onBack: () -> Unit) {
     val ctx = LocalContext.current
+    val loginLauncher = LocalAuthCelebrationLauncher.current
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
     val listState = rememberLazyListState()
@@ -258,7 +264,7 @@ private fun FavoritesScreen(onBack: () -> Unit) {
                 subtitle = "在社区里收藏的作品会按时间倒序排在这里",
                 icon = Icons.Rounded.Bookmark,
                 actionLabel = "去登录",
-                onAction = { ctx.startActivity(Intent(ctx, LoginActivity::class.java)) },
+                onAction = { launchLoginWithCelebration(ctx,loginLauncher) },
                 modifier = Modifier.fillMaxSize()
             )
 

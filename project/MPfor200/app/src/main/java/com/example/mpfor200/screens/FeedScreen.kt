@@ -200,7 +200,9 @@ import com.example.mpfor200.ui.components.editorialVisibleViewCount
 import com.example.mpfor200.ui.components.PostCard
 import com.example.mpfor200.tools.FollowManager
 import com.example.mpfor200.tools.FavoriteManager
-import com.example.mpfor200.LoginActivity
+import com.example.mpfor200.ui.effects.AuthCelebrationLauncher
+import com.example.mpfor200.ui.effects.LocalAuthCelebrationLauncher
+import com.example.mpfor200.ui.effects.launchLoginWithCelebration
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.AppPalette
 import com.example.mpfor200.ui.theme.FontSize
@@ -262,6 +264,8 @@ private class FeedInteractionState(
     private val scope: CoroutineScope,
     private val token: String
 ) {
+    private var authLauncher: AuthCelebrationLauncher? = null
+    fun updateAuthLauncher(launcher: AuthCelebrationLauncher?) { authLauncher = launcher }
     private val changes = mutableStateMapOf<Long, PostInteractions.Delta>()
     private val pending = mutableStateMapOf<Pair<Long, FeedInteraction>, Unit>()
 
@@ -302,8 +306,10 @@ private class FeedInteractionState(
 
     fun toggle(postId: Long, interaction: FeedInteraction) {
         if (token != UserManager.token) return
+        // Capture this originating route for the eventual asynchronous 401 branch.
+        val loginLauncher = authLauncher
         if (token.isBlank()) {
-            context.startActivity(Intent(context, LoginActivity::class.java))
+            launchLoginWithCelebration(context,loginLauncher)
             return
         }
         val key = postId to interaction
@@ -338,7 +344,7 @@ private class FeedInteractionState(
                     Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                     if (status == 401) {
                         UserManager.logout(context)
-                        context.startActivity(Intent(context, LoginActivity::class.java))
+                        launchLoginWithCelebration(context,loginLauncher)
                     }
                 }
             } finally {
@@ -353,6 +359,8 @@ private fun rememberFeedInteractions(token: String): FeedInteractionState {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val state = remember(context, scope, token) { FeedInteractionState(context, scope, token) }
+    val offeredAuthLauncher = LocalAuthCelebrationLauncher.current
+    SideEffect { state.updateAuthLauncher(offeredAuthLauncher) }
     LaunchedEffect(state) {
         PostInteractions.events.collect(state::accept)
     }
@@ -1325,12 +1333,13 @@ private fun FeedPostCard(
     var followBusy by remember(post.id) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val loginLauncher = LocalAuthCelebrationLauncher.current
     val view = LocalView.current
 
     /** 没登录时统一走登录页：点赞/收藏/关注都依赖 token，静默失败最难排查 */
     fun requireLogin(): Boolean {
         if (UserManager.isLoggedIn) return true
-        context.startActivity(Intent(context, LoginActivity::class.java))
+        launchLoginWithCelebration(context,loginLauncher)
         return false
     }
 
