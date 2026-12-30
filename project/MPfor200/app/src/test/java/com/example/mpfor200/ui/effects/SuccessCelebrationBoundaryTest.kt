@@ -1,5 +1,6 @@
 package com.example.mpfor200.ui.effects
 
+import com.example.mpfor200.agent.consent.ConsentAuthUiNotice
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -249,4 +250,98 @@ class SuccessCelebrationBoundaryTest {
             executor.shutdownNow()
         }
     }
+
+    @Test fun exactFailedGuestAuthCanRebindOnlySameSourceToFreshCurrentNotice() {
+        val guest = ConsentAuthUiNotice(1L, false, false)
+        val ticket = requireNotNull(registry.prepare(target, guest,
+            setOf(SuccessCelebrationKind.LOGIN, SuccessCelebrationKind.REGISTRATION)))
+        val failed = requireNotNull(registry.attachSource(ticket.nonce, sourceOwner,
+            SuccessCelebrationKind.LOGIN, guest))
+        val nextGuest = ConsentAuthUiNotice(3L, false, false)
+        assertTrue(registry.releaseFailedAuthSource(failed, sourceOwner, nextGuest,
+            foreground = true, actualLoggedIn = false))
+        assertNull(registry.attachSource(ticket.nonce, sourceOwner, SuccessCelebrationKind.LOGIN, guest))
+        assertNull(registry.attachSource(ticket.nonce, Any(), SuccessCelebrationKind.REGISTRATION, nextGuest))
+        val retry = requireNotNull(registry.attachSource(ticket.nonce, sourceOwner,
+            SuccessCelebrationKind.REGISTRATION, nextGuest))
+        assertNotSame(failed, retry)
+        val verified = ConsentAuthUiNotice(5L, true, false)
+        assertFalse(registry.publishVerified(failed, sourceOwner, SuccessCelebrationFact.AUTH_LOGIN_VERIFIED,
+            verified, true))
+        assertFalse(registry.releaseFailedAuthSource(failed, sourceOwner, nextGuest, true, false))
+        assertTrue(registry.publishVerified(retry, sourceOwner, SuccessCelebrationFact.AUTH_REGISTRATION_VERIFIED,
+            verified, true))
+        assertNull(registry.claimMounted(ticket, Any(), verified, true, true))
+        assertEquals(SuccessCelebrationKind.REGISTRATION,
+            registry.claimMounted(ticket, target, verified, true, true)?.kind)
+        assertNull(registry.claimMounted(ticket, target, verified, true, true))
+    }
+
+    @Test fun foreignOwnerCannotRebindOrPoisonActualFailedGuestAttempt() {
+        val guest = ConsentAuthUiNotice(1L, false, false)
+        val nextGuest = ConsentAuthUiNotice(3L, false, false)
+        val ticket = requireNotNull(registry.prepare(target, guest, setOf(SuccessCelebrationKind.LOGIN)))
+        val failed = requireNotNull(registry.attachSource(ticket.nonce, sourceOwner,
+            SuccessCelebrationKind.LOGIN, guest))
+        assertFalse(registry.releaseFailedAuthSource(failed, Any(), nextGuest, true, false))
+        assertTrue(registry.releaseFailedAuthSource(failed, sourceOwner, nextGuest, true, false))
+        assertNotNull(registry.attachSource(ticket.nonce, sourceOwner, SuccessCelebrationKind.LOGIN, nextGuest))
+    }
+
+    @Test fun authRetryRejectsLoggedInAvailableTerminalAndBackgroundClaims() {
+        for ((notice, foreground, loggedIn) in listOf(
+            Triple(ConsentAuthUiNotice(3L, false, false), true, true),
+            Triple(ConsentAuthUiNotice(3L, true, false), true, false),
+            Triple(ConsentAuthUiNotice(3L, false, true), true, false),
+            Triple(ConsentAuthUiNotice(3L, false, false), false, false)
+        )) {
+            val guest = ConsentAuthUiNotice(1L, false, false)
+            val ticket = requireNotNull(registry.prepare(target, guest, setOf(SuccessCelebrationKind.LOGIN)))
+            val s = requireNotNull(registry.attachSource(ticket.nonce, sourceOwner, SuccessCelebrationKind.LOGIN, guest))
+            assertFalse(registry.releaseFailedAuthSource(s, sourceOwner, notice, foreground, loggedIn))
+            assertNull(registry.attachSource(ticket.nonce, sourceOwner, SuccessCelebrationKind.LOGIN, notice))
+            assertNull(registry.claimMounted(ticket, target, notice, true, true))
+        }
+    }
+
+    @Test fun genericCancellationOfAuthChallengeCannotBeRebound() {
+        val guest = ConsentAuthUiNotice(1L, false, false)
+        val ticket = requireNotNull(registry.prepare(target, guest, setOf(SuccessCelebrationKind.LOGIN)))
+        val s = requireNotNull(registry.attachSource(ticket.nonce, sourceOwner, SuccessCelebrationKind.LOGIN, guest))
+        assertTrue(registry.releaseFailedSource(s, sourceOwner))
+        assertNull(registry.attachSource(ticket.nonce, sourceOwner, SuccessCelebrationKind.LOGIN, guest))
+    }
+
+    @Test fun nonAuthSourceCannotRebindUsingGuestRetryContract() {
+        val ticket = prepare()
+        val s = source(ticket)
+        val guest = ConsentAuthUiNotice(3L, false, false)
+        assertFalse(registry.releaseFailedAuthSource(s, sourceOwner, guest, true, false))
+        assertTrue(registry.publishVerified(s, sourceOwner, editFact, scope, true))
+        assertNotNull(registry.claimMounted(ticket, target, scope, true, true))
+    }
+
+    @Test fun coldReturnRequiresActualOkAndMatchingExpectedNonceNotGuestBackOrRestore() {
+        val guest = ConsentAuthUiNotice(1L, false, false)
+        val ticket = requireNotNull(registry.prepare(target, guest, setOf(SuccessCelebrationKind.LOGIN)))
+        assertTrue(ColdAuthCelebrations.matchesReturn(ticket, true, ticket.nonce))
+        assertFalse(ColdAuthCelebrations.matchesReturn(ticket, false, ticket.nonce))
+        assertFalse(ColdAuthCelebrations.matchesReturn(ticket, true, null))
+        assertFalse(ColdAuthCelebrations.matchesReturn(ticket, true, "some-other-launch"))
+        assertFalse(ColdAuthCelebrations.matchesReturn(null, true, ticket.nonce))
+        // The result nonce merely matches the route, not the proof; no receipt, no pulse.
+        assertNull(registry.claimMounted(ticket, target, guest, true, true))
+    }
+
+
+    @Test fun retryCannotRebindAnOlderOrSameSequenceDifferentGuestNotice() {
+        for (replacement in listOf(ConsentAuthUiNotice(1L, false, false), ConsentAuthUiNotice(2L, false, false))) {
+            val guest = ConsentAuthUiNotice(2L, false, false)
+            val ticket = requireNotNull(registry.prepare(target, guest, setOf(SuccessCelebrationKind.LOGIN)))
+            val failed = requireNotNull(registry.attachSource(ticket.nonce, sourceOwner, SuccessCelebrationKind.LOGIN, guest))
+            assertFalse(registry.releaseFailedAuthSource(failed, sourceOwner, replacement, true, false))
+            assertNull(registry.attachSource(ticket.nonce, sourceOwner, SuccessCelebrationKind.LOGIN, replacement))
+        }
+    }
+
 }

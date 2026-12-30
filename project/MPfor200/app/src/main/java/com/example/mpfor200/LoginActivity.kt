@@ -1,6 +1,7 @@
 package com.example.mpfor200
 
 import android.animation.ValueAnimator
+import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -78,6 +79,9 @@ import com.example.mpfor200.screens.auth.resolveLoginSwipe
 import com.example.mpfor200.tools.FavoriteManager
 import com.example.mpfor200.tools.FollowManager
 import com.example.mpfor200.tools.UserManager
+import com.example.mpfor200.ui.effects.ColdAuthCelebrations
+import com.example.mpfor200.ui.effects.SuccessCelebrationFact
+import com.example.mpfor200.ui.effects.SuccessCelebrationKind
 import com.example.mpfor200.ui.haptics.AppHaptics
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.NegativeSpaceTheme
@@ -92,6 +96,8 @@ import kotlinx.coroutines.delay
 import kotlin.math.abs
 
 class LoginActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
+    private val coldAuthSourceOwner = Any()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
@@ -100,16 +106,31 @@ class LoginActivity : com.example.mpfor200.ui.transition.TransitionActivity() {
             finish()
             return
         }
+        // Only the exact existing cold-launch caller can supply a live challenge. Never restore it.
+        val coldNonce = if (savedInstanceState == null) runCatching {
+            intent?.getStringExtra(ColdAuthCelebrations.EXTRA_NONCE)
+        }.getOrNull() else null
         setContent {
             NegativeSpaceTheme {
-                LoginContent { finish() }
+                LoginContent(coldNonce, coldAuthSourceOwner) { returnedNonce ->
+                    if (returnedNonce != null && returnedNonce == coldNonce) {
+                        runCatching {
+                            setResult(RESULT_OK, Intent().putExtra(ColdAuthCelebrations.EXTRA_NONCE, returnedNonce))
+                        }
+                    }
+                    finish()
+                }
             }
         }
     }
 }
 
 @Composable
-private fun LoginContent(onFinish: () -> Unit) {
+private fun LoginContent(
+    coldNonce: String?,
+    coldAuthSourceOwner: Any,
+    onFinish: (String?) -> Unit
+) {
     val ctx = LocalContext.current
     val view = LocalView.current
     val scope = rememberCoroutineScope()
@@ -221,7 +242,7 @@ private fun LoginContent(onFinish: () -> Unit) {
     fun exitAsGuest() {
         if (submitting) return
         focusManager.clearFocus()
-        onFinish()
+        onFinish(null)
     }
 
     fun switchMode(next: LoginMode) {
@@ -254,9 +275,27 @@ private fun LoginContent(onFinish: () -> Unit) {
         val submittedPassword = password
         val submittedUsername = username
         val submittedPhone = phone
+        val coldKind = if (isLogin) SuccessCelebrationKind.LOGIN else SuccessCelebrationKind.REGISTRATION
+        val celebrationSource = coldNonce?.let { nonce ->
+            runCatching {
+                val notice = UserManager.consentAuthNoticeNow()
+                if (lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+                    !UserManager.isLoggedIn && !notice.available && !notice.terminal &&
+                    UserManager.consentAuthNoticeNow() === notice) {
+                    ColdAuthCelebrations.returns.attachSource(nonce, coldAuthSourceOwner, coldKind, notice)
+                } else null
+            }.getOrNull()
+        }
         scope.launch {
             try {
-                val result = if (isLogin) {
+                // Only the real challenged submission needs the optional verified notice.
+                // Other callers keep precisely their old Result-returning auth path.
+                val observed = if (celebrationSource == null) null else if (isLogin) {
+                    UserManager.loginForUi(ctx, submittedEmail, submittedPassword)
+                } else {
+                    UserManager.registerForUi(ctx, submittedUsername, submittedEmail, submittedPassword, submittedPhone)
+                }
+                val result = if (observed != null) observed.result else if (isLogin) {
                     UserManager.login(ctx, submittedEmail, submittedPassword)
                 } else {
                     UserManager.register(ctx, submittedUsername, submittedEmail, submittedPassword, submittedPhone)
@@ -264,19 +303,49 @@ private fun LoginContent(onFinish: () -> Unit) {
                 // UserManager returns Result; a disposed screen must not show stale success UI.
                 currentCoroutineContext().ensureActive()
                 result.onSuccess { message ->
+                    val returnedNonce = if (celebrationSource != null && coldNonce != null) runCatching {
+                        val verified = observed?.verifiedNotice
+                        val foreground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                        if (verified != null && foreground && UserManager.isLoggedIn &&
+                            verified.available && !verified.terminal &&
+                            UserManager.consentAuthNoticeNow() === verified &&
+                            UserManager.consentAuthSnapshot() != null &&
+                            UserManager.consentAuthNoticeNow() === verified) {
+                            val fact = if (isLogin) SuccessCelebrationFact.AUTH_LOGIN_VERIFIED
+                                else SuccessCelebrationFact.AUTH_REGISTRATION_VERIFIED
+                            coldNonce.takeIf { ColdAuthCelebrations.returns.publishVerified(
+                                celebrationSource, coldAuthSourceOwner, fact, verified, foreground
+                            ) }
+                        } else null
+                    }.getOrNull() else null
                     launch(Dispatchers.IO) {
                         FollowManager.load()
                         FavoriteManager.load()
                     }
                     if (hapticsEnabled()) AppHaptics.confirm(view)
                     Toast.makeText(ctx, message, Toast.LENGTH_SHORT).show()
-                    onFinish()
+                    onFinish(returnedNonce)
                 }.onFailure {
+                    if (celebrationSource != null) runCatching {
+                        val notice = UserManager.consentAuthNoticeNow()
+                        val foreground = lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                        if (foreground && !UserManager.isLoggedIn && !notice.available && !notice.terminal &&
+                            UserManager.consentAuthNoticeNow() === notice) {
+                            ColdAuthCelebrations.returns.releaseFailedAuthSource(
+                                celebrationSource, coldAuthSourceOwner, notice, foreground, actualLoggedIn = false
+                            )
+                        }
+                    }
                     error = if (isLogin) "登录失败，请检查邮箱、密码或网络后重试。"
                     else "注册失败，请检查填写信息或网络后重试。"
                     if (hapticsEnabled()) AppHaptics.error(view)
                 }
             } finally {
+                // No receipt on cancellation, superseded identity or unverifiable completion.
+                // A real failed guest retry has already released its old exact source handle.
+                if (celebrationSource != null) runCatching {
+                    ColdAuthCelebrations.returns.releaseFailedSource(celebrationSource, coldAuthSourceOwner)
+                }
                 submitting = false
             }
         }

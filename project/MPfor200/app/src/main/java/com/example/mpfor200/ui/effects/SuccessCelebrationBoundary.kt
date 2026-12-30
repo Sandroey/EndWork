@@ -1,5 +1,6 @@
 package com.example.mpfor200.ui.effects
 
+import com.example.mpfor200.agent.consent.ConsentAuthUiNotice
 import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -79,12 +80,13 @@ internal class SuccessCelebrationBoundary(
     private class Pending(
         val ticket: SuccessCelebrationTicket,
         val target: WeakReference<Any>,
-        val initialScopeRef: Any?,
+        var initialScopeRef: Any?,
         val allowedKinds: Set<SuccessCelebrationKind>,
         val issuedAt: Long
     ) {
         var source: Source? = null
         var ready: Ready? = null
+        var retryOwner: WeakReference<Any>? = null
     }
 
     /** Called by the real destination before its explicit request/launch. */
@@ -118,7 +120,8 @@ internal class SuccessCelebrationBoundary(
         nowAndPrune() ?: return@synchronized null
         val p = entries.singleOrNull { it.ticket.nonce == nonce } ?: return@synchronized null
         if (p.source != null || p.ready != null || kind !in p.allowedKinds ||
-            currentScopeRef !== p.initialScopeRef) return@synchronized null
+            currentScopeRef !== p.initialScopeRef ||
+            (p.retryOwner != null && p.retryOwner?.get() !== sourceOwner)) return@synchronized null
         SuccessCelebrationSource().also { p.source = Source(it, WeakReference(sourceOwner), kind) }
     }
 
@@ -145,6 +148,7 @@ internal class SuccessCelebrationBoundary(
             return@synchronized false
         }
         p.source = null
+        p.retryOwner = null
         p.ready = Ready(attached.kind, verifiedScopeRef, now)
         true
     }
@@ -155,10 +159,45 @@ internal class SuccessCelebrationBoundary(
         synchronized(lock) {
             nowAndPrune() ?: return@synchronized false
             val p = entries.singleOrNull { it.source?.ticket === source } ?: return@synchronized false
-            if (p.source?.owner?.get() !== sourceOwner || p.ready != null) return@synchronized false
-            p.source = null
+            val attached = p.source ?: return@synchronized false
+            if (attached.owner.get() !== sourceOwner || p.ready != null) return@synchronized false
+            // Cancel an auth challenge unless its real failed guest retry is explicitly re-bound.
+            if (isAuthKind(attached.kind)) entries.remove(p) else p.source = null
             true
         }
+
+
+    /**
+     * Only a real failed cold auth submission may rebind the same visual challenge to
+     * the actual new guest notice. Its exact source Activity must own the next attempt.
+     * A stale, logged-in, terminal, uncertain or non-foreground outcome cannot rebind.
+     * The caller independently rechecks the actual current guest notice identity.
+     */
+    fun releaseFailedAuthSource(
+        source: SuccessCelebrationSource,
+        sourceOwner: Any,
+        replacementGuestNotice: ConsentAuthUiNotice,
+        foreground: Boolean,
+        actualLoggedIn: Boolean
+    ): Boolean = synchronized(lock) {
+        nowAndPrune() ?: return@synchronized false
+        val p = entries.singleOrNull { it.source?.ticket === source } ?: return@synchronized false
+        val attached = p.source ?: return@synchronized false
+        if (attached.owner.get() !== sourceOwner || p.ready != null || !isAuthKind(attached.kind))
+            return@synchronized false
+        val priorGuest = p.initialScopeRef as? ConsentAuthUiNotice
+        if (!foreground || actualLoggedIn || priorGuest == null || priorGuest.available || priorGuest.terminal ||
+            replacementGuestNotice.available || replacementGuestNotice.terminal ||
+            replacementGuestNotice.sequence <= priorGuest.sequence) {
+            entries.remove(p)
+            return@synchronized false
+        }
+        p.source = null
+        p.initialScopeRef = replacementGuestNotice
+        p.retryOwner = WeakReference(sourceOwner)
+        true
+    }
+
 
     /**
      * Claim exactly once, only after the real destination displays this current success.
@@ -199,6 +238,7 @@ internal class SuccessCelebrationBoundary(
         lastClock = now
         entries.removeAll {
             it.target.get() == null || (it.source != null && it.source?.owner?.get() == null) ||
+                (it.retryOwner != null && it.retryOwner?.get() == null) ||
                 now - it.issuedAt > PENDING_TTL_MS ||
                 (it.ready?.let { ready -> now - ready.completedAt > READY_TTL_MS } == true)
         }
@@ -213,4 +253,14 @@ internal class SuccessCelebrationBoundary(
         fun isAuthKind(kind: SuccessCelebrationKind) =
             kind == SuccessCelebrationKind.LOGIN || kind == SuccessCelebrationKind.REGISTRATION
     }
+}
+
+/** Only the existing MainActivity cold-launch return challenge uses this registry.
+ * No arbitrary next page or restored session can claim any receipt. */
+internal object ColdAuthCelebrations {
+    const val EXTRA_NONCE = "com.example.mpfor200.extra.COLD_AUTH_CELEBRATION"
+    val returns = SuccessCelebrationBoundary()
+
+    fun matchesReturn(ticket: SuccessCelebrationTicket?, resultOk: Boolean, nonce: String?): Boolean =
+        ticket != null && resultOk && nonce != null && nonce == ticket.nonce
 }

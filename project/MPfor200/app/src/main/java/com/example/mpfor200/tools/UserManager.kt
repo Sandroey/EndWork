@@ -18,6 +18,34 @@ import com.example.mpfor200.server.RegisterRequest
 import com.example.mpfor200.server.UserData
 import kotlinx.coroutines.flow.StateFlow
 
+/** Business result unchanged; only the optional, redacted current UI notice can escape.
+ * This object is never a credential, a login capability or a persisted receipt. */
+internal class AuthUiResult(val result: Result<String>,val verifiedNotice: ConsentAuthUiNotice?) {
+    override fun toString() = "AuthUiResult(redacted)"
+}
+
+/** Pure optional witness for the actual already-completed login/register transition.
+ * A successful legacy Result is not enough. A false publication never reads authority;
+ * even the same owner/token through a different epoch or a replaced notice must fail. */
+internal fun verifiedAuthUiNotice(
+    published: Boolean,
+    expectedEpoch: Long,
+    expectedOwner: Long,
+    currentSnapshot: () -> ConsentAuthSnapshot?,
+    currentNotice: () -> ConsentAuthUiNotice
+): ConsentAuthUiNotice? {
+    if (!published || expectedEpoch <= 0L || expectedOwner <= 0L) return null
+    return try {
+        val notice = currentNotice()
+        if (!notice.available || notice.terminal) return null
+        val snapshot = currentSnapshot() ?: return null
+        if (snapshot.authEpoch != expectedEpoch || snapshot.ownerId != expectedOwner ||
+            currentNotice() !== notice || currentSnapshot() !== snapshot || currentNotice() !== notice) null
+        else notice
+    } catch (_: Exception) { null }
+      catch (_: OutOfMemoryError) { null }
+}
+
 object UserManager {
 
     private const val PREF = "bw_user"
@@ -138,7 +166,13 @@ object UserManager {
         } catch (_: Exception) {}
     }
 
-    suspend fun login(ctx: Context, e: String, pw: String): Result<String> {
+    suspend fun login(ctx: Context, e: String, pw: String): Result<String> =
+        loginInternal(ctx,e,pw,observeUi = false).result
+
+    internal suspend fun loginForUi(ctx: Context,e: String,pw: String): AuthUiResult =
+        loginInternal(ctx,e,pw,observeUi = true)
+
+    private suspend fun loginInternal(ctx: Context,e: String,pw: String,observeUi: Boolean): AuthUiResult {
         val transition = consentAuth.begin(ConsentAuthTransitionKind.LOGIN, ::actualConsentIdentity)
         return try {
             val res = ApiClient.api.login(LoginRequest(e, pw))
@@ -157,17 +191,27 @@ object UserManager {
                 isLoggedIn = true
             }
             saveLocal(ctx)
-            consentAuth.finishServer(transition,receipt,
+            val published = consentAuth.finishServer(transition,receipt,
                 ConsentLegacyIdentity(res.user.id,res.token,true),::actualConsentIdentity)
-            Result.success("登录成功")
+            // An optional display witness never changes the existing business result.
+            val notice = if (observeUi) verifiedAuthUiNotice(published,transition.epoch,res.user.id,
+                ::consentAuthSnapshot,::consentAuthNoticeNow) else null
+            AuthUiResult(Result.success("登录成功"),notice)
         } catch (e: Exception) {
-            Result.failure(e)
+            AuthUiResult(Result.failure(e),null)
         } finally {
             consentAuth.abandon(transition)
         }
     }
 
-    suspend fun register(ctx: Context, u: String, e: String, pw: String, ph: String): Result<String> {
+    suspend fun register(ctx: Context, u: String, e: String, pw: String, ph: String): Result<String> =
+        registerInternal(ctx,u,e,pw,ph,observeUi = false).result
+
+    internal suspend fun registerForUi(ctx: Context,u: String,e: String,pw: String,ph: String): AuthUiResult =
+        registerInternal(ctx,u,e,pw,ph,observeUi = true)
+
+    private suspend fun registerInternal(ctx: Context,u: String,e: String,pw: String,ph: String,
+                                        observeUi: Boolean): AuthUiResult {
         val transition = consentAuth.begin(ConsentAuthTransitionKind.REGISTER, ::actualConsentIdentity)
         return try {
             val res = ApiClient.api.register(RegisterRequest(u, e, pw, ph))
@@ -186,11 +230,13 @@ object UserManager {
                 isLoggedIn = true
             }
             saveLocal(ctx)
-            consentAuth.finishServer(transition,receipt,
+            val published = consentAuth.finishServer(transition,receipt,
                 ConsentLegacyIdentity(res.user.id,res.token,true),::actualConsentIdentity)
-            Result.success("注册成功")
+            val notice = if (observeUi) verifiedAuthUiNotice(published,transition.epoch,res.user.id,
+                ::consentAuthSnapshot,::consentAuthNoticeNow) else null
+            AuthUiResult(Result.success("注册成功"),notice)
         } catch (e: Exception) {
-            Result.failure(e)
+            AuthUiResult(Result.failure(e),null)
         } finally {
             consentAuth.abandon(transition)
         }
