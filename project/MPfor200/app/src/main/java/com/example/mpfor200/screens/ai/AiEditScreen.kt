@@ -1,6 +1,9 @@
 package com.example.mpfor200.screens.ai
 
+import android.animation.ValueAnimator
 import android.content.Context
+import android.os.SystemClock
+import android.view.accessibility.AccessibilityManager
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -319,9 +322,20 @@ private fun AiWorkspace(
     // Page-local presentation state only; the existing DotChatTurn/disk schema is unchanged.
     var conversationScroll by remember { mutableStateOf(AiConversationScrollState()) }
     var streamingSlot by remember { mutableStateOf<Int?>(null) }
+    var replyPresentation by remember { mutableStateOf<ChatPresentationState?>(null) }
+    var presentedFinalTurn by remember { mutableStateOf<DotChatTurn?>(null) }
+    fun clearReplyPresentation() {
+        replyPresentation = null
+        presentedFinalTurn = null
+    }
+    fun pacedMotionAllowed(): Boolean = runCatching {
+        ValueAnimator.areAnimatorsEnabled() &&
+            ctx.getSystemService(AccessibilityManager::class.java)?.isTouchExplorationEnabled != true
+    }.getOrDefault(false)
     var automaticScrollTicket by remember { mutableStateOf<AiConversationScrollTicket?>(null) }
     fun newScrollHistory(armFollow: Boolean) {
         conversationScroll = AiConversationScrollPolicy.newHistory(conversationScroll, armFollow)
+        clearReplyPresentation()
         streamingSlot = null
     }
     val guide = remember { GuideSession() }
@@ -423,6 +437,7 @@ private fun AiWorkspace(
         legacyRun = null
         publishedLegacyRun.set(null)
         legacyJob = null
+        clearReplyPresentation()
         streamingTurn = null
         streamingSlot = null
         busy = false
@@ -431,6 +446,7 @@ private fun AiWorkspace(
         cancelWorkbenchJob(old)
     }
     fun clearConsentPresentation(clearSelection: Boolean = true) {
+        clearReplyPresentation()
         cancelWork()
         workChoice = null
         workPreview = null // never recycle a bitmap still retained by the previous rendered frame
@@ -628,6 +644,22 @@ private fun AiWorkspace(
     fun ordinaryChatSurface(): Boolean = guide.visit == null && noSelectedImage() &&
         workChoice == null && consentState.active == null && consentState.finished == null &&
         mode == AiMode.Chat
+
+    // This is a UI-only fence: a terminal reply can keep a short visual tail after
+    // its real run finishes, but may never change its actual stored text or actions.
+    fun presentationCurrent(presentation: ChatPresentationState): Boolean {
+        val mark = consentState.auth ?: return false
+        val ticket = presentation.ticket
+        if (!ordinaryChatSurface() || !actualResumed() || !mark.same(observedWorkbenchAuth()) ||
+            ticket.page !== pageOwner || ticket.notice !== mark.reference ||
+            ticket.noticeSequence != mark.sequence || ticket.historyEpoch != conversationScroll.historyEpoch) return false
+        return if (presentation.terminal) {
+            val final = presentedFinalTurn ?: return false
+            chatTurns.getOrNull(ticket.slot) === final && ticket.slot == chatTurns.lastIndex &&
+                final.reply == presentation.raw
+        } else legacyRun === ticket.run && streamingSlot == ticket.slot &&
+            streamingTurn?.reply == presentation.raw
+    }
 
     fun actualConversationTail(): Boolean {
         val layout = listState.layoutInfo
@@ -1379,6 +1411,25 @@ private fun AiWorkspace(
         // The ordinary list is append-only or replaces the last turn with copy().
         // Keep the pending row's slot until its final success/error occupies the same slot.
         streamingSlot = chatTurns.size
+        clearReplyPresentation()
+        val presentationTicket = consentState.auth?.let { mark ->
+            ChatPresentationTicket(pageOwner,mark.reference,mark.sequence,conversationScroll.historyEpoch,chatTurns.size,run)
+        }
+        if (presentationTicket != null) replyPresentation = ChatPresentationState.start(presentationTicket)
+        fun completePresentation(turn: DotChatTurn, pacePlainText: Boolean) {
+            chatTurns = chatTurns + turn // raw result and actual completion are never animated data.
+            val presentation = replyPresentation
+            if (presentationTicket == null || presentation == null || presentation.ticket !== presentationTicket) {
+                clearReplyPresentation()
+                return
+            }
+            val finished = ChatPresentationState.finish(presentation,presentationTicket,turn.reply,
+                SystemClock.elapsedRealtime(),pacePlainText && pacedMotionAllowed())
+            if (finished.hasBacklog) {
+                presentedFinalTurn = turn
+                replyPresentation = finished
+            } else clearReplyPresentation()
+        }
         fun current(): Boolean = legacyRun === run && syncNotice() && actualResumed() &&
             boundary.current(consentState,fence) && noSelectedImage() && pageLeaseCurrent(pageLease)
         fun workerCurrent(): Boolean = publishedLegacyRun.get() === run && foreground.get() &&
@@ -1406,14 +1457,15 @@ private fun AiWorkspace(
             val generation = guide.generation
             val job = detachedScope.launch(start = CoroutineStart.LAZY) {
                 try {
-                    revealDotText(answer) { if (current()) streamingTurn = pending.copy(reply = it) }
                     if (current()) {
-                        chatTurns = chatTurns + pending.copy(reply = answer,actions = listOf(action))
+                        // The manual action card is genuinely ready. Do not hold it behind fake typing.
+                        completePresentation(pending.copy(reply = answer,actions = listOf(action)),false)
                         if (shortcut != null && guide.generation == generation) guide.offer(shortcut)
                     }
                 } finally {
                     if (legacyRun === run) {
                         legacyRun = null; publishedLegacyRun.set(null); legacyJob = null
+                        if (replyPresentation?.terminal != true) clearReplyPresentation()
                         streamingTurn = null; streamingSlot = null; busy = false; status = ""
                     }
                 }
@@ -1442,10 +1494,25 @@ private fun AiWorkspace(
                             if (!current()) return@launch
                             val showing = streamingTurn ?: return@launch
                             when (kind) {
-                                "text" -> streamingTurn = showing.copy(reply = value)
-                                "status" -> status = value
+                                "text" -> {
+                                    streamingTurn = showing.copy(reply = value)
+                                    val presentation = replyPresentation
+                                    if (presentationTicket != null && presentation != null && presentation.ticket === presentationTicket)
+                                        replyPresentation = ChatPresentationState.offer(presentation,presentationTicket,value,
+                                            SystemClock.elapsedRealtime(),pacedMotionAllowed())
+                                }
+                                "status" -> {
+                                    status = value
+                                    val presentation = replyPresentation
+                                    if (presentationTicket != null && presentation != null && presentation.ticket === presentationTicket &&
+                                        ChatPresentationState.mustShowImmediately(value))
+                                        replyPresentation = ChatPresentationState.flush(presentation,presentationTicket)
+                                }
                                 "tool" -> {
                                     streamingTurn = showing.copy(toolsUsed = (showing.toolsUsed + value).distinct())
+                                    val presentation = replyPresentation
+                                    if (presentationTicket != null && presentation != null && presentation.ticket === presentationTicket)
+                                        replyPresentation = ChatPresentationState.flush(presentation,presentationTicket)
                                     status = "正在准备工具…"
                                 }
                             }
@@ -1463,22 +1530,33 @@ private fun AiWorkspace(
                     chatSummary = resp.context_summary
                     if (resp.compressed) chatCompressedUpTo = (chatTurns.size - 2).coerceAtLeast(0)
                 }
-                chatTurns = chatTurns + DotChatTurn(userText = text,
+                val finalTurn = DotChatTurn(userText = text,
                     reply = reply.ifBlank { "我刚才没有说清楚，可以再问我一次。" },
                     provider = resp.provider,refusedOffTopic = resp.refused_off_topic,failed = false,
                     actions = resp.actions,nearbySpots = resp.nearby_spots,astronomy = resp.astronomy,
                     toolsUsed = (streamingTurn?.toolsUsed.orEmpty() + resp.tools_used).distinct())
+                val plainReply = resp.need_client_tool.isBlank() && !finalTurn.refusedOffTopic &&
+                    resp.reply.isNotBlank() && finalTurn.actions.isEmpty() && finalTurn.nearbySpots.isEmpty() &&
+                    finalTurn.astronomy == null && finalTurn.toolsUsed.isEmpty()
+                completePresentation(finalTurn,plainReply)
             } catch (cancel: CancellationException) {
                 throw cancel
             } catch (error: HttpException) {
                 val detail = ApiClient.parseAgentError(error.response()?.errorBody()?.string())
-                if (current()) chatTurns = chatTurns + DotChatTurn(text,
-                    detail?.message?.ifBlank { null } ?: "请求失败，请稍后重新尝试（HTTP "+error.code()+"）。",failed = true)
+                if (current()) {
+                    clearReplyPresentation()
+                    chatTurns = chatTurns + DotChatTurn(text,
+                        detail?.message?.ifBlank { null } ?: "请求失败，请稍后重新尝试（HTTP "+error.code()+"）。",failed = true)
+                }
             } catch (_: Exception) {
-                if (current()) chatTurns = chatTurns + DotChatTurn(text,"请求未完成，请稍后再试。",failed = true)
+                if (current()) {
+                    clearReplyPresentation()
+                    chatTurns = chatTurns + DotChatTurn(text,"请求未完成，请稍后再试。",failed = true)
+                }
             } finally {
                 if (legacyRun === run) {
                     legacyRun = null; publishedLegacyRun.set(null); legacyJob = null
+                    if (replyPresentation?.terminal != true) clearReplyPresentation()
                     streamingTurn = null; streamingSlot = null; busy = false; status = ""
                 }
             }
@@ -1764,6 +1842,37 @@ private fun AiWorkspace(
     fun currentVisibleFeedback(): LocalThemeFeedback? =
         latestThemeFeedback?.takeIf { themeFeedbackCurrent(it, false) }
 
+    fun presentedReply(turn: DotChatTurn, slot: Int, terminal: Boolean): String? {
+        val active = replyPresentation ?: return null
+        return if (active.terminal == terminal && active.ticket.slot == slot &&
+            active.raw == turn.reply && active.requiresVisibleOverride && presentationCurrent(active)) active.visible else null
+    }
+
+    val presentationTicketNow = replyPresentation?.ticket
+    val presentationBacklog = replyPresentation?.hasBacklog == true
+    LaunchedEffect(presentationTicketNow,presentationBacklog) {
+        val expected = presentationTicketNow ?: return@LaunchedEffect
+        while (true) {
+            val active = replyPresentation?.takeIf { it.ticket === expected } ?: break
+            if (!presentationCurrent(active)) { clearReplyPresentation(); break }
+            if (!active.hasBacklog) {
+                if (active.terminal) clearReplyPresentation()
+                break
+            }
+            if (!pacedMotionAllowed()) {
+                replyPresentation = ChatPresentationState.flush(active,expected)
+                if (active.terminal) clearReplyPresentation()
+                break
+            }
+            delay(ChatPresentationState.TICK_MS)
+            val latest = replyPresentation?.takeIf { it.ticket === expected } ?: break
+            if (!presentationCurrent(latest)) { clearReplyPresentation(); break }
+            val next = ChatPresentationState.tick(latest,expected,SystemClock.elapsedRealtime(),pacedMotionAllowed())
+            replyPresentation = next
+            if (next.terminal && !next.hasBacklog) { clearReplyPresentation(); break }
+        }
+    }
+
     fun currentTailIndex(): Int? {
         if (!ordinaryChatSurface()) return null
         return AiConversationScrollPolicy.tailIndex(chatTurns.size, chatSummary.isNotBlank(),
@@ -1783,8 +1892,13 @@ private fun AiWorkspace(
     val renderedTailIndex = currentTailIndex()
     // Capture the namespace for this item provider, never a mutable key closure over the next epoch.
     val renderedConversationEpoch = conversationScroll.historyEpoch
-    LaunchedEffect(conversationScroll, renderedTailIndex, layoutCount, chatTurns, streamingTurn,
-        chatSummary, latestThemeFeedback, dockHeight, topHeight, sessionReady, mode,
+    // Raw snapshots may arrive more often than the actual bubble changes.
+    val displayedStreamForScroll = currentVisibleStream()?.let { actual ->
+        val visible = streamingSlot?.let { presentedReply(actual,it,false) }
+        if (visible == null) actual else actual.copy(reply = visible)
+    }
+    LaunchedEffect(conversationScroll, renderedTailIndex, layoutCount, chatTurns, displayedStreamForScroll,
+        chatSummary, latestThemeFeedback, replyPresentation?.visible, dockHeight, topHeight, sessionReady, mode,
         consentState, sessionGeneration, dragging, unownedScrolling, tailAtEnd) {
         val ticket = AiConversationScrollPolicy.schedule(conversationScroll, scrollFence(),
             currentTailIndex(), hasChatContent(), dragging, listState.isScrollInProgress,
@@ -1938,11 +2052,12 @@ private fun AiWorkspace(
                     }
                     itemsIndexed(chatTurns, key = { slot, _ ->
                         AiConversationKeys.turn(renderedConversationEpoch, slot)
-                    }) { _, cTurn ->
+                    }) { slot, cTurn ->
                         TurnUserBubble(cTurn.userText)
                         DotChatAiBlock(
                             turn = if (guide.pending != null && cTurn === chatTurns.lastOrNull())
                                 cTurn.copy(actions = emptyList()) else cTurn,
+                            displayReply = presentedReply(cTurn,slot,true),
                             onActionClick = { act ->
                                 if (boundary.current(consentState,renderedFence) && chatTurns.any { it === cTurn })
                                     handleChatAction(act)
@@ -1981,7 +2096,10 @@ private fun AiWorkspace(
                     val slot = requireNotNull(streamingSlot)
                     item(key = AiConversationKeys.turn(renderedConversationEpoch, slot)) {
                         TurnUserBubble(turn.userText)
-                        DotChatAiBlock(turn, onActionClick = {}, onSpotClick = {}, progress = status)
+                        val visible = presentedReply(turn,slot,false)
+                        DotChatAiBlock(turn,onActionClick = {},onSpotClick = {},progress = status,
+                            displayReply = visible,
+                            animateNewParagraph = visible != null && conversationScroll.following && pacedMotionAllowed())
                     }
                 }
                 currentVisibleFeedback()?.let { feedback ->

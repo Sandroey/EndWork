@@ -1,6 +1,5 @@
 package com.example.mpfor200.ui.glass
 
-import android.graphics.Color as AndroidColor
 import android.graphics.Paint as AndroidPaint
 import android.graphics.RuntimeShader
 import android.os.Build
@@ -32,7 +31,6 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
@@ -40,6 +38,7 @@ import androidx.compose.ui.unit.Constraints
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
+import com.example.mpfor200.ui.theme.AiPalettes
 import com.example.mpfor200.ui.theme.AppColor
 import com.example.mpfor200.ui.theme.ThemeRuntime
 import kotlin.math.ceil
@@ -255,10 +254,10 @@ fun DynamicAmbientBackground(
             modifier = modifier,
             timeState = timeState,
             sim = sim,
-            isDark = isDark,
             c1 = animC1,
             c2 = animC2,
-            c3 = animC3,
+            c3 = lerp(animC3, animC4, 0.16f),
+            style = style,
             halo = animHalo
         )
     }
@@ -317,7 +316,12 @@ private class TouchHaloSim {
     }
 }
 
-private data class SilkPalette(
+/**
+ * A single low-chroma hue family shared by both rendering paths. The caller's
+ * canvas remains white/near-black; colored endpoints only add a tonal wash.
+ * No fixed blue, warm crest, complementary hue, or brightly colored halo.
+ */
+internal data class TonalAmbientPalette(
     val c1: Color,
     val c2: Color,
     val c3: Color,
@@ -325,71 +329,32 @@ private data class SilkPalette(
     val halo: Color
 )
 
-/**
- * 克制的 DeepSeek 液态丝绸配色：
- * - 深色模式：沉稳黑曜石底（#060910）+ 静谧深海蓝（#12274D / #1C3E6E）+ 极淡暖香槟丝绸脊（#D9C49B），
- *   绝不把整屏洗亮，白色文字与摄影作品对比度极佳；
- * - 浅色模式：清透瓷白（#F6F8FC）+ 浅冰川海蓝 + 淡香槟珍珠，舒缓不刺眼。
- */
-private fun buildSilkPalette(
+internal fun buildSilkPalette(
     accent: Color,
     baseColor: Color,
     isDark: Boolean,
     activeHue: Int?
-): SilkPalette {
-    val hsv = FloatArray(3)
-    AndroidColor.colorToHSV(accent.toArgb(), hsv)
-    val hue = if (hsv[1] < 0.08f) 212f else hsv[0]
-
-    fun hsvColor(h: Float, s: Float, v: Float): Color {
-        val wrapped = ((h % 360f) + 360f) % 360f
-        return Color(AndroidColor.HSVToColor(floatArrayOf(wrapped, s.coerceIn(0f, 1f), v.coerceIn(0f, 1f))))
-    }
+): TonalAmbientPalette {
+    val hue = AiPalettes.tonalHue(accent, activeHue)
+    fun tone(saturation: Float, lightness: Float) =
+        AiPalettes.tonalColor(hue, saturation, lightness)
 
     return if (isDark) {
-        val dsBase = lerp(Color(0xFF060910), baseColor, 0.45f)
-        val dsDeep = Color(0xFF12274D)
-        val dsMid = Color(0xFF1D4172)
-        val dsCrest = Color(0xFFDCC79E)
-        val dsHalo = Color(0xFFA8C9F2)
-
-        if (activeHue == null) {
-            SilkPalette(c1 = dsBase, c2 = dsDeep, c3 = dsMid, c4 = dsCrest, halo = dsHalo)
-        } else {
-            val themedDeep = hsvColor(hue, 0.64f, 0.28f)
-            val themedMid = hsvColor(hue - 10f, 0.60f, 0.40f)
-            val themedCrest = lerp(dsCrest, hsvColor(hue + 36f, 0.26f, 0.88f), 0.35f)
-            val themedHalo = lerp(dsHalo, hsvColor(hue, 0.42f, 0.92f), 0.60f)
-            SilkPalette(
-                c1 = dsBase,
-                c2 = lerp(dsDeep, themedDeep, 0.62f),
-                c3 = lerp(dsMid, themedMid, 0.62f),
-                c4 = themedCrest,
-                halo = themedHalo
-            )
-        }
+        TonalAmbientPalette(
+            c1 = baseColor.copy(alpha = 1f),
+            c2 = tone(0.24f, 0.062f),
+            c3 = tone(0.25f, 0.090f),
+            c4 = tone(0.26f, 0.115f),
+            halo = tone(0.28f, 0.15f)
+        )
     } else {
-        val dsBase = lerp(Color(0xFFF6F8FB), baseColor, 0.55f)
-        val dsSoft = Color(0xFFDFEAF7)
-        val dsMid = Color(0xFFC4DAF2)
-        val dsCrest = Color(0xFFFBF0DE)
-        val dsHalo = Color(0xFF7FAEE8)
-
-        if (activeHue == null) {
-            SilkPalette(c1 = dsBase, c2 = dsSoft, c3 = dsMid, c4 = dsCrest, halo = dsHalo)
-        } else {
-            val themedSoft = hsvColor(hue, 0.16f, 0.96f)
-            val themedMid = hsvColor(hue - 8f, 0.26f, 0.92f)
-            val themedCrest = lerp(dsCrest, hsvColor(hue + 34f, 0.18f, 0.98f), 0.35f)
-            val themedHalo = lerp(dsHalo, hsvColor(hue, 0.48f, 0.88f), 0.65f)
-            SilkPalette(
-                c1 = dsBase,
-                c2 = lerp(dsSoft, themedSoft, 0.65f),
-                c3 = lerp(dsMid, themedMid, 0.65f),
-                c4 = themedCrest,
-                halo = themedHalo
-            )
-        }
+        TonalAmbientPalette(
+            c1 = baseColor.copy(alpha = 1f),
+            c2 = tone(0.22f, 0.976f),
+            c3 = tone(0.24f, 0.951f),
+            c4 = tone(0.26f, 0.932f),
+            halo = tone(0.28f, 0.915f)
+        )
     }
 }
 
@@ -398,10 +363,10 @@ private fun FallbackSilkBackground(
     modifier: Modifier,
     timeState: androidx.compose.runtime.State<Float>,
     sim: TouchHaloSim,
-    isDark: Boolean,
     c1: Color,
     c2: Color,
     c3: Color,
+    style: AmbientStyle,
     halo: Color
 ) {
     Box(
@@ -411,23 +376,23 @@ private fun FallbackSilkBackground(
     ) {
         Canvas(Modifier.fillMaxSize()) {
             val t = timeState.value
-            val r = size.minDimension * 0.95f
+            val r = size.minDimension * 0.72f
             val p1 = Offset(
                 size.width * (0.35f + 0.22f * cos(t * 0.45f)),
                 size.height * (0.35f + 0.18f * sin(t * 0.36f))
             )
-            drawRect(Brush.radialGradient(listOf(c2.copy(alpha = 0.72f), Color.Transparent), p1, r))
+            drawRect(Brush.radialGradient(listOf(c2.copy(alpha = 0.64f * style.silkStrength), Color.Transparent), p1, r))
             val p2 = Offset(
                 size.width * (0.70f + 0.20f * sin(t * 0.38f + 1.2f)),
                 size.height * (0.68f + 0.18f * cos(t * 0.32f))
             )
-            drawRect(Brush.radialGradient(listOf(c3.copy(alpha = 0.58f), Color.Transparent), p2, r * 0.9f))
+            drawRect(Brush.radialGradient(listOf(c3.copy(alpha = 0.54f * style.silkStrength), Color.Transparent), p2, r * 0.9f))
             if (sim.headEnergy > 0.01f) {
                 val center = Offset(sim.headX * size.width, sim.headY * size.height)
                 drawRect(
                     Brush.radialGradient(
                         listOf(
-                            halo.copy(alpha = sim.headEnergy * if (isDark) 0.16f else 0.14f),
+                            halo.copy(alpha = sim.headEnergy * 0.16f * style.haloStrength),
                             Color.Transparent
                         ),
                         center = center,
@@ -500,38 +465,31 @@ half4 main(float2 fragCoord) {
     float n = 0.5 + 0.5 * sin(w.x * 1.30 + cos(w.y * 1.20 + t * 0.28));
     float swirl = 0.5 + 0.5 * cos(w.y * 1.50 - sin(w.x * 1.10 - t * 0.24) + n * 1.25);
 
-    // 复刻 DeepSeek 官网静谧丝绸混合比例 + 上轻下沉的自然呼吸层次
-    float verticalMask = mix(0.85, 1.0, smoothstep(0.0, 0.9, 1.0 - abs(uv.y - 0.36)));
-    float mix1 = smoothstep(0.22, 0.72, n) * (0.82 * uSilkStrength) * verticalMask;
-    float mix2 = smoothstep(0.38, 0.82, n * 0.65 + swirl * 0.35) * (0.68 * uSilkStrength) * verticalMask;
-    float crest = smoothstep(0.68, 0.94, swirl * (0.55 + 0.45 * n)) * (0.22 * uSilkStrength);
+    // One-hue moving mist: let the neutral canvas dominate the center.
+    // Each blend stays inside the tested tonal endpoints, even under touch.
+    float edgeMask = mix(0.38, 1.0, smoothstep(0.20, 0.68, length(uv - 0.5)));
+    float mix1 = smoothstep(0.22, 0.72, n) * (0.68 * uSilkStrength) * edgeMask;
+    float mix2 = smoothstep(0.38, 0.82, n * 0.65 + swirl * 0.35) * (0.54 * uSilkStrength) * edgeMask;
+    float crest = smoothstep(0.68, 0.94, swirl * (0.55 + 0.45 * n)) * (0.16 * uSilkStrength) * edgeMask;
 
     float3 col = mix(uC1, uC2, mix1);
     col = mix(col, uC3, mix2);
     col = mix(col, uC4, crest);
 
-    // 3. 内置柔光玻璃表层釉面（柔和顶部漫射光 + 极轻斜向丝缎光泽）
+    // Glass sheen uses the same tonal family, never a fixed cool/warm RGB light.
     float topMist = exp(-uv.y * 3.0);
     float diagSheen = 0.5 + 0.5 * sin((uv.x * 1.4 + uv.y * 0.8) * 3.14159 - t * 0.14);
     if (uIsDark > 0.5) {
-        col += float3(0.75, 0.85, 1.0) * (0.020 * topMist + 0.012 * diagSheen);
-        // 轻微暗角收敛四周，让中心正文更沉稳
-        float vig = 1.0 - smoothstep(0.42, 0.92, length(uv - 0.5));
-        col *= mix(0.84, 1.0, vig);
+        col = mix(col, uC2, 0.06 * topMist + 0.04 * diagSheen);
     } else {
-        col = mix(col, float3(0.985, 0.99, 1.0), 0.14 + 0.06 * topMist + 0.04 * diagSheen);
+        col = mix(col, uC1, 0.14 + 0.06 * topMist + 0.04 * diagSheen);
     }
 
-    // 4. 克制的柔光玻璃手指滑动光晕（温润通透、无硬边白斑）
+    // Restrained touch glow; no additive lift or unrelated highlight color.
     if (touchField > 0.002) {
         float softHalo = (1.0 - exp(-(headGlow * 0.65 + wakeGlow * 0.38))) * uHaloStrength;
-        if (uIsDark > 0.5) {
-            float3 warmCore = mix(uHaloColor, float3(1.0, 0.97, 0.91), headGlow * 0.48);
-            col += warmCore * (softHalo * 0.22);
-        } else {
-            float3 glassTint = mix(uHaloColor, float3(1.0, 0.995, 0.985), headGlow * 0.55);
-            col = mix(col, glassTint, clamp(softHalo * 0.26, 0.0, 0.28));
-        }
+        float3 sameHueGlow = mix(uHaloColor, uC3, clamp(headGlow * 0.32, 0.0, 0.32));
+        col = mix(col, sameHueGlow, clamp(softHalo * 0.18, 0.0, 0.18));
     }
 
     return half4(half3(clamp(col, 0.0, 1.0)), 1.0);

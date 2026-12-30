@@ -1420,7 +1420,9 @@ internal fun CameraShutterRowV2(
     hideForFilterStudio: Boolean = false,
     onBindShutter: (((() -> Unit)) -> Unit)? = null,
     aiImmersiveRow: (@Composable (onTriggerShutter: () -> Unit) -> Unit)? = null,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    galleryEnabled: Boolean = true,
+    galleryLabel: String = "相册"
 ) {
     val currentOnShutterRef by rememberUpdatedState(onShutter)
     androidx.compose.runtime.SideEffect {
@@ -1496,14 +1498,14 @@ internal fun CameraShutterRowV2(
                 .clip(CircleShape)
                 .background(palette.surfaceRaised)
                 .border(1.2.dp, palette.strokeStrong, CircleShape)
-                .clickable(enabled = !aiImmersive, role = Role.Button) {
+                .clickable(enabled = !aiImmersive && galleryEnabled, role = Role.Button) {
                     AppHaptics.lightTap(view)
                     onOpenGallery()
                 }
-                .semantics { contentDescription = "相册" },
+                .semantics { contentDescription = galleryLabel },
             contentAlignment = Alignment.Center
         ) {
-            if (latestPhotoUri != null) {
+            if (latestPhotoUri != null && galleryEnabled) {
                 MosaicImage(
                     model = coil.request.ImageRequest.Builder(view.context)
                         .data(latestPhotoUri)

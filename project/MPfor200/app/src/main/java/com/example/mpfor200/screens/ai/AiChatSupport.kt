@@ -2,6 +2,8 @@ package com.example.mpfor200.screens.ai
 
 import android.content.Context
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -41,6 +43,8 @@ import androidx.compose.material.icons.rounded.WbTwilight
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,6 +52,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -444,7 +449,9 @@ internal fun DotChatAiBlock(
     turn: DotChatTurn,
     onActionClick: (AiChatAction) -> Unit,
     onSpotClick: (AiNearbySpot) -> Unit,
-    progress: String? = null
+    progress: String? = null,
+    displayReply: String? = null,
+    animateNewParagraph: Boolean = false
 ) {
     val palette = AppColor
     val tone = when {
@@ -461,7 +468,7 @@ internal fun DotChatAiBlock(
             Text("Dot", color = AppColor.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
             if (progress != null) {
                 Spacer(Modifier.width(8.dp))
-                Text(if (turn.reply.isBlank()) progress else "正在回答…",
+                Text(ChatPresentationState.progressLabel(turn.reply.isNotBlank(),progress),
                     color = AppColor.textSecondary, fontSize = 12.sp)
             }
         }
@@ -523,20 +530,31 @@ internal fun DotChatAiBlock(
             Spacer(Modifier.height(Space.xs))
         }
 
-        val messages = remember(turn.reply) { dotParagraphs(turn.reply) }
+        // Only the ordinary live reply may supply a visible prefix. Actual turn
+        // data, status, action cards and historical messages retain their original values.
+        val visibleReply = displayReply ?: turn.reply
+        val messages = remember(visibleReply) { dotParagraphs(visibleReply) }
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             messages.forEachIndexed { index, paragraph ->
-                val tail = index == messages.lastIndex
-                Text(
-                    text = paragraph,
-                    color = AppColor.textPrimary,
-                    fontSize = 15.sp,
-                    lineHeight = 23.sp,
-                    modifier = Modifier.padding(end = 18.dp)
-                        .clip(RoundedCornerShape(if (index == 0) 18.dp else 6.dp, 18.dp, 18.dp, if (tail) 18.dp else 6.dp))
-                        .background(AppColor.backgroundElevated.copy(alpha = if (AppColor.isDark) .89f else .81f))
-                        .padding(horizontal = 15.dp, vertical = 11.dp)
-                )
+                key(index) {
+                    val tail = index == messages.lastIndex
+                    val paragraphOpacity = if (animateNewParagraph && tail) {
+                        val fade = remember { Animatable(0.78f) }
+                        LaunchedEffect(Unit) { fade.animateTo(1f,tween(180)) }
+                        fade.value
+                    } else 1f
+                    Text(
+                        text = paragraph,
+                        color = AppColor.textPrimary,
+                        fontSize = 15.sp,
+                        lineHeight = 23.sp,
+                        modifier = Modifier.padding(end = 18.dp)
+                            .graphicsLayer { alpha = paragraphOpacity }
+                            .clip(RoundedCornerShape(if (index == 0) 18.dp else 6.dp, 18.dp, 18.dp, if (tail) 18.dp else 6.dp))
+                            .background(AppColor.backgroundElevated.copy(alpha = if (AppColor.isDark) .89f else .81f))
+                            .padding(horizontal = 15.dp, vertical = 11.dp)
+                    )
+                }
             }
         }
 

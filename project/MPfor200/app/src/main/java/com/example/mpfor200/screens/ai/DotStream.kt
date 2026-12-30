@@ -7,7 +7,6 @@ import com.example.mpfor200.server.ApiService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.launch
 import org.json.JSONObject
@@ -75,19 +74,7 @@ internal suspend fun streamDotReply(
         result = api.chatWithAi(token, legacy)
     }
     val reply = result ?: throw IOException("回答未完成，请重试")
-    if (reply.need_client_tool.isBlank() && reply.reply.startsWith(shown)) {
-        revealDotText(reply.reply, shown.length) { onProgress("text", it) }
-    }
+    // Delivery is real and immediate. Only the UI may pace the already received text.
+    if (reply.need_client_tool.isBlank() && reply.reply != shown) onProgress("text", reply.reply)
     return reply
-}
-
-// 本地回复和旧接口没有逐字数据。按 Unicode 码点补齐，避免拆开表情。
-internal suspend fun revealDotText(text: String, start: Int = 0, display: (String) -> Unit) {
-    var end = start
-    val step = 1 + (text.length - start) / 65
-    while (end < text.length) {
-        repeat(step) { if (end < text.length) end += Character.charCount(text.codePointAt(end)) }
-        display(text.substring(0, end))
-        if (end < text.length) delay(22)
-    }
 }

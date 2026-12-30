@@ -216,58 +216,10 @@ object PhotoOverlayText {
 val BrandCyan = Color(0xFF00D2FC)
 
 /** 深色板（默认） */
-val DarkPalette = AppPalette(
-    isDark = true,
-    background = Color(0xFF050506),
-    backgroundElevated = Color(0xFF0C0C0E),
-    surface = Color.White.copy(alpha = 0.05f),
-    surfaceRaised = Color.White.copy(alpha = 0.09f),
-    surfaceSunken = Color.Black.copy(alpha = 0.35f),
-    stroke = Color.White.copy(alpha = 0.16f),
-    strokeStrong = Color.White.copy(alpha = 0.28f),
-    divider = Color.White.copy(alpha = 0.12f),
-    textPrimary = Color(0xFFF4F5F7),
-    textSecondary = Color.White.copy(alpha = 0.74f),
-    textMuted = Color.White.copy(alpha = 0.55f),
-    textDisabled = Color.White.copy(alpha = 0.38f),
-    accent = BrandCyan,
-    accentOn = Color(0xFF00202A),
-    accentSoft = BrandCyan.copy(alpha = 0.16f),
-    accentGlow = BrandCyan.copy(alpha = 0.35f),
-    success = Color(0xFF4ADE80),
-    danger = Color(0xFFFF6B6B),
-    warning = Color(0xFFFFC857),
-    placeholder = Color(0xFF1A1B1E),
-    placeholderShine = Color(0xFF26282C)
-)
+val DarkPalette = AiPalettes.defaultPalette(isDark = true)
 
-/** 浅色底上用更深的品牌青，确保白色按钮文字和浅色标签都清晰。 */
-private val LightAccent = Color(0xFF006D84)
-
-val LightPalette = AppPalette(
-    isDark = false,
-    background = Color(0xFFF6F7F9),
-    backgroundElevated = Color(0xFFFFFFFF),
-    surface = Color.White.copy(alpha = 0.72f),
-    surfaceRaised = Color.White.copy(alpha = 0.92f),
-    surfaceSunken = Color.Black.copy(alpha = 0.04f),
-    stroke = Color.Black.copy(alpha = 0.10f),
-    strokeStrong = Color.Black.copy(alpha = 0.18f),
-    divider = Color.Black.copy(alpha = 0.08f),
-    textPrimary = Color(0xFF111318),
-    textSecondary = Color.Black.copy(alpha = 0.74f),
-    textMuted = Color.Black.copy(alpha = 0.55f),
-    textDisabled = Color.Black.copy(alpha = 0.38f),
-    accent = LightAccent,
-    accentOn = Color(0xFFFFFFFF),
-    accentSoft = LightAccent.copy(alpha = 0.12f),
-    accentGlow = LightAccent.copy(alpha = 0.28f),
-    success = Color(0xFF16A34A),
-    danger = Color(0xFFDC2626),
-    warning = Color(0xFFD97706),
-    placeholder = Color(0xFFE6E8EC),
-    placeholderShine = Color(0xFFF2F4F7)
-)
+/** 默认浅色板：纯白画布，按同一品牌色相生成柔和材质与可读操作色。 */
+val LightPalette = AiPalettes.defaultPalette(isDark = false)
 
 internal val LocalAppPalette = compositionLocalOf { LightPalette }
 

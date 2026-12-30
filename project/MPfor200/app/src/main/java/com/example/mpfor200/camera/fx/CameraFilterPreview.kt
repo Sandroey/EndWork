@@ -18,12 +18,22 @@ import com.example.mpfor200.imaging.CameraTone
  * 调色只作用到取景的 TextureView。相机输出、取景比例、构图检测和实况编码继续读取原始帧。
  * Android 13+ 用同一个色彩查找表的 GPU 预览，旧系统用近似矩阵。
  */
-internal class CameraFilterPreview(private val view: View) : ViewTreeObserver.OnGlobalLayoutListener {
+internal class CameraFilterPreview(
+    private val view: View,
+    private val onConfigured: ((ConfigurationReceipt?) -> Unit)? = null
+) : ViewTreeObserver.OnGlobalLayoutListener {
+    /** Actual target/configuration receipt only, not proof of rendered still-image pixels. */
+    internal enum class Method { ORIGINAL, GPU_LUT, APPROXIMATE_MATRIX }
+    internal class ConfigurationReceipt internal constructor(
+        val requested: CameraTone.PreviewLook?, val targetIdentity: Any,
+        val width: Int, val height: Int, val method: Method
+    )
     private var look: CameraTone.PreviewLook? = null
     private var texture: TextureView? = null
     private var hardware: HardwareLook? = null
     private var lastWidth = 0
     private var lastHeight = 0
+    private var lastReportedReady = false
     private val observer = view.viewTreeObserver
 
     init {
@@ -34,13 +44,39 @@ internal class CameraFilterPreview(private val view: View) : ViewTreeObserver.On
         look = value
         lastWidth = 0
         lastHeight = 0
+        lastReportedReady = false
+        onConfigured?.invoke(null)
         hardware = if (Build.VERSION.SDK_INT >= 33 && value != null) {
             runCatching { HardwareLook(value) }.getOrNull()
         } else null
-        update(force = true)
+        updateCurrent(force = true)
     }
 
-    override fun onGlobalLayout() = update(force = false)
+    override fun onGlobalLayout() = updateCurrent(force = false)
+
+    /** Only the optional recipe receipt path polls actual TextureView availability.
+     * The original no-callback camera keeps its existing layout-only behavior. */
+    fun refreshConfiguration() {
+        if (onConfigured != null) updateCurrent(force = false)
+    }
+
+    private fun updateCurrent(force: Boolean) {
+        if (onConfigured == null) {
+            update(force)
+            return
+        }
+        try { update(force) }
+        catch (_: Exception) { invalidateRecipeConfiguration() }
+        catch (_: OutOfMemoryError) { invalidateRecipeConfiguration() }
+    }
+
+    private fun invalidateRecipeConfiguration() {
+        lastReportedReady = false
+        lastWidth = 0
+        lastHeight = 0
+        texture?.let { runCatching { clear(it) } }
+        onConfigured?.invoke(null)
+    }
 
     private fun update(force: Boolean) {
         val target = findTexture(view)
@@ -48,14 +84,18 @@ internal class CameraFilterPreview(private val view: View) : ViewTreeObserver.On
         if (target !== old) {
             if (old != null) clear(old)
             texture = target
+            lastReportedReady = false
+            onConfigured?.invoke(null)
         }
         if (target == null) return
         val value = look
         if (value == null) {
             if (force || old !== target) clear(target)
+            report(target,null,Method.ORIGINAL)
             return
         }
-        if (!force && old === target && target.width == lastWidth && target.height == lastHeight) return
+        if (!force && old === target && target.width == lastWidth && target.height == lastHeight &&
+            (onConfigured == null || lastReportedReady && configuredTargetAvailable(target))) return
         lastWidth = target.width
         lastHeight = target.height
         if (Build.VERSION.SDK_INT >= 33) {
@@ -63,19 +103,41 @@ internal class CameraFilterPreview(private val view: View) : ViewTreeObserver.On
             target.setRenderEffect(effect)
             if (effect != null) {
                 target.setLayerPaint(null)
+                report(target,value,Method.GPU_LUT)
                 return
             }
         }
         target.setLayerPaint(Paint().apply { colorFilter = ColorMatrixColorFilter(value.matrix) })
+        report(target,value,Method.APPROXIMATE_MATRIX)
+    }
+
+    private fun configuredTargetAvailable(target: TextureView): Boolean =
+        target.isAttachedToWindow && target.isAvailable && target.width > 0 && target.height > 0
+
+    private fun report(target: TextureView, requested: CameraTone.PreviewLook?, method: Method) {
+        val callback = onConfigured ?: return
+        lastReportedReady = configuredTargetAvailable(target)
+        callback(if (lastReportedReady)
+            ConfigurationReceipt(requested,target,target.width,target.height,method) else null)
     }
 
     fun dispose() {
+        if (onConfigured == null) disposeCurrent()
+        else {
+            try { disposeCurrent() }
+            catch (_: Exception) { invalidateRecipeConfiguration() }
+            catch (_: OutOfMemoryError) { invalidateRecipeConfiguration() }
+        }
+    }
+
+    private fun disposeCurrent() {
         if (observer.isAlive) observer.removeOnGlobalLayoutListener(this)
         else view.viewTreeObserver.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(this)
         texture?.let(::clear)
         texture = null
         hardware = null
         look = null
+        onConfigured?.invoke(null)
     }
 
     private fun clear(target: TextureView) {
